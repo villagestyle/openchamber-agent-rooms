@@ -117,6 +117,9 @@ Agents can also start on their own:
   tickets only. A ticket opens with its description, owner, status and priority
   controls, an add-note box and the full history; assigning it to another agent
   wakes that agent once.
+- **Refresh** (`↻`) in either toolbar reloads that list from the service without
+  clearing the current filters or selection. The Docs tab also reloads whenever
+  you open it, so a document added while Chat was open appears immediately.
 
 ## Agent tools
 

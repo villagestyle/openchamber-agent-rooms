@@ -111,6 +111,7 @@ const viewDocsEl = $<HTMLDivElement>('#view-docs');
 const ticketFilterEl = $<HTMLSelectElement>('#ticket-filter');
 const ticketAssigneeFilterEl = $<HTMLSelectElement>('#ticket-assignee-filter');
 const newTicketBtn = $<HTMLButtonElement>('#new-ticket');
+const refreshTicketsBtn = $<HTMLButtonElement>('#refresh-tickets');
 const ticketListEl = $<HTMLDivElement>('#ticket-list');
 const ticketOverlayEl = $<HTMLDivElement>('#ticket-overlay');
 const ticketTitleEl = $<HTMLElement>('#ticket-title');
@@ -132,6 +133,7 @@ const ticketEditorStatusEl = $<HTMLSpanElement>('#ticket-editor-status');
 const ticketEditorSaveBtn = $<HTMLButtonElement>('#ticket-editor-save');
 const ticketEditorCloseBtn = $<HTMLButtonElement>('#ticket-editor-close');
 const newDocBtn = $<HTMLButtonElement>('#new-doc');
+const refreshDocsBtn = $<HTMLButtonElement>('#refresh-docs');
 const docListEl = $<HTMLDivElement>('#doc-list');
 const docOverlayEl = $<HTMLDivElement>('#doc-overlay');
 const docTitleEl = $<HTMLElement>('#doc-title');
@@ -1189,6 +1191,8 @@ function renderDocBadge(): void {
 
 function renderDocList(): void {
   renderDocBadge();
+  refreshDocsBtn.disabled = docsLoading;
+  refreshDocsBtn.setAttribute('aria-busy', String(docsLoading));
   if (docsLoading) {
     const loading = document.createElement('div');
     loading.className = 'doc-empty';
@@ -1272,6 +1276,11 @@ async function loadDocs(force = false): Promise<void> {
   }
 }
 
+function refreshDocsNow(): void {
+  if (!selectedRoom() || docsLoading) return;
+  void loadDocs(true).catch((error) => toastError(error));
+}
+
 function setView(next: 'chat' | 'tickets' | 'docs'): void {
   view = next;
   const isChat = next === 'chat';
@@ -1294,7 +1303,9 @@ function setView(next: 'chat' | 'tickets' | 'docs'): void {
     void loadTickets(true).catch((error) => toastError(error));
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
   } else if (isDocs) {
-    void loadDocs().catch((error) => toastError(error));
+    // Force a reload on tab entry too: a doc added while another view was open
+    // must show up without waiting for a rooms-changed event.
+    void loadDocs(true).catch((error) => toastError(error));
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
   } else if (selectedId) {
     messagesEl.scrollTop = messagesEl.scrollHeight;
@@ -1599,6 +1610,8 @@ function renderTicketBadge(): void {
 function renderTicketList(): void {
   renderTicketBadge();
   renderTicketAssigneeFilter();
+  refreshTicketsBtn.disabled = ticketsLoading;
+  refreshTicketsBtn.setAttribute('aria-busy', String(ticketsLoading));
   if (ticketsLoading) {
     const loading = document.createElement('div');
     loading.className = 'doc-empty';
@@ -1702,6 +1715,11 @@ async function loadTickets(force = false): Promise<void> {
     ticketsLoading = false;
     if (selectedId === room.id) renderTicketList();
   }
+}
+
+function refreshTicketsNow(): void {
+  if (!selectedRoom() || ticketsLoading) return;
+  void loadTickets(true).catch((error) => toastError(error));
 }
 
 function renderTicketHistory(events: TicketEvent[]): void {
@@ -2010,6 +2028,7 @@ tabChatBtn.addEventListener('click', () => setView('chat'));
 tabTicketsBtn.addEventListener('click', () => setView('tickets'));
 tabDocsBtn.addEventListener('click', () => setView('docs'));
 newDocBtn.addEventListener('click', () => { void openEditor(null); });
+refreshDocsBtn.addEventListener('click', refreshDocsNow);
 
 ticketFilterEl.addEventListener('change', () => {
   ticketFilter = ticketFilterEl.value;
@@ -2020,6 +2039,7 @@ ticketAssigneeFilterEl.addEventListener('change', () => {
   renderTicketList();
 });
 newTicketBtn.addEventListener('click', openTicketEditor);
+refreshTicketsBtn.addEventListener('click', refreshTicketsNow);
 ticketCloseBtn.addEventListener('click', closeTicket);
 ticketOverlayEl.addEventListener('click', (event) => {
   if (event.target === ticketOverlayEl) closeTicket();

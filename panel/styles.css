@@ -399,6 +399,29 @@ input:focus-visible {
   flex: 0 0 auto;
 }
 
+.toolbar-actions {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+}
+
+.toolbar-actions .icon-btn {
+  width: 30px;
+  height: 30px;
+  font-size: 1rem;
+}
+
+.icon-btn:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.icon-btn:disabled:hover {
+  background: var(--oc-elevated, transparent);
+}
+
 .doc-list {
   flex: 1 1 auto;
   min-height: 0;
@@ -630,6 +653,9 @@ input:focus-visible {
 
 .tickets-toolbar .primary {
   flex: 0 0 auto;
+}
+
+.tickets-toolbar .toolbar-actions {
   margin-left: auto;
 }
 

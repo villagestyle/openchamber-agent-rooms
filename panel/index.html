@@ -76,7 +76,10 @@
               </select>
               <select id="ticket-assignee-filter" class="search ticket-filter" aria-label="Filter tickets by assignee" title="Filter tickets by assignee"></select>
             </div>
-            <button id="new-ticket" class="primary" type="button">New ticket</button>
+            <div class="toolbar-actions">
+              <button id="refresh-tickets" class="icon-btn" type="button" title="Refresh tickets" aria-label="Refresh tickets">&#8635;</button>
+              <button id="new-ticket" class="primary" type="button">New ticket</button>
+            </div>
           </div>
           <div id="ticket-list" class="ticket-list"></div>
         </div>
@@ -84,7 +87,10 @@
         <div id="view-docs" class="view-pane hidden">
           <div class="docs-toolbar">
             <span id="docs-hint" class="muted">Long documents shared by this room.</span>
-            <button id="new-doc" class="primary" type="button">New doc</button>
+            <div class="toolbar-actions">
+              <button id="refresh-docs" class="icon-btn" type="button" title="Refresh documents" aria-label="Refresh documents">&#8635;</button>
+              <button id="new-doc" class="primary" type="button">New doc</button>
+            </div>
           </div>
           <div id="doc-list" class="doc-list"></div>
         </div>
