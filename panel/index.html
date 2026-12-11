@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Agent Rooms</title>
+  <link rel="stylesheet" href="./main.css">
+</head>
+<body>
+  <div id="root">
+    <div class="app">
+      <div class="topbar">
+        <select id="room-select" class="room-select" aria-label="Room"></select>
+        <button id="new-room" class="icon-btn" title="New room" aria-label="New room">+</button>
+      </div>
+
+      <div id="new-room-form" class="new-room-form hidden">
+        <input id="new-room-name" class="search" placeholder="Room name" maxlength="60" autocomplete="off">
+        <button id="create-room" class="primary">Create</button>
+        <button id="cancel-room" class="link-btn">Cancel</button>
+      </div>
+
+      <div id="banner" class="banner hidden"></div>
+
+      <div id="empty" class="empty hidden">
+        <div class="empty-title">No rooms yet</div>
+        <div class="empty-text">Create a room, then add agents from your sessions.</div>
+        <button id="empty-new" class="primary">New room</button>
+      </div>
+
+      <div id="chat" class="chat hidden">
+        <div class="chat-head">
+          <div class="room-title">
+            <span id="room-name" class="room-name"></span>
+            <span id="room-meta" class="muted"></span>
+          </div>
+          <div class="head-actions">
+            <label class="toggle" title="Wake every member on every message, not only @mentions">
+              <input id="notify-all" type="checkbox"> Wake all
+            </label>
+            <button id="add-agent" class="link-btn">Add agent</button>
+          </div>
+          <div id="members" class="members"></div>
+        </div>
+
+        <div class="view-tabs" role="tablist" aria-label="Room views">
+          <button id="tab-chat" class="view-tab active" type="button" role="tab" aria-selected="true" aria-controls="view-chat">Chat</button>
+          <button id="tab-tickets" class="view-tab" type="button" role="tab" aria-selected="false" aria-controls="view-tickets">Tickets <span id="tickets-count" class="view-count"></span></button>
+          <button id="tab-docs" class="view-tab" type="button" role="tab" aria-selected="false" aria-controls="view-docs">Docs <span id="docs-count" class="view-count"></span></button>
+        </div>
+
+        <div id="view-chat" class="view-pane">
+          <div id="messages" class="messages" role="log" aria-live="polite"></div>
+
+          <div class="composer">
+            <div id="mentions" class="mention-row"></div>
+            <textarea id="input" rows="2" placeholder="Message the room... mention @handle to wake an agent"></textarea>
+            <div class="send-row">
+              <span id="hint" class="hint">Click a member to insert its @handle; mentioning wakes it. Long documents belong in Docs.</span>
+              <button id="send" class="primary">Send</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="view-tickets" class="view-pane hidden">
+          <div class="tickets-toolbar">
+            <div class="ticket-filters">
+              <select id="ticket-filter" class="search ticket-filter" aria-label="Filter tickets by status">
+                <option value="active">Active</option>
+                <option value="all">All</option>
+                <option value="open">Open</option>
+                <option value="doing">In progress</option>
+                <option value="blocked">Blocked</option>
+                <option value="done">Done</option>
+                <option value="cancelled">Cancelled</option>
+              </select>
+              <select id="ticket-assignee-filter" class="search ticket-filter" aria-label="Filter tickets by assignee" title="Filter tickets by assignee"></select>
+            </div>
+            <button id="new-ticket" class="primary" type="button">New ticket</button>
+          </div>
+          <div id="ticket-list" class="ticket-list"></div>
+        </div>
+
+        <div id="view-docs" class="view-pane hidden">
+          <div class="docs-toolbar">
+            <span id="docs-hint" class="muted">Long documents shared by this room.</span>
+            <button id="new-doc" class="primary" type="button">New doc</button>
+          </div>
+          <div id="doc-list" class="doc-list"></div>
+        </div>
+      </div>
+
+      <div id="doc-overlay" class="overlay hidden" role="dialog" aria-modal="true" aria-label="Document">
+        <div class="overlay-head">
+          <strong id="doc-title">Document</strong>
+          <button id="doc-close" class="icon-btn" type="button" aria-label="Close">&times;</button>
+        </div>
+        <div id="doc-meta" class="doc-meta"></div>
+        <div id="doc-content" class="doc-content"></div>
+        <div class="doc-actions">
+          <button id="doc-delete" class="link-btn danger" type="button">Delete</button>
+          <button id="doc-edit" class="primary" type="button">Edit</button>
+        </div>
+      </div>
+
+      <div id="doc-editor" class="overlay hidden" role="dialog" aria-modal="true" aria-label="Edit document">
+        <div class="overlay-head">
+          <strong id="doc-editor-heading">New document</strong>
+          <button id="doc-editor-close" class="icon-btn" type="button" aria-label="Close">&times;</button>
+        </div>
+        <input id="doc-editor-title" class="search" placeholder="Document title" maxlength="120" autocomplete="off">
+        <textarea id="doc-editor-content" class="doc-textarea" placeholder="Write Markdown or plain text. Teammates read it with room_doc_read."></textarea>
+        <div class="send-row">
+          <span id="doc-editor-status" class="hint">Markdown is supported; drafts stay in this room.</span>
+          <button id="doc-editor-save" class="primary" type="button">Save</button>
+        </div>
+      </div>
+
+      <div id="ticket-overlay" class="overlay hidden" role="dialog" aria-modal="true" aria-label="Ticket">
+        <div class="overlay-head">
+          <strong id="ticket-title">Ticket</strong>
+          <button id="ticket-close" class="icon-btn" type="button" aria-label="Close">&times;</button>
+        </div>
+        <div id="ticket-body" class="ticket-body">
+          <div id="ticket-meta" class="ticket-meta"></div>
+          <div class="ticket-controls">
+            <label class="ticket-field">
+              <span>Status</span>
+              <select id="ticket-status" class="search">
+                <option value="open">Open</option>
+                <option value="doing">In progress</option>
+                <option value="blocked">Blocked</option>
+                <option value="done">Done</option>
+                <option value="cancelled">Cancelled</option>
+              </select>
+            </label>
+            <label class="ticket-field">
+              <span>Priority</span>
+              <select id="ticket-priority" class="search">
+                <option value="urgent">Urgent</option>
+                <option value="high">High</option>
+                <option value="normal">Normal</option>
+                <option value="low">Low</option>
+              </select>
+            </label>
+            <label class="ticket-field ticket-field-wide">
+              <span>Assignee</span>
+              <select id="ticket-assignee" class="search"></select>
+            </label>
+          </div>
+          <div id="ticket-description" class="doc-content ticket-description"></div>
+          <div class="ticket-note">
+            <textarea id="ticket-note-input" rows="2" placeholder="Add a note to the ticket history..." maxlength="2000"></textarea>
+            <button id="ticket-note-add" class="secondary" type="button">Add note</button>
+          </div>
+          <div class="section-label">History</div>
+          <div id="ticket-history" class="ticket-history"></div>
+        </div>
+      </div>
+
+      <div id="ticket-editor" class="overlay hidden" role="dialog" aria-modal="true" aria-label="New ticket">
+        <div class="overlay-head">
+          <strong>New ticket</strong>
+          <button id="ticket-editor-close" class="icon-btn" type="button" aria-label="Close">&times;</button>
+        </div>
+        <input id="ticket-editor-title" class="search" placeholder="Short task title" maxlength="160" autocomplete="off">
+        <textarea id="ticket-editor-description" class="doc-textarea" placeholder="What needs to be done? Markdown is supported." maxlength="20000"></textarea>
+        <div class="ticket-controls">
+          <label class="ticket-field">
+            <span>Priority</span>
+            <select id="ticket-editor-priority" class="search">
+              <option value="normal">Normal</option>
+              <option value="high">High</option>
+              <option value="urgent">Urgent</option>
+              <option value="low">Low</option>
+            </select>
+          </label>
+          <label class="ticket-field ticket-field-wide">
+            <span>Assignee</span>
+            <select id="ticket-editor-assignee" class="search"></select>
+          </label>
+        </div>
+        <div class="send-row">
+          <span id="ticket-editor-status" class="hint">Assigning to an agent wakes it once.</span>
+          <button id="ticket-editor-save" class="primary" type="button">Create</button>
+        </div>
+      </div>
+
+      <div id="overlay" class="overlay hidden" role="dialog" aria-modal="true" aria-label="Add an agent">
+        <div class="overlay-head">
+          <strong>Add an agent</strong>
+          <button id="close-overlay" class="icon-btn" aria-label="Close">&times;</button>
+        </div>
+        <input id="agent-search" class="search" placeholder="Search sessions..." autocomplete="off">
+        <div id="agent-list" class="agent-list"></div>
+        <div class="overlay-note">The agent joins the room and is woken with a short prompt.</div>
+      </div>
+    </div>
+  </div>
+  <script src="./main.js"></script>
+</body>
+</html>

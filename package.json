@@ -1,0 +1,49 @@
+{
+  "name": "agent-rooms",
+  "version": "0.1.8",
+  "private": true,
+  "type": "module",
+  "description": "Shared agent rooms for OpenChamber: room tools, @mention wake-ups and a rail panel.",
+  "openchamber": {
+    "apiVersion": 1,
+    "engines": {
+      "openchamber": ">=2.9.1"
+    },
+    "id": "agent-rooms",
+    "name": "Agent Rooms",
+    "icon": "chat-3",
+    "contributes": {
+      "panel": {
+        "id": "agent-rooms",
+        "name": "Agent Rooms",
+        "icon": "chat-3",
+        "entry": "panel/index.html"
+      },
+      "service": {
+        "entry": "service/main.js",
+        "runtime": "host",
+        "keepRunning": true
+      },
+      "opencodePlugin": "plugin",
+      "capabilities": [
+        "sessions"
+      ],
+      "marks": true,
+      "sessionControl": {}
+    }
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "check": "node scripts/check-guest.ts .",
+    "test:plugin": "node scripts/test-plugin.mjs",
+    "test:service": "node scripts/test-service.mjs",
+    "test:wake": "node scripts/test-wake.mjs",
+    "test:restore": "node scripts/test-restore.mjs"
+  },
+  "dependencies": {
+    "@openchamber/sdk": "2.9.1"
+  },
+  "devDependencies": {
+    "esbuild": "^0.28.2"
+  }
+}

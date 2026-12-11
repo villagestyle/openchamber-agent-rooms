@@ -1,0 +1,7 @@
+{
+  "name": "agent-rooms-plugin",
+  "version": "0.1.8",
+  "private": true,
+  "type": "module",
+  "description": "OpenCode tools for Agent Rooms, shipped inside the Agent Rooms extension."
+}

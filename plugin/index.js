@@ -1,0 +1,1508 @@
+// Agent Rooms - OpenCode tools.
+//
+// This file is carried by the Agent Rooms extension and loaded by OpenCode
+// while the extension is on. It talks to the same files as the extension's
+// local service, under ~/.openchamber-agent-rooms:
+//
+//   rooms.json          room metadata and membership
+//   messages/<id>.jsonl append-only messages
+//
+// The service polls the files and wakes mentioned sessions with a prompt.
+// Keeping the store on disk means a tool call still works when the service is
+// restarting, and every session in every project sees the same rooms.
+
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { randomBytes } from 'node:crypto';
+
+const VERSION = 1;
+const DATA_DIR = process.env.OPENCHAMBER_AGENT_ROOMS_DIR?.trim()
+  || path.join(os.homedir(), '.openchamber-agent-rooms');
+const ROOMS_FILE = path.join(DATA_DIR, 'rooms.json');
+const MESSAGES_DIR = path.join(DATA_DIR, 'messages');
+const WORKSPACE_DIR = path.join(DATA_DIR, 'workspace');
+const TICKETS_DIR = path.join(DATA_DIR, 'tickets');
+const LOCK_DIR = path.join(DATA_DIR, 'rooms.lock');
+
+const HANDLE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const MAX_CHAT_TEXT = 2000;
+const MAX_DOC_BYTES = 256 * 1024;
+const MAX_DOCS_PER_ROOM = 100;
+const MAX_DOC_TITLE = 120;
+const MAX_DOC_SUMMARY = 240;
+const MAX_DOC_READ = 24_000;
+const DOC_ID_RE = /^d_[a-z0-9_]+$/;
+const MAX_TICKETS_PER_ROOM = 500;
+const MAX_TICKET_TITLE = 160;
+const MAX_TICKET_DESCRIPTION = 20_000;
+const MAX_TICKET_COMMENT = 2_000;
+const MAX_TICKET_EVENTS = 500;
+const MAX_TICKET_READ = 8_000;
+const TICKET_ID_RE = /^t_[a-z0-9_]+$/;
+const TICKET_STATUSES = ['open', 'doing', 'blocked', 'done', 'cancelled'];
+const TICKET_PRIORITIES = ['low', 'normal', 'high', 'urgent'];
+const MAX_READ = 100;
+const MAX_TRANSCRIPT = 20_000;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const ok = (content) => ({ content });
+const fail = (message) => ({ content: `Agent Rooms: ${message}` });
+
+const normalize = (value) => String(value ?? '').trim().toLowerCase();
+
+const slugify = (value) => normalize(value)
+  .replace(/[^a-z0-9]+/g, '-')
+  .replace(/^-+|-+$/g, '')
+  .slice(0, 40);
+
+const newId = (prefix) => `${prefix}_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}`;
+
+const emptyStore = () => ({ v: VERSION, rooms: [] });
+
+async function ensureDirs() {
+  await fs.mkdir(MESSAGES_DIR, { recursive: true });
+}
+
+async function readStore() {
+  try {
+    const raw = await fs.readFile(ROOMS_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || parsed.v !== VERSION || !Array.isArray(parsed.rooms)) return emptyStore();
+    return parsed;
+  } catch (error) {
+    if (error?.code === 'ENOENT') return emptyStore();
+    throw error;
+  }
+}
+
+async function writeStore(store) {
+  await ensureDirs();
+  const tmp = `${ROOMS_FILE}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify(store, null, 2), 'utf8');
+  await fs.rename(tmp, ROOMS_FILE);
+}
+
+async function acquireLock() {
+  await ensureDirs();
+  const started = Date.now();
+  for (;;) {
+    try {
+      await fs.mkdir(LOCK_DIR);
+      return;
+    } catch (error) {
+      if (error?.code !== 'EEXIST') throw error;
+      try {
+        const stat = await fs.stat(LOCK_DIR);
+        if (Date.now() - stat.mtimeMs > 5_000) {
+          await fs.rm(LOCK_DIR, { recursive: true, force: true });
+          continue;
+        }
+      } catch {
+        // The lock disappeared between mkdir and stat; retry at once.
+      }
+      if (Date.now() - started > 6_000) {
+        throw new Error('the rooms store is busy; try again');
+      }
+      await sleep(25 + Math.floor(Math.random() * 40));
+    }
+  }
+}
+
+async function releaseLock() {
+  await fs.rm(LOCK_DIR, { recursive: true, force: true }).catch(() => undefined);
+}
+
+async function withStore(mutate) {
+  await acquireLock();
+  try {
+    const store = await readStore();
+    const result = await mutate(store);
+    await writeStore(store);
+    return result;
+  } finally {
+    await releaseLock();
+  }
+}
+
+function findRoom(store, ref) {
+  const needle = normalize(ref);
+  if (!needle) return null;
+  return store.rooms.find((room) => (
+    room.id === ref
+    || normalize(room.name) === needle
+    || slugify(room.name) === needle
+  )) ?? null;
+}
+
+function memberOf(room, sessionId) {
+  return room.members.find((member) => member.sessionId === sessionId) ?? null;
+}
+
+// Only the lead changes membership. A room created from the panel is led by the
+// human, which has no session; an agent-created room is led by its creator.
+function leadSession(room) {
+  if (room.createdBy === 'user') return null;
+  if (room.leadSessionId) return room.leadSessionId;
+  if (room.members.some((member) => member.sessionId === room.createdBy)) return room.createdBy;
+  return room.members.find((member) => member.handle === room.owner)?.sessionId ?? null;
+}
+
+function leadMember(room) {
+  const sessionId = leadSession(room);
+  return sessionId ? memberOf(room, sessionId) : null;
+}
+
+function isLead(room, sessionId) {
+  return Boolean(sessionId) && leadSession(room) === sessionId;
+}
+
+function leadName(room) {
+  const lead = leadMember(room);
+  if (lead) return `@${lead.handle}`;
+  if (room.createdBy === 'user') return 'the user';
+  return room.owner ? `@${room.owner}` : 'nobody';
+}
+
+function addDenied(room) {
+  if (room.createdBy === 'user') {
+    return `#${room.name} is led by the user; add this session from the Agent Rooms panel.`;
+  }
+  const who = leadName(room);
+  return `only the room lead can add members to #${room.name}. The lead is ${who}; ask ${who} to add this session with room_add.`;
+}
+
+// OpenChamber stores one brief per lead (负责人) in <app data>/leads/<id>.md.
+// Only those sessions may join a room. When the folder exists but is empty the
+// workspace has no leads, so the restriction is skipped and rooms stay usable.
+const SERVICE_DATA_DIR = process.env.OPENCHAMBER_SERVICE_DATA_DIR?.trim();
+const LEADS_DIR_OVERRIDE = process.env.OPENCHAMBER_AGENT_ROOMS_LEADS_DIR?.trim();
+const LEAD_ID_RE = /^ses_[A-Za-z0-9]+$/;
+const LEAD_CACHE_MS = 5_000;
+
+function leadsCandidates() {
+  if (LEADS_DIR_OVERRIDE) return [LEADS_DIR_OVERRIDE];
+  const candidates = [];
+  if (SERVICE_DATA_DIR) {
+    candidates.push(path.join(path.resolve(SERVICE_DATA_DIR, '..', '..'), 'leads'));
+  }
+  const configHome = process.env.XDG_CONFIG_HOME?.trim() || path.join(os.homedir(), '.config');
+  candidates.push(path.join(configHome, 'openchamber', 'leads'));
+  if (process.env.APPDATA) candidates.push(path.join(process.env.APPDATA, 'OpenChamber', 'leads'));
+  candidates.push(path.join(os.homedir(), 'Library', 'Application Support', 'openchamber', 'leads'));
+  return [...new Set(candidates)];
+}
+
+let leadCache = { at: 0, dir: null, ids: [] };
+
+async function leadSnapshot() {
+  if (Date.now() - leadCache.at < LEAD_CACHE_MS) return leadCache;
+  let dir = null;
+  for (const candidate of leadsCandidates()) {
+    try {
+      const stat = await fs.stat(candidate);
+      if (stat.isDirectory()) {
+        dir = candidate;
+        break;
+      }
+    } catch {
+      // Try the next candidate.
+    }
+  }
+  let ids = [];
+  if (dir) {
+    try {
+      ids = (await fs.readdir(dir))
+        .filter((name) => name.endsWith('.md'))
+        .map((name) => name.endsWith('.entry.md')
+          ? name.slice(0, -'.entry.md'.length)
+          : name.slice(0, -'.md'.length))
+        .filter((id) => LEAD_ID_RE.test(id))
+        .sort();
+    } catch {
+      ids = [];
+    }
+  }
+  leadCache = { at: Date.now(), dir, ids };
+  return leadCache;
+}
+
+async function rejectNonLead(room, sessionId) {
+  const leads = await leadSnapshot();
+  if (!leads.ids.length) return null;
+  if (leads.ids.includes(sessionId)) return null;
+  return `only sessions marked as a lead (负责人) can join a room; ${sessionId} is not one.`;
+}
+
+function uniqueHandle(room, desired, sessionId) {
+  const wanted = normalize(desired).replace(/^@/, '');
+  const base = (HANDLE_RE.test(wanted) ? wanted : `agent-${String(sessionId).slice(-4)}`).slice(0, 28);
+  let candidate = base;
+  let suffix = 2;
+  while (room.members.some((member) => member.sessionId !== sessionId && member.handle === candidate)) {
+    candidate = `${base.slice(0, 26)}-${suffix}`;
+    suffix += 1;
+  }
+  return candidate;
+}
+
+function roomFile(roomId) {
+  return path.join(MESSAGES_DIR, `${roomId}.jsonl`);
+}
+
+async function appendMessage(roomId, message) {
+  await ensureDirs();
+  await fs.appendFile(roomFile(roomId), `${JSON.stringify(message)}\n`, 'utf8');
+}
+
+async function readMessages(roomId) {
+  try {
+    const raw = await fs.readFile(roomFile(roomId), 'utf8');
+    const messages = [];
+    for (const line of raw.split('\n')) {
+      if (!line.trim()) continue;
+      try {
+        const message = JSON.parse(line);
+        if (message && message.v === VERSION && typeof message.id === 'string') messages.push(message);
+      } catch {
+        // A half-written line stays skipped; the next append completes normally.
+      }
+    }
+    return messages;
+  } catch (error) {
+    if (error?.code === 'ENOENT') return [];
+    throw error;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Room workspace documents
+//
+// The same files the service and panel use: workspace/<roomId>/index.json holds
+// metadata, each document body is its own .md or .txt file.
+
+function workspaceDir(roomId) {
+  return path.join(WORKSPACE_DIR, roomId);
+}
+
+function docIndexFile(roomId) {
+  return path.join(workspaceDir(roomId), 'index.json');
+}
+
+async function readDocIndex(roomId) {
+  try {
+    const raw = await fs.readFile(docIndexFile(roomId), 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.docs)) return { v: 1, docs: [] };
+    return { v: 1, docs: parsed.docs.filter((doc) => doc && typeof doc.id === 'string' && DOC_ID_RE.test(doc.id)) };
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { v: 1, docs: [] };
+    throw error;
+  }
+}
+
+async function writeDocIndex(roomId, index) {
+  const dir = workspaceDir(roomId);
+  await fs.mkdir(dir, { recursive: true });
+  const target = docIndexFile(roomId);
+  const tmp = `${target}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify(index, null, 2), 'utf8');
+  await fs.rename(tmp, target);
+}
+
+function docContentFile(roomId, doc) {
+  if (!DOC_ID_RE.test(doc.id)) throw new Error('invalid document id');
+  return path.join(workspaceDir(roomId), `${doc.id}.${doc.format === 'text' ? 'txt' : 'md'}`);
+}
+
+async function readDocContent(roomId, doc) {
+  try {
+    return await fs.readFile(docContentFile(roomId, doc), 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT') return '';
+    throw error;
+  }
+}
+
+async function writeDocContent(roomId, doc, content) {
+  const dir = workspaceDir(roomId);
+  await fs.mkdir(dir, { recursive: true });
+  const target = docContentFile(roomId, doc);
+  const tmp = `${target}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  await fs.writeFile(tmp, content, 'utf8');
+  await fs.rename(tmp, target);
+}
+
+async function removeDocContent(roomId, doc) {
+  await fs.rm(docContentFile(roomId, doc), { force: true }).catch(() => undefined);
+}
+
+function findDoc(index, ref) {
+  const needle = normalize(ref);
+  if (!needle) return null;
+  return index.docs.find((doc) => doc.id === ref || normalize(doc.title) === needle) ?? null;
+}
+
+function cleanDocTitle(value) {
+  const title = String(value ?? '').trim().replace(/\s+/g, ' ');
+  if (!title) throw new Error('title is required.');
+  if (title.length > MAX_DOC_TITLE) throw new Error(`title is longer than ${MAX_DOC_TITLE} characters.`);
+  return title;
+}
+
+function cleanDocContent(value) {
+  const content = String(value ?? '');
+  if (Buffer.byteLength(content, 'utf8') > MAX_DOC_BYTES) {
+    throw new Error(`content is larger than ${Math.round(MAX_DOC_BYTES / 1024)} KB.`);
+  }
+  return content;
+}
+
+function cleanDocSummary(value, content) {
+  const explicit = String(value ?? '').trim().replace(/\s+/g, ' ');
+  if (explicit) return explicit.slice(0, MAX_DOC_SUMMARY);
+  const first = content
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^#+\s*/, '').trim())
+    .find(Boolean) ?? '';
+  return first.slice(0, MAX_DOC_SUMMARY);
+}
+
+function cleanDocFormat(value, fallback = 'markdown') {
+  if (value === undefined) return fallback;
+  return value === 'text' ? 'text' : value === 'markdown' ? 'markdown' : fallback;
+}
+
+function formatBytes(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function docAuthorLabel(author) {
+  return author?.kind === 'user' ? 'the user' : `@${author?.handle ?? 'agent'}`;
+}
+
+async function appendDocEvent(room, text) {
+  await appendMessage(room.id, messageFor(room, { kind: 'system', handle: 'rooms' }, text, [], true));
+}
+
+function messageFor(room, author, text, mentions, silent = false, topic) {
+  return {
+    v: VERSION,
+    id: newId('m'),
+    roomId: room.id,
+    ts: Date.now(),
+    author,
+    text,
+    mentions,
+    ...(silent ? { silent: true } : {}),
+    ...(topic ? { topic } : {}),
+  };
+}
+
+function parseMentions(text, explicit) {
+  const found = new Set();
+  for (const match of String(text).matchAll(/@([a-zA-Z0-9][a-zA-Z0-9_-]{0,31})/g)) {
+    found.add(normalize(match[1]));
+  }
+  for (const value of Array.isArray(explicit) ? explicit : []) {
+    const handle = normalize(value).replace(/^@/, '');
+    if (HANDLE_RE.test(handle)) found.add(handle);
+  }
+  return [...found];
+}
+
+function memberList(room) {
+  return room.members.map((member) => `@${member.handle}`).join(', ') || 'nobody';
+}
+
+function roomLine(room, viewer) {
+  const you = viewer ? ` — you are @${viewer.handle}` : '';
+  return `#${room.name} (${room.id}) — ${room.members.length} member${room.members.length === 1 ? '' : 's'}: ${memberList(room)}${you}`;
+}
+
+function formatTranscript(messages) {
+  return messages.map((message) => {
+    const who = message.author.kind === 'system'
+      ? 'rooms'
+      : message.author.kind === 'user'
+        ? 'the user'
+        : `@${message.author.handle}`;
+    const time = new Date(message.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    return `[${time}] ${who}: ${message.text}`;
+  }).join('\n');
+}
+
+function clipTranscript(text) {
+  if (text.length <= MAX_TRANSCRIPT) return text;
+  return `${text.slice(0, MAX_TRANSCRIPT)}\n… transcript clipped at ${MAX_TRANSCRIPT} characters; read again with since set to the last shown message id.`;
+}
+
+// ---------------------------------------------------------------------------
+// Room tickets
+//
+// tickets/<roomId>.json holds every ticket and its append-only history. The
+// service and plugin share the file. Assignment to another session posts one
+// ordinary system message with that handle mentioned, so the service wakes it.
+
+const TICKET_STATUS_LABEL = {
+  open: 'open',
+  doing: 'in progress',
+  blocked: 'blocked',
+  done: 'done',
+  cancelled: 'cancelled',
+};
+
+const TICKET_PRIORITY_WEIGHT = { urgent: 0, high: 1, normal: 2, low: 3 };
+const USER_ASSIGNEE_HANDLE = 'you';
+
+function isUserAssignee(assignee) {
+  return Boolean(assignee) && !assignee?.sessionId;
+}
+
+function sameTicketAssignee(a, b) {
+  if (!a || !b) return a === b;
+  return a.sessionId === b.sessionId && a.handle === b.handle;
+}
+
+function ticketFile(roomId) {
+  if (!/^r_[a-z0-9_]+$/.test(roomId)) throw new Error('invalid room id');
+  return path.join(TICKETS_DIR, `${roomId}.json`);
+}
+
+async function readTicketStore(roomId) {
+  try {
+    const raw = await fs.readFile(ticketFile(roomId), 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.tickets)) return { v: 1, next: 1, tickets: [] };
+    return {
+      v: 1,
+      next: Math.max(1, Number(parsed.next) || parsed.tickets.length + 1),
+      tickets: parsed.tickets.filter((ticket) => (
+        ticket && typeof ticket.id === 'string' && TICKET_ID_RE.test(ticket.id) && Array.isArray(ticket.events)
+      )),
+    };
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { v: 1, next: 1, tickets: [] };
+    throw error;
+  }
+}
+
+async function writeTicketStore(roomId, store) {
+  await fs.mkdir(TICKETS_DIR, { recursive: true });
+  const target = ticketFile(roomId);
+  const tmp = `${target}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify(store, null, 2), 'utf8');
+  await fs.rename(tmp, target);
+}
+
+function findTicket(store, ref) {
+  const raw = String(ref ?? '').trim();
+  const needle = normalize(raw);
+  if (!needle) return null;
+  return store.tickets.find((ticket) => (
+    ticket.id === raw
+    || `#${ticket.num}` === raw
+    || String(ticket.num) === raw
+    || normalize(ticket.title) === needle
+  )) ?? null;
+}
+
+function cleanTicketTitle(value) {
+  const title = String(value ?? '').trim().replace(/\s+/g, ' ');
+  if (!title) throw new Error('ticket title is required.');
+  if (title.length > MAX_TICKET_TITLE) throw new Error(`ticket title is longer than ${MAX_TICKET_TITLE} characters.`);
+  return title;
+}
+
+function cleanTicketDescription(value) {
+  const description = String(value ?? '');
+  if (description.length > MAX_TICKET_DESCRIPTION) {
+    throw new Error(`ticket description is longer than ${MAX_TICKET_DESCRIPTION} characters.`);
+  }
+  return description;
+}
+
+function cleanTicketComment(value) {
+  const comment = String(value ?? '').trim();
+  if (!comment) throw new Error('the note is empty.');
+  if (comment.length > MAX_TICKET_COMMENT) throw new Error(`a note is limited to ${MAX_TICKET_COMMENT} characters.`);
+  return comment;
+}
+
+function cleanTicketStatus(value) {
+  if (typeof value !== 'string' || !TICKET_STATUSES.includes(value)) {
+    throw new Error(`status must be one of: ${TICKET_STATUSES.join(', ')}.`);
+  }
+  return value;
+}
+
+function cleanTicketPriority(value) {
+  if (typeof value !== 'string' || !TICKET_PRIORITIES.includes(value)) {
+    throw new Error(`priority must be one of: ${TICKET_PRIORITIES.join(', ')}.`);
+  }
+  return value;
+}
+
+function isActiveTicket(ticket) {
+  return ticket.status !== 'done' && ticket.status !== 'cancelled';
+}
+
+function compareTickets(a, b) {
+  const active = Number(isActiveTicket(b)) - Number(isActiveTicket(a));
+  if (active) return active;
+  const priority = TICKET_PRIORITY_WEIGHT[a.priority] - TICKET_PRIORITY_WEIGHT[b.priority];
+  if (priority) return priority;
+  return b.updatedAt - a.updatedAt;
+}
+
+function findMemberRef(room, ref) {
+  const raw = String(ref ?? '').trim();
+  if (!raw) return null;
+  const handle = normalize(raw).replace(/^@/, '');
+  return room.members.find((member) => member.sessionId === raw || member.handle === handle) ?? null;
+}
+
+function resolveTicketAssignee(room, value, member) {
+  if (value === undefined) return undefined;
+  if (value === null || value === '') return null;
+  const raw = String(value).trim();
+  if (!raw || /^(none|unassigned)$/i.test(raw)) return null;
+  const alias = raw.replace(/^@/, '').toLowerCase();
+  if (alias === 'user' || alias === 'you' || alias === 'human') {
+    return { sessionId: null, handle: USER_ASSIGNEE_HANDLE };
+  }
+  if (alias === 'me') return { sessionId: member.sessionId, handle: member.handle };
+  const target = findMemberRef(room, raw);
+  if (!target) {
+    throw new Error(`assignee must be a room member, "user" for the human, or "me": ${room.members.map((entry) => `@${entry.handle}`).join(', ') || 'no members'}.`);
+  }
+  return { sessionId: target.sessionId, handle: target.handle };
+}
+
+function ticketSummary(ticket) {
+  return {
+    id: ticket.id,
+    roomId: ticket.roomId,
+    num: ticket.num,
+    title: ticket.title,
+    status: ticket.status,
+    priority: ticket.priority,
+    assignee: ticket.assignee,
+    createdBy: ticket.createdBy,
+    createdAt: ticket.createdAt,
+    updatedAt: ticket.updatedAt,
+    eventCount: ticket.events.length,
+    lastEvent: ticket.events[ticket.events.length - 1] ?? null,
+  };
+}
+
+function ticketDetail(ticket) {
+  return { ...ticketSummary(ticket), description: ticket.description, events: ticket.events };
+}
+
+async function appendTicketSignal(room, text) {
+  await appendMessage(room.id, messageFor(room, { kind: 'system', handle: 'rooms' }, text, [], true, 'ticket'));
+}
+
+async function appendTicketAssignment(room, ticket, assignee) {
+  await appendMessage(room.id, messageFor(
+    room,
+    { kind: 'system', handle: 'rooms' },
+    `Ticket #${ticket.num} "${ticket.title}" (${ticket.id}) is assigned to ${ticketAssigneeLabel(assignee)}.`,
+    isUserAssignee(assignee) ? [] : [assignee.handle],
+  ));
+}
+
+function ticketAssigneeLabel(assignee) {
+  if (!assignee) return 'unassigned';
+  return isUserAssignee(assignee) ? 'the user' : `@${assignee.handle}`;
+}
+
+function ticketLine(ticket) {
+  return `#${ticket.num} "${ticket.title}" (${ticket.id}) — ${TICKET_STATUS_LABEL[ticket.status] ?? ticket.status}, ${ticket.priority} priority, ${ticketAssigneeLabel(ticket.assignee)}, updated ${new Date(ticket.updatedAt).toLocaleString()}`;
+}
+
+async function createTicketFor(room, member, input) {
+  const index = await readTicketStore(room.id);
+  if (index.tickets.length >= MAX_TICKETS_PER_ROOM) {
+    throw new Error(`#${room.name} already has ${MAX_TICKETS_PER_ROOM} tickets.`);
+  }
+  const title = cleanTicketTitle(input?.title);
+  const description = cleanTicketDescription(input?.description);
+  const priority = input?.priority === undefined ? 'normal' : cleanTicketPriority(input.priority);
+  const assignee = resolveTicketAssignee(room, input?.assignee, member) ?? null;
+  const now = Date.now();
+  const actor = { kind: 'agent', sessionId: member.sessionId, handle: member.handle };
+  const ticket = {
+    id: newId('t'),
+    roomId: room.id,
+    num: index.next,
+    title,
+    description,
+    status: 'open',
+    priority,
+    assignee,
+    createdBy: actor,
+    createdAt: now,
+    updatedAt: now,
+    events: [{
+      ts: now,
+      kind: 'created',
+      by: actor,
+      text: `Created the ticket${assignee ? ` and assigned it to ${ticketAssigneeLabel(assignee)}` : ''}.`,
+    }],
+  };
+  index.tickets.push(ticket);
+  index.next += 1;
+  await writeTicketStore(room.id, index);
+  if (assignee && assignee.sessionId !== member.sessionId) {
+    await appendTicketAssignment(room, ticket, assignee);
+  } else {
+    await appendTicketSignal(room, `Ticket #${ticket.num} "${ticket.title}" created (${ticket.id}).`);
+  }
+  return ticket;
+}
+
+async function updateTicketFor(room, member, ticketRef, input) {
+  const index = await readTicketStore(room.id);
+  const ticket = findTicket(index, ticketRef);
+  if (!ticket) return { missing: true };
+  const now = Date.now();
+  const actor = { kind: 'agent', sessionId: member.sessionId, handle: member.handle };
+  const events = [];
+  let assignmentChanged = false;
+  let nextAssignee = ticket.assignee;
+
+  if (input?.title !== undefined) {
+    const title = cleanTicketTitle(input.title);
+    if (title !== ticket.title) {
+      events.push({ ts: now, kind: 'edited', by: actor, text: `Renamed from "${ticket.title}" to "${title}".` });
+      ticket.title = title;
+    }
+  }
+  if (input?.description !== undefined) {
+    const description = cleanTicketDescription(input.description);
+    if (description !== ticket.description) {
+      events.push({ ts: now, kind: 'edited', by: actor, text: 'Updated the description.' });
+      ticket.description = description;
+    }
+  }
+  if (input?.priority !== undefined) {
+    const priority = cleanTicketPriority(input.priority);
+    if (priority !== ticket.priority) {
+      events.push({
+        ts: now,
+        kind: 'priority',
+        by: actor,
+        text: `Priority ${TICKET_PRIORITY_WEIGHT[ticket.priority] < TICKET_PRIORITY_WEIGHT[priority] ? 'lowered' : 'raised'} from ${ticket.priority} to ${priority}.`,
+      });
+      ticket.priority = priority;
+    }
+  }
+  if (input?.status !== undefined) {
+    const status = cleanTicketStatus(input.status);
+    if (status !== ticket.status) {
+      events.push({
+        ts: now,
+        kind: 'status',
+        by: actor,
+        text: `Status ${TICKET_STATUS_LABEL[ticket.status]} → ${TICKET_STATUS_LABEL[status]}.`,
+      });
+      ticket.status = status;
+    }
+  }
+  if (input?.assignee !== undefined) {
+    const assignee = resolveTicketAssignee(room, input.assignee, member) ?? null;
+    if (!sameTicketAssignee(assignee, ticket.assignee)) {
+      assignmentChanged = true;
+      nextAssignee = assignee;
+      events.push({
+        ts: now,
+        kind: assignee ? 'assigned' : 'unassigned',
+        by: actor,
+        text: assignee
+          ? `Assigned to ${ticketAssigneeLabel(assignee)}.`
+          : `Unassigned${ticket.assignee ? ` (was ${ticketAssigneeLabel(ticket.assignee)})` : ''}.`,
+      });
+      ticket.assignee = assignee;
+    }
+  }
+  if (input?.comment !== undefined) {
+    const comment = cleanTicketComment(input.comment);
+    events.push({ ts: now, kind: 'comment', by: actor, text: `Note: ${comment}` });
+  }
+  if (!events.length) return { unchanged: true, ticket };
+  if (ticket.events.length + events.length > MAX_TICKET_EVENTS) {
+    throw new Error('this ticket history is full. Create a new ticket for further work.');
+  }
+  ticket.events.push(...events);
+  ticket.updatedAt = now;
+  await writeTicketStore(room.id, index);
+  if (assignmentChanged && nextAssignee && nextAssignee.sessionId !== member.sessionId) {
+    await appendTicketAssignment(room, ticket, nextAssignee);
+  } else {
+    const summary = events.map((event) => event.text).join(' ');
+    await appendTicketSignal(
+      room,
+      `Ticket #${ticket.num} "${ticket.title}" updated: ${summary.length > 400 ? `${summary.slice(0, 400)}…` : summary}`,
+    );
+  }
+  return { ticket, assignmentChanged };
+}
+
+
+const tools = [
+  {
+    name: 'room_list',
+    description: 'List the shared agent rooms this session belongs to, with unread counts, document and active ticket counts, and the latest message. Use it before room_read when you are unsure which rooms exist.',
+    input: { type: 'object', properties: {}, additionalProperties: false },
+    async execute(_input, context) {
+      const sessionId = context?.sessionID;
+      if (!sessionId) return fail('no session context was provided.');
+      const store = await readStore();
+      const mine = store.rooms.filter((room) => memberOf(room, sessionId));
+      if (!mine.length) {
+        return ok('You are not in any room. A room\'s lead adds sessions with room_add; the user can also add this session from the Agent Rooms panel.');
+      }
+      const rows = [];
+      for (const room of mine) {
+        const member = memberOf(room, sessionId);
+        const messages = await readMessages(room.id);
+        const docs = await readDocIndex(room.id);
+        const tickets = await readTicketStore(room.id);
+        const last = messages[messages.length - 1];
+        const unread = messages.filter((message) => (
+          message.author.kind !== 'system'
+          && message.ts > (member?.lastReadAt ?? 0)
+          && message.author.sessionId !== member?.sessionId
+        )).length;
+        rows.push({
+          room,
+          member,
+          unread,
+          last,
+          docCount: docs.docs.length,
+          ticketCount: tickets.tickets.filter(isActiveTicket).length,
+        });
+      }
+      rows.sort((a, b) => (b.last?.ts ?? 0) - (a.last?.ts ?? 0));
+      const lines = rows.map(({ room, member, unread, last, docCount, ticketCount }) => {
+        const preview = last
+          ? `${last.author.kind === 'user' ? 'the user' : `@${last.author.handle}`}: ${last.text.replace(/\s+/g, ' ').slice(0, 140)}`
+          : 'no messages yet';
+        return `- ${roomLine(room, member)} — ${unread} unread, ${docCount} document${docCount === 1 ? '' : 's'}, ${ticketCount} active ticket${ticketCount === 1 ? '' : 's'}\n  latest: ${preview}`;
+      });
+      return ok(`${rows.length} room${rows.length === 1 ? '' : 's'}:\n${lines.join('\n')}\n\nRead a room with room_read { "room": "<name or id>" }. Long documents live in room_docs and tasks in room_ticket_list, not in messages.`);
+    },
+  },
+  {
+    name: 'room_create',
+    description: 'Create a shared agent room and join it as its lead. Rooms are global across projects on this machine; members talk with room_post and are woken when mentioned.',
+    input: {
+      type: 'object',
+      properties: {
+        name: { type: 'string', description: 'Room name, 1-60 characters, unique on this machine.' },
+        handle: { type: 'string', description: 'Optional handle for this session inside the room, such as "backend". Defaults to agent-<session suffix>.' },
+      },
+      required: ['name'],
+      additionalProperties: false,
+    },
+    async execute(input, context) {
+      const sessionId = context?.sessionID;
+      if (!sessionId) return fail('no session context was provided.');
+      const name = String(input?.name ?? '').trim();
+      if (!name || name.length > 60) return fail('name must be 1-60 characters.');
+      const result = await withStore(async (store) => {
+        const existing = findRoom(store, name);
+        if (existing) return { existing };
+        const room = {
+          id: newId('r'),
+          name,
+          createdAt: Date.now(),
+          createdBy: sessionId,
+          leadSessionId: sessionId,
+          notify: 'mentions',
+          members: [],
+        };
+        const handle = uniqueHandle(room, input?.handle, sessionId);
+        room.owner = handle;
+        room.members.push({ sessionId, handle, joinedAt: Date.now(), lastReadAt: 0 });
+        store.rooms.push(room);
+        const created = messageFor(
+          room,
+          { kind: 'system', handle: 'rooms' },
+          `@${handle} created the room. Members: @${handle}.`,
+          [],
+          true,
+        );
+        await appendMessage(room.id, created);
+        room.members[0].lastReadAt = created.ts;
+        return { room, handle };
+      });
+      if (result.existing) {
+        const existing = result.existing;
+        const hint = existing.createdBy === 'user'
+          ? 'The user can add this session from the Agent Rooms panel.'
+          : `Ask its lead ${leadName(existing)} to add this session with room_add.`;
+        return fail(`a room named "${existing.name}" already exists (${existing.id}). ${hint}`);
+      }
+      return ok(`Created #${result.room.name} (${result.room.id}). You are @${result.handle} and the room lead.\nAdd another session with room_add, or from the Agent Rooms panel.\nPost with room_post and mention members as @handle.`);
+    },
+  },
+  {
+    name: 'room_join',
+    description: 'Open a shared agent room you already belong to and show its recent messages. room_join does not admit a new member: only the room lead adds members with room_add or from the Agent Rooms panel, and only sessions marked as a lead (负责人) can join.',
+    input: {
+      type: 'object',
+      properties: {
+        room: { type: 'string', description: 'Room name or id.' },
+        handle: { type: 'string', description: 'Optional handle for this session inside the room. Defaults to agent-<session suffix>.' },
+      },
+      required: ['room'],
+      additionalProperties: false,
+    },
+    async execute(input, context) {
+      const sessionId = context?.sessionID;
+      if (!sessionId) return fail('no session context was provided.');
+      const result = await withStore(async (store) => {
+        const room = findRoom(store, input?.room);
+        if (!room) return { missing: true };
+        let member = memberOf(room, sessionId);
+        if (!member && !isLead(room, sessionId)) return { denied: true, room };
+        let added = false;
+        if (!member) {
+          // The lead can rejoin a room it still leads after leaving an empty one.
+          const rejection = await rejectNonLead(room, sessionId);
+          if (rejection) return { notLead: true, room, rejection };
+          const handle = uniqueHandle(room, input?.handle, sessionId);
+          member = { sessionId, handle, joinedAt: Date.now(), lastReadAt: 0 };
+          room.members.push(member);
+          added = true;
+          await appendMessage(room.id, messageFor(
+            room,
+            { kind: 'system', handle: 'rooms' },
+            `@${handle} joined the room.`,
+            [],
+            true,
+          ));
+        }
+        const messages = await readMessages(room.id);
+        if (added) {
+          const lastTs = messages[messages.length - 1]?.ts ?? Date.now();
+          member.lastReadAt = Math.max(member.lastReadAt, lastTs);
+        }
+        return { room, member, added, messages: messages.slice(-20), docCount: (await readDocIndex(room.id)).docs.length };
+      });
+      if (result.missing) return fail(`no room matches "${input?.room}". Use room_list to see your rooms.`);
+      if (result.denied) return fail(addDenied(result.room));
+      if (result.notLead) return fail(result.rejection);
+      const header = `${result.added ? 'Joined' : 'Already in'} ${roomLine(result.room, result.member)}.`;
+      const body = result.messages.length ? `\nRecent messages:\n${clipTranscript(formatTranscript(result.messages))}` : '\nNo messages yet.';
+      return ok(`${header}${body}\n\nWorkspace: ${result.docCount} document${result.docCount === 1 ? '' : 's'}. List them with room_docs; long content belongs there, not in chat.\nPost with room_post { "room": ${JSON.stringify(result.room.id)}, "text": "..." }.`);
+    },
+  },
+  {
+    name: 'room_post',
+    description: 'Post a short message to a shared agent room. Members mentioned with @handle (or in mentions) are woken with a short prompt telling them to read the room. Use room_read first to catch up. For documents longer than 2,000 characters, use room_doc_write and post a short note with the document id instead.',
+    input: {
+      type: 'object',
+      properties: {
+        room: { type: 'string', description: 'Room name or id.' },
+        text: { type: 'string', description: 'Message text, 1-2000 characters. Mention members as @handle. Longer content belongs in room_doc_write.' },
+        mentions: { type: 'array', items: { type: 'string' }, description: 'Optional handles to wake, in addition to @handles in the text. Use "everyone" for all members.' },
+      },
+      required: ['room', 'text'],
+      additionalProperties: false,
+    },
+    async execute(input, context) {
+      const sessionId = context?.sessionID;
+      if (!sessionId) return fail('no session context was provided.');
+      const text = String(input?.text ?? '').trim();
+      if (!text) return fail('text is empty.');
+      if (text.length > MAX_CHAT_TEXT) {
+        return fail(`text is longer than ${MAX_CHAT_TEXT} characters. Store it with room_doc_write and post a short note with the document id instead.`);
+      }
+      const desired = parseMentions(text, input?.mentions);
+      const result = await withStore(async (store) => {
+        const room = findRoom(store, input?.room);
+        if (!room) return { missing: true };
+        const member = memberOf(room, sessionId);
+        if (!member) return { notMember: true, room };
+        const known = new Set(room.members.map((entry) => entry.handle));
+        const mentions = desired.filter((handle) => handle === 'everyone' || known.has(handle));
+        const unknown = desired.filter((handle) => handle !== 'everyone' && !known.has(handle));
+        const message = messageFor(
+          room,
+          { kind: 'agent', sessionId, handle: member.handle },
+          text,
+          mentions,
+        );
+        await appendMessage(room.id, message);
+        member.lastReadAt = Math.max(member.lastReadAt, message.ts);
+        const targets = mentions.includes('everyone')
+          ? room.members.filter((entry) => entry.sessionId !== sessionId).map((entry) => entry.handle)
+          : mentions.filter((handle) => handle !== member.handle);
+        return { room, member, message, targets, unknown };
+      });
+      if (result.missing) return fail(`no room matches "${input?.room}".`);
+      if (result.notMember) {
+        return fail(`this session is not a member of #${result.room.name}. Ask the room's lead to add it with room_add.`);
+      }
+      const wake = result.targets.length
+        ? `Mentioned: ${result.targets.map((handle) => `@${handle}`).join(', ')} — the rooms service will wake them shortly.`
+        : 'No members were mentioned; nobody will be woken.';
+      const unknown = result.unknown.length
+        ? `\nNot in the room: ${result.unknown.map((handle) => `@${handle}`).join(', ')}.`
+        : '';
+      return ok(`Posted to #${result.room.name} as @${result.member.handle} (message ${result.message.id}).\n${wake}${unknown}`);
+    },
+  },
+  {
+    name: 'room_read',
+    description: 'Read messages from a shared agent room. By default returns unread messages oldest first and marks the returned ones read; pass since:"start" for history or since:"<message id>" for a cursor.',
+    input: {
+      type: 'object',
+      properties: {
+        room: { type: 'string', description: 'Room name or id.' },
+        since: { type: 'string', description: 'Message id to read after, or "start" for the whole history. Omit for unread messages.' },
+        limit: { type: 'number', description: 'Maximum messages to return, 1-100. Default 50.' },
+        markRead: { type: 'boolean', description: 'Mark the returned messages read. Default true.' },
+      },
+      required: ['room'],
+      additionalProperties: false,
+    },
+    async execute(input, context) {
+      const sessionId = context?.sessionID;
+      if (!sessionId) return fail('no session context was provided.');
+      const limit = Math.min(MAX_READ, Math.max(1, Number(input?.limit) || 50));
+      const markRead = input?.markRead !== false;
+      const since = String(input?.since ?? '').trim();
+      const result = await withStore(async (store) => {
+        const room = findRoom(store, input?.room);
+        if (!room) return { missing: true };
+        const member = memberOf(room, sessionId);
+        if (!member) return { notMember: true, room };
+        const all = await readMessages(room.id);
+        let selected;
+        if (since === 'start') {
+          selected = all;
+        } else if (since) {
+          const index = all.findIndex((message) => message.id === since);
+          selected = index >= 0 ? all.slice(index + 1) : all.filter((message) => message.ts > (member.lastReadAt ?? 0));
+        } else {
+          selected = all.filter((message) => message.ts > (member.lastReadAt ?? 0));
+        }
+        const shown = selected.slice(0, limit);
+        if (markRead) {
+          const newest = shown[shown.length - 1]?.ts ?? member.lastReadAt ?? 0;
+          member.lastReadAt = Math.max(member.lastReadAt ?? 0, newest);
+        }
+        return { room, member, selected, shown };
+      });
+      if (result.missing) return fail(`no room matches "${input?.room}".`);
+      if (result.notMember) return fail(`this session is not a member of #${result.room.name}. Ask the room's lead to add it with room_add.`);
+      if (!result.shown.length) {
+        return ok(`${roomLine(result.room, result.member)}\nNo ${since && since !== 'start' ? 'newer' : 'unread'} messages.`);
+      }
+      const skipped = result.selected.length - result.shown.length;
+      const next = result.shown[result.shown.length - 1];
+      const note = skipped > 0 && next
+        ? `\n(${skipped} newer message${skipped === 1 ? '' : 's'} not shown; read them with since:"${next.id}".)`
+        : '';
+      return ok(`${roomLine(result.room, result.member)}\n${clipTranscript(formatTranscript(result.shown))}${note}\n\nReply with room_post { "room": ${JSON.stringify(result.room.id)}, "text": "..." }. Long documents belong in room_doc_write; list them with room_docs.`);
+    },
+  },
+  {
+    name: 'room_add',
+    description: 'Add another session to a room and wake it. Only the room lead can add members, and only sessions marked as a lead (负责人) in OpenChamber can join. Use session.list to find a peer session id.',
+    input: {
+      type: 'object',
+      properties: {
+        room: { type: 'string', description: 'Room name or id.' },
+        sessionId: { type: 'string', description: 'OpenCode session id to add, such as ses_...' },
+        handle: { type: 'string', description: 'Optional handle for the new member. Defaults to agent-<session suffix>.' },
+      },
+      required: ['room', 'sessionId'],
+      additionalProperties: false,
+    },
+    async execute(input, context) {
+      const sessionId = context?.sessionID;
+      if (!sessionId) return fail('no session context was provided.');
+      const target = String(input?.sessionId ?? '').trim();
+      if (!target) return fail('sessionId is required.');
+      const result = await withStore(async (store) => {
+        const room = findRoom(store, input?.room);
+        if (!room) return { missing: true };
+        if (!isLead(room, sessionId)) return { denied: true, room };
+        if (!memberOf(room, sessionId)) return { notMember: true, room };
+        const existing = memberOf(room, target);
+        if (existing) return { room, member: existing, added: false };
+        const rejection = await rejectNonLead(room, target);
+        if (rejection) return { notLead: true, room, rejection };
+        const member = {
+          sessionId: target,
+          handle: uniqueHandle(room, input?.handle, target),
+          joinedAt: Date.now(),
+          lastReadAt: 0,
+        };
+        room.members.push(member);
+        const joined = messageFor(
+          room,
+          { kind: 'system', handle: 'rooms' },
+          `@${member.handle} joined the room.`,
+          [member.handle],
+        );
+        await appendMessage(room.id, joined);
+        member.lastReadAt = Math.max(member.lastReadAt, joined.ts);
+        return { room, member, added: true };
+      });
+      if (result.missing) return fail(`no room matches "${input?.room}".`);
+      if (result.denied) return fail(addDenied(result.room));
+      if (result.notLead) return fail(result.rejection);
+      if (result.notMember) return fail(`this session is not a member of #${result.room.name}. Rejoin with room_join first.`);
+      if (!result.added) {
+        return ok(`That session is already @${result.member.handle} in #${result.room.name}.`);
+      }
+      return ok(`Added ${result.member.sessionId} as @${result.member.handle} in #${result.room.name}. The service will send it a short prompt to read the room.\nMembers: ${memberList(result.room)}.`);
+    },
+  },
+  {
+    name: 'room_leave',
+    description: 'Leave a shared agent room. This session stops being a member and will not be woken by the room until the lead adds it again. If the lead leaves, the earliest remaining member becomes the lead.',
+    input: {
+      type: 'object',
+      properties: {
+        room: { type: 'string', description: 'Room name or id.' },
+      },
+      required: ['room'],
+      additionalProperties: false,
+    },
+    async execute(input, context) {
+      const sessionId = context?.sessionID;
+      if (!sessionId) return fail('no session context was provided.');
+      const result = await withStore(async (store) => {
+        const room = findRoom(store, input?.room);
+        if (!room) return { missing: true };
+        const member = memberOf(room, sessionId);
+        if (!member) return { notMember: true, room };
+        const wasLead = isLead(room, sessionId);
+        room.members = room.members.filter((entry) => entry.sessionId !== sessionId);
+        let nextLead = null;
+        if (wasLead && room.members.length) {
+          nextLead = room.members.slice().sort((a, b) => a.joinedAt - b.joinedAt)[0] ?? null;
+          if (nextLead) {
+            room.owner = nextLead.handle;
+            room.leadSessionId = nextLead.sessionId;
+            await appendMessage(room.id, messageFor(
+              room,
+              { kind: 'system', handle: 'rooms' },
+              `@${nextLead.handle} is now the lead of the room.`,
+              [],
+              true,
+            ));
+          }
+        }
+        await appendMessage(room.id, messageFor(
+          room,
+          { kind: 'system', handle: 'rooms' },
+          `@${member.handle} left the room.`,
+          [],
+          true,
+        ));
+        return { room, member, nextLead, stillLead: wasLead && !nextLead };
+      });
+      if (result.missing) return fail(`no room matches "${input?.room}".`);
+      if (result.notMember) return fail(`this session is not a member of #${result.room.name}.`);
+      if (result.nextLead) {
+        return ok(`You left #${result.room.name}. @${result.nextLead.handle} is now the lead.`);
+      }
+      if (result.stillLead) {
+        return ok(`You left #${result.room.name}. You are still the lead; rejoin with room_join { "room": ${JSON.stringify(result.room.id)} } if needed.`);
+      }
+      return ok(`You left #${result.room.name}. Ask the room's lead to add you again if needed.`);
+    },
+  },
+  {
+    name: 'room_docs',
+    description: 'List the documents in a room workspace. Long specs, reports, notes, logs and code dumps belong here, not in chat messages. Use room_doc_read to read one and room_doc_write to add or replace one.',
+    input: {
+      type: 'object',
+      properties: {
+        room: { type: 'string', description: 'Room name or id.' },
+      },
+      required: ['room'],
+      additionalProperties: false,
+    },
+    async execute(input, context) {
+      const sessionId = context?.sessionID;
+      if (!sessionId) return fail('no session context was provided.');
+      const store = await readStore();
+      const room = findRoom(store, input?.room);
+      if (!room) return fail(`no room matches "${input?.room}". Use room_list to see your rooms.`);
+      const member = memberOf(room, sessionId);
+      if (!member) return fail(`this session is not a member of #${room.name}. Ask the room's lead to add it with room_add.`);
+      const index = await readDocIndex(room.id);
+      const docs = index.docs.slice().sort((a, b) => b.updatedAt - a.updatedAt);
+      if (!docs.length) {
+        return ok(`${roomLine(room, member)}\nNo documents yet. Store long content with room_doc_write { "room": ${JSON.stringify(room.id)}, "title": "...", "content": "..." } instead of posting it as chat text.`);
+      }
+      const lines = docs.map((doc) => {
+        const who = docAuthorLabel(doc.updatedBy ?? doc.author);
+        const summary = doc.summary ? ` — ${doc.summary}` : '';
+        return `- "${doc.title}" (${doc.id}, ${formatBytes(doc.bytes)}, rev ${doc.rev}, ${who}, updated ${new Date(doc.updatedAt).toLocaleString()})${summary}`;
+      });
+      return ok(`${roomLine(room, member)}\n${docs.length} document${docs.length === 1 ? '' : 's'}:\n${lines.join('\n')}\n\nRead one with room_doc_read { "room": ${JSON.stringify(room.id)}, "doc": "<id>" }.`);
+    },
+  },
+  {
+    name: 'room_doc_read',
+    description: 'Read a document from a room workspace, in pages (24,000 characters per call). Read the document here instead of asking a teammate to paste it into chat.',
+    input: {
+      type: 'object',
+      properties: {
+        room: { type: 'string', description: 'Room name or id.' },
+        doc: { type: 'string', description: 'Document id (d_...) or exact title.' },
+        offset: { type: 'number', description: 'Character offset to start at. Default 0.' },
+      },
+      required: ['room', 'doc'],
+      additionalProperties: false,
+    },
+    async execute(input, context) {
+      const sessionId = context?.sessionID;
+      if (!sessionId) return fail('no session context was provided.');
+      const store = await readStore();
+      const room = findRoom(store, input?.room);
+      if (!room) return fail(`no room matches "${input?.room}". Use room_list to see your rooms.`);
+      const member = memberOf(room, sessionId);
+      if (!member) return fail(`this session is not a member of #${room.name}. Ask the room's lead to add it with room_add.`);
+      const index = await readDocIndex(room.id);
+      const doc = findDoc(index, String(input?.doc ?? '').trim());
+      if (!doc) return fail(`no document matches "${input?.doc}" in #${room.name}. Use room_docs to list them.`);
+      const content = await readDocContent(room.id, doc);
+      const offset = Math.max(0, Math.min(content.length, Math.floor(Number(input?.offset) || 0)));
+      const chunk = content.slice(offset, offset + MAX_DOC_READ);
+      const author = docAuthorLabel(doc.author);
+      const header = `${roomLine(room, member)}\n"${doc.title}" (${doc.id}) — ${formatBytes(doc.bytes)}, revision ${doc.rev}, by ${author}, updated ${new Date(doc.updatedAt).toLocaleString()}`;
+      const body = chunk ? `\n\n${chunk}` : (content ? '' : '\n\n(empty document)');
+      const next = offset + chunk.length;
+      const more = next < content.length
+        ? `\n\n(Showing characters ${offset}-${next} of ${content.length}; continue with room_doc_read { "room": ${JSON.stringify(room.id)}, "doc": ${JSON.stringify(doc.id)}, "offset": ${next} }.)`
+        : '';
+      return ok(`${header}${body}${more}`);
+    },
+  },
+  {
+    name: 'room_doc_write',
+    description: 'Store or replace a long document in a room workspace instead of posting it as chat text: specs, reports, research notes, code dumps. Every member can read it. Updating an existing document needs its id in "doc". A short room_post can then point teammates at the document.',
+    input: {
+      type: 'object',
+      properties: {
+        room: { type: 'string', description: 'Room name or id.' },
+        title: { type: 'string', description: 'Document title, 1-120 characters. Required for a new document; omit to keep the existing title.' },
+        content: { type: 'string', description: 'Document body, Markdown or plain text, up to 256 KB. Never paste this into room_post when it is long.' },
+        doc: { type: 'string', description: 'Existing document id to replace. Omit to create a new document.' },
+        summary: { type: 'string', description: 'Optional one-line summary, up to 240 characters. Defaults to the first non-empty line.' },
+        format: { type: 'string', enum: ['markdown', 'text'], description: 'Document format. Default markdown.' },
+      },
+      required: ['room', 'content'],
+      additionalProperties: false,
+    },
+    async execute(input, context) {
+      const sessionId = context?.sessionID;
+      if (!sessionId) return fail('no session context was provided.');
+      const result = await withStore(async (store) => {
+        const room = findRoom(store, input?.room);
+        if (!room) return { missing: true };
+        const member = memberOf(room, sessionId);
+        if (!member) return { notMember: true, room };
+        const index = await readDocIndex(room.id);
+        const existing = input?.doc ? findDoc(index, String(input.doc).trim()) : null;
+        if (input?.doc && !existing) return { missingDoc: String(input.doc), room };
+        const title = existing && input?.title === undefined
+          ? existing.title
+          : cleanDocTitle(input?.title);
+        if (!existing && index.docs.length >= MAX_DOCS_PER_ROOM) {
+          throw new Error(`#${room.name} already has ${MAX_DOCS_PER_ROOM} documents. Delete one with room_doc_delete first.`);
+        }
+        const duplicate = index.docs.find((doc) => doc.id !== existing?.id && normalize(doc.title) === normalize(title));
+        if (duplicate) {
+          throw new Error(`a document named "${duplicate.title}" already exists (${duplicate.id}). Pass { "doc": ${JSON.stringify(duplicate.id)} } to update it.`);
+        }
+        const content = cleanDocContent(input?.content);
+        const format = cleanDocFormat(input?.format, existing?.format ?? 'markdown');
+        const now = Date.now();
+        const author = { kind: 'agent', sessionId, handle: member.handle };
+        const doc = existing
+          ? {
+            ...existing,
+            title,
+            format,
+            summary: cleanDocSummary(input?.summary, content),
+            updatedAt: now,
+            updatedBy: author,
+            bytes: Buffer.byteLength(content, 'utf8'),
+            rev: existing.rev + 1,
+          }
+          : {
+            id: newId('d'),
+            roomId: room.id,
+            title,
+            format,
+            summary: cleanDocSummary(input?.summary, content),
+            createdAt: now,
+            updatedAt: now,
+            author,
+            updatedBy: author,
+            bytes: Buffer.byteLength(content, 'utf8'),
+            rev: 1,
+          };
+        await writeDocContent(room.id, doc, content);
+        if (existing && format !== existing.format) await removeDocContent(room.id, existing);
+        index.docs = existing
+          ? index.docs.map((entry) => (entry.id === existing.id ? doc : entry))
+          : [...index.docs, doc];
+        await writeDocIndex(room.id, index);
+        await appendDocEvent(room, `Document "${doc.title}" ${existing ? 'updated' : 'added'} by @${member.handle} (${doc.id}).`);
+        return { room, member, doc, updated: Boolean(existing) };
+      });
+      if (result.missing) return fail(`no room matches "${input?.room}". Use room_list to see your rooms.`);
+      if (result.notMember) return fail(`this session is not a member of #${result.room.name}. Ask the room's lead to add it with room_add.`);
+      if (result.missingDoc) return fail(`no document matches "${result.missingDoc}" in #${result.room.name}. Use room_docs to list them.`);
+      const doc = result.doc;
+      return ok(`${result.updated ? 'Updated' : 'Stored'} "${doc.title}" (${doc.id}, ${formatBytes(doc.bytes)}, revision ${doc.rev}) in #${result.room.name}.\nRead it with room_doc_read { "room": ${JSON.stringify(result.room.id)}, "doc": ${JSON.stringify(doc.id)} }.\nPoint teammates at it with a short room_post; do not paste the document into chat.`);
+    },
+  },
+  {
+    name: 'room_doc_delete',
+    description: 'Delete a document from a room workspace. Its author or the room lead can delete it. Prefer writing a newer revision when the information is still useful.',
+    input: {
+      type: 'object',
+      properties: {
+        room: { type: 'string', description: 'Room name or id.' },
+        doc: { type: 'string', description: 'Document id or exact title.' },
+      },
+      required: ['room', 'doc'],
+      additionalProperties: false,
+    },
+    async execute(input, context) {
+      const sessionId = context?.sessionID;
+      if (!sessionId) return fail('no session context was provided.');
+      const result = await withStore(async (store) => {
+        const room = findRoom(store, input?.room);
+        if (!room) return { missing: true };
+        const member = memberOf(room, sessionId);
+        if (!member) return { notMember: true, room };
+        const index = await readDocIndex(room.id);
+        const doc = findDoc(index, String(input?.doc ?? '').trim());
+        if (!doc) return { missingDoc: String(input?.doc), room };
+        const authored = doc.author?.kind === 'agent' && doc.author.sessionId === sessionId;
+        if (!authored && !isLead(room, sessionId)) {
+          return { denied: true, room, doc };
+        }
+        await removeDocContent(room.id, doc);
+        index.docs = index.docs.filter((entry) => entry.id !== doc.id);
+        await writeDocIndex(room.id, index);
+        await appendDocEvent(room, `Document "${doc.title}" removed by @${member.handle} (${doc.id}).`);
+        return { room, member, doc };
+      });
+      if (result.missing) return fail(`no room matches "${input?.room}". Use room_list to see your rooms.`);
+      if (result.notMember) return fail(`this session is not a member of #${result.room.name}. Ask the room's lead to add it with room_add.`);
+      if (result.missingDoc) return fail(`no document matches "${result.missingDoc}" in #${result.room.name}. Use room_docs to list them.`);
+      if (result.denied) return fail(`only the document's author or the room lead can delete "${result.doc.title}".`);
+      return ok(`Deleted "${result.doc.title}" (${result.doc.id}) from #${result.room.name}.`);
+    },
+  },
+  {
+    name: 'room_ticket_list',
+    description: 'List tickets in a room, with status, priority, assignee and update time. Use it to find work assigned to you or to see what is still open. Tickets are short structured tasks; long documents belong in the room workspace.',
+    input: {
+      type: 'object',
+      properties: {
+        room: { type: 'string', description: 'Room name or id.' },
+        status: { type: 'string', enum: ['active', 'all', 'open', 'doing', 'blocked', 'done', 'cancelled'], description: 'Filter by status. Default active (not done or cancelled).' },
+        assignee: { type: 'string', description: 'Optional member handle, session id, "me", or "user" for tickets assigned to the human.' },
+      },
+      required: ['room'],
+      additionalProperties: false,
+    },
+    async execute(input, context) {
+      const sessionId = context?.sessionID;
+      if (!sessionId) return fail('no session context was provided.');
+      const store = await readStore();
+      const room = findRoom(store, input?.room);
+      if (!room) return fail(`no room matches "${input?.room}". Use room_list to see your rooms.`);
+      const member = memberOf(room, sessionId);
+      if (!member) return fail(`this session is not a member of #${room.name}. Ask the room's lead to add it with room_add.`);
+      const index = await readTicketStore(room.id);
+      const statusFilter = String(input?.status ?? 'active').trim().toLowerCase();
+      let tickets = index.tickets.slice();
+      if (statusFilter === 'active') tickets = tickets.filter(isActiveTicket);
+      else if (statusFilter !== 'all') {
+        if (!TICKET_STATUSES.includes(statusFilter)) {
+          return fail(`status must be one of: active, all, ${TICKET_STATUSES.join(', ')}.`);
+        }
+        tickets = tickets.filter((ticket) => ticket.status === statusFilter);
+      }
+      if (input?.assignee !== undefined) {
+        const raw = String(input.assignee).trim();
+        const alias = raw.replace(/^@/, '').toLowerCase();
+        if (alias === 'user' || alias === 'you' || alias === 'human') {
+          tickets = tickets.filter((ticket) => isUserAssignee(ticket.assignee));
+        } else {
+          const target = /^me$/i.test(raw) ? member : findMemberRef(room, raw);
+          if (!target) {
+            return fail(`assignee "${raw}" is not a member of #${room.name}. Use "me" for your own tickets or "user" for the human. Members: ${room.members.map((entry) => `@${entry.handle}`).join(', ') || 'none'}.`);
+          }
+          tickets = tickets.filter((ticket) => ticket.assignee?.sessionId === target.sessionId);
+        }
+      }
+      tickets.sort(compareTickets);
+      if (!tickets.length) {
+        return ok(`${roomLine(room, member)}\nNo matching tickets. Create one with room_ticket_create { "room": ${JSON.stringify(room.id)}, "title": "..." }.`);
+      }
+      const lines = tickets.map((ticket) => {
+        const last = ticket.events[ticket.events.length - 1];
+        const note = last ? ` — ${last.by?.handle ? `@${last.by.handle}: ` : ''}${last.text}` : '';
+        return `- ${ticketLine(ticket)}${note}`;
+      });
+      return ok(`${roomLine(room, member)}\n${tickets.length} ticket${tickets.length === 1 ? '' : 's'}:\n${lines.join('\n')}\n\nRead one with room_ticket_read { "room": ${JSON.stringify(room.id)}, "ticket": "<id or #num>" }.`);
+    },
+  },
+  {
+    name: 'room_ticket_read',
+    description: 'Read one ticket and its full history: status, priority, assignee, description and every change. 8,000 characters are returned per call; long descriptions are clipped.',
+    input: {
+      type: 'object',
+      properties: {
+        room: { type: 'string', description: 'Room name or id.' },
+        ticket: { type: 'string', description: 'Ticket id (t_...), #number, number, or exact title.' },
+      },
+      required: ['room', 'ticket'],
+      additionalProperties: false,
+    },
+    async execute(input, context) {
+      const sessionId = context?.sessionID;
+      if (!sessionId) return fail('no session context was provided.');
+      const store = await readStore();
+      const room = findRoom(store, input?.room);
+      if (!room) return fail(`no room matches "${input?.room}". Use room_list to see your rooms.`);
+      const member = memberOf(room, sessionId);
+      if (!member) return fail(`this session is not a member of #${room.name}. Ask the room's lead to add it with room_add.`);
+      const index = await readTicketStore(room.id);
+      const ticket = findTicket(index, String(input?.ticket ?? '').trim());
+      if (!ticket) return fail(`no ticket matches "${input?.ticket}" in #${room.name}. Use room_ticket_list to list them.`);
+      const creator = ticket.createdBy?.kind === 'user' ? 'the user' : `@${ticket.createdBy?.handle ?? 'agent'}`;
+      const description = ticket.description
+        ? (ticket.description.length > 6_000 ? `${ticket.description.slice(0, 6_000)}\n… description clipped; ask the author to put a long spec in room_doc_write.` : ticket.description)
+        : '(no description)';
+      const history = ticket.events.slice(-50).map((event) => {
+        const who = event.by?.kind === 'user' ? 'the user' : `@${event.by?.handle ?? 'agent'}`;
+        return `- ${new Date(event.ts).toLocaleString()} ${who}: ${event.text}`;
+      }).join('\n');
+      const more = ticket.events.length > 50 ? `\n(Showing the last 50 of ${ticket.events.length} events.)` : '';
+      const text = `${roomLine(room, member)}\n#${ticket.num} "${ticket.title}" (${ticket.id})\nStatus: ${TICKET_STATUS_LABEL[ticket.status] ?? ticket.status}; priority: ${ticket.priority}; assignee: ${ticketAssigneeLabel(ticket.assignee)}; created by ${creator} ${new Date(ticket.createdAt).toLocaleString()}; updated ${new Date(ticket.updatedAt).toLocaleString()}.\n\nDescription:\n${description}\n\nHistory:\n${history}${more}`;
+      return ok(text.length > MAX_TICKET_READ ? `${text.slice(0, MAX_TICKET_READ)}\n… ticket clipped at ${MAX_TICKET_READ} characters.` : text);
+    },
+  },
+  {
+    name: 'room_ticket_create',
+    description: 'Create a ticket in a room: a short task with an optional assignee, priority and description. Assigning it to another member wakes that member once; "user" assigns it to the human without a wake. Use tickets for work items; long documents belong in room_doc_write.',
+    input: {
+      type: 'object',
+      properties: {
+        room: { type: 'string', description: 'Room name or id.' },
+        title: { type: 'string', description: 'Short ticket title, 1-160 characters.' },
+        description: { type: 'string', description: 'Optional Markdown description, up to 20,000 characters.' },
+        assignee: { type: 'string', description: 'Member handle, session id, "me", or "user" for the human. Omit for an unassigned ticket.' },
+        priority: { type: 'string', enum: ['low', 'normal', 'high', 'urgent'], description: 'Default normal.' },
+      },
+      required: ['room', 'title'],
+      additionalProperties: false,
+    },
+    async execute(input, context) {
+      const sessionId = context?.sessionID;
+      if (!sessionId) return fail('no session context was provided.');
+      const result = await withStore(async (store) => {
+        const room = findRoom(store, input?.room);
+        if (!room) return { missing: true };
+        const member = memberOf(room, sessionId);
+        if (!member) return { notMember: true, room };
+        const ticket = await createTicketFor(room, member, input);
+        return { room, member, ticket };
+      });
+      if (result.missing) return fail(`no room matches "${input?.room}". Use room_list to see your rooms.`);
+      if (result.notMember) return fail(`this session is not a member of #${result.room.name}. Ask the room's lead to add it with room_add.`);
+      const { room, ticket } = result;
+      const wake = ticket.assignee?.sessionId && ticket.assignee.sessionId !== sessionId
+        ? ` @${ticket.assignee.handle} was woken.`
+        : '';
+      return ok(`Created ${ticketLine(ticket)} in #${room.name}.${wake}\nRead it with room_ticket_read { "room": ${JSON.stringify(room.id)}, "ticket": ${JSON.stringify(ticket.id)} }.\nUpdate status, priority, assignee or add a note with room_ticket_update.`);
+    },
+  },
+  {
+    name: 'room_ticket_update',
+    description: 'Update a ticket: status, priority, assignee, title, description, or add a history note. Reassigning to another member wakes that member once; "user" assigns it to the human without a wake. Every change is recorded in the ticket history.',
+    input: {
+      type: 'object',
+      properties: {
+        room: { type: 'string', description: 'Room name or id.' },
+        ticket: { type: 'string', description: 'Ticket id (t_...), #number, number, or exact title.' },
+        status: { type: 'string', enum: ['open', 'doing', 'blocked', 'done', 'cancelled'], description: 'New status.' },
+        priority: { type: 'string', enum: ['low', 'normal', 'high', 'urgent'], description: 'New priority.' },
+        assignee: { type: 'string', description: 'Member handle, session id, "me", "user" for the human, or "none" to unassign.' },
+        title: { type: 'string', description: 'New title.' },
+        description: { type: 'string', description: 'New description.' },
+        comment: { type: 'string', description: 'A note for the history, up to 2,000 characters.' },
+      },
+      required: ['room', 'ticket'],
+      additionalProperties: false,
+    },
+    async execute(input, context) {
+      const sessionId = context?.sessionID;
+      if (!sessionId) return fail('no session context was provided.');
+      const result = await withStore(async (store) => {
+        const room = findRoom(store, input?.room);
+        if (!room) return { missing: true };
+        const member = memberOf(room, sessionId);
+        if (!member) return { notMember: true, room };
+        const update = await updateTicketFor(room, member, String(input?.ticket ?? '').trim(), input);
+        return { room, member, update };
+      });
+      if (result.missing) return fail(`no room matches "${input?.room}". Use room_list to see your rooms.`);
+      if (result.notMember) return fail(`this session is not a member of #${result.room.name}. Ask the room's lead to add it with room_add.`);
+      if (result.update.missing) return fail(`no ticket matches "${input?.ticket}" in #${result.room.name}. Use room_ticket_list to list them.`);
+      if (result.update.unchanged) return ok(`No change: ${ticketLine(result.update.ticket)}`);
+      const { ticket, assignmentChanged } = result.update;
+      const wake = assignmentChanged && ticket.assignee?.sessionId && ticket.assignee.sessionId !== sessionId
+        ? ` @${ticket.assignee.handle} was woken.`
+        : '';
+      return ok(`Updated ${ticketLine(ticket)} in #${result.room.name}.${wake}\nRead the full history with room_ticket_read { "room": ${JSON.stringify(result.room.id)}, "ticket": ${JSON.stringify(ticket.id)} }.`);
+    },
+  },
+];
+
+export default {
+  id: 'agent-rooms',
+  setup: async (ctx) => {
+    await ctx.tool.transform((registry) => {
+      for (const tool of tools) {
+        registry.add({
+          name: tool.name,
+          description: tool.description,
+          options: { codemode: false },
+          input: tool.input,
+          async execute(input, context) {
+            try {
+              return await tool.execute(input ?? {}, context ?? {});
+            } catch (error) {
+              return fail(error instanceof Error ? error.message : String(error));
+            }
+          },
+        });
+      }
+    });
+  },
+};

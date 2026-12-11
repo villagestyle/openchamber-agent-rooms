@@ -1,0 +1,792 @@
+#!/usr/bin/env node
+// End-to-end test for the Agent Rooms service (service/main.js).
+//
+// Starts a throwaway store, a dummy host-callback server that always fails,
+// and the built service. The service must stay up and keep answering /health
+// even when its wake RPC to the host fails.
+import assert from 'node:assert/strict';
+import { spawn, spawnSync } from 'node:child_process';
+import { promises as fs } from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const TOKEN = 'test-token';
+const HEALTH_TIMEOUT_MS = 10_000;
+const WAKE_WAIT_MS = 5_500;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const listen = (server, port = 0) => new Promise((resolve, reject) => {
+  server.once('error', reject);
+  server.listen(port, '127.0.0.1', () => resolve(server.address().port));
+});
+
+const freePort = async () => {
+  const server = net.createServer();
+  const port = await listen(server);
+  await new Promise((resolve) => server.close(resolve));
+  return port;
+};
+
+const closeServer = async (server) => {
+  if (!server) return;
+  server.closeAllConnections?.();
+  await new Promise((resolve) => server.close(resolve));
+};
+
+/** A host callback that records every RPC and always answers 500. */
+const startDummyHost = () => {
+  const calls = [];
+  const server = http.createServer((req, res) => {
+    let raw = '';
+    req.setEncoding('utf8');
+    req.on('data', (chunk) => { raw += chunk; });
+    req.on('end', () => {
+      let payload = null;
+      try { payload = JSON.parse(raw); } catch { /* not JSON, still fail */ }
+      calls.push({
+        at: Date.now(),
+        path: req.url,
+        method: payload?.method ?? null,
+        topic: payload?.input?.topic ?? null,
+      });
+      res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: { code: 'HOST_UNAVAILABLE', message: 'dummy host callback: always fails' } }));
+    });
+  });
+  return { server, calls };
+};
+
+const createClient = (baseUrl) => async (method, pathname, options = {}) => {
+  const { body, raw = false, auth = true, timeout = 5_000 } = options;
+  const headers = {};
+  if (auth) headers.Authorization = `Bearer ${TOKEN}`;
+  let payload;
+  if (body !== undefined) {
+    headers['Content-Type'] = 'application/json; charset=utf-8';
+    payload = raw ? body : JSON.stringify(body);
+  }
+  let response;
+  try {
+    response = await fetch(`${baseUrl}${pathname}`, {
+      method,
+      headers,
+      body: payload,
+      signal: AbortSignal.timeout(timeout),
+    });
+  } catch (error) {
+    const cause = error?.cause?.code ?? error?.cause?.message;
+    if (cause) error.message = `${method} ${pathname}: ${error.message} (${cause})`;
+    throw error;
+  }
+  const text = await response.text();
+  let json;
+  try { json = JSON.parse(text); } catch { json = undefined; }
+  return { method, path: pathname, status: response.status, text, json };
+};
+
+const startService = ({ port, callbackUrl, dataDir }) => {
+  const child = spawn(process.execPath, ['service/main.js'], {
+    cwd: ROOT,
+    env: {
+      ...process.env,
+      OPENCHAMBER_SERVICE_PORT: String(port),
+      OPENCHAMBER_SERVICE_TOKEN: TOKEN,
+      OPENCHAMBER_HOST_CALLBACK_URL: callbackUrl,
+      OPENCHAMBER_AGENT_ROOMS_DIR: dataDir,
+      OPENCHAMBER_AGENT_ROOMS_LEADS_DIR: path.join(dataDir, 'leads'),
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  const logs = { stdout: '', stderr: '' };
+  child.stdout.setEncoding('utf8');
+  child.stderr.setEncoding('utf8');
+  child.stdout.on('data', (chunk) => { logs.stdout += chunk; });
+  child.stderr.on('data', (chunk) => { logs.stderr += chunk; });
+  const state = { exited: false, code: null, signal: null };
+  child.once('exit', (code, signal) => {
+    state.exited = true;
+    state.code = code;
+    state.signal = signal;
+  });
+  return { child, logs, state };
+};
+
+const waitForHealth = async (api, service) => {
+  const deadline = Date.now() + HEALTH_TIMEOUT_MS;
+  let last = 'no request attempted';
+  while (Date.now() < deadline) {
+    if (service.state.exited) {
+      throw new Error(
+        `service exited before becoming healthy (code=${service.state.code}, signal=${service.state.signal})\n`
+        + `--- stdout ---\n${service.logs.stdout || '(empty)'}\n--- stderr ---\n${service.logs.stderr || '(empty)'}`,
+      );
+    }
+    try {
+      const response = await api('GET', '/health', { timeout: 1_500 });
+      if (response.status === 200) return response;
+      last = `HTTP ${response.status} body=${response.text}`;
+    } catch (error) {
+      last = `${error.name}: ${error.message}`;
+    }
+    await sleep(100);
+  }
+  throw new Error(
+    `service did not answer /health within ${HEALTH_TIMEOUT_MS} ms; last attempt: ${last}\n`
+    + `--- stdout ---\n${service.logs.stdout || '(empty)'}\n--- stderr ---\n${service.logs.stderr || '(empty)'}`,
+  );
+};
+
+const stopChild = async (child) => {
+  if (!child || child.exitCode !== null || child.signalCode !== null) return;
+  child.kill();
+  const exited = await Promise.race([
+    new Promise((resolve) => child.once('exit', () => resolve(true))),
+    sleep(3_000).then(() => false),
+  ]);
+  if (!exited) {
+    if (process.platform === 'win32') {
+      spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+    } else {
+      child.kill('SIGKILL');
+    }
+  }
+};
+
+const assertStatus = (response, expected) => {
+  assert.equal(
+    response.status,
+    expected,
+    `${response.method} ${response.path} expected HTTP ${expected}, got ${response.status}; body=${response.text}`,
+  );
+};
+
+const checks = [];
+let failures = 0;
+
+const check = async (name, fn) => {
+  try {
+    await fn();
+    checks.push({ name, ok: true });
+    console.log(`PASS  ${name}`);
+  } catch (error) {
+    failures += 1;
+    checks.push({ name, ok: false, error });
+    console.log(`FAIL  ${name}`);
+    console.log(String(error?.stack ?? error).replace(/^/gm, '      '));
+  }
+};
+
+const main = async () => {
+  let dataDir = null;
+  let dummy = null;
+  let service = null;
+  let api = null;
+
+  const created = { roomId: null, userMessageId: null, lastId: null, opsRoomId: null, docId: null, ticketId: null };
+  const roomId = () => {
+    assert.ok(created.roomId, 'room id unavailable because POST /rooms failed');
+    return created.roomId;
+  };
+
+  try {
+    dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agent-rooms-test-'));
+    await fs.mkdir(path.join(dataDir, 'leads'), { recursive: true });
+    for (const id of ['ses_aaaa', 'ses_bbbb', 'ses_lead', 'ses_worker']) {
+      // OpenChamber writes <id>.md once a brief exists and may leave only an
+      // <id>.entry.md (empty at first). Both mark the session as a lead.
+      const name = id === 'ses_aaaa' ? `${id}.entry.md` : `${id}.md`;
+      await fs.writeFile(path.join(dataDir, 'leads', name), '# Lead brief\n', 'utf8');
+    }
+    dummy = startDummyHost();
+    const dummyPort = await listen(dummy.server);
+    const servicePort = await freePort();
+    const callbackUrl = `http://127.0.0.1:${dummyPort}`;
+    service = startService({ port: servicePort, callbackUrl, dataDir });
+    api = createClient(`http://127.0.0.1:${servicePort}`);
+
+    await waitForHealth(api, service);
+
+    await check('GET /health -> 200 {ok:true,version:1}', async () => {
+      const response = await api('GET', '/health');
+      assertStatus(response, 200);
+      assert.deepEqual(response.json, { ok: true, version: 1 });
+    });
+
+    await check('GET /health without bearer -> 401', async () => {
+      const response = await api('GET', '/health', { auth: false });
+      assertStatus(response, 401);
+      assert.equal(typeof response.json?.error, 'string', `expected JSON error body, got ${response.text}`);
+    });
+
+    await check('GET /state starts empty', async () => {
+      const response = await api('GET', '/state');
+      assertStatus(response, 200);
+      assert.equal(response.json?.version, 1);
+      assert.equal(response.json?.storage, dataDir);
+      assert.deepEqual(response.json?.rooms, []);
+      const wake = response.json?.wake;
+      assert.ok(wake, 'missing wake view');
+      assert.equal(wake.limit, 50);
+      assert.equal(wake.used, 0);
+      assert.equal(wake.skipped, 0);
+      assert.deepEqual(wake.agent, { used: 0, limit: 40 });
+      assert.deepEqual(wake.human, { used: 0, limit: 10 });
+      assert.ok(Number.isFinite(wake.resetAt) && wake.resetAt > Date.now(), `unexpected resetAt: ${wake.resetAt}`);
+      assert.ok(Array.isArray(response.json?.leads), 'missing leads in /state');
+      assert.ok(response.json.leads.includes('ses_aaaa'), 'the test lead ses_aaaa is missing');
+      assert.ok(response.json.leads.includes('ses_bbbb'), 'the test lead ses_bbbb is missing');
+      assert.ok(String(response.json?.leadsDir).includes('leads'), `unexpected leadsDir: ${response.json?.leadsDir}`);
+    });
+
+    await check('POST /rooms {name:"build"} -> room with 0 members', async () => {
+      const response = await api('POST', '/rooms', { body: { name: 'build' } });
+      assertStatus(response, 200);
+      const room = response.json?.room;
+      assert.ok(room, `missing room in ${response.text}`);
+      assert.equal(room.name, 'build');
+      assert.equal(room.notify, 'mentions');
+      assert.deepEqual(room.members, []);
+      assert.ok(typeof room.id === 'string' && room.id.startsWith('r_'), `unexpected room id: ${room.id}`);
+      assert.ok(Number.isFinite(room.createdAt), 'missing createdAt');
+      created.roomId = room.id;
+    });
+
+    await check('POST /rooms duplicate name -> 409', async () => {
+      const response = await api('POST', '/rooms', { body: { name: 'build' } });
+      assertStatus(response, 409);
+      assert.equal(typeof response.json?.error, 'string', `expected JSON error body, got ${response.text}`);
+    });
+
+    await check('POST join ses_aaaa as frontend -> added true, one member', async () => {
+      const response = await api('POST', `/rooms/${roomId()}/join`, {
+        body: { sessionId: 'ses_aaaa', handle: 'frontend' },
+      });
+      assertStatus(response, 200);
+      assert.equal(response.json?.added, true);
+      assert.equal(response.json?.member?.sessionId, 'ses_aaaa');
+      assert.equal(response.json?.member?.handle, 'frontend');
+      assert.equal(response.json?.room?.members?.length, 1);
+      assert.equal(response.json?.room?.members?.[0]?.handle, 'frontend');
+    });
+
+    await check('POST join ses_aaaa again as frontend -> added false', async () => {
+      const response = await api('POST', `/rooms/${roomId()}/join`, {
+        body: { sessionId: 'ses_aaaa', handle: 'frontend' },
+      });
+      assertStatus(response, 200);
+      assert.equal(response.json?.added, false);
+      assert.equal(response.json?.member?.handle, 'frontend');
+      assert.equal(response.json?.room?.members?.length, 1);
+    });
+
+    await check('POST join ses_bbbb as backend -> added true, two members', async () => {
+      const response = await api('POST', `/rooms/${roomId()}/join`, {
+        body: { sessionId: 'ses_bbbb', handle: 'backend' },
+      });
+      assertStatus(response, 200);
+      assert.equal(response.json?.added, true);
+      assert.equal(response.json?.member?.handle, 'backend');
+      assert.equal(response.json?.room?.members?.length, 2);
+    });
+
+    await check('POST join of a session that is not a lead -> 403', async () => {
+      const response = await api('POST', `/rooms/${roomId()}/join`, {
+        body: { sessionId: 'ses_nolead', handle: 'nolead' },
+      });
+      assertStatus(response, 403);
+      assert.match(String(response.json?.error), /marked as a lead/);
+
+      const state = await api('GET', '/state');
+      const room = state.json?.rooms?.find((entry) => entry.id === roomId());
+      assert.ok(room, 'room missing from /state');
+      assert.ok(
+        !room.members.some((member) => member.sessionId === 'ses_nolead'),
+        'a refused join must not add a member',
+      );
+    });
+
+    await check('POST join into an agent-led room -> 403, membership unchanged', async () => {
+      const storeFile = path.join(dataDir, 'rooms.json');
+      const store = JSON.parse(await fs.readFile(storeFile, 'utf8'));
+      const base = Date.now() - 1_000;
+      store.rooms.push({
+        id: 'r_agentled1',
+        name: 'agent-led',
+        createdAt: base,
+        createdBy: 'ses_lead',
+        owner: 'bridge',
+        leadSessionId: 'ses_lead',
+        notify: 'mentions',
+        members: [
+          { sessionId: 'ses_lead', handle: 'bridge', joinedAt: base, lastReadAt: base },
+          { sessionId: 'ses_worker', handle: 'worker', joinedAt: base + 1, lastReadAt: base },
+        ],
+      });
+      await fs.writeFile(storeFile, JSON.stringify(store, null, 2), 'utf8');
+      await fs.writeFile(
+        path.join(dataDir, 'messages', 'r_agentled1.jsonl'),
+        `${JSON.stringify({
+          v: 1,
+          id: 'm_agentled1',
+          roomId: 'r_agentled1',
+          ts: base,
+          author: { kind: 'system', handle: 'rooms' },
+          text: 'Room created by @bridge.',
+          mentions: [],
+          silent: true,
+        })}\n`,
+        'utf8',
+      );
+
+      const denied = await api('POST', '/rooms/r_agentled1/join', {
+        body: { sessionId: 'ses_aaaa', handle: 'frontend' },
+      });
+      assertStatus(denied, 403);
+      assert.match(String(denied.json?.error), /Only the room lead \(@bridge\) can add agents\./);
+
+      const afterDenied = JSON.parse(await fs.readFile(storeFile, 'utf8'));
+      const unchanged = afterDenied.rooms.find((entry) => entry.id === 'r_agentled1');
+      assert.equal(unchanged.members.length, 2, 'a refused join must not add a member');
+
+      const left = await api('POST', '/rooms/r_agentled1/leave', { body: { sessionId: 'ses_lead' } });
+      assertStatus(left, 200);
+      assert.equal(left.json?.removed, true);
+
+      const afterLeave = JSON.parse(await fs.readFile(storeFile, 'utf8'));
+      const promoted = afterLeave.rooms.find((entry) => entry.id === 'r_agentled1');
+      assert.equal(promoted.owner, 'worker');
+      assert.equal(promoted.leadSessionId, 'ses_worker');
+      assert.equal(promoted.members.length, 1);
+      assert.equal(promoted.members[0].sessionId, 'ses_worker');
+    });
+
+    await check('POST post as user -> author.kind user, targets backend', async () => {
+      const response = await api('POST', `/rooms/${roomId()}/post`, {
+        body: { text: 'please check @backend' },
+      });
+      assertStatus(response, 200);
+      const message = response.json?.message;
+      assert.ok(message, `missing message in ${response.text}`);
+      assert.equal(message.author?.kind, 'user');
+      assert.equal(message.text, 'please check @backend');
+      assert.ok(Array.isArray(message.mentions) && message.mentions.includes('backend'), `mentions=${JSON.stringify(message.mentions)}`);
+      assert.ok(Array.isArray(response.json?.targets) && response.json.targets.includes('backend'), `targets=${JSON.stringify(response.json?.targets)}`);
+      created.userMessageId = message.id;
+    });
+
+    await check('GET messages limit=200 has joins + user message; after=lastId empty', async () => {
+      const response = await api('GET', `/rooms/${roomId()}/messages?limit=200`);
+      assertStatus(response, 200);
+      const messages = response.json?.messages;
+      assert.ok(Array.isArray(messages), `missing messages in ${response.text}`);
+      assert.ok(messages.length >= 3, `expected at least 3 messages, got ${messages.length}`);
+      const joins = messages.filter((message) => message.author?.kind === 'system' && String(message.text).includes('joined the room'));
+      assert.ok(joins.length >= 2, `expected two join system messages, got ${joins.length}`);
+      assert.equal(messages.filter((message) => message.id === created.userMessageId).length, 1);
+      assert.equal(messages.at(-1)?.id, created.userMessageId);
+      assert.equal(response.json?.lastId, created.userMessageId);
+      assert.equal(response.json?.truncated, false);
+      created.lastId = response.json.lastId;
+
+      const after = await api('GET', `/rooms/${roomId()}/messages?after=${encodeURIComponent(created.lastId)}&limit=200`);
+      assertStatus(after, 200);
+      assert.deepEqual(after.json?.messages, []);
+      assert.equal(after.json?.lastId, created.lastId);
+      assert.equal(after.json?.truncated, false);
+    });
+
+    await check('wake attempt against failing host callback does not kill service', async () => {
+      await sleep(WAKE_WAIT_MS);
+
+      const health = await api('GET', '/health');
+      assertStatus(health, 200);
+      assert.deepEqual(health.json, { ok: true, version: 1 });
+
+      const sends = dummy.calls.filter((call) => call.method === 'sessions.send');
+      assert.ok(sends.length >= 1, `dummy callback never saw sessions.send; calls=${JSON.stringify(dummy.calls)}`);
+      const wakeFailed = dummy.calls.filter((call) => call.method === 'panels.emit' && call.topic === 'wake-failed');
+      assert.ok(wakeFailed.length >= 1, `dummy callback never saw a wake-failed emit; calls=${JSON.stringify(dummy.calls)}`);
+    });
+
+    await check('PATCH notify "all" -> room.notify all', async () => {
+      const response = await api('PATCH', `/rooms/${roomId()}`, { body: { notify: 'all' } });
+      assertStatus(response, 200);
+      assert.equal(response.json?.room?.notify, 'all');
+      assert.equal(response.json?.room?.name, 'build');
+    });
+
+    await check('PATCH name "build-2" -> renamed', async () => {
+      const response = await api('PATCH', `/rooms/${roomId()}`, { body: { name: 'build-2' } });
+      assertStatus(response, 200);
+      assert.equal(response.json?.room?.name, 'build-2');
+      assert.equal(response.json?.room?.notify, 'all');
+    });
+
+    await check('POST /rooms creates a second room "ops"', async () => {
+      const response = await api('POST', '/rooms', { body: { name: 'ops' } });
+      assertStatus(response, 200);
+      assert.equal(response.json?.room?.name, 'ops');
+      assert.ok(response.json?.room?.id, `missing room id in ${response.text}`);
+      created.opsRoomId = response.json.room.id;
+    });
+
+    await check('PATCH /rooms/ops name "build-2" -> 409 duplicate', async () => {
+      assert.ok(created.opsRoomId, 'second room id unavailable');
+      const response = await api('PATCH', `/rooms/${created.opsRoomId}`, { body: { name: 'build-2' } });
+      assertStatus(response, 409);
+      assert.equal(typeof response.json?.error, 'string', `expected JSON error body, got ${response.text}`);
+    });
+
+    await check('POST leave ses_bbbb -> removed true', async () => {
+      const response = await api('POST', `/rooms/${roomId()}/leave`, { body: { sessionId: 'ses_bbbb' } });
+      assertStatus(response, 200);
+      assert.equal(response.json?.removed, true);
+      assert.equal(response.json?.members?.length, 1);
+      assert.equal(response.json?.members?.[0]?.sessionId, 'ses_aaaa');
+    });
+
+    await check('POST leave ses_bbbb again -> removed false', async () => {
+      const response = await api('POST', `/rooms/${roomId()}/leave`, { body: { sessionId: 'ses_bbbb' } });
+      assertStatus(response, 200);
+      assert.equal(response.json?.removed, false);
+      assert.equal(response.json?.members?.length, 1);
+    });
+
+    await check('POST /rooms/:id/docs creates a workspace document', async () => {
+      const response = await api('POST', `/rooms/${roomId()}/docs`, {
+        body: {
+          title: 'API migration',
+          content: '# API migration\n\nMove `/v1` to `/v2`.\n',
+        },
+      });
+      assertStatus(response, 200);
+      const doc = response.json?.doc;
+      assert.ok(doc, `missing doc in ${response.text}`);
+      assert.match(doc.id, /^d_[a-z0-9_]+$/);
+      assert.equal(doc.title, 'API migration');
+      assert.equal(doc.format, 'markdown');
+      assert.equal(doc.rev, 1);
+      assert.equal(doc.bytes, Buffer.byteLength('# API migration\n\nMove `/v1` to `/v2`.\n'));
+      assert.equal(doc.author.kind, 'user');
+      assert.equal(doc.author.handle, 'you');
+      created.docId = doc.id;
+
+      const state = await api('GET', '/state');
+      const room = state.json?.rooms?.find((entry) => entry.id === roomId());
+      assert.equal(room?.docCount, 1, 'state should count workspace documents');
+    });
+
+    await check('GET /rooms/:id/docs lists metadata without bodies', async () => {
+      const response = await api('GET', `/rooms/${roomId()}/docs`);
+      assertStatus(response, 200);
+      assert.equal(response.json?.docs?.length, 1);
+      assert.equal(response.json?.docs?.[0]?.id, created.docId);
+      assert.equal(response.json?.docs?.[0]?.title, 'API migration');
+      assert.ok(!('content' in response.json.docs[0]), 'the list should not load document bodies');
+    });
+
+    await check('GET /rooms/:id/docs/:docId returns the body', async () => {
+      assert.ok(created.docId, 'document id unavailable');
+      const response = await api('GET', `/rooms/${roomId()}/docs/${created.docId}`);
+      assertStatus(response, 200);
+      assert.equal(response.json?.doc?.id, created.docId);
+      assert.match(String(response.json?.content), /Move `\/v1` to `\/v2`/);
+    });
+
+    await check('PATCH /rooms/:id/docs/:docId updates and bumps revision', async () => {
+      assert.ok(created.docId, 'document id unavailable');
+      const response = await api('PATCH', `/rooms/${roomId()}/docs/${created.docId}`, {
+        body: {
+          title: 'API migration v2',
+          content: 'Approved.\n',
+          summary: 'Approved plan',
+        },
+      });
+      assertStatus(response, 200);
+      assert.equal(response.json?.doc?.title, 'API migration v2');
+      assert.equal(response.json?.doc?.rev, 2);
+      assert.equal(response.json?.doc?.summary, 'Approved plan');
+      assert.equal(response.json?.doc?.updatedBy?.kind, 'user');
+    });
+
+    await check('POST /rooms/:id/docs duplicate title -> 409', async () => {
+      const response = await api('POST', `/rooms/${roomId()}/docs`, {
+        body: { title: 'API migration v2', content: 'duplicate' },
+      });
+      assertStatus(response, 409);
+      assert.match(String(response.json?.error), /already exists/);
+    });
+
+    await check('GET /rooms/:id/docs no longer leaks a deleted document', async () => {
+      assert.ok(created.docId, 'document id unavailable');
+      const removed = await api('DELETE', `/rooms/${roomId()}/docs/${created.docId}`);
+      assertStatus(removed, 200);
+      assert.equal(removed.json?.removed, true);
+
+      const list = await api('GET', `/rooms/${roomId()}/docs`);
+      assertStatus(list, 200);
+      assert.deepEqual(list.json?.docs, []);
+
+      const missing = await api('GET', `/rooms/${roomId()}/docs/${created.docId}`);
+      assertStatus(missing, 404);
+
+      const state = await api('GET', '/state');
+      const room = state.json?.rooms?.find((entry) => entry.id === roomId());
+      assert.equal(room?.docCount, 0);
+    });
+
+    await check('POST /rooms/:id/tickets creates an assigned ticket and counts it as active', async () => {
+      const response = await api('POST', `/rooms/${roomId()}/tickets`, {
+        body: {
+          title: 'Ship the v2 API',
+          description: '# Scope\n\nMove every endpoint and update the docs.',
+          priority: 'high',
+          assignee: 'frontend',
+        },
+      });
+      assertStatus(response, 200);
+      const ticket = response.json?.ticket;
+      assert.ok(ticket, `missing ticket in ${response.text}`);
+      assert.match(ticket.id, /^t_[a-z0-9_]+$/);
+      assert.equal(ticket.num, 1);
+      assert.equal(ticket.title, 'Ship the v2 API');
+      assert.equal(ticket.status, 'open');
+      assert.equal(ticket.priority, 'high');
+      assert.equal(ticket.assignee?.sessionId, 'ses_aaaa');
+      assert.equal(ticket.assignee?.handle, 'frontend');
+      assert.equal(ticket.createdBy?.kind, 'user');
+      assert.equal(ticket.createdBy?.handle, 'you');
+      assert.equal(ticket.events?.length, 1);
+      assert.equal(ticket.events?.[0]?.kind, 'created');
+      created.ticketId = ticket.id;
+
+      const state = await api('GET', '/state');
+      const room = state.json?.rooms?.find((entry) => entry.id === roomId());
+      assert.equal(room?.ticketCount, 1, 'state should count active tickets');
+      assert.equal(room?.ticketUpdatedAt, ticket.updatedAt, 'state should expose the ticket revision');
+
+      const thread = await api('GET', `/rooms/${roomId()}/messages?limit=200`);
+      const assignment = thread.json?.messages?.at(-1);
+      assert.equal(assignment?.author?.kind, 'system');
+      assert.ok(assignment?.mentions?.includes('frontend'), 'the assignment should mention the assignee');
+      assert.ok(String(assignment?.text).includes('Ticket #1'), `unexpected assignment text: ${assignment?.text}`);
+    });
+
+    await check('GET /rooms/:id/tickets lists metadata and counts without bodies', async () => {
+      const response = await api('GET', `/rooms/${roomId()}/tickets`);
+      assertStatus(response, 200);
+      assert.equal(response.json?.tickets?.length, 1);
+      assert.equal(response.json?.counts?.total, 1);
+      assert.equal(response.json?.counts?.active, 1);
+      assert.equal(response.json?.tickets?.[0]?.id, created.ticketId);
+      assert.equal(response.json?.tickets?.[0]?.lastEvent?.kind, 'created');
+      assert.ok(
+        !('description' in response.json.tickets[0]),
+        'the ticket list should not load descriptions',
+      );
+      assert.ok(!('events' in response.json.tickets[0]), 'the ticket list should not load histories');
+    });
+
+    await check('GET /rooms/:id/tickets/:id returns the description and full history', async () => {
+      assert.ok(created.ticketId, 'ticket id unavailable');
+      const response = await api('GET', `/rooms/${roomId()}/tickets/${created.ticketId}`);
+      assertStatus(response, 200);
+      assert.equal(response.json?.ticket?.id, created.ticketId);
+      assert.match(String(response.json?.ticket?.description), /Move every endpoint/);
+      assert.equal(response.json?.ticket?.events?.length, 1);
+    });
+
+    await check('PATCH a ticket status and note appends history; the signal stays silent', async () => {
+      assert.ok(created.ticketId, 'ticket id unavailable');
+      const response = await api('PATCH', `/rooms/${roomId()}/tickets/${created.ticketId}`, {
+        body: { status: 'doing', comment: 'Picked up in the sprint.' },
+      });
+      assertStatus(response, 200);
+      const ticket = response.json?.ticket;
+      assert.equal(ticket?.status, 'doing');
+      assert.equal(ticket?.events?.length, 3);
+      assert.equal(ticket?.events?.at(-2)?.kind, 'status');
+      assert.equal(ticket?.events?.at(-1)?.kind, 'comment');
+      assert.equal(ticket?.events?.at(-1)?.by?.handle, 'you');
+
+      const thread = await api('GET', `/rooms/${roomId()}/messages?limit=200`);
+      const signal = thread.json?.messages?.at(-1);
+      assert.equal(signal?.topic, 'ticket');
+      assert.equal(signal?.silent, true, 'ticket changes should not wake the room');
+      assert.ok(String(signal?.text).includes('Ticket #1'));
+    });
+
+    await check('PATCH a ticket assignee rejects non-members, accepts the user, and "none" clears the owner', async () => {
+      assert.ok(created.ticketId, 'ticket id unavailable');
+      const unknown = await api('PATCH', `/rooms/${roomId()}/tickets/${created.ticketId}`, {
+        body: { assignee: 'ghost' },
+      });
+      assertStatus(unknown, 400);
+      assert.match(String(unknown.json?.error), /must be a room member/);
+
+      const toUser = await api('PATCH', `/rooms/${roomId()}/tickets/${created.ticketId}`, {
+        body: { assignee: 'user' },
+      });
+      assertStatus(toUser, 200);
+      assert.equal(toUser.json?.ticket?.assignee?.sessionId, null);
+      assert.equal(toUser.json?.ticket?.assignee?.handle, 'you');
+      assert.equal(toUser.json?.ticket?.events?.at(-1)?.kind, 'assigned');
+      assert.equal(toUser.json?.ticket?.events?.at(-1)?.text, 'Assigned to the user.');
+
+      const thread = await api('GET', `/rooms/${roomId()}/messages?limit=200`);
+      const assignment = thread.json?.messages?.at(-1);
+      assert.equal(assignment?.author?.kind, 'system');
+      assert.ok(String(assignment?.text).includes('assigned to the user'), `unexpected assignment text: ${assignment?.text}`);
+      assert.deepEqual(assignment?.mentions, [], 'assigning to the user must not wake anyone');
+
+      const cleared = await api('PATCH', `/rooms/${roomId()}/tickets/${created.ticketId}`, {
+        body: { assignee: 'none' },
+      });
+      assertStatus(cleared, 200);
+      assert.equal(cleared.json?.ticket?.assignee, null);
+      assert.equal(cleared.json?.ticket?.events?.at(-1)?.kind, 'unassigned');
+    });
+
+    await check('PATCH a ticket done drops the active count but keeps it listed', async () => {
+      assert.ok(created.ticketId, 'ticket id unavailable');
+      const response = await api('PATCH', `/rooms/${roomId()}/tickets/${created.ticketId}`, {
+        body: { status: 'done' },
+      });
+      assertStatus(response, 200);
+      assert.equal(response.json?.ticket?.status, 'done');
+
+      const list = await api('GET', `/rooms/${roomId()}/tickets`);
+      assertStatus(list, 200);
+      assert.equal(list.json?.counts?.total, 1);
+      assert.equal(list.json?.counts?.active, 0);
+      assert.equal(list.json?.tickets?.[0]?.status, 'done');
+
+      const state = await api('GET', '/state');
+      const room = state.json?.rooms?.find((entry) => entry.id === roomId());
+      assert.equal(room?.ticketCount, 0);
+      assert.equal(room?.ticketUpdatedAt, response.json?.ticket?.updatedAt);
+    });
+
+    await check('POST /rooms/:id/tickets rejects a blank title and an unknown priority', async () => {
+      const blank = await api('POST', `/rooms/${roomId()}/tickets`, { body: { title: '   ' } });
+      assertStatus(blank, 400);
+      assert.match(String(blank.json?.error), /title is required/);
+
+      const badPriority = await api('POST', `/rooms/${roomId()}/tickets`, {
+        body: { title: 'Unassigned task', priority: 'whenever' },
+      });
+      assertStatus(badPriority, 400);
+      assert.match(String(badPriority.json?.error), /Priority must be one of/);
+    });
+
+    await check('POST /rooms invalid JSON -> 400 with error field', async () => {
+      const response = await api('POST', '/rooms', { body: '{ this is not json', raw: true });
+      assertStatus(response, 400);
+      assert.equal(typeof response.json?.error, 'string', `expected JSON error body, got ${response.text}`);
+    });
+
+    await check('on-disk rooms.json, messages/*.jsonl and wake-state.json parse', async () => {
+      const store = JSON.parse(await fs.readFile(path.join(dataDir, 'rooms.json'), 'utf8'));
+      assert.equal(store.v, 1);
+      assert.ok(Array.isArray(store.rooms), 'rooms is not an array');
+      assert.deepEqual(store.rooms.map((room) => room.name).sort(), ['agent-led', 'build-2', 'ops']);
+
+      const build = store.rooms.find((room) => room.id === roomId());
+      assert.ok(build, 'build room missing from rooms.json');
+      assert.equal(build.notify, 'all');
+      assert.deepEqual(build.members.map((member) => member.sessionId), ['ses_aaaa']);
+      assert.ok(Number.isFinite(build.createdAt), 'missing createdAt in rooms.json');
+
+      let messageTotal = 0;
+      for (const room of store.rooms) {
+        const file = path.join(dataDir, 'messages', `${room.id}.jsonl`);
+        const lines = (await fs.readFile(file, 'utf8')).split('\n').filter((line) => line.trim());
+        assert.ok(lines.length >= 1, `${file} is empty`);
+        for (const [index, line] of lines.entries()) {
+          let message;
+          try {
+            message = JSON.parse(line);
+          } catch (error) {
+            throw new Error(`${file} line ${index + 1} is not JSON: ${error.message}; line=${line}`);
+          }
+          assert.equal(message.v, 1, `${file} line ${index + 1} has v=${message.v}`);
+          assert.equal(typeof message.id, 'string', `${file} line ${index + 1} has no id`);
+          assert.equal(message.roomId, room.id, `${file} line ${index + 1} belongs to ${message.roomId}`);
+        }
+        messageTotal += lines.length;
+      }
+      assert.ok(messageTotal >= 5, `expected at least 5 messages on disk, got ${messageTotal}`);
+
+      const ticketFile = path.join(dataDir, 'tickets', `${roomId()}.json`);
+      const ticketStore = JSON.parse(await fs.readFile(ticketFile, 'utf8'));
+      assert.equal(ticketStore.v, 1);
+      assert.equal(ticketStore.next, 2);
+      assert.equal(ticketStore.tickets.length, 1);
+      assert.equal(ticketStore.tickets[0].id, created.ticketId);
+      assert.equal(ticketStore.tickets[0].status, 'done');
+      assert.ok(ticketStore.tickets[0].events.length >= 4, 'the ticket history should be on disk');
+      for (const event of ticketStore.tickets[0].events) {
+        assert.ok(Number.isFinite(event.ts), 'every ticket event needs a timestamp');
+        assert.equal(typeof event.text, 'string');
+      }
+
+      let wakeText = null;
+      try {
+        wakeText = await fs.readFile(path.join(dataDir, 'wake-state.json'), 'utf8');
+      } catch (error) {
+        if (error?.code !== 'ENOENT') throw error;
+      }
+      if (wakeText !== null) {
+        const wake = JSON.parse(wakeText);
+        assert.equal(wake.v, 1);
+        assert.ok(wake.budget, 'wake-state.json has no budget');
+        assert.ok(Number.isFinite(wake.budget.windowStart), 'wake-state.json budget.windowStart is not a number');
+        assert.ok(Number.isFinite(wake.budget.agent), 'wake-state.json budget.agent is not a number');
+        assert.ok(Number.isFinite(wake.budget.human), 'wake-state.json budget.human is not a number');
+        assert.ok(wake.cursors && typeof wake.cursors === 'object', 'wake-state.json has no cursors object');
+        assert.ok(Number.isFinite(wake.skipped), 'wake-state.json skipped is not a number');
+      }
+    });
+  } catch (error) {
+    failures += 1;
+    checks.push({ name: 'setup', ok: false, error });
+    console.log('FAIL  setup');
+    console.log(String(error?.stack ?? error).replace(/^/gm, '      '));
+  } finally {
+    await stopChild(service?.child);
+    if (dummy?.server) await closeServer(dummy.server);
+
+    if (failures > 0) {
+      console.log('');
+      if (service) {
+        console.log('--- service stdout ---');
+        console.log(service.logs.stdout.trim() || '(empty)');
+        console.log('--- service stderr ---');
+        console.log(service.logs.stderr.trim() || '(empty)');
+      }
+      if (dataDir) console.log(`Temp store kept for inspection: ${dataDir}`);
+    } else if (dataDir) {
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+
+    if (dummy) {
+      const sends = dummy.calls.filter((call) => call.method === 'sessions.send').length;
+      const wakeFailed = dummy.calls.filter((call) => call.method === 'panels.emit' && call.topic === 'wake-failed').length;
+      console.log('');
+      console.log(`Dummy host callback requests: ${dummy.calls.length} (${sends} sessions.send, ${wakeFailed} wake-failed emits)`);
+    }
+    console.log(`${checks.length} checks, ${failures} failed`);
+    const code = failures > 0 ? 1 : 0;
+    console.log(code === 0 ? 'PASS' : 'FAIL');
+    await new Promise((resolve) => process.stdout.write('', resolve));
+    process.exit(code);
+  }
+};
+
+await main();

@@ -1,0 +1,713 @@
+#!/usr/bin/env node
+// Self-contained harness for the Agent Rooms OpenCode plugin (plugin/index.js).
+//
+//   node scripts/test-plugin.mjs
+//
+// It points OPENCHAMBER_AGENT_ROOMS_DIR at a fresh temp dir *before* importing
+// the plugin, collects the tools through a fake plugin context, drives them as
+// different sessions, and checks the results plus the on-disk store.
+//
+// No external dependencies. Exits 1 when any check fails; in that case the temp
+// dir is kept for inspection, otherwise it is removed.
+
+import assert from 'node:assert/strict';
+import { promises as fs } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { randomUUID } from 'node:crypto';
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const SESSION = {
+  lead: 'ses_aaaa1111',
+  backend: 'ses_bbbb2222',
+  qa: 'ses_cccc3333',
+  stranger: 'ses_dddd4444',
+};
+
+const NON_LEAD = 'ses_eeee5555';
+
+const ROOM_NAME = 'harness-room';
+
+// ---------------------------------------------------------------------------
+// Fresh store, then load the plugin (it reads the env var at import time).
+
+const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), `agent-rooms-test-${randomUUID().slice(0, 8)}-`));
+process.env.OPENCHAMBER_AGENT_ROOMS_DIR = tempDir;
+
+// Only sessions with a lead brief can join. The harness marks its four fake
+// sessions as leads and leaves NON_LEAD unmarked.
+const leadsDir = path.join(tempDir, 'leads');
+await fs.mkdir(leadsDir, { recursive: true });
+for (const [name, id] of Object.entries(SESSION)) {
+  // OpenChamber writes <id>.md once a brief exists and may leave only an
+  // <id>.entry.md (empty at first). Both mark the session as a lead.
+  const fileName = name === 'qa' ? `${id}.entry.md` : `${id}.md`;
+  await fs.writeFile(path.join(leadsDir, fileName), '# Lead brief\n', 'utf8');
+}
+process.env.OPENCHAMBER_AGENT_ROOMS_LEADS_DIR = leadsDir;
+
+const roomsFile = path.join(tempDir, 'rooms.json');
+
+const tools = [];
+const ctx = {
+  tool: {
+    transform: async (fn) => fn({ add: (tool) => tools.push(tool) }),
+  },
+};
+const plugin = (await import('../plugin/index.js')).default;
+await plugin.setup(ctx);
+
+const toolByName = new Map(tools.map((tool) => [tool.name, tool]));
+
+console.log(`Agent Rooms plugin harness — store: ${tempDir}`);
+console.log(`Registered tools: ${tools.map((tool) => tool.name).join(', ') || '(none)'}\n`);
+
+// ---------------------------------------------------------------------------
+// Helpers
+
+async function readStore() {
+  return JSON.parse(await fs.readFile(roomsFile, 'utf8'));
+}
+
+async function readRoomFile(roomId) {
+  const file = path.join(tempDir, 'messages', `${roomId}.jsonl`);
+  const raw = await fs.readFile(file, 'utf8');
+  const lines = raw.split('\n').filter((line) => line.trim());
+  const messages = lines.map((line) => JSON.parse(line));
+  return { raw, lines, messages };
+}
+
+async function call(toolName, input, sessionId) {
+  const tool = toolByName.get(toolName);
+  assert.ok(tool, `${toolName} is not registered by the plugin`);
+  const result = await tool.execute(input, { sessionID: sessionId });
+  assert.equal(typeof result?.content, 'string', `${toolName} must return { content: string }`);
+  return result.content;
+}
+
+const checks = [];
+async function check(name, fn) {
+  try {
+    await fn();
+    checks.push({ name, ok: true });
+    console.log(`PASS  ${name}`);
+  } catch (error) {
+    checks.push({ name, ok: false, error });
+    console.log(`FAIL  ${name}`);
+    const message = error instanceof Error ? error.message : String(error);
+    for (const line of message.split('\n').slice(0, 12)) console.log(`      ${line}`);
+  }
+}
+
+let roomId = '';
+let postTs = 0;
+
+// ---------------------------------------------------------------------------
+// Room lifecycle
+
+await check('room_create creates one room with one lead member and marks the creation message read', async () => {
+  const content = await call('room_create', { name: ROOM_NAME, handle: 'lead' }, SESSION.lead);
+  assert.ok(content.includes(`Created #${ROOM_NAME}`), content);
+  assert.match(content, /@lead\b/, 'result should name the lead handle');
+
+  const store = await readStore();
+  assert.equal(store.rooms.length, 1, 'rooms.json should hold exactly one room');
+  const room = store.rooms[0];
+  roomId = room.id;
+  assert.equal(room.name, ROOM_NAME);
+  assert.equal(room.members.length, 1, 'the room should have exactly one member');
+  assert.equal(room.members[0].sessionId, SESSION.lead);
+  assert.equal(room.members[0].handle, 'lead');
+  assert.equal(room.owner, 'lead');
+  assert.equal(room.leadSessionId, SESSION.lead);
+
+  const { messages } = await readRoomFile(room.id);
+  assert.ok(messages.length >= 1, 'the creation message should exist');
+  const created = messages[0];
+  assert.equal(created.author.kind, 'system');
+  assert.ok(
+    room.members[0].lastReadAt >= created.ts,
+    `lastReadAt ${room.members[0].lastReadAt} should be >= creation ts ${created.ts}`,
+  );
+});
+
+await check('room_join from a non-member is refused; the lead adds with room_add', async () => {
+  assert.ok(roomId, 'room_create did not produce a room');
+  const content = await call('room_join', { room: roomId, handle: 'backend' }, SESSION.backend);
+  assert.ok(content.startsWith('Agent Rooms: '), content);
+  assert.ok(content.includes('only the room lead can add members'), `expected a lead-only refusal, got:\n${content}`);
+  assert.ok(content.includes('@lead'), 'the refusal should name the lead');
+
+  let store = await readStore();
+  let room = store.rooms.find((entry) => entry.id === roomId);
+  assert.equal(room.members.length, 1, 'a refused join must not add a member');
+
+  const added = await call('room_add', {
+    room: roomId,
+    sessionId: SESSION.backend,
+    handle: 'backend',
+  }, SESSION.lead);
+  assert.ok(added.includes('Added ses_bbbb2222 as @backend'), added);
+
+  store = await readStore();
+  room = store.rooms.find((entry) => entry.id === roomId);
+  const member = room.members.find((entry) => entry.sessionId === SESSION.backend);
+  assert.ok(member, 'backend member missing from rooms.json');
+  assert.equal(member.handle, 'backend');
+  assert.ok(member.lastReadAt > 0, 'room_add should mark the join message read');
+
+  const { messages } = await readRoomFile(roomId);
+  const joined = messages[messages.length - 1];
+  assert.equal(joined.author.kind, 'system');
+  assert.ok(joined.mentions.includes('backend'), 'the join message should wake the new member');
+});
+
+await check('room_join by an existing member shows the room without changing it', async () => {
+  const before = (await readStore()).rooms.find((entry) => entry.id === roomId).members.length;
+  const content = await call('room_join', { room: roomId }, SESSION.backend);
+  assert.ok(content.startsWith('Already in'), `expected an Already-in header, got: ${content.split('\n')[0]}`);
+  assert.ok(content.includes('Recent messages:'), 'join should include recent messages');
+  assert.ok(content.includes('you are @backend'), 'join should name the caller handle');
+  const after = (await readStore()).rooms.find((entry) => entry.id === roomId).members.length;
+  assert.equal(after, before, 'an existing member rejoining must not change membership');
+});
+
+await check('room_post infers @backend mention and records agent authorship', async () => {
+  assert.ok(roomId, 'room_create did not produce a room');
+  // Keep the post's timestamp strictly after the join's lastReadAt.
+  await sleep(5);
+  const content = await call('room_post', { room: roomId, text: 'Please check @backend' }, SESSION.lead);
+  assert.ok(content.includes('Posted to #'), content);
+  assert.ok(content.includes('Mentioned: @backend'), content);
+
+  const { messages } = await readRoomFile(roomId);
+  const last = messages[messages.length - 1];
+  assert.equal(last.text, 'Please check @backend');
+  assert.deepEqual(last.mentions, ['backend'], 'mentions should be inferred from the text');
+  assert.equal(last.author.kind, 'agent');
+  assert.equal(last.author.sessionId, SESSION.lead);
+  assert.equal(last.author.handle, 'lead');
+  postTs = last.ts;
+});
+
+await check('room_read with no since returns the unread post and marks it read', async () => {
+  assert.ok(roomId, 'room_create did not produce a room');
+  assert.ok(postTs, 'room_post did not produce a message');
+  const content = await call('room_read', { room: roomId }, SESSION.backend);
+  assert.ok(content.includes('Please check @backend'), `unread post missing from read output:\n${content}`);
+  assert.ok(!content.includes('created the room'), 'read should not replay messages from before the join');
+
+  const store = await readStore();
+  const member = store.rooms
+    .find((entry) => entry.id === roomId)
+    ?.members.find((entry) => entry.sessionId === SESSION.backend);
+  assert.ok(member, 'backend member missing from rooms.json');
+  assert.ok(member.lastReadAt >= postTs, `lastReadAt ${member.lastReadAt} should be >= post ts ${postTs}`);
+});
+
+await check('a second room_read reports no unread messages', async () => {
+  const content = await call('room_read', { room: roomId }, SESSION.backend);
+  assert.ok(content.includes('No unread messages'), content);
+});
+
+await check('room_list shows zero unread and the latest message preview for backend', async () => {
+  const content = await call('room_list', {}, SESSION.backend);
+  assert.ok(content.includes('0 unread'), content);
+  assert.ok(content.includes('latest: @lead: Please check @backend'), content);
+});
+
+await check('room_add adds qa with a system message that mentions qa', async () => {
+  const content = await call('room_add', {
+    room: roomId,
+    sessionId: SESSION.qa,
+    handle: 'qa',
+  }, SESSION.lead);
+  assert.ok(content.includes('Added ses_cccc3333 as @qa'), content);
+
+  const store = await readStore();
+  const room = store.rooms.find((entry) => entry.id === roomId);
+  assert.ok(room, 'room missing from rooms.json');
+  assert.equal(room.members.length, 3, 'room should now have three members');
+  const qa = room.members.find((entry) => entry.sessionId === SESSION.qa);
+  assert.ok(qa, 'qa member missing from rooms.json');
+  assert.equal(qa.handle, 'qa');
+
+  const { messages } = await readRoomFile(roomId);
+  const last = messages[messages.length - 1];
+  assert.equal(last.author.kind, 'system');
+  assert.ok(last.mentions.includes('qa'), 'system message should mention qa');
+  assert.ok(last.text.includes('@qa'), 'system message text should name @qa');
+});
+
+await check('room_add from a member who is not the lead is refused', async () => {
+  const before = (await readStore()).rooms.find((entry) => entry.id === roomId).members.length;
+  const content = await call('room_add', {
+    room: roomId,
+    sessionId: SESSION.stranger,
+    handle: 'stranger',
+  }, SESSION.backend);
+  assert.ok(content.startsWith('Agent Rooms: '), content);
+  assert.ok(content.includes('only the room lead can add members'), content);
+  assert.ok(content.includes('@lead'), 'the refusal should name the lead');
+  const after = (await readStore()).rooms.find((entry) => entry.id === roomId).members.length;
+  assert.equal(after, before, 'a refused add must not add a member');
+});
+
+await check('room_add refuses a target that is not a lead', async () => {
+  const before = (await readStore()).rooms.find((entry) => entry.id === roomId).members.length;
+  const content = await call('room_add', {
+    room: roomId,
+    sessionId: NON_LEAD,
+    handle: 'notlead',
+  }, SESSION.lead);
+  assert.ok(content.startsWith('Agent Rooms: '), content);
+  assert.ok(content.includes('marked as a lead'), `expected a lead-only refusal, got:\n${content}`);
+  const after = (await readStore()).rooms.find((entry) => entry.id === roomId).members.length;
+  assert.equal(after, before, 'a non-lead must not become a member');
+});
+
+await check('room_leave as qa removes the member', async () => {
+  const leaveTool = toolByName.get('room_leave');
+  assert.ok(
+    leaveTool,
+    'plugin/index.js registers no room_leave tool: expected a room_leave { room } tool that removes the calling session, '
+      + `but the registered tools are ${tools.map((tool) => tool.name).join(', ')}`,
+  );
+  const content = await call('room_leave', { room: roomId }, SESSION.qa);
+  assert.ok(content.includes('left') || content.includes('Removed') || content.includes('no longer'), content);
+
+  const store = await readStore();
+  const room = store.rooms.find((entry) => entry.id === roomId);
+  assert.ok(room, 'room missing from rooms.json');
+  assert.ok(!room.members.some((entry) => entry.sessionId === SESSION.qa), 'qa should no longer be a member');
+});
+
+// ---------------------------------------------------------------------------
+// Room workspace
+
+const docContent = '# Migration plan\n\nMove the API to v2.\n\n- step one\n- step two';
+
+await check('room_doc_write stores a document and a short system event', async () => {
+  const content = await call('room_doc_write', {
+    room: roomId,
+    title: 'Migration plan',
+    content: docContent,
+  }, SESSION.backend);
+  assert.ok(content.includes('Stored "Migration plan"'), content);
+  assert.match(content, /\(d_[a-z0-9_]+, [\d.]+ B, revision 1\)/, content);
+
+  const index = JSON.parse(await fs.readFile(path.join(tempDir, 'workspace', roomId, 'index.json'), 'utf8'));
+  assert.equal(index.docs.length, 1, 'the workspace index should hold one document');
+  const doc = index.docs[0];
+  assert.equal(doc.title, 'Migration plan');
+  assert.equal(doc.rev, 1);
+  assert.equal(doc.author.sessionId, SESSION.backend);
+  assert.equal(doc.bytes, Buffer.byteLength(docContent, 'utf8'));
+  assert.equal(await fs.readFile(path.join(tempDir, 'workspace', roomId, `${doc.id}.md`), 'utf8'), docContent);
+
+  const { messages } = await readRoomFile(roomId);
+  assert.equal(messages[messages.length - 1].author.kind, 'system');
+  assert.ok(messages[messages.length - 1].text.includes('Document "Migration plan" added'));
+});
+
+await check('room_docs and room_doc_read expose the workspace to members', async () => {
+  const list = await call('room_docs', { room: roomId }, SESSION.backend);
+  assert.ok(list.includes('1 document'), list);
+  assert.ok(list.includes('"Migration plan"'), list);
+  assert.ok(list.includes('rev 1'), list);
+
+  const read = await call('room_doc_read', { room: roomId, doc: 'Migration plan' }, SESSION.backend);
+  assert.ok(read.includes('Move the API to v2.'), read);
+  assert.ok(read.includes('revision 1'), read);
+
+  const offset = await call('room_doc_read', {
+    room: roomId,
+    doc: 'Migration plan',
+    offset: 10,
+  }, SESSION.backend);
+  assert.ok(offset.includes(docContent.slice(10, 40)), offset);
+  assert.ok(!offset.includes(docContent.slice(0, 9)), offset);
+});
+
+await check('room_doc_write rejects a duplicate title and points at the existing id', async () => {
+  const content = await call('room_doc_write', {
+    room: roomId,
+    title: 'Migration plan',
+    content: 'different',
+  }, SESSION.lead);
+  assert.ok(content.startsWith('Agent Rooms: '), content);
+  assert.ok(content.includes('already exists'), content);
+  assert.match(content, /"doc": "d_/, content);
+});
+
+await check('a second member updates the same document and revision rises', async () => {
+  const indexBefore = JSON.parse(await fs.readFile(path.join(tempDir, 'workspace', roomId, 'index.json'), 'utf8')).docs[0];
+  const content = await call('room_doc_write', {
+    room: roomId,
+    doc: indexBefore.id,
+    title: 'Migration plan v2',
+    content: `${docContent}\n\nApproved.`,
+    summary: 'Approved migration plan',
+  }, SESSION.lead);
+  assert.ok(content.includes('Updated "Migration plan v2"'), content);
+  const index = JSON.parse(await fs.readFile(path.join(tempDir, 'workspace', roomId, 'index.json'), 'utf8'));
+  assert.equal(index.docs[0].rev, 2);
+  assert.equal(index.docs[0].title, 'Migration plan v2');
+  assert.equal(index.docs[0].summary, 'Approved migration plan');
+  assert.equal(index.docs[0].updatedBy.sessionId, SESSION.lead);
+});
+
+await check('a non-member cannot read or write workspace documents', async () => {
+  const read = await call('room_doc_read', { room: roomId, doc: 'Migration plan v2' }, SESSION.stranger);
+  assert.ok(read.includes('not a member'), read);
+  const write = await call('room_doc_write', {
+    room: roomId,
+    title: 'Intrusion',
+    content: 'nope',
+  }, SESSION.stranger);
+  assert.ok(write.includes('not a member'), write);
+  const list = await call('room_docs', { room: roomId }, SESSION.stranger);
+  assert.ok(list.includes('not a member'), list);
+});
+
+await check('room_doc_delete is limited to the author or the lead', async () => {
+  const created = await call('room_doc_write', {
+    room: roomId,
+    title: 'Lead notes',
+    content: 'Only the lead can remove this.',
+  }, SESSION.lead);
+  assert.ok(created.includes('Stored "Lead notes"'), created);
+
+  const denied = await call('room_doc_delete', { room: roomId, doc: 'Lead notes' }, SESSION.backend);
+  assert.ok(denied.startsWith('Agent Rooms: '), denied);
+  assert.ok(denied.includes('only the document\'s author or the room lead'), denied);
+
+  const removed = await call('room_doc_delete', { room: roomId, doc: 'Lead notes' }, SESSION.lead);
+  assert.ok(removed.includes('Deleted "Lead notes"'), removed);
+  const index = JSON.parse(await fs.readFile(path.join(tempDir, 'workspace', roomId, 'index.json'), 'utf8'));
+  assert.ok(!index.docs.some((doc) => doc.title === 'Lead notes'), 'the deleted document should leave the index');
+});
+
+await check('room_post refuses a long document and points at room_doc_write', async () => {
+  const before = (await readRoomFile(roomId)).messages.length;
+  const content = await call('room_post', {
+    room: roomId,
+    text: 'x'.repeat(2_001),
+  }, SESSION.backend);
+  assert.ok(content.startsWith('Agent Rooms: '), content);
+  assert.ok(content.includes('longer than 2000 characters'), content);
+  assert.ok(content.includes('room_doc_write'), content);
+  const after = (await readRoomFile(roomId)).messages.length;
+  assert.equal(after, before, 'a rejected long post must not append a message');
+});
+
+// ---------------------------------------------------------------------------
+// Room tickets
+
+let ticketId = '';
+
+await check('room_ticket_create stores an assigned ticket and wakes the assignee', async () => {
+  const content = await call('room_ticket_create', {
+    room: roomId,
+    title: 'Review migration PR',
+    description: 'Check #42 against the migration plan.',
+    priority: 'high',
+    assignee: 'lead',
+  }, SESSION.backend);
+  assert.ok(content.includes('Created #1 "Review migration PR"'), content);
+  assert.ok(content.includes('@lead was woken'), content);
+
+  const ticketsFile = path.join(tempDir, 'tickets', `${roomId}.json`);
+  const store = JSON.parse(await fs.readFile(ticketsFile, 'utf8'));
+  assert.equal(store.v, 1);
+  assert.equal(store.tickets.length, 1, 'tickets/<room>.json should hold one ticket');
+  const ticket = store.tickets[0];
+  ticketId = ticket.id;
+  assert.match(ticket.id, /^t_[a-z0-9_]+$/);
+  assert.equal(ticket.num, 1);
+  assert.equal(ticket.title, 'Review migration PR');
+  assert.equal(ticket.status, 'open');
+  assert.equal(ticket.priority, 'high');
+  assert.equal(ticket.assignee.handle, 'lead');
+  assert.equal(ticket.assignee.sessionId, SESSION.lead);
+  assert.equal(ticket.createdBy.sessionId, SESSION.backend);
+  assert.equal(ticket.events.length, 1);
+  assert.equal(ticket.events[0].kind, 'created');
+
+  const { messages } = await readRoomFile(roomId);
+  const last = messages[messages.length - 1];
+  assert.equal(last.author.kind, 'system');
+  assert.ok(last.mentions.includes('lead'), 'the assignment message should wake the assignee');
+});
+
+await check('room_ticket_list and room_ticket_read expose state, owner and history', async () => {
+  const list = await call('room_ticket_list', { room: roomId }, SESSION.lead);
+  assert.ok(list.includes('1 ticket'), list);
+  assert.ok(list.includes('#1 "Review migration PR"'), list);
+  assert.ok(list.includes('high priority'), list);
+  assert.ok(list.includes('@lead'), list);
+
+  const read = await call('room_ticket_read', { room: roomId, ticket: '#1' }, SESSION.lead);
+  assert.ok(read.includes('Check #42 against the migration plan.'), read);
+  assert.ok(read.includes('History:'), read);
+  assert.ok(read.includes('Created the ticket and assigned it to @lead.'), read);
+});
+
+await check('room_ticket_update records status, priority and a note', async () => {
+  const content = await call('room_ticket_update', {
+    room: roomId,
+    ticket: '#1',
+    status: 'doing',
+    priority: 'urgent',
+    comment: 'Waiting on the API freeze.',
+  }, SESSION.lead);
+  assert.ok(content.includes('Updated #1 "Review migration PR"'), content);
+
+  const store = JSON.parse(await fs.readFile(path.join(tempDir, 'tickets', `${roomId}.json`), 'utf8'));
+  const ticket = store.tickets[0];
+  assert.equal(ticket.status, 'doing');
+  assert.equal(ticket.priority, 'urgent');
+  const kinds = ticket.events.map((event) => event.kind);
+  assert.ok(kinds.includes('status'), `missing status event: ${kinds}`);
+  assert.ok(kinds.includes('priority'), `missing priority event: ${kinds}`);
+  assert.ok(kinds.includes('comment'), `missing comment event: ${kinds}`);
+  const last = ticket.events[ticket.events.length - 1];
+  assert.equal(last.by.sessionId, SESSION.lead);
+  assert.ok(last.text.includes('Waiting on the API freeze.'), last.text);
+
+  const read = await call('room_ticket_read', { room: roomId, ticket: ticketId }, SESSION.lead);
+  assert.ok(read.includes('Status: in progress'), read);
+  assert.ok(read.includes('priority: urgent'), read);
+});
+
+await check('room_ticket_update reassigns; room_ticket_list assignee "me" follows', async () => {
+  const content = await call('room_ticket_update', {
+    room: roomId,
+    ticket: ticketId,
+    assignee: 'backend',
+    status: 'blocked',
+  }, SESSION.lead);
+  assert.ok(content.includes('@backend was woken'), content);
+
+  const mine = await call('room_ticket_list', { room: roomId, assignee: 'me' }, SESSION.backend);
+  assert.ok(mine.includes('#1 "Review migration PR"'), mine);
+  const leadMine = await call('room_ticket_list', { room: roomId, assignee: 'me' }, SESSION.lead);
+  assert.ok(leadMine.includes('No matching tickets'), leadMine);
+});
+
+await check('room_ticket_update assigns to the user without a wake, and room_ticket_list finds it', async () => {
+  const content = await call('room_ticket_update', {
+    room: roomId,
+    ticket: ticketId,
+    assignee: 'user',
+  }, SESSION.backend);
+  assert.ok(content.includes('the user'), content);
+  assert.ok(!content.includes('was woken'), content);
+
+  const store = JSON.parse(await fs.readFile(path.join(tempDir, 'tickets', `${roomId}.json`), 'utf8'));
+  const ticket = store.tickets[0];
+  assert.equal(ticket.assignee.sessionId, null);
+  assert.equal(ticket.assignee.handle, 'you');
+  const lastEvent = ticket.events[ticket.events.length - 1];
+  assert.equal(lastEvent.kind, 'assigned');
+  assert.equal(lastEvent.text, 'Assigned to the user.');
+
+  const { messages } = await readRoomFile(roomId);
+  const last = messages[messages.length - 1];
+  assert.equal(last.author.kind, 'system');
+  assert.deepEqual(last.mentions, [], 'assigning to the user must not mention or wake an agent');
+  assert.ok(last.text.includes('assigned to the user'), last.text);
+
+  const userTickets = await call('room_ticket_list', { room: roomId, assignee: 'user' }, SESSION.lead);
+  assert.ok(userTickets.includes('#1 "Review migration PR"'), userTickets);
+  const backendMine = await call('room_ticket_list', { room: roomId, assignee: 'me' }, SESSION.backend);
+  assert.ok(backendMine.includes('No matching tickets'), backendMine);
+});
+
+await check('a non-member cannot use the ticket tools', async () => {
+  const list = await call('room_ticket_list', { room: roomId }, SESSION.stranger);
+  assert.ok(list.includes('not a member'), list);
+  const read = await call('room_ticket_read', { room: roomId, ticket: '#1' }, SESSION.stranger);
+  assert.ok(read.includes('not a member'), read);
+  const created = await call('room_ticket_create', { room: roomId, title: 'Intrusion' }, SESSION.stranger);
+  assert.ok(created.includes('not a member'), created);
+  const updated = await call('room_ticket_update', { room: roomId, ticket: '#1', status: 'done' }, SESSION.stranger);
+  assert.ok(updated.includes('not a member'), updated);
+
+  const store = JSON.parse(await fs.readFile(path.join(tempDir, 'tickets', `${roomId}.json`), 'utf8'));
+  assert.equal(store.tickets.length, 1, 'a refused create must not add a ticket');
+  assert.equal(store.tickets[0].status, 'blocked', 'a refused update must not change the ticket');
+});
+
+await check('room_ticket_create can assign to the user without waking anyone', async () => {
+  const content = await call('room_ticket_create', {
+    room: roomId,
+    title: 'Reply to the API thread',
+    assignee: 'user',
+  }, SESSION.lead);
+  assert.ok(content.includes('Created #2 "Reply to the API thread"'), content);
+  assert.ok(content.includes('the user'), content);
+  assert.ok(!content.includes('was woken'), content);
+
+  const store = JSON.parse(await fs.readFile(path.join(tempDir, 'tickets', `${roomId}.json`), 'utf8'));
+  assert.equal(store.tickets.length, 2);
+  const ticket = store.tickets[1];
+  assert.equal(ticket.assignee.sessionId, null);
+  assert.equal(ticket.assignee.handle, 'you');
+
+  const { messages } = await readRoomFile(roomId);
+  const last = messages[messages.length - 1];
+  assert.deepEqual(last.mentions, [], 'creating a user-assigned ticket must not mention or wake an agent');
+  assert.ok(last.text.includes('assigned to the user'), last.text);
+
+  const list = await call('room_ticket_list', { room: roomId, assignee: 'user' }, SESSION.backend);
+  assert.ok(list.includes('Reply to the API thread'), list);
+});
+
+await check('room_ticket_create rejects a blank title and an unknown priority', async () => {
+  const blank = await call('room_ticket_create', { room: roomId, title: '   ' }, SESSION.lead);
+  assert.ok(blank.startsWith('Agent Rooms: '), blank);
+  assert.ok(blank.includes('ticket title is required'), blank);
+
+  const priority = await call('room_ticket_create', { room: roomId, title: 'Bad priority', priority: 'whenever' }, SESSION.lead);
+  assert.ok(priority.startsWith('Agent Rooms: '), priority);
+  assert.ok(priority.includes('priority must be one of'), priority);
+});
+
+// ---------------------------------------------------------------------------
+// Error paths
+
+await check('room_post from a session that never joined is rejected without writing', async () => {
+  const before = (await readRoomFile(roomId)).messages.length;
+  const content = await call('room_post', { room: roomId, text: 'intruder' }, SESSION.stranger);
+  assert.ok(content.startsWith('Agent Rooms: '), content);
+  assert.ok(content.includes('not a member'), `expected a not-a-member message, got:\n${content}`);
+  const after = (await readRoomFile(roomId)).messages.length;
+  assert.equal(after, before, 'a rejected post must not append a message');
+});
+
+await check('room_create with an existing name fails cleanly', async () => {
+  const content = await call('room_create', { name: ROOM_NAME, handle: 'other' }, SESSION.stranger);
+  assert.ok(content.startsWith('Agent Rooms: '), content);
+  assert.ok(content.includes('already exists'), `expected an already-exists message, got:\n${content}`);
+  const store = await readStore();
+  assert.equal(store.rooms.length, 1, 'a duplicate create must not add a room');
+});
+
+await check('room_create rejects empty, blank and over-long names', async () => {
+  for (const name of ['', '   ', 'x'.repeat(61)]) {
+    const content = await call('room_create', { name }, SESSION.stranger);
+    assert.ok(
+      content.includes('name must be 1-60 characters'),
+      `name ${JSON.stringify(name)} should be rejected, got:\n${content}`,
+    );
+  }
+  const store = await readStore();
+  assert.equal(store.rooms.length, 1, 'invalid creates must not add a room');
+});
+
+// ---------------------------------------------------------------------------
+// Append concurrency
+
+await check('ten parallel room_posts append ten valid, unique JSONL lines', async () => {
+  assert.ok(roomId, 'room_create did not produce a room');
+  const before = (await readRoomFile(roomId)).messages.length;
+  const texts = Array.from({ length: 10 }, (_, index) => `parallel ${index} ${randomUUID().slice(0, 8)}`);
+  const posters = [SESSION.lead, SESSION.backend];
+
+  const contents = await Promise.all(texts.map((text, index) => (
+    call('room_post', { room: roomId, text }, posters[index % posters.length])
+  )));
+  contents.forEach((content, index) => {
+    assert.ok(content.includes('Posted to #'), `parallel post ${index} failed:\n${content}`);
+  });
+
+  const { lines } = await readRoomFile(roomId);
+  assert.equal(lines.length, before + 10, `expected ${before + 10} JSONL lines after ten posts, got ${lines.length}`);
+
+  const parsed = lines.map((line, index) => {
+    try {
+      return JSON.parse(line);
+    } catch {
+      assert.fail(`line ${index + 1} is not valid JSON: ${line.slice(0, 200)}`);
+    }
+  });
+  const appended = parsed.slice(-10);
+  const ids = new Set(appended.map((message) => message.id));
+  assert.equal(ids.size, 10, 'all ten messages should have unique ids');
+  const recorded = new Set(appended.map((message) => message.text));
+  for (const text of texts) assert.ok(recorded.has(text), `missing appended message: ${text}`);
+  for (const message of appended) {
+    assert.equal(message.v, 1);
+    assert.equal(message.author.kind, 'agent');
+    assert.ok(message.ts > 0, 'every message should carry a timestamp');
+  }
+});
+
+await check('when the lead leaves, the earliest remaining member becomes the lead', async () => {
+  const created = await call('room_create', { name: 'lead-room', handle: 'boss' }, SESSION.lead);
+  assert.ok(created.includes('Created #lead-room'), created);
+
+  let store = await readStore();
+  const room = store.rooms.find((entry) => entry.name === 'lead-room');
+  assert.ok(room, 'lead-room missing from rooms.json');
+  const leadRoomId = room.id;
+
+  const first = await call('room_add', {
+    room: leadRoomId,
+    sessionId: SESSION.backend,
+    handle: 'backend',
+  }, SESSION.lead);
+  assert.ok(first.includes('Added'), first);
+  await sleep(10);
+  const second = await call('room_add', {
+    room: leadRoomId,
+    sessionId: SESSION.qa,
+    handle: 'qa',
+  }, SESSION.lead);
+  assert.ok(second.includes('Added'), second);
+
+  const left = await call('room_leave', { room: leadRoomId }, SESSION.lead);
+  assert.ok(left.includes('left'), left);
+  assert.ok(left.includes('@backend is now the lead'), `expected a lead hand-off, got:\n${left}`);
+
+  store = await readStore();
+  const afterLeave = store.rooms.find((entry) => entry.id === leadRoomId);
+  assert.equal(afterLeave.members.length, 2, 'the two other members should remain');
+  assert.equal(afterLeave.owner, 'backend');
+  assert.equal(afterLeave.leadSessionId, SESSION.backend);
+
+  const denied = await call('room_add', {
+    room: leadRoomId,
+    sessionId: SESSION.stranger,
+    handle: 'stranger',
+  }, SESSION.qa);
+  assert.ok(denied.includes('only the room lead can add members'), denied);
+
+  const promoted = await call('room_add', {
+    room: leadRoomId,
+    sessionId: SESSION.stranger,
+    handle: 'stranger',
+  }, SESSION.backend);
+  assert.ok(promoted.includes('Added'), promoted);
+});
+
+// ---------------------------------------------------------------------------
+// Summary
+
+const failures = checks.filter((entry) => !entry.ok);
+console.log('');
+if (failures.length) {
+  console.log(`Kept for inspection: ${tempDir}`);
+} else {
+  await fs.rm(tempDir, { recursive: true, force: true });
+  console.log(`Removed temp dir: ${tempDir}`);
+}
+console.log(`${checks.length - failures.length}/${checks.length} checks passed, ${failures.length} failed.`);
+if (failures.length) {
+  console.log('Failed checks:');
+  for (const failure of failures) console.log(`  - ${failure.name}`);
+}
+
+process.exitCode = failures.length ? 1 : 0;
