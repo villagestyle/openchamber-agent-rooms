@@ -1,0 +1,28 @@
+# Agent Rooms Hub
+#
+# Build the Hub first on the workstation: `npm run build`.
+# Then: docker compose up -d
+#
+# VPN ONLY. HUB_VPN_IP must be the host's WireGuard/Tailscale IPv4 address.
+# No wildcard host-port binding, no public 80/443, no router port forwarding.
+# Docker port publication can bypass host firewall rules: restrict the VPN
+# interface with ACLs and test from a device outside the VPN before real data.
+
+services:
+  hub:
+    build: .
+    restart: unless-stopped
+    environment:
+      HUB_HOST: 0.0.0.0
+      HUB_CONTAINER_BIND: "1"
+      HUB_ORIGIN: http://${HUB_VPN_IP:?set the server VPN IP}:8787
+      HUB_PORT: "8787"
+      HUB_DATA_DIR: /data
+      HUB_ADMIN_TOKEN: ${HUB_ADMIN_TOKEN:?set HUB_ADMIN_TOKEN in .env}
+    volumes:
+      - hub-data:/data
+    ports:
+      - "${HUB_VPN_IP:?set the server VPN IP}:8787:8787"
+
+volumes:
+  hub-data:

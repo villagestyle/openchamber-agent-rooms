@@ -191,6 +191,46 @@ await check('room_post infers @backend mention and records agent authorship', as
   postTs = last.ts;
 });
 
+await check('a member whose handle is @user wins over the display mention', async () => {
+  const added = await call('room_add', {
+    room: roomId,
+    sessionId: SESSION.stranger,
+    handle: 'user',
+  }, SESSION.lead);
+  assert.ok(added.includes('@user'), added);
+  const content = await call('room_post', { room: roomId, text: 'Ask @user about it' }, SESSION.lead);
+  assert.ok(content.includes('Mentioned: @user'), content);
+  assert.ok(!content.includes('Addressed the user'), content);
+  const { messages } = await readRoomFile(roomId);
+  assert.deepEqual(messages[messages.length - 1].mentions, ['user']);
+  const left = await call('room_leave', { room: roomId }, SESSION.stranger);
+  assert.ok(left.includes('You left'), left);
+});
+
+await check('room_post addresses the human with @user and canonicalizes aliases', async () => {
+  const first = await call('room_post', { room: roomId, text: 'Need @user to decide' }, SESSION.lead);
+  assert.ok(first.includes('Addressed the user (@user)'), first);
+  let { messages } = await readRoomFile(roomId);
+  let last = messages[messages.length - 1];
+  assert.deepEqual(last.mentions, ['user'], 'the human mention should be recorded as the room human handle');
+
+  const alias = await call('room_post', { room: roomId, text: 'Ping @you and @human' }, SESSION.lead);
+  assert.ok(alias.includes('Addressed the user'), alias);
+  ({ messages } = await readRoomFile(roomId));
+  last = messages[messages.length - 1];
+  assert.deepEqual(last.mentions, ['user'], 'aliases should collapse to the room human handle');
+
+  const explicit = await call('room_post', {
+    room: roomId,
+    text: 'For the user only',
+    mentions: ['you'],
+  }, SESSION.lead);
+  assert.ok(explicit.includes('Addressed the user'), explicit);
+  ({ messages } = await readRoomFile(roomId));
+  last = messages[messages.length - 1];
+  assert.deepEqual(last.mentions, ['user'], 'an explicit alias should also address the human');
+});
+
 await check('room_read with no since returns the unread post and marks it read', async () => {
   assert.ok(roomId, 'room_create did not produce a room');
   assert.ok(postTs, 'room_post did not produce a message');
@@ -214,7 +254,7 @@ await check('a second room_read reports no unread messages', async () => {
 await check('room_list shows zero unread and the latest message preview for backend', async () => {
   const content = await call('room_list', {}, SESSION.backend);
   assert.ok(content.includes('0 unread'), content);
-  assert.ok(content.includes('latest: @lead: Please check @backend'), content);
+  assert.ok(content.includes('latest: @lead: For the user only'), content);
 });
 
 await check('room_add adds qa with a system message that mentions qa', async () => {
@@ -307,8 +347,16 @@ await check('room_doc_write stores a document and a short system event', async (
   assert.equal(await fs.readFile(path.join(tempDir, 'workspace', roomId, `${doc.id}.md`), 'utf8'), docContent);
 
   const { messages } = await readRoomFile(roomId);
-  assert.equal(messages[messages.length - 1].author.kind, 'system');
-  assert.ok(messages[messages.length - 1].text.includes('Document "Migration plan" added'));
+  const event = messages[messages.length - 1];
+  assert.equal(event.author.kind, 'system');
+  assert.ok(event.text.includes('Document "Migration plan" added'));
+  assert.ok(event.text.includes('rev 1'), event.text);
+  assert.deepEqual(event.docRefs, [{
+    id: doc.id,
+    title: doc.title,
+    rev: 1,
+    bytes: doc.bytes,
+  }]);
 });
 
 await check('room_docs and room_doc_read expose the workspace to members', async () => {
@@ -356,6 +404,41 @@ await check('a second member updates the same document and revision rises', asyn
   assert.equal(index.docs[0].title, 'Migration plan v2');
   assert.equal(index.docs[0].summary, 'Approved migration plan');
   assert.equal(index.docs[0].updatedBy.sessionId, SESSION.lead);
+});
+
+await check('room_post snapshots cited documents by id, title and explicit refs', async () => {
+  const index = JSON.parse(await fs.readFile(path.join(tempDir, 'workspace', roomId, 'index.json'), 'utf8')).docs[0];
+  const content = await call('room_post', {
+    room: roomId,
+    text: `Read ${index.id} and 《${index.title}》 before replying`,
+  }, SESSION.backend);
+  assert.ok(content.includes(`Cited: "${index.title}"`), content);
+  let { messages } = await readRoomFile(roomId);
+  let last = messages[messages.length - 1];
+  assert.deepEqual(last.docRefs, [{
+    id: index.id,
+    title: index.title,
+    rev: 2,
+    bytes: index.bytes,
+  }], 'the id and title should resolve to one revision snapshot');
+
+  const explicit = await call('room_post', {
+    room: roomId,
+    text: 'Title-only note',
+    docs: [index.title],
+  }, SESSION.backend);
+  assert.ok(explicit.includes('Cited:'), explicit);
+  ({ messages } = await readRoomFile(roomId));
+  last = messages[messages.length - 1];
+  assert.equal(last.docRefs?.length, 1);
+
+  const missing = await call('room_post', {
+    room: roomId,
+    text: 'Broken reference',
+    docs: ['No such document'],
+  }, SESSION.backend);
+  assert.ok(missing.startsWith('Agent Rooms: '), missing);
+  assert.ok(missing.includes('no document matches'), missing);
 });
 
 await check('a non-member cannot read or write workspace documents', async () => {

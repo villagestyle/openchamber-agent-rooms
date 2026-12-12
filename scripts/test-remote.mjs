@@ -1,0 +1,267 @@
+#!/usr/bin/env node
+// End-to-end test for the remote node client plus a real Hub.
+//
+// Starts a throwaway Hub and a throwaway local Rooms service. The local room is
+// private by default; after `remote: true` it must appear on the Hub, accept a
+// remote message and a remote ticket, and disappear when sharing is turned off.
+// The test also asserts that OpenCode session ids never reach the Hub.
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { promises as fs } from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const ADMIN = 'remote-test-admin-token-0123456789abcdef-abcdefghijklmnopqrstuvwxyz';
+const LOCAL_TOKEN = 'remote-test-service-token';
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const listen = (server, port = 0) => new Promise((resolve, reject) => {
+  server.once('error', reject);
+  server.listen(port, '127.0.0.1', () => resolve(server.address().port));
+});
+const freePort = async () => {
+  const server = net.createServer();
+  const port = await listen(server);
+  await new Promise((resolve) => server.close(resolve));
+  return port;
+};
+const request = async (base, method, pathname, options = {}) => {
+  const headers = { accept: 'application/json' };
+  if (options.token) headers.authorization = `Bearer ${options.token}`;
+  let body;
+  if (options.body !== undefined) {
+    headers['content-type'] = 'application/json; charset=utf-8';
+    body = JSON.stringify(options.body);
+  }
+  const response = await fetch(base + pathname, { method, headers, body, signal: AbortSignal.timeout(15_000) });
+  const text = await response.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch { data = null; }
+  return { status: response.status, text, data };
+};
+const waitFor = async (label, fn, timeoutMs = 20_000) => {
+  const deadline = Date.now() + timeoutMs;
+  let last;
+  while (Date.now() < deadline) {
+    try {
+      const value = await fn();
+      if (value) return value;
+    } catch (error) {
+      last = error;
+    }
+    await sleep(250);
+  }
+  throw new Error(`timed out waiting for ${label}${last ? `: ${last.message}` : ''}`);
+};
+
+const main = async () => {
+  const checks = [];
+  let failures = 0;
+  const check = async (name, fn) => {
+    try {
+      await fn();
+      checks.push(name);
+      console.log(`PASS  ${name}`);
+    } catch (error) {
+      failures += 1;
+      console.log(`FAIL  ${name}`);
+      console.log(String(error?.stack ?? error).replace(/^/gm, '      '));
+    }
+  };
+
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agent-rooms-remote-test-'));
+  const hubPort = await freePort();
+  const servicePort = await freePort();
+  const hubBase = `http://127.0.0.1:${hubPort}`;
+  const localBase = `http://127.0.0.1:${servicePort}`;
+  const logs = { hub: '', service: '', host: '' };
+
+  const hub = spawn(process.execPath, ['hub/main.js'], {
+    cwd: ROOT,
+    env: {
+      ...process.env,
+      HUB_HOST: '127.0.0.1',
+      HUB_PORT: String(hubPort),
+      HUB_DATA_DIR: path.join(dataDir, 'hub-data'),
+      HUB_ADMIN_TOKEN: ADMIN,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  hub.stdout.setEncoding('utf8');
+  hub.stderr.setEncoding('utf8');
+  hub.stdout.on('data', (chunk) => { logs.hub += chunk; });
+  hub.stderr.on('data', (chunk) => { logs.hub += chunk; });
+
+  const host = http.createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(500, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { code: 'HOST_UNAVAILABLE', message: 'test host' } }));
+    });
+  });
+  const hostPort = await listen(host);
+
+  const admin = (method, pathname, body) => request(hubBase, method, pathname, { token: ADMIN, body });
+  const local = (method, pathname, body) => request(localBase, method, pathname, { token: LOCAL_TOKEN, body });
+
+  let service = null;
+
+  try {
+    await waitFor('hub health', async () => (await request(hubBase, 'GET', '/health')).status === 200);
+    const registration = await admin('POST', '/v1/admin/registration-tokens', { ttlSeconds: 900 });
+    assert.equal(registration.status, 200);
+    await fs.writeFile(path.join(dataDir, 'hub.json'), JSON.stringify({
+      url: hubBase,
+      name: 'Remote test node',
+      registrationToken: registration.data.token,
+      allowVpnHttp: true,
+    }, null, 2));
+
+    service = spawn(process.execPath, ['service/main.js'], {
+      cwd: ROOT,
+      env: {
+        ...process.env,
+        OPENCHAMBER_SERVICE_PORT: String(servicePort),
+        OPENCHAMBER_SERVICE_TOKEN: LOCAL_TOKEN,
+        OPENCHAMBER_HOST_CALLBACK_URL: `http://127.0.0.1:${hostPort}`,
+        OPENCHAMBER_AGENT_ROOMS_DIR: dataDir,
+        OPENCHAMBER_AGENT_ROOMS_LEADS_DIR: path.join(dataDir, 'leads'),
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    service.stdout.setEncoding('utf8');
+    service.stderr.setEncoding('utf8');
+    service.stdout.on('data', (chunk) => { logs.service += chunk; });
+    service.stderr.on('data', (chunk) => { logs.service += chunk; });
+
+    await waitFor('local service health', async () => (await local('GET', '/health')).status === 200);
+    const created = await local('POST', '/rooms', { name: 'Remote test room' });
+    assert.equal(created.status, 200, created.text);
+    const roomId = created.data.room.id;
+    await local('POST', `/rooms/${roomId}/post`, { text: 'private hello' });
+
+    let room = null;
+    for (let attempt = 0; attempt < 20; attempt += 1) {
+      const rooms = await admin('GET', '/v1/admin/rooms');
+      room = rooms.data.rooms.find((entry) => entry.roomId === roomId);
+      if (room) break;
+      await sleep(250);
+    }
+    await check('a private room is not sent to the Hub', async () => {
+      assert.equal(room ?? null, null);
+    });
+
+    await local('PATCH', `/rooms/${roomId}`, { remote: true });
+    await local('POST', `/rooms/${roomId}/docs`, { title: 'Remote spec', content: '# Spec\n\nDetails.', format: 'markdown' });
+    await local('POST', `/rooms/${roomId}/tickets`, { title: 'Remote ticket', priority: 'high' });
+    const invited = await local('POST', `/rooms/${roomId}/join`, { sessionId: 'ses_remote_test', handle: 'alpha' });
+    assert.equal(invited.status, 200, invited.text);
+
+    room = await waitFor('shared room on the Hub', async () => {
+      const rooms = await admin('GET', '/v1/admin/rooms');
+      return rooms.data.rooms.find((entry) => entry.roomId === roomId && entry.messageCount >= 2);
+    });
+    const nodeId = room.nodeId;
+
+    await check('a shared room, messages, docs, tickets and members sync', async () => {
+      assert.equal(room.name, 'Remote test room');
+      assert.equal(room.members.length, 1);
+      assert.equal(room.members[0].handle, 'alpha');
+      const detail = await admin('GET', `/v1/admin/rooms/${nodeId}/${roomId}`);
+      assert.equal(detail.status, 200, detail.text);
+      assert.ok(detail.data.messages.some((message) => message.text === 'private hello'));
+      assert.ok(detail.data.docs.some((doc) => doc.title === 'Remote spec'));
+      assert.ok(detail.data.tickets.some((ticket) => ticket.title === 'Remote ticket'));
+    });
+
+    await check('session ids never leave the machine', async () => {
+      const nodes = await admin('GET', '/v1/admin/nodes');
+      const rooms = await admin('GET', '/v1/admin/rooms');
+      const detail = await admin('GET', `/v1/admin/rooms/${nodeId}/${roomId}`);
+      const blob = JSON.stringify({ nodes: nodes.data, rooms: rooms.data, detail: detail.data });
+      assert.equal(blob.includes('ses_remote_test'), false);
+      assert.equal(blob.includes('sessionId'), false);
+    });
+
+    await check('a remote message is stored locally and synced back', async () => {
+      const command = await admin('POST', `/v1/admin/rooms/${nodeId}/${roomId}/commands`, {
+        type: 'message.post',
+        payload: { text: 'hello from the phone', mentions: ['alpha'] },
+      });
+      assert.equal(command.status, 200, command.text);
+      const final = await waitFor('message command result', async () => {
+        const answer = await admin('GET', `/v1/admin/commands/${command.data.id}`);
+        return ['succeeded', 'failed', 'rejected', 'expired'].includes(answer.data.status) ? answer.data : null;
+      });
+      assert.equal(final.status, 'succeeded', final.error);
+      const messages = await local('GET', `/rooms/${roomId}/messages?limit=50`);
+      assert.ok(messages.data.messages.some((message) => message.text === 'hello from the phone'));
+      const detail = await waitFor('remote message on the Hub', async () => {
+        const answer = await admin('GET', `/v1/admin/rooms/${nodeId}/${roomId}`);
+        return answer.data.messages.some((message) => message.text === 'hello from the phone') ? answer.data : null;
+      });
+      assert.ok(detail.messages.some((message) => message.text === 'hello from the phone'));
+    });
+
+    await check('remote ticket writes are off by default', async () => {
+      const detail = await admin('GET', `/v1/admin/rooms/${nodeId}/${roomId}`);
+      const ticket = detail.data.tickets.find((entry) => entry.title === 'Remote ticket');
+      const command = await admin('POST', `/v1/admin/rooms/${nodeId}/${roomId}/commands`, {
+        type: 'ticket.update',
+        payload: { ticketId: ticket.id, status: 'doing', comment: 'from the phone', expectedUpdatedAt: ticket.updatedAt },
+      });
+      assert.equal(command.status, 403);
+      const localTicket = await local('GET', `/rooms/${roomId}/tickets/${ticket.id}`);
+      assert.equal(localTicket.data.ticket.status, 'open');
+    });
+
+    await check('turning sharing off pauses the Hub copy without deleting it', async () => {
+      await local('PATCH', `/rooms/${roomId}`, { remote: false });
+      const paused = await waitFor('room sharing pause', async () => {
+        const rooms = await admin('GET', '/v1/admin/rooms');
+        return rooms.data.rooms.find((entry) => entry.roomId === roomId && entry.syncEnabled === false) || null;
+      });
+      assert.equal(paused.name, 'Remote test room');
+      const retained = await admin('GET', `/v1/admin/rooms/${nodeId}/${roomId}`);
+      assert.ok(retained.data.messages.some((message) => message.text === 'private hello'));
+      const denied = await admin('POST', `/v1/admin/rooms/${nodeId}/${roomId}/commands`, {
+        type: 'message.post', payload: { text: 'must not be routed' },
+      });
+      assert.equal(denied.status, 403);
+      const deleted = await admin('POST', `/v1/admin/rooms/${nodeId}/${roomId}/purge`, { confirm: roomId });
+      assert.equal(deleted.status, 200);
+      assert.equal((await admin('GET', '/v1/admin/rooms')).data.rooms.length, 0);
+    });
+
+    await check('the node saved credentials for a restart', async () => {
+      const saved = JSON.parse(await fs.readFile(path.join(dataDir, 'hub-state.json'), 'utf8'));
+      assert.equal(saved.v, 1);
+      assert.equal(saved.hubUrl, hubBase);
+      assert.ok(saved.nodeSecret);
+      assert.ok(Array.isArray(saved.executed));
+    });
+  } finally {
+    service?.kill();
+    hub.kill();
+    await sleep(300);
+    await new Promise((resolve) => host.close(resolve));
+    await fs.rm(dataDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+
+  console.log(`\n${checks.length} checks, ${failures} failed.`);
+  if (failures) {
+    console.log('--- service log ---');
+    console.log(logs.service);
+    console.log('--- hub log ---');
+    console.log(logs.hub);
+    process.exitCode = 1;
+  }
+};
+
+await main();

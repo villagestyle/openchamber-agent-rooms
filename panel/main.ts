@@ -3,12 +3,14 @@ import { applyHostReady } from '@openchamber/sdk/ui';
 import './styles.css';
 
 type Author = { kind: 'agent' | 'user' | 'system'; sessionId?: string; handle: string };
+type DocRef = { id: string; title: string; rev: number; bytes: number };
 type RoomMessage = {
   id: string;
   ts: number;
   author: Author;
   text: string;
   mentions: string[];
+  docRefs?: DocRef[];
 };
 type Member = { sessionId: string; handle: string; joinedAt: number };
 type Room = {
@@ -16,6 +18,7 @@ type Room = {
   name: string;
   createdAt: number;
   notify: 'mentions' | 'all';
+  remote?: boolean;
   owner?: string;
   leadSessionId: string | null;
   members: Member[];
@@ -23,6 +26,7 @@ type Room = {
   docCount?: number;
   ticketCount?: number;
   ticketUpdatedAt?: number;
+  lastMentionAt?: number;
   lastMessage: null | { id: string; ts: number; author: Author; text: string; mentions: string[] };
 };
 type DocAuthor = { kind: 'agent' | 'user'; sessionId?: string; handle: string };
@@ -90,12 +94,15 @@ const chatEl = $<HTMLDivElement>('#chat');
 const roomNameEl = $<HTMLSpanElement>('#room-name');
 const roomMetaEl = $<HTMLSpanElement>('#room-meta');
 const notifyAllEl = $<HTMLInputElement>('#notify-all');
+const remoteRoomEl = $<HTMLInputElement>('#remote-room');
 const addAgentBtn = $<HTMLButtonElement>('#add-agent');
 const membersEl = $<HTMLDivElement>('#members');
 const messagesEl = $<HTMLDivElement>('#messages');
 const inputEl = $<HTMLTextAreaElement>('#input');
 const sendBtn = $<HTMLButtonElement>('#send');
 const hintEl = $<HTMLSpanElement>('#hint');
+const forYouEl = $<HTMLInputElement>('#for-you');
+const forYouCountEl = $<HTMLSpanElement>('#for-you-count');
 const overlayEl = $<HTMLDivElement>('#overlay');
 const closeOverlayBtn = $<HTMLButtonElement>('#close-overlay');
 const agentSearchEl = $<HTMLInputElement>('#agent-search');
@@ -181,9 +188,15 @@ let seenMap: Record<string, number> = {};
 let prefsLoaded = false;
 let seenSaveTimer: number | null = null;
 let view: 'chat' | 'tickets' | 'docs' = 'chat';
+let forYouOnly = false;
+let mentionMessages: RoomMessage[] = [];
+let mentionLoadedFor: string | null = null;
 let docs: Doc[] = [];
 let docsLoadedFor: string | null = null;
 let docsLoading = false;
+let docIndex: Doc[] = [];
+let docIndexFor: string | null = null;
+let docIndexLoading: Promise<void> | null = null;
 let currentDoc: Doc | null = null;
 let editorDoc: Doc | null = null;
 let savingDoc = false;
@@ -307,11 +320,32 @@ function handleTag(handle: string): string {
   return `@${handle}`;
 }
 
+function findIndexedDoc(ref: string): Doc | null {
+  const room = selectedRoom();
+  if (!room || docIndexFor !== room.id) return null;
+  const needle = ref.trim().toLowerCase();
+  return docIndex.find((doc) => (
+    doc.id === ref.trim() || doc.title.trim().toLowerCase() === needle
+  )) ?? null;
+}
+
+function docReferenceButton(label: string, doc: Doc, className: string): HTMLButtonElement {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = className;
+  button.textContent = label;
+  button.title = `${doc.title} — rev ${doc.rev}, ${formatBytes(doc.bytes)}`;
+  button.setAttribute('aria-label', `Open document ${doc.title} (revision ${doc.rev})`);
+  button.addEventListener('click', () => { void openDoc(doc.id); });
+  return button;
+}
+
 // Messages carry light Markdown from agents (`**bold**`, inline `code`). Draw it
 // with DOM nodes only: message text never becomes HTML. A known @handle is drawn
-// as the member's title and clicking it inserts the real handle.
+// as the member's title and clicking it inserts the real handle. Document ids and
+// exact 《titles》 become links once the room document index is available.
 function renderRichText(container: HTMLElement, text: string): void {
-  const pattern = /(\*\*[^*\n]+\*\*|`[^`\n]+`|@[a-zA-Z0-9][a-zA-Z0-9_-]{0,31})/g;
+  const pattern = /(\*\*[^*\n]+\*\*|`[^`\n]+`|@[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}|d_[a-z0-9_]+|《[^》\n]{1,160}》)/g;
   const lines = text.replace(/\r\n/g, '\n').split('\n');
   lines.forEach((line, index) => {
     if (index) container.append(document.createElement('br'));
@@ -328,6 +362,11 @@ function renderRichText(container: HTMLElement, text: string): void {
         const code = document.createElement('code');
         code.textContent = token.slice(1, -1);
         container.append(code);
+      } else if (token.startsWith('d_') || token.startsWith('《')) {
+        const ref = token.startsWith('《') ? token.slice(1, -1) : token;
+        const doc = findIndexedDoc(ref);
+        if (doc) container.append(docReferenceButton(token, doc, 'doc-ref-inline'));
+        else container.append(document.createTextNode(token));
       } else {
         const handle = token.slice(1);
         const member = selectedRoom()?.members.find((entry) => entry.handle === handle);
@@ -339,6 +378,15 @@ function renderRichText(container: HTMLElement, text: string): void {
           mention.textContent = `@${title}`;
           mention.title = `Mention ${handleTag(handle)}`;
           mention.setAttribute('aria-label', `Mention ${handleTag(handle)} (${title})`);
+          mention.addEventListener('click', () => insertMention(handle));
+          container.append(mention);
+        } else if (!member && HUMAN_ALIASES.has(handle)) {
+          const mention = document.createElement('button');
+          mention.type = 'button';
+          mention.className = 'mention mention-you';
+          mention.textContent = 'You';
+          mention.title = `Mention the user (${handleTag(handle)})`;
+          mention.setAttribute('aria-label', `Mention the user (${handleTag(handle)})`);
           mention.addEventListener('click', () => insertMention(handle));
           container.append(mention);
         } else {
@@ -385,6 +433,9 @@ function seenAt(roomId: string): number {
 }
 
 function markSeen(roomId: string): void {
+  // A mention is only seen when the Chat view is actually in front of the user;
+  // opening Docs or hiding the panel must not clear the @ marker.
+  if (view !== 'chat' || document.hidden) return;
   const room = state?.rooms.find((entry) => entry.id === roomId);
   if (!room?.lastMessage) return;
   if (room.lastMessage.ts <= seenAt(roomId)) return;
@@ -422,6 +473,33 @@ function selectedRoom(): Room | null {
   return state?.rooms.find((room) => room.id === selectedId) ?? null;
 }
 
+const HUMAN_ALIASES = new Set(['user', 'you', 'human']);
+
+// The human has no session, so the room reserves the first free alias as the
+// mention handle. A real member with that handle always wins.
+function humanMentionHandle(room: Room): string | null {
+  for (const handle of ['user', 'you', 'human']) {
+    if (!room.members.some((member) => member.handle === handle)) return handle;
+  }
+  return null;
+}
+
+function isHumanMention(message: RoomMessage): boolean {
+  if (message.author.kind !== 'agent') return false;
+  const room = selectedRoom();
+  if (!room) return false;
+  const human = humanMentionHandle(room);
+  if (human && message.mentions.some((handle) => handle.trim().toLowerCase() === human)) {
+    return true;
+  }
+  const members = new Set(room.members.map((member) => member.handle));
+  for (const match of message.text.matchAll(/@([a-zA-Z0-9][a-zA-Z0-9_-]{0,31})/g)) {
+    const handle = match[1].toLowerCase();
+    if (HUMAN_ALIASES.has(handle) && !members.has(handle)) return true;
+  }
+  return false;
+}
+
 // The panel is the human's console: only a room the human leads (created in the
 // panel) can be changed from here. An agent-led room is managed by its lead.
 function humanLeads(room: Room): boolean {
@@ -448,9 +526,11 @@ function renderRoomSelect(): void {
   const rooms = state?.rooms ?? [];
   const options = rooms.map((room) => {
     const unread = room.id !== selectedId && (room.lastMessage?.ts ?? 0) > seenAt(room.id);
+    const mention = (room.lastMentionAt ?? 0) > seenAt(room.id);
+    const prefix = mention ? '@ ' : unread ? '• ' : '';
     const option = document.createElement('option');
     option.value = room.id;
-    option.textContent = `${unread ? '• ' : ''}#${room.name} (${room.members.length})`;
+    option.textContent = `${prefix}#${room.name} (${room.members.length})`;
     return option;
   });
   if (!options.length) {
@@ -483,6 +563,7 @@ function renderHeader(): void {
   roomMetaEl.textContent = `${room.members.length} agent${room.members.length === 1 ? '' : 's'}${lead ? ` · lead ${lead}` : ''}`;
   addAgentBtn.title = humanLeads(room) ? 'Add an agent' : `Only ${leadLabel(room)} can add agents`;
   notifyAllEl.checked = room.notify === 'all';
+  remoteRoomEl.checked = room.remote === true;
   renderMembers();
   renderDocBadge();
   renderTicketBadge();
@@ -530,6 +611,50 @@ function renderMembers(): void {
   membersEl.replaceChildren(...nodes);
 }
 
+function appendDocRefs(node: HTMLElement, message: RoomMessage): void {
+  if (!message.docRefs?.length) return;
+  const room = selectedRoom();
+  const row = document.createElement('div');
+  row.className = 'doc-refs';
+  for (const ref of message.docRefs) {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'doc-ref-chip';
+    const title = document.createElement('span');
+    title.className = 'doc-ref-title';
+    title.textContent = ref.title;
+    const meta = document.createElement('span');
+    meta.className = 'doc-ref-meta';
+    const current = room && docIndexFor === room.id
+      ? docIndex.find((doc) => doc.id === ref.id)
+      : undefined;
+    let status = '';
+    if (room && docIndexFor === room.id) {
+      if (!current) {
+        status = 'removed';
+        meta.textContent = `rev ${ref.rev} · removed`;
+      } else if (current.rev !== ref.rev) {
+        status = 'stale';
+        meta.textContent = `rev ${ref.rev} → ${current.rev} · ${formatBytes(ref.bytes)}`;
+      } else {
+        meta.textContent = `rev ${ref.rev} · ${formatBytes(ref.bytes)}`;
+      }
+    } else {
+      meta.textContent = `rev ${ref.rev} · ${formatBytes(ref.bytes)}`;
+    }
+    if (status) button.classList.add(status);
+    button.title = status === 'stale'
+      ? `Cited at revision ${ref.rev}; the document is now revision ${current?.rev ?? '?'}. Open for the current text.`
+      : status === 'removed'
+        ? 'This document was removed from the room.'
+        : `Open ${ref.title} (revision ${ref.rev}).`;
+    button.append(title, meta);
+    button.addEventListener('click', () => { void openDoc(ref.id); });
+    row.append(button);
+  }
+  node.append(row);
+}
+
 function messageNode(message: RoomMessage, grouped: boolean): HTMLElement {
   const node = document.createElement('div');
   if (message.author.kind === 'system') {
@@ -538,10 +663,12 @@ function messageNode(message: RoomMessage, grouped: boolean): HTMLElement {
     text.className = 'text';
     text.textContent = readableSystemText(message.text);
     node.append(text);
+    appendDocRefs(node, message);
     return node;
   }
   const isUser = message.author.kind === 'user';
-  node.className = `msg ${message.author.kind}${grouped ? ' grouped' : ''}`;
+  const mentionsYou = !isUser && isHumanMention(message);
+  node.className = `msg ${message.author.kind}${grouped ? ' grouped' : ''}${mentionsYou ? ' mentions-you' : ''}`;
   if (isUser) {
     node.style.setProperty('--agent-hue', String(agentHue('you')));
   } else {
@@ -576,10 +703,17 @@ function messageNode(message: RoomMessage, grouped: boolean): HTMLElement {
     head.append(time);
     node.append(head);
   }
+  if (mentionsYou) {
+    const flag = document.createElement('div');
+    flag.className = 'msg-flag';
+    flag.textContent = 'To you';
+    node.append(flag);
+  }
   const text = document.createElement('div');
   text.className = 'text';
   renderRichText(text, message.text);
   node.append(text);
+  appendDocRefs(node, message);
   return node;
 }
 
@@ -589,20 +723,27 @@ function renderMessages(stickToBottom: boolean): void {
   const previousScroll = messagesEl.scrollTop;
   const nearBottom = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 90;
   messagesEl.replaceChildren();
-  if (!messages.length) {
+  const shown = forYouOnly ? mentionMessages : messages;
+  const mentionCount = forYouOnly
+    ? mentionMessages.length
+    : messages.filter((message) => isHumanMention(message)).length;
+  forYouCountEl.textContent = mentionCount ? String(mentionCount) : '';
+  if (!shown.length) {
     const empty = document.createElement('div');
     empty.className = 'empty-thread';
     const room = selectedRoom();
-    empty.textContent = room?.members.length
-      ? 'No messages yet. Say something, or mention an agent with @handle.'
-      : room && !humanLeads(room)
-        ? `No agents yet. Only ${leadLabel(room)} can add them.`
-        : 'No agents in this room yet. Add one from your sessions.';
+    empty.textContent = forYouOnly
+      ? 'No messages mention you yet. Agents can address you with @user.'
+      : room?.members.length
+        ? 'No messages yet. Say something, or mention an agent with @handle.'
+        : room && !humanLeads(room)
+          ? `No agents yet. Only ${leadLabel(room)} can add them.`
+          : 'No agents in this room yet. Add one from your sessions.';
     messagesEl.append(empty);
   } else {
     let lastDay = '';
     let previous: RoomMessage | null = null;
-    for (const message of messages) {
+    for (const message of shown) {
       const day = dayLabel(message.ts);
       if (day !== lastDay) {
         const separator = document.createElement('div');
@@ -672,6 +813,9 @@ async function refreshState(): Promise<boolean> {
     docs = [];
     docsLoadedFor = null;
     docsLoading = false;
+    docIndex = [];
+    docIndexFor = null;
+    docIndexLoading = null;
     tickets = [];
     ticketsLoadedFor = null;
     ticketsLoading = false;
@@ -703,12 +847,24 @@ async function loadMessages(roomId: string): Promise<void> {
     messages = answer.messages;
     lastId = answer.lastId;
     renderMessages(true);
+    void ensureDocIndex(roomId).catch((error) => toastError(error));
     markSeen(roomId);
     setComposerEnabled(true);
   } catch (error) {
     if (loadedRoomId === roomId) loadedRoomId = null;
     throw error;
   }
+}
+
+async function loadMentionMessages(roomId: string): Promise<void> {
+  const answer = await service<{ messages: RoomMessage[]; lastId: string }>(
+    'GET',
+    `/rooms/${encodeURIComponent(roomId)}/messages?mention=user&limit=200`,
+  );
+  if (selectedId !== roomId || !forYouOnly) return;
+  mentionMessages = answer.messages;
+  mentionLoadedFor = roomId;
+  renderMessages(true);
 }
 
 async function refreshMessages(): Promise<void> {
@@ -727,6 +883,12 @@ async function refreshMessages(): Promise<void> {
     lastId = answer.lastId;
     if (messages.length > 400) messages = messages.slice(-400);
     renderMessages(false);
+    if (answer.messages.some((message) => message.docRefs?.length)) {
+      // A document event carries the new revision; refresh the index so open
+      // citations can mark earlier revisions as outdated.
+      void ensureDocIndex(roomId, true).catch((error) => toastError(error));
+    }
+    if (forYouOnly) void loadMentionMessages(roomId).catch((error) => toastError(error));
   }
   markSeen(roomId);
   renderHeader();
@@ -736,9 +898,16 @@ function openRoom(roomId: string): void {
   rememberSelected(roomId);
   renderRoomSelect();
   renderHeader();
+  forYouOnly = false;
+  forYouEl.checked = false;
+  mentionMessages = [];
+  mentionLoadedFor = null;
   docs = [];
   docsLoadedFor = null;
   docsLoading = false;
+  docIndex = [];
+  docIndexFor = null;
+  docIndexLoading = null;
   tickets = [];
   ticketsLoadedFor = null;
   ticketsLoading = false;
@@ -1242,6 +1411,31 @@ function renderDocList(): void {
   docListEl.replaceChildren(...rows);
 }
 
+function ensureDocIndex(roomId: string, force = false): Promise<void> {
+  if (!force && docIndexFor === roomId) return Promise.resolve();
+  if (!force && docsLoadedFor === roomId) {
+    docIndex = docs;
+    docIndexFor = roomId;
+    return Promise.resolve();
+  }
+  if (docIndexLoading) return docIndexLoading;
+  docIndexLoading = (async () => {
+    try {
+      const answer = await service<{ roomId: string; docs: Doc[] }>(
+        'GET',
+        `/rooms/${encodeURIComponent(roomId)}/docs`,
+      );
+      if (selectedId !== roomId) return;
+      docIndex = answer.docs;
+      docIndexFor = roomId;
+      if (view === 'chat') renderMessages(false);
+    } finally {
+      docIndexLoading = null;
+    }
+  })();
+  return docIndexLoading;
+}
+
 async function loadDocs(force = false): Promise<void> {
   const room = selectedRoom();
   if (!room) {
@@ -1266,6 +1460,8 @@ async function loadDocs(force = false): Promise<void> {
     if (selectedId !== room.id) return;
     docs = answer.docs;
     docsLoadedFor = room.id;
+    docIndex = answer.docs;
+    docIndexFor = room.id;
     if (selectedRoom()?.docCount !== docs.length) {
       const current = selectedRoom();
       if (current) current.docCount = docs.length;
@@ -1308,6 +1504,8 @@ function setView(next: 'chat' | 'tickets' | 'docs'): void {
     void loadDocs(true).catch((error) => toastError(error));
     if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
   } else if (selectedId) {
+    renderMessages(false);
+    markSeen(selectedId);
     messagesEl.scrollTop = messagesEl.scrollHeight;
   }
 }
@@ -1922,6 +2120,11 @@ function scheduleSync(): void {
         )) {
           await loadDocs(true);
         }
+        if (room && view === 'chat' && docIndexFor === room.id && (
+          (room.docCount ?? docIndex.length) !== docIndex.length
+        )) {
+          await ensureDocIndex(room.id, true);
+        }
         if (room && view === 'tickets' && (
           ticketsLoadedFor !== room.id
           || (room.ticketUpdatedAt ?? ticketsUpdatedAt) !== ticketsUpdatedAt
@@ -2013,6 +2216,39 @@ notifyAllEl.addEventListener('change', () => {
       notifyAllEl.checked = !notifyAllEl.checked;
       toastError(error);
     });
+});
+
+remoteRoomEl.addEventListener('change', () => {
+  if (!selectedId) return;
+  const remote = remoteRoomEl.checked;
+  if (remote && !window.confirm('Share this room with your VPN Hub? Its messages, Docs, Tickets and member handles become readable to the Hub administrator. The Hub does not receive session ids, project paths, transcripts or shell output. The phone can post messages; ticket writes and runtime-status sharing are off by default.')) {
+    remoteRoomEl.checked = false;
+    return;
+  }
+  void service('PATCH', `/rooms/${encodeURIComponent(selectedId)}`, { remote })
+    .then(() => refreshState())
+    .catch((error) => {
+      remoteRoomEl.checked = !remoteRoomEl.checked;
+      toastError(error);
+    });
+});
+
+forYouEl.addEventListener('change', () => {
+  forYouOnly = forYouEl.checked;
+  if (!selectedId) {
+    renderMessages(true);
+    return;
+  }
+  if (forYouOnly && mentionLoadedFor !== selectedId) {
+    void loadMentionMessages(selectedId).catch((error) => {
+      forYouOnly = false;
+      forYouEl.checked = false;
+      renderMessages(true);
+      toastError(error);
+    });
+    return;
+  }
+  renderMessages(true);
 });
 
 sendBtn.addEventListener('click', () => { void send(); });

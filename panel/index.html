@@ -35,8 +35,14 @@
             <span id="room-meta" class="muted"></span>
           </div>
           <div class="head-actions">
+            <label class="toggle" title="Show only messages that mention you">
+              <input id="for-you" type="checkbox"> For you <span id="for-you-count" class="view-count"></span>
+            </label>
             <label class="toggle" title="Wake every member on every message, not only @mentions">
               <input id="notify-all" type="checkbox"> Wake all
+            </label>
+            <label class="toggle" title="Mirror this room to the remote Hub for phone access">
+              <input id="remote-room" type="checkbox"> Hub
             </label>
             <button id="add-agent" class="link-btn">Add agent</button>
           </div>
@@ -56,7 +62,7 @@
             <div id="mentions" class="mention-row"></div>
             <textarea id="input" rows="2" placeholder="Message the room... mention @handle to wake an agent"></textarea>
             <div class="send-row">
-              <span id="hint" class="hint">Click a member to insert its @handle; mentioning wakes it. Long documents belong in Docs.</span>
+              <span id="hint" class="hint">Click a member to insert its @handle; mentioning wakes it. Messages that mention you (@user) are highlighted. Long documents belong in Docs.</span>
               <button id="send" class="primary">Send</button>
             </div>
           </div>

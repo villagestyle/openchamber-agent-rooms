@@ -12,7 +12,10 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 
 import { createServiceHost, type JsonValue } from '@openchamber/sdk';
 
+import { startRemote } from './remote.ts';
+
 const VERSION = 1;
+const SERVICE_VERSION = '0.2.0';
 const DATA_DIR = process.env.OPENCHAMBER_AGENT_ROOMS_DIR?.trim()
   || path.join(os.homedir(), '.openchamber-agent-rooms');
 const ROOMS_FILE = path.join(DATA_DIR, 'rooms.json');
@@ -40,6 +43,15 @@ const WAKE_WINDOW_MS = 3_600_000;
 // burst of replies becomes one prompt instead of one per message.
 const WAKE_DEBOUNCE_MS = 2_000;
 const WAKE_AGENT_DEBOUNCE_MS = 30_000;
+// `sessions.send` answers `{ sent: true }` as soon as the host accepted the
+// call, even when OpenCode never queued the prompt. An idle target must leave
+// idle after the send; if it does not, the prompt is owed again and the budget
+// is refunded. The override keeps the delivery test quick.
+const WAKE_RECEIPT_TIMEOUT_MS = (() => {
+  const raw = Number(process.env.OPENCHAMBER_AGENT_ROOMS_RECEIPT_MS);
+  return Number.isFinite(raw) && raw >= 300 ? Math.min(raw, 60_000) : 12_000;
+})();
+const WAKE_RECEIPT_POLL_MS = 400;
 const MAX_WAKE_TARGETS = 12;
 const MAX_PROMPT_CHARS = 6_000;
 const MAX_TEXT = 6_000;
@@ -49,6 +61,7 @@ const MAX_DOCS_PER_ROOM = 100;
 const MAX_DOC_TITLE = 120;
 const MAX_DOC_SUMMARY = 240;
 const MAX_DOC_READ = 24_000;
+const MAX_DOC_REFS = 8;
 const DOC_ID_RE = /^d_[a-z0-9_]+$/;
 const TICKETS_DIR = path.join(DATA_DIR, 'tickets');
 const MAX_TICKETS_PER_ROOM = 500;
@@ -88,6 +101,9 @@ type Room = {
   owner?: string;
   leadSessionId?: string | null;
   notify: 'mentions' | 'all';
+  // Mirrored to the remote Hub only when this is true. Rooms are private by
+  // default, and the Hub never learns about the others.
+  remote?: boolean;
   members: Member[];
 };
 
@@ -109,6 +125,7 @@ type Doc = {
   rev: number;
 };
 type DocIndex = { v: 1; docs: Doc[] };
+type DocRef = { id: string; title: string; rev: number; bytes: number };
 
 type TicketStatus = typeof TICKET_STATUSES[number];
 type TicketPriority = typeof TICKET_PRIORITIES[number];
@@ -139,8 +156,10 @@ type Message = {
   author: { kind: 'agent' | 'user' | 'system'; sessionId?: string; handle: string };
   text: string;
   mentions: string[];
+  docRefs?: DocRef[];
   silent?: boolean;
   topic?: string;
+  remoteCommandId?: string;
 };
 
 type PendingRef = {
@@ -162,6 +181,7 @@ type WakeState = {
 };
 
 const HANDLE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const HUMAN_ALIASES = new Set(['user', 'you', 'human']);
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const normalize = (value: unknown) => String(value ?? '').trim().toLowerCase();
 const budgetCount = (value: unknown, max: number) => Math.min(max, Math.max(0, Math.floor(Number(value) || 0)));
@@ -172,6 +192,12 @@ const slugify = (value: unknown) => normalize(value)
   .slice(0, 40);
 
 const newId = (prefix: string) => `${prefix}_${Date.now().toString(36)}_${randomBytes(3).toString('hex')}`;
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 
 const emptyStore = (): Store => ({ v: VERSION, rooms: [] });
 
@@ -340,6 +366,44 @@ function findDoc(index: DocIndex, ref: string): Doc | null {
   )) ?? null;
 }
 
+function docRef(doc: Doc): DocRef {
+  return { id: doc.id, title: doc.title, rev: doc.rev, bytes: doc.bytes };
+}
+
+function resolveDocRefs(index: DocIndex, text: string, values: unknown): {
+  refs: DocRef[];
+  missing: string[];
+  unresolved: string[];
+  overflow: boolean;
+} {
+  const refs: DocRef[] = [];
+  const seen = new Set<string>();
+  const missing: string[] = [];
+  const unresolved: string[] = [];
+  const explicit = Array.isArray(values) ? values : [];
+  if (explicit.length > MAX_DOC_REFS) return { refs, missing, unresolved, overflow: true };
+  const add = (doc: Doc | null) => {
+    if (!doc || seen.has(doc.id)) return;
+    if (refs.length >= MAX_DOC_REFS) return;
+    seen.add(doc.id);
+    refs.push(docRef(doc));
+  };
+  for (const value of explicit) {
+    const raw = String(value ?? '').trim();
+    if (!raw) continue;
+    const doc = findDoc(index, raw);
+    if (doc) add(doc);
+    else missing.push(raw);
+  }
+  for (const match of String(text).matchAll(/d_[a-z0-9_]+/g)) {
+    if (seen.has(match[0])) continue;
+    const doc = findDoc(index, match[0]);
+    if (doc) add(doc);
+    else if (!unresolved.includes(match[0])) unresolved.push(match[0]);
+  }
+  return { refs, missing, unresolved, overflow: false };
+}
+
 function cleanDocTitle(value: unknown): string {
   const title = String(value ?? '').trim().replace(/\s+/g, ' ');
   if (!title) throw new HttpError(400, 'Document title is required.');
@@ -388,14 +452,10 @@ function docView(doc: Doc) {
   };
 }
 
-async function appendDocEvent(room: Room, text: string): Promise<void> {
-  await appendMessage(room.id, messageFor(
-    room,
-    { kind: 'system', handle: 'rooms' },
-    text,
-    [],
-    true,
-  ));
+async function appendDocEvent(room: Room, text: string, doc?: Doc): Promise<void> {
+  const message = messageFor(room, { kind: 'system', handle: 'rooms' }, text, [], true);
+  if (doc) message.docRefs = [docRef(doc)];
+  await appendMessage(room.id, message);
 }
 
 function memberOf(room: Room, sessionId: string): Member | null {
@@ -525,18 +585,52 @@ function messageFor(
   };
 }
 
-function parseMentions(text: string, explicit: unknown): string[] {
+function humanMentionHandle(room: Room): string | null {
+  for (const handle of ['user', 'you', 'human']) {
+    if (!room.members.some((member) => member.handle === handle)) return handle;
+  }
+  return null;
+}
+
+function canonicalMention(value: unknown, room: Room): string | null {
+  const handle = normalize(value).replace(/^@/, '');
+  if (!HANDLE_RE.test(handle)) return null;
+  if (HUMAN_ALIASES.has(handle) && !room.members.some((member) => member.handle === handle)) {
+    return humanMentionHandle(room) ?? handle;
+  }
+  return handle;
+}
+
+function parseMentions(text: string, explicit: unknown, room: Room): string[] {
   const found = new Set<string>();
   for (const match of String(text).matchAll(/@([a-zA-Z0-9][a-zA-Z0-9_-]{0,31})/g)) {
-    found.add(normalize(match[1]));
+    const handle = canonicalMention(match[1], room);
+    if (handle) found.add(handle);
   }
   if (Array.isArray(explicit)) {
     for (const value of explicit) {
-      const handle = normalize(value).replace(/^@/, '');
-      if (HANDLE_RE.test(handle)) found.add(handle);
+      const handle = canonicalMention(value, room);
+      if (handle) found.add(handle);
     }
   }
   return [...found];
+}
+
+// A message is addressed to the human when its mentions carry the room's human
+// handle, or (for older messages written before the handle existed) when its
+// text says @user/@you/@human and no real member owns that handle.
+function mentionsUser(message: Message, room: Room): boolean {
+  if (message.author.kind !== 'agent') return false;
+  const humanHandle = humanMentionHandle(room);
+  if (humanHandle && Array.isArray(message.mentions) && message.mentions.some((handle) => normalize(handle) === humanHandle)) {
+    return true;
+  }
+  const members = new Set(room.members.map((member) => member.handle));
+  for (const match of String(message.text).matchAll(/@([a-zA-Z0-9][a-zA-Z0-9_-]{0,31})/g)) {
+    const handle = normalize(match[1]);
+    if (HUMAN_ALIASES.has(handle) && !members.has(handle)) return true;
+  }
+  return false;
 }
 
 function visibleMessages(room: Room, member: Member, messages: Message[]): number {
@@ -853,6 +947,36 @@ function composeWake(
   return lines.join('\n').slice(0, MAX_PROMPT_CHARS);
 }
 
+class WakeNotDeliveredError extends Error {
+  readonly code = 'WAKE_NOT_DELIVERED';
+
+  constructor() {
+    super('the session stayed idle after the wake prompt');
+    this.name = 'WakeNotDeliveredError';
+  }
+}
+
+// The guest host answers a send before the target has necessarily taken the
+// prompt. For an idle target, leaving idle is the receipt: a queued prompt
+// starts a turn. A host that cannot answer status is treated as delivered, so
+// an older host keeps the previous fire-and-forget behaviour.
+async function waitForWakeStart(sessionId: string): Promise<boolean> {
+  const deadline = Date.now() + WAKE_RECEIPT_TIMEOUT_MS;
+  let last = 'unknown';
+  while (Date.now() < deadline) {
+    try {
+      const { status } = await host.sessions.status(sessionId);
+      last = status;
+      if (status !== 'idle') return true;
+    } catch {
+      return true;
+    }
+    await new Promise((resolve) => setTimeout(resolve, WAKE_RECEIPT_POLL_MS));
+  }
+  console.warn(`Agent Rooms: ${sessionId} stayed ${last} after the wake prompt; re-queueing it`);
+  return false;
+}
+
 async function deliverWake(sessionId: string): Promise<void> {
   if (delivering.has(sessionId)) {
     // A send is in flight; whatever arrived meanwhile stays pending and goes out
@@ -905,8 +1029,15 @@ async function deliverWake(sessionId: string): Promise<void> {
     budgetWindow = wakeState.budget.windowStart;
     budgetKind = kind;
     budgetTaken = true;
+    // Ask before sending: only an idle target gives a clear receipt (it must
+    // leave idle). A busy target already has a run; its prompt queues, and a
+    // status that stays busy proves nothing either way.
+    const before = await host.sessions.status(sessionId).catch(() => null);
     const prompt = composeWake(groups);
     await host.sessions.send(sessionId, prompt);
+    if (before?.status === 'idle' && !(await waitForWakeStart(sessionId))) {
+      throw new WakeNotDeliveredError();
+    }
     budgetTaken = false;
     if (forgetPending(sessionId, messages)) await flushWakeState();
     await emit('wake', {
@@ -946,6 +1077,8 @@ function wakeErrorText(error: unknown): string {
       return 'the session no longer exists';
     case 'HOST_UNAVAILABLE':
       return 'OpenChamber did not answer';
+    case 'WAKE_NOT_DELIVERED':
+      return 'the session stayed idle after the wake prompt';
     default:
       return typeof code === 'string' && code ? `the host refused the wake (${code})` : 'the host did not accept the wake';
   }
@@ -1149,6 +1282,7 @@ function roomView(room: Room, last: Message | null, messageCount: number) {
     name: room.name,
     createdAt: room.createdAt,
     notify: room.notify,
+    remote: room.remote === true,
     owner: room.owner ?? (room.createdBy === 'user' ? 'you' : undefined),
     leadSessionId: leadSessionOf(room),
     members: room.members.map((member) => ({
@@ -1178,10 +1312,17 @@ async function stateAnswer() {
     const docs = await readDocIndex(room.id);
     const tickets = await readTicketStore(room.id).catch(() => null);
     const ticketList = tickets?.tickets ?? [];
+    const lastMentionAt = messages.reduce(
+      (max, message) => (mentionsUser(message, room) ? Math.max(max, message.ts) : max),
+      0,
+    );
     rooms.push({
       ...roomView(room, messages[messages.length - 1] ?? null, messages.length),
+      lastMentionAt,
       docCount: docs.docs.length,
+      docUpdatedAt: docs.docs.reduce((max, doc) => Math.max(max, doc.updatedAt), 0),
       ticketCount: ticketList.filter(isActiveTicket).length,
+      ticketTotal: ticketList.length,
       ticketUpdatedAt: ticketList.reduce((max, ticket) => Math.max(max, ticket.updatedAt), 0),
     });
   }
@@ -1251,7 +1392,11 @@ async function createDoc(roomId: string, input: { title?: unknown; content?: unk
     await writeDocContent(room.id, doc, content);
     index.docs.push(doc);
     await writeDocIndex(room.id, index);
-    await appendDocEvent(room, `Document "${title}" added by the user (${doc.id}).`);
+    await appendDocEvent(
+      room,
+      `Document "${title}" added by the user (${doc.id}, rev ${doc.rev}, ${formatBytes(doc.bytes)}).`,
+      doc,
+    );
     return docView(doc);
   });
 }
@@ -1293,7 +1438,11 @@ async function updateDoc(
     if (format !== doc.format) await removeDocContent(room.id, doc);
     index.docs = index.docs.map((entry) => (entry.id === doc.id ? next : entry));
     await writeDocIndex(room.id, index);
-    await appendDocEvent(room, `Document "${title}" updated by the user (${doc.id}).`);
+    await appendDocEvent(
+      room,
+      `Document "${title}" updated by the user (${doc.id}, rev ${next.rev}, ${formatBytes(next.bytes)}).`,
+      next,
+    );
     return docView(next);
   });
 }
@@ -1308,7 +1457,11 @@ async function deleteDoc(roomId: string, docId: string) {
     await removeDocContent(room.id, doc);
     index.docs = index.docs.filter((entry) => entry.id !== doc.id);
     await writeDocIndex(room.id, index);
-    await appendDocEvent(room, `Document "${doc.title}" removed by the user (${doc.id}).`);
+    await appendDocEvent(
+      room,
+      `Document "${doc.title}" removed by the user (${doc.id}, last rev ${doc.rev}, ${formatBytes(doc.bytes)}).`,
+      doc,
+    );
     return { removed: true, id: doc.id };
   });
 }
@@ -1747,12 +1900,25 @@ async function createRoom(name: string) {
   });
 }
 
-async function patchRoom(roomId: string, patch: { name?: unknown; notify?: unknown }) {
+async function patchRoom(roomId: string, patch: { name?: unknown; notify?: unknown; remote?: unknown }) {
   return withStore(async (store) => {
     const room = findRoom(store, roomId);
     if (!room) throw new HttpError(404, 'Room not found.');
     if (patch.notify !== undefined && patch.notify !== 'mentions' && patch.notify !== 'all') {
       throw new HttpError(400, 'notify must be "mentions" or "all".');
+    }
+    if (patch.remote !== undefined) {
+      if (typeof patch.remote !== 'boolean') throw new HttpError(400, 'remote must be true or false.');
+      room.remote = patch.remote;
+      await appendMessage(room.id, messageFor(
+        room,
+        { kind: 'system', handle: 'rooms' },
+        patch.remote
+          ? 'Room is now shared to the remote Hub.'
+          : 'Room is no longer shared to the remote Hub.',
+        [],
+        true,
+      ));
     }
     if (patch.name !== undefined) {
       const name = String(patch.name).trim();
@@ -1866,29 +2032,121 @@ async function removeMember(roomId: string, input: { sessionId?: unknown }) {
   });
 }
 
-async function postAsUser(roomId: string, input: { text?: unknown; mentions?: unknown }) {
+async function postAsUser(roomId: string, input: { text?: unknown; mentions?: unknown; docs?: unknown }, remote?: { id: string; expiresAt: number }) {
   const text = String(input.text ?? '').trim();
   if (!text) throw new HttpError(400, 'Message text is empty.');
   if (text.length > MAX_TEXT) throw new HttpError(400, `Message text is longer than ${MAX_TEXT} characters.`);
-  const desired = parseMentions(text, input.mentions);
   const result = await withStore(async (store) => {
     const room = findRoom(store, roomId);
     if (!room) throw new HttpError(404, 'Room not found.');
+    if (remote) {
+      if (room.remote !== true) throw new HttpError(403, 'This room is no longer shared.');
+      const previous = (await readMessages(room.id)).find((entry) => entry.remoteCommandId === remote.id);
+      if (previous) return { message: previous, humanMentioned: false, targets: [], docRefs: previous.docRefs ?? [], unresolvedDocs: [] };
+      if (remote.expiresAt <= Date.now()) throw new HttpError(409, 'The remote command expired.');
+    }
+    const docIndex = await readDocIndex(room.id);
+    const cited = resolveDocRefs(docIndex, text, input.docs);
+    if (cited.overflow) throw new HttpError(400, `docs is limited to ${MAX_DOC_REFS} documents.`);
+    if (cited.missing.length) {
+      throw new HttpError(400, `No document matches "${cited.missing[0]}" in this room.`);
+    }
+    const desired = parseMentions(text, input.mentions, room);
+    const humanHandle = humanMentionHandle(room);
     const known = new Set(room.members.map((member) => member.handle));
-    const mentions = desired.filter((handle) => handle === 'everyone' || known.has(handle));
-    const message = messageFor(room, { kind: 'user', handle: 'you' }, text, mentions);
+    const mentions = desired.filter((handle) => (
+      handle === 'everyone' || handle === humanHandle || known.has(handle)
+    ));
+    const message = messageFor(room, { kind: 'user', handle: remote ? 'remote-admin' : 'you' }, text, mentions);
+    if (remote) message.remoteCommandId = remote.id;
+    if (cited.refs.length) message.docRefs = cited.refs;
     await appendMessage(room.id, message);
     return {
       message,
+      humanMentioned: Boolean(humanHandle) && mentions.includes(humanHandle),
       targets: mentions.includes('everyone')
         ? room.members.map((member) => member.handle)
-        : mentions,
+        : mentions.filter((handle) => handle !== humanHandle),
+      docRefs: cited.refs,
+      unresolvedDocs: cited.unresolved,
     };
   });
   // Host calls stay outside the store lock: a slow host must not block agents.
   void emit('message', { roomId, message: result.message });
   void emit('rooms-changed', { at: Date.now() });
   return result;
+}
+
+// ---------------------------------------------------------------------------
+// Local endpoints for the remote Hub client
+//
+// These stay on loopback and use the same service token as the panel. They
+// return only what a shared room needs: no OpenCode session ids, project paths
+// or transcript data. The remote client decides which rooms are shared.
+
+const MAX_SYNC_PAGE = 500;
+
+async function syncRoomMessages(roomId: string, url: URL) {
+  const store = await readStore();
+  const room = findRoom(store, roomId);
+  if (!room) throw new HttpError(404, 'Room not found.');
+  if (room.remote !== true) throw new HttpError(403, 'This room is not shared to the remote Hub.');
+  const messages = await readMessages(room.id);
+  const after = url.searchParams.get('after') ?? '';
+  let selected = messages;
+  if (after) {
+    const index = messages.findIndex((message) => message.id === after);
+    selected = index >= 0 ? messages.slice(index + 1) : messages;
+  }
+  const limit = Math.min(MAX_SYNC_PAGE, Math.max(1, Number(url.searchParams.get('limit')) || 200));
+  const sliced = selected.slice(0, limit);
+  return {
+    messages: sliced,
+    lastId: sliced[sliced.length - 1]?.id ?? after,
+    remaining: Math.max(0, selected.length - sliced.length),
+  };
+}
+
+async function syncRoomDocs(roomId: string) {
+  const store = await readStore();
+  const room = findRoom(store, roomId);
+  if (!room) throw new HttpError(404, 'Room not found.');
+  if (room.remote !== true) throw new HttpError(403, 'This room is not shared to the remote Hub.');
+  const index = await readDocIndex(room.id);
+  const docs = [];
+  for (const doc of index.docs) {
+    docs.push({ ...docView(doc), content: await readDocContent(room.id, doc) });
+  }
+  return { roomId: room.id, docs };
+}
+
+async function syncRoomTickets(roomId: string) {
+  const store = await readStore();
+  const room = findRoom(store, roomId);
+  if (!room) throw new HttpError(404, 'Room not found.');
+  if (room.remote !== true) throw new HttpError(403, 'This room is not shared to the remote Hub.');
+  const ticketStore = await readTicketStore(room.id);
+  return {
+    roomId: room.id,
+    tickets: ticketStore.tickets.map(ticketDetail),
+  };
+}
+
+async function syncRoomRuntime(roomId: string) {
+  const store = await readStore();
+  const room = findRoom(store, roomId);
+  if (!room) throw new HttpError(404, 'Room not found.');
+  if (room.remote !== true) throw new HttpError(403, 'This room is not shared to the remote Hub.');
+  const at = Date.now();
+  const members = await Promise.all(room.members.slice(0, 50).map(async (member) => {
+    try {
+      const status = await host.sessions.status(member.sessionId);
+      return { handle: member.handle, status: status.status, at };
+    } catch {
+      return { handle: member.handle, status: 'unknown' as const, at };
+    }
+  }));
+  return { roomId: room.id, members };
 }
 
 class HttpError extends Error {
@@ -1902,6 +2160,31 @@ class HttpError extends Error {
 async function route(method: string, url: URL, body: string): Promise<JsonValue> {
   const pathname = url.pathname;
   if (pathname === '/state' && method === 'GET') return stateAnswer();
+
+  const remoteMessage = pathname.match(/^\/sync\/rooms\/([^/]+)\/message$/);
+  if (remoteMessage && method === 'POST') {
+    const input = parseJson<{ commandId?: unknown; expiresAt?: unknown; text?: unknown; mentions?: unknown; docs?: unknown }>(body);
+    if (typeof input.commandId !== 'string' || !/^cmd_[a-z0-9_]+$/.test(input.commandId)
+      || typeof input.expiresAt !== 'number' || !Number.isFinite(input.expiresAt)) {
+      throw new HttpError(400, 'A valid remote command identity and expiry are required.');
+    }
+    return postAsUser(decodeURIComponent(remoteMessage[1]!), input, { id: input.commandId, expiresAt: input.expiresAt });
+  }
+
+  const syncMatch = pathname.match(/^\/sync\/rooms\/([^/]+)\/(messages|docs|tickets|runtime)$/);
+  if (syncMatch) {
+    if (method !== 'GET') throw new HttpError(404, 'Not found.');
+    let roomId: string;
+    try {
+      roomId = decodeURIComponent(syncMatch[1]!);
+    } catch {
+      throw new HttpError(400, 'The room id is not valid URL encoding.');
+    }
+    if (syncMatch[2] === 'messages') return syncRoomMessages(roomId, url);
+    if (syncMatch[2] === 'docs') return syncRoomDocs(roomId);
+    if (syncMatch[2] === 'tickets') return syncRoomTickets(roomId);
+    return syncRoomRuntime(roomId);
+  }
 
   if (pathname === '/rooms' && method === 'POST') {
     const input = parseJson<{ name?: unknown }>(body);
@@ -1988,7 +2271,7 @@ async function route(method: string, url: URL, body: string): Promise<JsonValue>
   const action = match[2];
 
   if (!action && method === 'PATCH') {
-    const input = parseJson<{ name?: unknown; notify?: unknown }>(body);
+    const input = parseJson<{ name?: unknown; notify?: unknown; remote?: unknown }>(body);
     const room = await patchRoom(roomId, input);
     const messages = await readMessages(room.id);
     void emit('rooms-changed', { at: Date.now() });
@@ -2030,6 +2313,9 @@ async function route(method: string, url: URL, body: string): Promise<JsonValue>
     if (after) {
       const index = messages.findIndex((message) => message.id === after);
       selected = index >= 0 ? messages.slice(index + 1) : messages;
+    }
+    if (url.searchParams.get('mention') === 'user') {
+      selected = selected.filter((message) => mentionsUser(message, room));
     }
     const sliced = selected.slice(-limit);
     return {
@@ -2084,6 +2370,14 @@ async function main(): Promise<void> {
     server.listen(port, '127.0.0.1', () => resolve());
   });
   console.log(`Agent Rooms service on 127.0.0.1:${port} (store: ${DATA_DIR})`);
+  void startRemote({
+    dataDir: DATA_DIR,
+    localUrl: `http://127.0.0.1:${port}`,
+    localToken: token,
+    version: SERVICE_VERSION,
+  }).catch((error) => {
+    console.warn('Agent Rooms Hub: remote client stopped:', error);
+  });
   void scan();
   setInterval(() => { void scan(); }, POLL_MS);
 }

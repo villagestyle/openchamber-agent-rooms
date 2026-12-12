@@ -41,4 +41,16 @@ run([
   '--outfile=service/main.js',
 ]);
 
-console.log('Built panel/main.js, panel/main.css and service/main.js');
+// The Hub is a separate deployment (VPS / Docker). It targets Node 22 for
+// node:sqlite and is not part of the extension runtime.
+run([
+  'hub/main.ts',
+  '--bundle',
+  '--format=esm',
+  '--platform=node',
+  '--target=node22',
+  '--legal-comments=none',
+  '--outfile=hub/main.js',
+]);
+
+console.log('Built panel/main.js, panel/main.css, service/main.js and hub/main.js');

@@ -1,9 +1,9 @@
 {
   "name": "agent-rooms",
-  "version": "0.1.9",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
-  "description": "Shared agent rooms for OpenChamber: room tools, @mention wake-ups and a rail panel.",
+  "description": "Shared agent rooms for OpenChamber: room tools, @mention wake-ups, tickets, docs and an optional remote Hub.",
   "openchamber": {
     "apiVersion": 1,
     "engines": {
@@ -38,7 +38,9 @@
     "test:plugin": "node scripts/test-plugin.mjs",
     "test:service": "node scripts/test-service.mjs",
     "test:wake": "node scripts/test-wake.mjs",
-    "test:restore": "node scripts/test-restore.mjs"
+    "test:restore": "node scripts/test-restore.mjs",
+    "test:hub": "node scripts/test-hub.mjs",
+    "test:remote": "node scripts/test-remote.mjs"
   },
   "dependencies": {
     "@openchamber/sdk": "2.9.1"

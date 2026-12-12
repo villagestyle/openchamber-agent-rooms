@@ -26,12 +26,14 @@ const TICKETS_DIR = path.join(DATA_DIR, 'tickets');
 const LOCK_DIR = path.join(DATA_DIR, 'rooms.lock');
 
 const HANDLE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+const HUMAN_ALIASES = new Set(['user', 'you', 'human']);
 const MAX_CHAT_TEXT = 2000;
 const MAX_DOC_BYTES = 256 * 1024;
 const MAX_DOCS_PER_ROOM = 100;
 const MAX_DOC_TITLE = 120;
 const MAX_DOC_SUMMARY = 240;
 const MAX_DOC_READ = 24_000;
+const MAX_DOC_REFS = 8;
 const DOC_ID_RE = /^d_[a-z0-9_]+$/;
 const MAX_TICKETS_PER_ROOM = 500;
 const MAX_TICKET_TITLE = 160;
@@ -51,6 +53,25 @@ const ok = (content) => ({ content });
 const fail = (message) => ({ content: `Agent Rooms: ${message}` });
 
 const normalize = (value) => String(value ?? '').trim().toLowerCase();
+
+// The human is not a room member (there is no session to wake), so the room
+// carries a pseudo-handle for mentions. `@user` is the public spelling; the
+// aliases stay usable unless a real member already owns that handle.
+function canonicalMention(value, room) {
+  const handle = normalize(value).replace(/^@/, '');
+  if (!HANDLE_RE.test(handle)) return null;
+  if (HUMAN_ALIASES.has(handle) && !room.members.some((member) => member.handle === handle)) {
+    return humanMentionHandle(room) ?? handle;
+  }
+  return handle;
+}
+
+function humanMentionHandle(room) {
+  for (const handle of ['user', 'you', 'human']) {
+    if (!room.members.some((member) => member.handle === handle)) return handle;
+  }
+  return null;
+}
 
 const slugify = (value) => normalize(value)
   .replace(/[^a-z0-9]+/g, '-')
@@ -344,6 +365,43 @@ function findDoc(index, ref) {
   return index.docs.find((doc) => doc.id === ref || normalize(doc.title) === needle) ?? null;
 }
 
+function docRef(doc) {
+  return { id: doc.id, title: doc.title, rev: doc.rev, bytes: doc.bytes };
+}
+
+// Turn the document references a sender wrote into immutable snapshots. Auto
+// extraction covers the common case (the id is already in the text); the
+// explicit `docs` field is for title-only prose and for extra refs.
+function resolveDocRefs(index, text, values) {
+  const refs = [];
+  const seen = new Set();
+  const missing = [];
+  const unresolved = [];
+  if (Array.isArray(values) && values.length > MAX_DOC_REFS) {
+    return { refs, missing, unresolved, overflow: true };
+  }
+  const add = (doc) => {
+    if (!doc || seen.has(doc.id)) return;
+    if (refs.length >= MAX_DOC_REFS) return;
+    seen.add(doc.id);
+    refs.push(docRef(doc));
+  };
+  for (const value of Array.isArray(values) ? values : []) {
+    const raw = String(value ?? '').trim();
+    if (!raw) continue;
+    const doc = findDoc(index, raw);
+    if (doc) add(doc);
+    else missing.push(raw);
+  }
+  for (const match of String(text).matchAll(/d_[a-z0-9_]+/g)) {
+    if (seen.has(match[0])) continue;
+    const doc = findDoc(index, match[0]);
+    if (doc) add(doc);
+    else if (!unresolved.includes(match[0])) unresolved.push(match[0]);
+  }
+  return { refs, missing, unresolved, overflow: false };
+}
+
 function cleanDocTitle(value) {
   const title = String(value ?? '').trim().replace(/\s+/g, ' ');
   if (!title) throw new Error('title is required.');
@@ -384,8 +442,10 @@ function docAuthorLabel(author) {
   return author?.kind === 'user' ? 'the user' : `@${author?.handle ?? 'agent'}`;
 }
 
-async function appendDocEvent(room, text) {
-  await appendMessage(room.id, messageFor(room, { kind: 'system', handle: 'rooms' }, text, [], true));
+async function appendDocEvent(room, text, doc) {
+  const message = messageFor(room, { kind: 'system', handle: 'rooms' }, text, [], true);
+  if (doc) message.docRefs = [docRef(doc)];
+  await appendMessage(room.id, message);
 }
 
 function messageFor(room, author, text, mentions, silent = false, topic) {
@@ -402,14 +462,15 @@ function messageFor(room, author, text, mentions, silent = false, topic) {
   };
 }
 
-function parseMentions(text, explicit) {
+function parseMentions(text, explicit, room) {
   const found = new Set();
   for (const match of String(text).matchAll(/@([a-zA-Z0-9][a-zA-Z0-9_-]{0,31})/g)) {
-    found.add(normalize(match[1]));
+    const handle = canonicalMention(match[1], room);
+    if (handle) found.add(handle);
   }
   for (const value of Array.isArray(explicit) ? explicit : []) {
-    const handle = normalize(value).replace(/^@/, '');
-    if (HANDLE_RE.test(handle)) found.add(handle);
+    const handle = canonicalMention(value, room);
+    if (handle) found.add(handle);
   }
   return [...found];
 }
@@ -420,7 +481,9 @@ function memberList(room) {
 
 function roomLine(room, viewer) {
   const you = viewer ? ` — you are @${viewer.handle}` : '';
-  return `#${room.name} (${room.id}) — ${room.members.length} member${room.members.length === 1 ? '' : 's'}: ${memberList(room)}${you}`;
+  const human = humanMentionHandle(room);
+  const humanLine = human ? `; the user is @${human}` : '';
+  return `#${room.name} (${room.id}) — ${room.members.length} member${room.members.length === 1 ? '' : 's'}: ${memberList(room)}${you}${humanLine}`;
 }
 
 function formatTranscript(messages) {
@@ -906,13 +969,14 @@ const tools = [
   },
   {
     name: 'room_post',
-    description: 'Post a short message to a shared agent room. Members mentioned with @handle (or in mentions) are woken with a short prompt telling them to read the room. Use room_read first to catch up. For documents longer than 2,000 characters, use room_doc_write and post a short note with the document id instead.',
+    description: 'Post a short message to a shared agent room. Members mentioned with @handle (or in mentions) are woken with a short prompt telling them to read the room. Mention the human with @user (aliases: @you, @human); their panel highlights the message and no session wake is used. Document ids written in the text are stored as citation snapshots; pass docs for title-only references. Use room_read first to catch up. For documents longer than 2,000 characters, use room_doc_write and post a short note with the document id instead.',
     input: {
       type: 'object',
       properties: {
         room: { type: 'string', description: 'Room name or id.' },
-        text: { type: 'string', description: 'Message text, 1-2000 characters. Mention members as @handle. Longer content belongs in room_doc_write.' },
-        mentions: { type: 'array', items: { type: 'string' }, description: 'Optional handles to wake, in addition to @handles in the text. Use "everyone" for all members.' },
+        text: { type: 'string', description: 'Message text, 1-2000 characters. Mention members as @handle; mention the human with @user. Document ids in the text are cited automatically. Longer content belongs in room_doc_write.' },
+        mentions: { type: 'array', items: { type: 'string' }, description: 'Optional handles to wake, in addition to @handles in the text. Use "everyone" for all members; use "user" to address the human without a wake.' },
+        docs: { type: 'array', items: { type: 'string' }, description: 'Optional document ids or exact titles to cite, up to 8. Ids already in the text are extracted automatically.' },
       },
       required: ['room', 'text'],
       additionalProperties: false,
@@ -925,39 +989,74 @@ const tools = [
       if (text.length > MAX_CHAT_TEXT) {
         return fail(`text is longer than ${MAX_CHAT_TEXT} characters. Store it with room_doc_write and post a short note with the document id instead.`);
       }
-      const desired = parseMentions(text, input?.mentions);
       const result = await withStore(async (store) => {
         const room = findRoom(store, input?.room);
         if (!room) return { missing: true };
         const member = memberOf(room, sessionId);
         if (!member) return { notMember: true, room };
+        const docValues = Array.isArray(input?.docs) ? input.docs : [];
+        if (docValues.length > MAX_DOC_REFS) return { tooManyDocs: true };
+        const docIndex = await readDocIndex(room.id);
+        const cited = resolveDocRefs(docIndex, text, docValues);
+        if (cited.missing.length) return { missingDoc: cited.missing[0], room };
+        const desired = parseMentions(text, input?.mentions, room);
+        const humanHandle = humanMentionHandle(room);
         const known = new Set(room.members.map((entry) => entry.handle));
-        const mentions = desired.filter((handle) => handle === 'everyone' || known.has(handle));
-        const unknown = desired.filter((handle) => handle !== 'everyone' && !known.has(handle));
+        const mentions = desired.filter((handle) => (
+          handle === 'everyone' || handle === humanHandle || known.has(handle)
+        ));
+        const unknown = desired.filter((handle) => (
+          handle !== 'everyone' && handle !== humanHandle && !known.has(handle)
+        ));
         const message = messageFor(
           room,
           { kind: 'agent', sessionId, handle: member.handle },
           text,
           mentions,
         );
+        if (cited.refs.length) message.docRefs = cited.refs;
         await appendMessage(room.id, message);
         member.lastReadAt = Math.max(member.lastReadAt, message.ts);
         const targets = mentions.includes('everyone')
           ? room.members.filter((entry) => entry.sessionId !== sessionId).map((entry) => entry.handle)
-          : mentions.filter((handle) => handle !== member.handle);
-        return { room, member, message, targets, unknown };
+          : mentions.filter((handle) => handle !== member.handle && handle !== humanHandle);
+        return {
+          room,
+          member,
+          message,
+          targets,
+          unknown,
+          humanMentioned: Boolean(humanHandle) && mentions.includes(humanHandle),
+          docRefs: cited.refs,
+          unresolvedDocs: cited.unresolved,
+        };
       });
       if (result.missing) return fail(`no room matches "${input?.room}".`);
       if (result.notMember) {
         return fail(`this session is not a member of #${result.room.name}. Ask the room's lead to add it with room_add.`);
       }
+      if (result.tooManyDocs) return fail(`docs is limited to ${MAX_DOC_REFS} documents.`);
+      if (result.missingDoc) {
+        return fail(`no document matches "${result.missingDoc}" in #${result.room.name}. Use room_docs to list them.`);
+      }
       const wake = result.targets.length
         ? `Mentioned: ${result.targets.map((handle) => `@${handle}`).join(', ')} — the rooms service will wake them shortly.`
-        : 'No members were mentioned; nobody will be woken.';
+        : result.humanMentioned
+          ? 'No agents were mentioned.'
+          : 'No members were mentioned; nobody will be woken.';
+      const human = result.humanMentioned
+        ? `\nAddressed the user (@${humanMentionHandle(result.room) ?? 'user'}); the panel highlights it and no session wake is used.`
+        : '';
+      const cited = result.docRefs.length
+        ? `\nCited: ${result.docRefs.map((doc) => `"${doc.title}" (${doc.id}, rev ${doc.rev}, ${formatBytes(doc.bytes)})`).join('; ')}.`
+        : '';
+      const unresolved = result.unresolvedDocs.length
+        ? `\nNot cited (no such document in this room): ${result.unresolvedDocs.map((id) => `\`${id}\``).join(', ')}.`
+        : '';
       const unknown = result.unknown.length
         ? `\nNot in the room: ${result.unknown.map((handle) => `@${handle}`).join(', ')}.`
         : '';
-      return ok(`Posted to #${result.room.name} as @${result.member.handle} (message ${result.message.id}).\n${wake}${unknown}`);
+      return ok(`Posted to #${result.room.name} as @${result.member.handle} (message ${result.message.id}).\n${wake}${human}${cited}${unresolved}${unknown}`);
     },
   },
   {
@@ -1012,7 +1111,7 @@ const tools = [
       const note = skipped > 0 && next
         ? `\n(${skipped} newer message${skipped === 1 ? '' : 's'} not shown; read them with since:"${next.id}".)`
         : '';
-      return ok(`${roomLine(result.room, result.member)}\n${clipTranscript(formatTranscript(result.shown))}${note}\n\nReply with room_post { "room": ${JSON.stringify(result.room.id)}, "text": "..." }. Long documents belong in room_doc_write; list them with room_docs.`);
+      return ok(`${roomLine(result.room, result.member)}\n${clipTranscript(formatTranscript(result.shown))}${note}\n\nReply with room_post { "room": ${JSON.stringify(result.room.id)}, "text": "..." }. When you need the user's decision, mention @user so the panel highlights it for them. Long documents belong in room_doc_write; list them with room_docs.`);
     },
   },
   {
@@ -1154,7 +1253,7 @@ const tools = [
         const summary = doc.summary ? ` — ${doc.summary}` : '';
         return `- "${doc.title}" (${doc.id}, ${formatBytes(doc.bytes)}, rev ${doc.rev}, ${who}, updated ${new Date(doc.updatedAt).toLocaleString()})${summary}`;
       });
-      return ok(`${roomLine(room, member)}\n${docs.length} document${docs.length === 1 ? '' : 's'}:\n${lines.join('\n')}\n\nRead one with room_doc_read { "room": ${JSON.stringify(room.id)}, "doc": "<id>" }.`);
+      return ok(`${roomLine(room, member)}\n${docs.length} document${docs.length === 1 ? '' : 's'}:\n${lines.join('\n')}\n\nRead one with room_doc_read { "room": ${JSON.stringify(room.id)}, "doc": "<id>" }. Cite one in a message with room_post { "room": ${JSON.stringify(room.id)}, "text": "...", "docs": ["<id>"] }.`);
     },
   },
   {
@@ -1265,14 +1364,18 @@ const tools = [
           ? index.docs.map((entry) => (entry.id === existing.id ? doc : entry))
           : [...index.docs, doc];
         await writeDocIndex(room.id, index);
-        await appendDocEvent(room, `Document "${doc.title}" ${existing ? 'updated' : 'added'} by @${member.handle} (${doc.id}).`);
+        await appendDocEvent(
+          room,
+          `Document "${doc.title}" ${existing ? 'updated' : 'added'} by @${member.handle} (${doc.id}, rev ${doc.rev}, ${formatBytes(doc.bytes)}).`,
+          doc,
+        );
         return { room, member, doc, updated: Boolean(existing) };
       });
       if (result.missing) return fail(`no room matches "${input?.room}". Use room_list to see your rooms.`);
       if (result.notMember) return fail(`this session is not a member of #${result.room.name}. Ask the room's lead to add it with room_add.`);
       if (result.missingDoc) return fail(`no document matches "${result.missingDoc}" in #${result.room.name}. Use room_docs to list them.`);
       const doc = result.doc;
-      return ok(`${result.updated ? 'Updated' : 'Stored'} "${doc.title}" (${doc.id}, ${formatBytes(doc.bytes)}, revision ${doc.rev}) in #${result.room.name}.\nRead it with room_doc_read { "room": ${JSON.stringify(result.room.id)}, "doc": ${JSON.stringify(doc.id)} }.\nPoint teammates at it with a short room_post; do not paste the document into chat.`);
+      return ok(`${result.updated ? 'Updated' : 'Stored'} "${doc.title}" (${doc.id}, ${formatBytes(doc.bytes)}, revision ${doc.rev}) in #${result.room.name}.\nRead it with room_doc_read { "room": ${JSON.stringify(result.room.id)}, "doc": ${JSON.stringify(doc.id)} }.\nCite it with room_post { "room": ${JSON.stringify(result.room.id)}, "text": "short note", "docs": [${JSON.stringify(doc.id)}] }; the message stores this revision and size. Do not paste the document into chat.`);
     },
   },
   {
@@ -1305,7 +1408,11 @@ const tools = [
         await removeDocContent(room.id, doc);
         index.docs = index.docs.filter((entry) => entry.id !== doc.id);
         await writeDocIndex(room.id, index);
-        await appendDocEvent(room, `Document "${doc.title}" removed by @${member.handle} (${doc.id}).`);
+        await appendDocEvent(
+          room,
+          `Document "${doc.title}" removed by @${member.handle} (${doc.id}, last rev ${doc.rev}, ${formatBytes(doc.bytes)}).`,
+          doc,
+        );
         return { room, member, doc };
       });
       if (result.missing) return fail(`no room matches "${input?.room}". Use room_list to see your rooms.`);

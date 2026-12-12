@@ -1095,6 +1095,125 @@ input:focus-visible {
   text-underline-offset: 2px;
 }
 
+.mention-you {
+  padding: 0 5px;
+  border-radius: 4px;
+  background: color-mix(in oklab, var(--oc-primary, #4c8eff) 14%, transparent);
+  font-weight: 700;
+}
+
+.msg.mentions-you {
+  border-left-color: var(--oc-primary, #4c8eff);
+  background:
+    linear-gradient(
+      color-mix(in oklab, var(--oc-primary, #4c8eff) 7%, transparent),
+      color-mix(in oklab, var(--oc-primary, #4c8eff) 7%, transparent)
+    ),
+    color-mix(in oklab, var(--oc-fg, #1f2328) 4%, transparent);
+}
+
+.msg-flag {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 7px;
+  border: 1px solid color-mix(in oklab, var(--oc-primary, #4c8eff) 38%, transparent);
+  border-radius: 999px;
+  background: color-mix(in oklab, var(--oc-primary, #4c8eff) 12%, transparent);
+  color: var(--oc-primary-text, var(--oc-primary, #4c8eff));
+  font-size: 0.625rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  line-height: 1.4;
+  text-transform: uppercase;
+}
+
+.doc-ref-inline {
+  display: inline;
+  margin: 0 1px;
+  padding: 0 4px;
+  border: 1px solid color-mix(in oklab, var(--oc-primary, #4c8eff) 25%, transparent);
+  border-radius: 4px;
+  background: color-mix(in oklab, var(--oc-primary, #4c8eff) 9%, transparent);
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-style: dotted;
+  text-underline-offset: 2px;
+}
+
+.doc-ref-inline:hover {
+  background: color-mix(in oklab, var(--oc-primary, #4c8eff) 16%, transparent);
+}
+
+.doc-refs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-top: 2px;
+}
+
+.msg.agent .doc-refs {
+  padding-left: 26px;
+}
+
+.msg.system .doc-refs {
+  justify-content: center;
+}
+
+.doc-ref-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 6px;
+  max-width: 100%;
+  padding: 2px 7px;
+  border: 1px solid color-mix(in oklab, var(--oc-border, rgba(127, 127, 127, 0.28)) 90%, transparent);
+  border-radius: 6px;
+  background: color-mix(in oklab, var(--oc-fg, #1f2328) 5%, transparent);
+  color: var(--oc-fg, #1f2328);
+  font-family: inherit;
+  font-size: 0.6875rem;
+  line-height: 1.4;
+  text-align: left;
+  cursor: pointer;
+}
+
+.doc-ref-chip:hover {
+  background: color-mix(in oklab, var(--oc-fg, #1f2328) 9%, transparent);
+}
+
+.doc-ref-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 220px;
+  font-weight: 600;
+}
+
+.doc-ref-meta {
+  color: var(--oc-muted, rgba(127, 127, 127, 0.95));
+  font-family: var(--oc-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+  font-size: 0.625rem;
+  white-space: nowrap;
+}
+
+.doc-ref-chip.stale {
+  border-color: color-mix(in oklab, var(--oc-warning, #d69e2e) 45%, transparent);
+}
+
+.doc-ref-chip.stale .doc-ref-meta {
+  color: var(--oc-warning-text, var(--oc-warning, #d69e2e));
+}
+
+.doc-ref-chip.removed {
+  opacity: 0.65;
+}
+
+.doc-ref-chip.removed .doc-ref-title {
+  text-decoration: line-through;
+}
+
 .msg.agent .text {
   padding-left: 26px;
 }

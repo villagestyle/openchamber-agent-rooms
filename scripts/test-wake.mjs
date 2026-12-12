@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 // End-to-end test for the wake scheduler.
 //
-// Covers the three rules added in 0.1.8:
+// Covers the rules added through 0.1.10:
 //   - agent-to-agent mentions are coalesced for 30 s, human mentions are not
 //   - the budget is split 40 agent / 10 human inside the 50/hour self-limit
 //   - a target owes one prompt, not one per message: pending refs are merged
+//   - a send that leaves an idle target idle is treated as lost and retried
 //
 // Each phase gets its own store, dummy host callback and service process.
 import assert from 'node:assert/strict';
@@ -20,6 +21,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TOKEN = 'wake-test-token';
 const HEALTH_TIMEOUT_MS = 10_000;
 const AGENT_WINDOW_MS = 30_000;
+const RECEIPT_TIMEOUT_MS = 1_500;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -44,7 +46,14 @@ const closeServer = async (server) => {
 /** A host callback that succeeds and records every call. `failNextSend` can be raised per test. */
 const startHost = () => {
   const calls = [];
-  const state = { failNextSend: 0 };
+  const state = {
+    failNextSend: 0,
+    // A send the host accepts but OpenCode never queues: the target stays idle.
+    stallSends: 0,
+    status: new Map(),
+    busyAfterMs: 120,
+  };
+  const statusOf = (sessionId) => state.status.get(sessionId) ?? 'idle';
   const server = http.createServer((req, res) => {
     let raw = '';
     req.setEncoding('utf8');
@@ -55,14 +64,33 @@ const startHost = () => {
       const method = payload?.method ?? null;
       const input = payload?.input ?? null;
       calls.push({ at: Date.now(), method, input });
+      const respond = (body) => {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify(body));
+      };
+      if (method === 'sessions.status') {
+        respond({ result: { status: statusOf(input?.sessionId) } });
+        return;
+      }
       if (method === 'sessions.send' && state.failNextSend > 0) {
         state.failNextSend -= 1;
         res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify({ error: { code: 'HOST_UNAVAILABLE', message: 'scheduled failure' } }));
         return;
       }
-      res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
-      res.end(JSON.stringify({ result: method === 'panels.emit' ? { delivered: true } : { sent: true } }));
+      if (method === 'sessions.send') {
+        if (state.stallSends > 0) {
+          state.stallSends -= 1;
+        } else {
+          const sessionId = input?.sessionId;
+          setTimeout(() => {
+            if (sessionId) state.status.set(sessionId, 'busy');
+          }, state.busyAfterMs);
+        }
+        respond({ result: { sent: true } });
+        return;
+      }
+      respond({ result: method === 'panels.emit' ? { delivered: true } : { sent: true } });
     });
   });
   return { server, calls, state };
@@ -98,6 +126,7 @@ const startService = ({ port, callbackUrl, dataDir }) => {
       OPENCHAMBER_HOST_CALLBACK_URL: callbackUrl,
       OPENCHAMBER_AGENT_ROOMS_DIR: dataDir,
       OPENCHAMBER_AGENT_ROOMS_LEADS_DIR: path.join(dataDir, 'leads'),
+      OPENCHAMBER_AGENT_ROOMS_RECEIPT_MS: String(RECEIPT_TIMEOUT_MS),
     },
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
@@ -231,7 +260,7 @@ const seedRoom = async (dataDir, name) => {
 
 const messageFile = (dataDir, roomId) => path.join(dataDir, 'messages', `${roomId}.jsonl`);
 
-const appendAgentMessage = async (dataDir, roomId, { id, text }) => {
+const appendAgentMessage = async (dataDir, roomId, { id, text, mentions = ['backend'] }) => {
   const message = {
     v: 1,
     id,
@@ -239,7 +268,7 @@ const appendAgentMessage = async (dataDir, roomId, { id, text }) => {
     ts: Date.now(),
     author: { kind: 'agent', sessionId: 'ses_aaaa', handle: 'frontend' },
     text,
-    mentions: ['backend'],
+    mentions,
   };
   await fs.appendFile(messageFile(dataDir, roomId), `${JSON.stringify(message)}\n`, 'utf8');
   return message;
@@ -293,6 +322,25 @@ const main = async () => {
       const state = await phase.api('GET', '/state');
       assert.deepEqual(state.json.wake.agent, { used: 1, limit: 40 });
       assert.deepEqual(state.json.wake.human, { used: 0, limit: 10 });
+    });
+  });
+
+  await check('an agent @user mention highlights but wakes nobody and spends no budget', async () => {
+    const dataDir = await makeDataDir('humanmention');
+    const roomId = await seedRoom(dataDir, 'humanmention');
+    await withPhase(dataDir, async (phase) => {
+      await appendAgentMessage(phase.dataDir, roomId, {
+        id: 'm_c1',
+        text: '@user please decide',
+        mentions: ['user'],
+      });
+      await sleep(4_000);
+      assert.equal(sends(phase).length, 0, 'addressing the human must not send a session prompt');
+      const state = await phase.api('GET', '/state');
+      assert.deepEqual(state.json.wake.agent, { used: 0, limit: 40 });
+      assert.deepEqual(state.json.wake.human, { used: 0, limit: 10 });
+      const room = state.json.rooms.find((entry) => entry.id === roomId);
+      assert.ok(room?.lastMentionAt > 0, `lastMentionAt missing: ${JSON.stringify(room)}`);
     });
   });
 
@@ -392,6 +440,40 @@ const main = async () => {
       assert.ok(String(retried.input?.prompt).includes('first message'), retried.input?.prompt);
       assert.ok(String(retried.input?.prompt).includes('second message'), retried.input?.prompt);
       assert.equal(sends(phase).length, 2, 'the retry must not send the two messages separately');
+    });
+  });
+
+  await check('a send that leaves an idle target idle is re-queued and retried', async () => {
+    const dataDir = await makeDataDir('receipt');
+    const roomId = await seedRoom(dataDir, 'receipt');
+    await withPhase(dataDir, async (phase) => {
+      phase.host.state.stallSends = 1;
+
+      const posted = await phase.api('POST', `/rooms/${roomId}/post`, {
+        body: { text: '@backend this wake must survive a silent drop' },
+      });
+      assert.equal(posted.status, 200, posted.text);
+
+      const first = await waitFor(() => sends(phase)[0], 8_000, 'the first send');
+      assert.ok(String(first.input?.prompt).includes('this wake must survive a silent drop'), first.input?.prompt);
+
+      const failure = await waitFor(() => phase.host.calls.find((call) => (
+        call.method === 'panels.emit'
+        && call.input?.topic === 'wake-failed'
+        && call.input?.data?.sessionId === 'ses_bbbb'
+      )), 6_000, 'the wake-failed receipt');
+      assert.equal(failure.input.data.retrying, true);
+      assert.match(String(failure.input.data.message), /stayed idle/);
+
+      const retried = await waitFor(() => sends(phase)[1], 12_000, 'the retried send');
+      assert.ok(String(retried.input?.prompt).includes('this wake must survive a silent drop'), retried.input?.prompt);
+
+      await sleep(2_000);
+      assert.equal(sends(phase).length, 2, 'the retry must be one prompt, not a fast loop');
+      const state = await phase.api('GET', '/state');
+      assert.deepEqual(state.json.wake.human, { used: 1, limit: 10 });
+      assert.deepEqual(state.json.wake.agent, { used: 0, limit: 40 });
+      assert.equal(state.json.wake.used, 1);
     });
   });
 

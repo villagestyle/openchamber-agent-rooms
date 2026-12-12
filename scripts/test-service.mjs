@@ -401,6 +401,58 @@ const main = async () => {
       assert.equal(after.json?.truncated, false);
     });
 
+    await check('messages?mention=user finds an agent @user message; /state exposes lastMentionAt', async () => {
+      const ts = Date.now();
+      const message = {
+        v: 1,
+        id: 'm_humanmention1',
+        roomId: roomId(),
+        ts,
+        author: { kind: 'agent', sessionId: 'ses_aaaa', handle: 'frontend' },
+        text: '@user please decide',
+        mentions: ['user'],
+      };
+      await fs.appendFile(
+        path.join(dataDir, 'messages', `${roomId()}.jsonl`),
+        `${JSON.stringify(message)}\n`,
+        'utf8',
+      );
+
+      const systemMessage = {
+        v: 1,
+        id: 'm_humanmention_system',
+        roomId: roomId(),
+        ts: ts + 1,
+        author: { kind: 'system', handle: 'rooms' },
+        text: '@user joined the room.',
+        mentions: [],
+      };
+      await fs.appendFile(
+        path.join(dataDir, 'messages', `${roomId()}.jsonl`),
+        `${JSON.stringify(systemMessage)}\n`,
+        'utf8',
+      );
+
+      const filtered = await api('GET', `/rooms/${roomId()}/messages?mention=user&limit=200`);
+      assertStatus(filtered, 200);
+      assert.ok(
+        filtered.json?.messages?.some((entry) => entry.id === message.id),
+        `mention filter missed the seeded message: ${filtered.text}`,
+      );
+      assert.ok(
+        !filtered.json?.messages?.some((entry) => entry.id === systemMessage.id),
+        'a system line must not count as a message addressed to the human',
+      );
+      assert.ok(
+        filtered.json.messages.every((entry) => entry.author?.kind !== 'user'),
+        'the mention filter must only return messages addressed to the human',
+      );
+
+      const state = await api('GET', '/state');
+      const room = state.json?.rooms?.find((entry) => entry.id === roomId());
+      assert.equal(room?.lastMentionAt, ts, `lastMentionAt=${room?.lastMentionAt}, expected ${ts}`);
+    });
+
     await check('wake attempt against failing host callback does not kill service', async () => {
       await sleep(WAKE_WAIT_MS);
 
@@ -513,6 +565,46 @@ const main = async () => {
       assert.equal(response.json?.doc?.rev, 2);
       assert.equal(response.json?.doc?.summary, 'Approved plan');
       assert.equal(response.json?.doc?.updatedBy?.kind, 'user');
+    });
+
+    await check('document events and user posts carry revision snapshots', async () => {
+      assert.ok(created.docId, 'document id unavailable');
+      const messages = await api('GET', `/rooms/${roomId()}/messages?limit=200`);
+      assertStatus(messages, 200);
+      const createdEvent = messages.json?.messages?.find((entry) => (
+        entry.author?.kind === 'system' && String(entry.text).includes('added by the user')
+      ));
+      assert.ok(createdEvent, `document create event missing: ${messages.text}`);
+      assert.equal(createdEvent.docRefs?.[0]?.rev, 1);
+      const updatedEvent = messages.json.messages.find((entry) => (
+        entry.author?.kind === 'system' && String(entry.text).includes('updated by the user')
+      ));
+      assert.ok(updatedEvent, `document update event missing: ${messages.text}`);
+      assert.equal(updatedEvent.docRefs?.[0]?.id, created.docId);
+      assert.equal(updatedEvent.docRefs?.[0]?.rev, 2);
+      assert.match(String(updatedEvent.text), /rev 2/);
+
+      const posted = await api('POST', `/rooms/${roomId()}/post`, {
+        body: {
+          text: `See ${created.docId} and 《API migration v2》`,
+          docs: [created.docId],
+        },
+      });
+      assertStatus(posted, 200);
+      const expected = {
+        id: created.docId,
+        title: 'API migration v2',
+        rev: 2,
+        bytes: Buffer.byteLength('Approved.\n'),
+      };
+      assert.deepEqual(posted.json?.docRefs, [expected]);
+      assert.deepEqual(posted.json?.message?.docRefs, [expected]);
+
+      const missing = await api('POST', `/rooms/${roomId()}/post`, {
+        body: { text: 'Broken reference', docs: ['No such document'] },
+      });
+      assertStatus(missing, 400);
+      assert.match(String(missing.json?.error), /No document matches/);
     });
 
     await check('POST /rooms/:id/docs duplicate title -> 409', async () => {

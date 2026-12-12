@@ -1,9 +1,9 @@
 // service/main.ts
 import http from "node:http";
-import { promises as fs } from "node:fs";
+import { promises as fs2 } from "node:fs";
 import os from "node:os";
-import path from "node:path";
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import path2 from "node:path";
+import { randomBytes as randomBytes2, timingSafeEqual } from "node:crypto";
 
 // node_modules/@openchamber/sdk/dist/scrollbar-style.js
 var GUEST_SCROLLING_ATTRIBUTE = "data-oc-scrolling";
@@ -202,14 +202,826 @@ var QUOTA_PROVIDER_IDLE_MS = 10 * 6e4;
 var SURFACE_CONTROLLERS = ["none", "agent", "user"];
 var CONTROLLERS = new Set(SURFACE_CONTROLLERS);
 
+// service/remote.ts
+import { promises as fs } from "node:fs";
+import path from "node:path";
+import { randomBytes } from "node:crypto";
+
+// shared/vpn.ts
+import { isIP } from "node:net";
+function isPrivateAddress(address) {
+  const ip = address.replace(/^\[|\]$/g, "").toLowerCase();
+  if (isIP(ip) === 4) {
+    const [a, b] = ip.split(".").map(Number);
+    return a === 127 || a === 10 || a === 172 && b >= 16 && b <= 31 || a === 192 && b === 168 || a === 100 && b >= 64 && b <= 127;
+  }
+  return isIP(ip) === 6 && (ip === "::1" || /^(fc|fd)/.test(ip));
+}
+function vpnUrl(value) {
+  const url = new URL(value);
+  if (!["http:", "https:"].includes(url.protocol) || !isPrivateAddress(url.hostname) || url.username || url.password || url.search || url.hash || url.pathname !== "/") {
+    throw new Error("Hub URL must be an http(s) VPN/private IP origin, without credentials or a path.");
+  }
+  return url;
+}
+
+// shared/remote-protocol.ts
+var REMOTE_PROTOCOL_VERSION = 1;
+var MAX_SYNC_EVENTS_PER_BATCH = 200;
+var COMMAND_TTL_MS = 30 * 1e3;
+var REGISTRATION_TTL_MS = 15 * 60 * 1e3;
+var MAX_MESSAGE_TEXT = 6e3;
+var MAX_TICKET_TITLE = 160;
+var MAX_TICKET_DESCRIPTION = 2e4;
+var MAX_TICKET_COMMENT = 2e3;
+function isRecord(value) {
+  return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+function isTicketStatus(value) {
+  return value === "open" || value === "doing" || value === "blocked" || value === "done" || value === "cancelled";
+}
+function isTicketPriority(value) {
+  return value === "low" || value === "normal" || value === "high" || value === "urgent";
+}
+function isStringArray(value, maxItem = 200) {
+  return Array.isArray(value) && value.length <= 50 && value.every((item) => typeof item === "string" && item.length <= maxItem);
+}
+function optionalStringArray(value) {
+  return value === void 0 || isStringArray(value);
+}
+function isMessagePostPayload(value) {
+  if (!isRecord(value)) return false;
+  if (typeof value.text !== "string" || !value.text.trim() || value.text.length > MAX_MESSAGE_TEXT) return false;
+  if (!optionalStringArray(value.mentions)) return false;
+  if (!optionalStringArray(value.docs)) return false;
+  return true;
+}
+function isTicketCreatePayload(value) {
+  if (!isRecord(value)) return false;
+  if (typeof value.title !== "string" || !value.title.trim() || value.title.length > MAX_TICKET_TITLE) return false;
+  if (value.description !== void 0 && (typeof value.description !== "string" || value.description.length > MAX_TICKET_DESCRIPTION)) return false;
+  if (value.priority !== void 0 && !isTicketPriority(value.priority)) return false;
+  if (value.assignee !== void 0 && value.assignee !== null && (typeof value.assignee !== "string" || !value.assignee)) return false;
+  return true;
+}
+function isTicketUpdatePayload(value) {
+  if (!isRecord(value)) return false;
+  if (typeof value.ticketId !== "string" || !value.ticketId) return false;
+  if (value.status !== void 0 && !isTicketStatus(value.status)) return false;
+  if (value.priority !== void 0 && !isTicketPriority(value.priority)) return false;
+  if (value.assignee !== void 0 && value.assignee !== null && (typeof value.assignee !== "string" || !value.assignee)) return false;
+  if (value.comment !== void 0 && (typeof value.comment !== "string" || value.comment.length > MAX_TICKET_COMMENT)) return false;
+  if (value.expectedUpdatedAt !== void 0 && (typeof value.expectedUpdatedAt !== "number" || !Number.isFinite(value.expectedUpdatedAt))) return false;
+  return value.status !== void 0 || value.priority !== void 0 || value.assignee !== void 0 || value.comment !== void 0;
+}
+function isCommandInput(value) {
+  if (!isRecord(value) || typeof value.type !== "string") return false;
+  if (value.type === "message.post") return isMessagePostPayload(value.payload);
+  if (value.type === "ticket.create") return isTicketCreatePayload(value.payload);
+  if (value.type === "ticket.update") return isTicketUpdatePayload(value.payload);
+  return false;
+}
+
+// service/remote.ts
+var CONFIG_FILE = "hub.json";
+var STATE_FILE = "hub-state.json";
+var SYNC_INTERVAL_MS = 4e3;
+var RUNTIME_INTERVAL_MS = 12e3;
+var HEARTBEAT_INTERVAL_MS = 2e4;
+var CONFIG_RETRY_MS = 15e3;
+var COMMAND_POLL_WAIT_SECONDS = 20;
+var MESSAGE_PAGE_SIZE = 200;
+var MAX_PENDING_EVENTS = 2e4;
+var sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+var newId = (prefix) => `${prefix}_${Date.now().toString(36)}_${randomBytes(4).toString("hex")}`;
+function emptyState(hubUrl, name) {
+  return {
+    v: 1,
+    hubUrl,
+    nodeId: "",
+    nodeSecret: "",
+    name,
+    seq: 0,
+    pending: [],
+    rooms: {},
+    executed: []
+  };
+}
+function normalizeUrl(value) {
+  return String(value ?? "").trim().replace(/\/+$/, "");
+}
+function authorOf(value) {
+  return { kind: value.kind, handle: value.handle };
+}
+function docAuthorOf(value) {
+  return { kind: value.kind, handle: value.handle };
+}
+async function readJson(file) {
+  try {
+    return JSON.parse(await fs.readFile(file, "utf8"));
+  } catch (error) {
+    const code = error?.code;
+    if (code === "ENOENT") return null;
+    if (error instanceof SyntaxError) {
+      console.warn(`Agent Rooms Hub: ${path.basename(file)} is not valid JSON; ignoring it.`);
+      return null;
+    }
+    throw error;
+  }
+}
+async function atomicWrite(file, value) {
+  const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  await fs.writeFile(tmp, value, { encoding: "utf8", mode: 384 });
+  await fs.rename(tmp, file);
+}
+var RemoteStop = class extends Error {
+};
+async function startRemote(options) {
+  const configFile = path.join(options.dataDir, CONFIG_FILE);
+  const stateFile = path.join(options.dataDir, STATE_FILE);
+  let stopped = false;
+  let state = null;
+  let stateLoadedFrom = "";
+  let saveChain2 = Promise.resolve();
+  let lastNotice = "";
+  let lastRuntime = {};
+  let syncing = false;
+  let credentialTask = null;
+  const notice = (message) => {
+    if (message === lastNotice) return;
+    lastNotice = message;
+    console.log(message);
+  };
+  const loadConfig = async () => {
+    const raw = await readJson(configFile);
+    if (!raw) return null;
+    const url = normalizeUrl(raw.url);
+    try {
+      const parsed = vpnUrl(url);
+      if (parsed.protocol === "http:" && raw.allowVpnHttp !== true) throw new Error("HTTP requires allowVpnHttp: true, and an encrypted VPN covering the entire connection.");
+    } catch (error) {
+      notice(`Agent Rooms Hub: ${error instanceof Error ? error.message : String(error)}`);
+      return null;
+    }
+    const name = String(raw.name ?? "").trim();
+    const registrationToken = String(raw.registrationToken ?? "").trim() || void 0;
+    const nodeSecret = String(raw.nodeSecret ?? "").trim() || void 0;
+    const nodeId = String(raw.nodeId ?? "").trim() || void 0;
+    return {
+      url,
+      name,
+      registrationToken,
+      nodeSecret,
+      nodeId,
+      allowVpnHttp: raw.allowVpnHttp === true,
+      shareRuntime: raw.shareRuntime === true,
+      enableTicketWrites: raw.enableTicketWrites === true
+    };
+  };
+  const persist = () => {
+    if (!state) return Promise.resolve();
+    const snapshot = JSON.stringify(state);
+    saveChain2 = saveChain2.then(() => atomicWrite(stateFile, snapshot)).catch((error) => {
+      console.warn("Agent Rooms Hub: could not save hub-state.json:", error);
+    });
+    return saveChain2;
+  };
+  const remember = (config) => {
+    if (state && state.hubUrl === config.url) return state;
+    if (stateLoadedFrom !== config.url) {
+      state = emptyState(config.url, config.name);
+      stateLoadedFrom = config.url;
+      lastRuntime = {};
+    }
+    return state;
+  };
+  const loadState = async (config) => {
+    if (stateLoadedFrom === config.url && state) return state;
+    const saved = await readJson(stateFile).catch(() => null);
+    if (saved && saved.v === 1 && saved.hubUrl === config.url && typeof saved.nodeSecret === "string") {
+      state = {
+        v: 1,
+        hubUrl: saved.hubUrl,
+        nodeId: saved.nodeId ?? "",
+        nodeSecret: saved.nodeSecret,
+        name: config.name || saved.name,
+        seq: Number(saved.seq) || 0,
+        pending: Array.isArray(saved.pending) ? saved.pending : [],
+        rooms: saved.rooms && typeof saved.rooms === "object" ? saved.rooms : {},
+        executed: Array.isArray(saved.executed) ? saved.executed.filter((id) => typeof id === "string") : []
+      };
+    } else {
+      state = emptyState(config.url, config.name);
+    }
+    stateLoadedFrom = config.url;
+    lastRuntime = {};
+    return state;
+  };
+  const request = async (config, method, pathname, body, timeoutMs = 2e4, secret = state?.nodeSecret ?? "") => {
+    const headers = { accept: "application/json" };
+    if (secret) headers.authorization = `Bearer ${secret}`;
+    let payload;
+    if (body !== void 0) {
+      headers["content-type"] = "application/json; charset=utf-8";
+      payload = JSON.stringify(body);
+    }
+    const response = await fetch(`${config.url}${pathname}`, {
+      method,
+      headers,
+      body: payload,
+      redirect: "error",
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    const text = await response.text();
+    let data = null;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      data = null;
+    }
+    if (!response.ok) {
+      const error = new Error(data?.error || `Hub answered ${response.status}.`);
+      error.status = response.status;
+      throw error;
+    }
+    return data;
+  };
+  const local = async (method, pathname, body) => {
+    const headers = {
+      authorization: `Bearer ${options.localToken}`,
+      accept: "application/json"
+    };
+    let payload;
+    if (body !== void 0) {
+      headers["content-type"] = "application/json; charset=utf-8";
+      payload = JSON.stringify(body);
+    }
+    const response = await fetch(`${options.localUrl}${pathname}`, {
+      method,
+      headers,
+      body: payload,
+      signal: AbortSignal.timeout(3e4)
+    });
+    const text = await response.text();
+    let data = null;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      data = null;
+    }
+    if (!response.ok) throw new Error(data?.error || `The rooms service answered ${response.status}.`);
+    return data;
+  };
+  const register = async (config, current) => {
+    if (!config.registrationToken) {
+      throw new RemoteStop(`Agent Rooms Hub: ${CONFIG_FILE} needs registrationToken or nodeSecret.`);
+    }
+    const answer = await request(
+      config,
+      "POST",
+      "/v1/nodes/register",
+      { token: config.registrationToken, name: config.name || current.name || "OpenChamber node", version: options.version },
+      2e4,
+      ""
+    );
+    current.nodeId = String(answer.nodeId ?? "");
+    current.nodeSecret = String(answer.nodeSecret ?? "");
+    current.name = config.name;
+    current.seq = 0;
+    current.pending = [];
+    current.rooms = {};
+    lastRuntime = {};
+    await persist();
+    if (Number(answer.protocolVersion) !== REMOTE_PROTOCOL_VERSION) {
+      console.warn(`Agent Rooms Hub: the Hub speaks protocol ${answer.protocolVersion}; this node speaks ${REMOTE_PROTOCOL_VERSION}.`);
+    }
+    console.log(`Agent Rooms Hub: registered as ${current.nodeId || "a node"} at ${config.url}`);
+  };
+  const ensureCredentialsNow = async (config) => {
+    const current = await loadState(config);
+    current.name = config.name || current.name;
+    if (config.nodeSecret && config.nodeSecret !== current.nodeSecret) {
+      current.nodeSecret = config.nodeSecret;
+      if (config.nodeId) current.nodeId = config.nodeId;
+      current.pending = [];
+      current.rooms = {};
+      await persist();
+    }
+    if (current.nodeSecret) return current;
+    if (config.registrationToken) {
+      await register(config, current);
+      return current;
+    }
+    throw new RemoteStop(`Agent Rooms Hub: ${CONFIG_FILE} needs registrationToken or nodeSecret.`);
+  };
+  const ensureCredentials = async (config) => {
+    if (credentialTask) return credentialTask;
+    credentialTask = ensureCredentialsNow(config).finally(() => {
+      credentialTask = null;
+    });
+    return credentialTask;
+  };
+  const enqueue = (current, event) => {
+    current.pending.push({ eventId: newId("ev"), seq: ++current.seq, event });
+    if (current.pending.length === MAX_PENDING_EVENTS) {
+      console.warn("Agent Rooms Hub: the sync backlog is very large. Check that the Hub URL and node credentials are correct.");
+    }
+  };
+  const flush = async (config, current) => {
+    while (current.pending.length) {
+      const batch = current.pending.slice(0, MAX_SYNC_EVENTS_PER_BATCH);
+      await request(config, "POST", "/v1/node/sync", { batchId: newId("batch"), events: batch });
+      const sent = new Set(batch.map((event) => event.eventId));
+      current.pending = current.pending.filter((event) => !sent.has(event.eventId));
+      await persist();
+    }
+  };
+  const roomSnapshot = (room, runtime) => {
+    const members = room.members.map((member) => ({
+      handle: member.handle,
+      joinedAt: member.joinedAt,
+      runtime: runtime[member.handle] || "unknown",
+      runtimeAt: Date.now()
+    }));
+    const leadHandle = room.leadSessionId ? room.members.find((member) => member.sessionId === room.leadSessionId)?.handle : void 0;
+    const last = room.lastMessage ? {
+      id: room.lastMessage.id,
+      ts: room.lastMessage.ts,
+      author: authorOf(room.lastMessage.author),
+      text: room.lastMessage.text,
+      mentions: room.lastMessage.mentions
+    } : null;
+    return {
+      roomId: room.id,
+      name: room.name,
+      createdAt: room.createdAt,
+      notify: room.notify,
+      ...room.owner ? { owner: room.owner } : {},
+      ...leadHandle ? { leadHandle } : {},
+      members,
+      messageCount: room.messageCount,
+      docCount: room.docCount,
+      ticketCount: room.ticketCount,
+      lastMessage: last,
+      updatedAt: Math.max(room.createdAt, last?.ts ?? 0)
+    };
+  };
+  const fingerprintOf = (snapshot) => JSON.stringify({
+    name: snapshot.name,
+    notify: snapshot.notify,
+    owner: snapshot.owner ?? null,
+    leadHandle: snapshot.leadHandle ?? null,
+    members: snapshot.members.map((member) => [member.handle, member.joinedAt]),
+    messageCount: snapshot.messageCount,
+    docCount: snapshot.docCount,
+    ticketCount: snapshot.ticketCount,
+    last: snapshot.lastMessage?.id ?? null,
+    createdAt: snapshot.createdAt
+  });
+  const runtimeOf = async (roomId) => {
+    const answer = await local("GET", `/sync/rooms/${encodeURIComponent(roomId)}/runtime`);
+    return Array.isArray(answer?.members) ? answer.members : [];
+  };
+  const syncText = async (current, room, known) => {
+    let after = known.cursor;
+    for (; ; ) {
+      const page = await local(
+        "GET",
+        `/sync/rooms/${encodeURIComponent(room.id)}/messages?after=${encodeURIComponent(after)}&limit=${MESSAGE_PAGE_SIZE}`
+      );
+      const messages = Array.isArray(page.messages) ? page.messages : [];
+      for (const message of messages) {
+        const view = {
+          id: message.id,
+          ts: message.ts,
+          author: authorOf(message.author),
+          text: message.text,
+          mentions: Array.isArray(message.mentions) ? message.mentions : [],
+          ...Array.isArray(message.docRefs) && message.docRefs.length ? { docRefs: message.docRefs } : {}
+        };
+        enqueue(current, { type: "message.append", roomId: room.id, message: view });
+      }
+      if (messages.length) known.cursor = page.lastId || messages[messages.length - 1].id;
+      if (!page.remaining || !messages.length) break;
+      after = known.cursor;
+    }
+  };
+  const syncDocs = async (current, room, known) => {
+    const answer = await local("GET", `/sync/rooms/${encodeURIComponent(room.id)}/docs`);
+    const docs = Array.isArray(answer?.docs) ? answer.docs : [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const doc of docs) {
+      seen.add(doc.id);
+      const version = `${doc.rev}:${doc.updatedAt}:${doc.bytes}`;
+      if (known.docRevs[doc.id] === version) continue;
+      const snapshot = {
+        id: doc.id,
+        title: doc.title,
+        format: doc.format === "text" ? "text" : "markdown",
+        summary: doc.summary,
+        rev: doc.rev,
+        bytes: doc.bytes,
+        updatedAt: doc.updatedAt,
+        author: docAuthorOf(doc.author),
+        updatedBy: docAuthorOf(doc.updatedBy),
+        content: doc.content
+      };
+      enqueue(current, { type: "doc.upsert", roomId: room.id, doc: snapshot });
+      known.docRevs[doc.id] = version;
+    }
+    for (const docId of Object.keys(known.docRevs)) {
+      if (seen.has(docId)) continue;
+      enqueue(current, { type: "doc.delete", roomId: room.id, docId });
+      delete known.docRevs[docId];
+    }
+  };
+  const syncTickets = async (current, room, known) => {
+    const answer = await local("GET", `/sync/rooms/${encodeURIComponent(room.id)}/tickets`);
+    const tickets = Array.isArray(answer?.tickets) ? answer.tickets : [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const ticket of tickets) {
+      seen.add(ticket.id);
+      const version = [
+        ticket.updatedAt,
+        ticket.title,
+        ticket.status,
+        ticket.priority,
+        ticket.assignee?.handle ?? ""
+      ].join(":");
+      if (known.ticketVersions[ticket.id] === version) continue;
+      const view = {
+        id: ticket.id,
+        num: ticket.num,
+        title: ticket.title,
+        description: ticket.description,
+        status: ticket.status,
+        priority: ticket.priority,
+        assignee: ticket.assignee ? { handle: ticket.assignee.handle } : null,
+        createdBy: docAuthorOf(ticket.createdBy),
+        createdAt: ticket.createdAt,
+        updatedAt: ticket.updatedAt,
+        events: ticket.events.map((event) => ({
+          ts: event.ts,
+          kind: event.kind,
+          by: docAuthorOf(event.by),
+          text: event.text
+        }))
+      };
+      enqueue(current, { type: "ticket.upsert", roomId: room.id, ticket: view });
+      known.ticketVersions[ticket.id] = version;
+    }
+    for (const ticketId of Object.keys(known.ticketVersions)) {
+      if (seen.has(ticketId)) continue;
+      enqueue(current, { type: "ticket.delete", roomId: room.id, ticketId });
+      delete known.ticketVersions[ticketId];
+    }
+  };
+  const syncCycle = async (config) => {
+    if (syncing) return;
+    syncing = true;
+    try {
+      const current = await ensureCredentials(config);
+      const localState = await local("GET", "/state");
+      const rooms = (Array.isArray(localState.rooms) ? localState.rooms : []).filter((room) => room.remote === true);
+      const shared = new Set(rooms.map((room) => room.id));
+      current.pending = current.pending.filter(({ event }) => event.type === "room.delete" || event.type === "room.pause" || shared.has(event.type === "room.upsert" ? event.room.roomId : event.roomId));
+      for (const roomId of Object.keys(current.rooms)) {
+        if (shared.has(roomId)) continue;
+        enqueue(current, { type: "room.pause", roomId });
+        delete current.rooms[roomId];
+        delete lastRuntime[roomId];
+      }
+      for (const room of rooms) {
+        const runtime = lastRuntime[room.id] ?? {};
+        const snapshot = roomSnapshot(room, runtime);
+        const fingerprint = fingerprintOf(snapshot);
+        let known = current.rooms[room.id];
+        if (!known) {
+          known = {
+            cursor: "",
+            fingerprint: "",
+            docsVersion: "",
+            ticketsVersion: "",
+            docRevs: {},
+            ticketVersions: {}
+          };
+          current.rooms[room.id] = known;
+        }
+        if (known.fingerprint !== fingerprint) {
+          enqueue(current, { type: "room.upsert", room: snapshot });
+          known.fingerprint = fingerprint;
+        }
+        await syncText(current, room, known);
+        const docsVersion = `${room.docCount}:${room.docUpdatedAt ?? 0}`;
+        if (known.docsVersion !== docsVersion) {
+          await syncDocs(current, room, known);
+          known.docsVersion = docsVersion;
+        }
+        const ticketsVersion = `${room.ticketTotal ?? room.ticketCount}:${room.ticketUpdatedAt ?? 0}`;
+        if (known.ticketsVersion !== ticketsVersion) {
+          await syncTickets(current, room, known);
+          known.ticketsVersion = ticketsVersion;
+        }
+      }
+      await persist();
+      await flush(config, current);
+    } finally {
+      syncing = false;
+    }
+  };
+  const runtimeCycle = async (config) => {
+    if (!config.shareRuntime) return;
+    const current = await ensureCredentials(config);
+    const localState = await local("GET", "/state");
+    const rooms = (Array.isArray(localState.rooms) ? localState.rooms : []).filter((room) => room.remote === true);
+    const events = [];
+    const nextRuntime = {};
+    for (const room of rooms) {
+      let rows = [];
+      try {
+        rows = await runtimeOf(room.id);
+      } catch {
+        continue;
+      }
+      const previous = lastRuntime[room.id] ?? {};
+      nextRuntime[room.id] = { ...previous };
+      for (const row of rows) nextRuntime[room.id][row.handle] = row.status;
+      const changed = rows.filter((row) => previous[row.handle] !== row.status);
+      if (!changed.length) continue;
+      events.push({
+        eventId: newId("rt"),
+        seq: ++current.seq,
+        event: {
+          type: "runtime.update",
+          roomId: room.id,
+          members: rows.map((row) => ({
+            handle: row.handle,
+            status: row.status,
+            at: row.at || Date.now()
+          }))
+        }
+      });
+    }
+    if (!events.length) return;
+    await request(config, "POST", "/v1/node/sync", { batchId: newId("batch"), events });
+    for (const [roomId, handles] of Object.entries(nextRuntime)) {
+      lastRuntime[roomId] = handles;
+    }
+    await persist();
+  };
+  const ackCommand = async (config, commandId) => {
+    await request(config, "POST", `/v1/node/commands/${encodeURIComponent(commandId)}/ack`, { status: "running" });
+  };
+  const finishCommand = async (config, commandId, status, result, error) => {
+    await request(
+      config,
+      "POST",
+      `/v1/node/commands/${encodeURIComponent(commandId)}/result`,
+      { status, ...result === void 0 ? {} : { result }, ...error ? { error } : {} }
+    );
+  };
+  const markExecuted = async (current, commandId) => {
+    current.executed = current.executed.filter((id) => id !== commandId);
+    current.executed.push(commandId);
+    if (current.executed.length > 500) current.executed.splice(0, current.executed.length - 500);
+    await persist();
+  };
+  const executeCommand = async (config, command) => {
+    const current = await ensureCredentials(config);
+    if (!isCommandInput(command) || command.nodeId !== current.nodeId || typeof command.id !== "string" || !Number.isFinite(command.expiresAt)) throw new Error("The Hub returned an invalid command.");
+    if (command.type !== "message.post" && !config.enableTicketWrites) {
+      await finishCommand(config, command.id, "rejected", void 0, "Ticket writes are disabled on this node.");
+      return;
+    }
+    if (current.executed.includes(command.id)) {
+      await finishCommand(config, command.id, "succeeded", { duplicate: true });
+      return;
+    }
+    if (Number(command.expiresAt) <= Date.now()) {
+      await finishCommand(config, command.id, "failed", void 0, "The command expired before the node could run it.");
+      return;
+    }
+    const localState = await local("GET", "/state");
+    const room = (Array.isArray(localState.rooms) ? localState.rooms : []).find((entry) => entry.id === command.roomId && entry.remote === true);
+    if (!room) {
+      await finishCommand(config, command.id, "rejected", void 0, "This room is no longer shared to the Hub.");
+      return;
+    }
+    await ackCommand(config, command.id);
+    const input = command;
+    try {
+      if (input.type === "message.post") {
+        const payload = input.payload;
+        const answer = await local("POST", `/sync/rooms/${encodeURIComponent(command.roomId)}/message`, {
+          commandId: command.id,
+          expiresAt: command.expiresAt,
+          text: payload.text,
+          mentions: payload.mentions,
+          docs: payload.docs
+        });
+        await markExecuted(current, command.id);
+        await finishCommand(config, command.id, "succeeded", {
+          messageId: answer?.message?.id ?? null,
+          docRefs: answer?.docRefs ?? [],
+          unresolvedDocs: answer?.unresolvedDocs ?? [],
+          humanMentioned: Boolean(answer?.humanMentioned)
+        });
+        return;
+      }
+      if (input.type === "ticket.create") {
+        const payload = input.payload;
+        const answer = await local("POST", `/rooms/${encodeURIComponent(command.roomId)}/tickets`, {
+          title: payload.title,
+          description: payload.description,
+          priority: payload.priority,
+          assignee: payload.assignee
+        });
+        await markExecuted(current, command.id);
+        await finishCommand(config, command.id, "succeeded", {
+          ticketId: answer?.ticket?.id ?? null,
+          num: answer?.ticket?.num ?? null
+        });
+        return;
+      }
+      if (input.type === "ticket.update") {
+        const payload = input.payload;
+        if (payload.expectedUpdatedAt !== void 0) {
+          const current2 = await local(
+            "GET",
+            `/rooms/${encodeURIComponent(command.roomId)}/tickets/${encodeURIComponent(payload.ticketId)}`
+          );
+          if (Number(current2?.ticket?.updatedAt) !== Number(payload.expectedUpdatedAt)) {
+            await finishCommand(
+              config,
+              command.id,
+              "failed",
+              void 0,
+              "This ticket changed since the page loaded it. Refresh and try again."
+            );
+            return;
+          }
+        }
+        const answer = await local(
+          "PATCH",
+          `/rooms/${encodeURIComponent(command.roomId)}/tickets/${encodeURIComponent(payload.ticketId)}`,
+          {
+            status: payload.status,
+            priority: payload.priority,
+            assignee: payload.assignee,
+            comment: payload.comment
+          }
+        );
+        await markExecuted(current, command.id);
+        await finishCommand(config, command.id, "succeeded", {
+          ticketId: answer?.ticket?.id ?? null,
+          updatedAt: answer?.ticket?.updatedAt ?? null
+        });
+        return;
+      }
+      await finishCommand(config, command.id, "rejected", void 0, "This command type is not supported.");
+    } catch (error) {
+      if (current.executed.includes(command.id)) throw error;
+      const message = error instanceof Error ? error.message : String(error);
+      await finishCommand(config, command.id, "failed", void 0, message.slice(0, 2e3));
+    }
+  };
+  const commandLoop = async () => {
+    while (!stopped) {
+      try {
+        const config = await loadConfig();
+        if (!config) {
+          await sleep(CONFIG_RETRY_MS);
+          continue;
+        }
+        await ensureCredentials(config);
+        const answer = await request(
+          config,
+          "GET",
+          `/v1/node/commands?wait=${COMMAND_POLL_WAIT_SECONDS}`,
+          void 0,
+          3e4
+        );
+        const commands = Array.isArray(answer?.commands) ? answer.commands : [];
+        for (const command of commands) {
+          if (stopped) return;
+          await executeCommand(config, command);
+        }
+      } catch (error) {
+        if (stopped) return;
+        if (error instanceof RemoteStop) {
+          notice(error.message);
+        } else if (error.status === 401) {
+          if (state) {
+            state.nodeSecret = "";
+            state.nodeId = "";
+            state.pending = [];
+            state.rooms = {};
+            await persist();
+          }
+          notice("Agent Rooms Hub: the node credentials were rejected. Create a new registration token in the Hub console.");
+        } else {
+          notice(`Agent Rooms Hub: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        await sleep(5e3);
+      }
+    }
+  };
+  const syncLoop = async () => {
+    while (!stopped) {
+      let delay = SYNC_INTERVAL_MS;
+      try {
+        const config = await loadConfig();
+        if (!config) {
+          await sleep(CONFIG_RETRY_MS);
+          continue;
+        }
+        await syncCycle(config);
+      } catch (error) {
+        if (stopped) return;
+        if (error instanceof RemoteStop) {
+          notice(error.message);
+        } else if (error.status === 401) {
+          if (state) {
+            state.nodeSecret = "";
+            state.nodeId = "";
+            state.pending = [];
+            state.rooms = {};
+            await persist();
+          }
+          notice("Agent Rooms Hub: the node credentials were rejected. Create a new registration token in the Hub console.");
+        } else if (error.code === "ECONNREFUSED") {
+          notice(`Agent Rooms Hub: cannot reach ${state?.hubUrl ?? "the Hub"}; retrying.`);
+        } else {
+          notice(`Agent Rooms Hub: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        delay = Math.min(3e4, SYNC_INTERVAL_MS * 3);
+      }
+      await sleep(delay);
+    }
+  };
+  const runtimeLoop = async () => {
+    while (!stopped) {
+      try {
+        const config = await loadConfig();
+        if (config) await runtimeCycle(config);
+      } catch {
+      }
+      await sleep(RUNTIME_INTERVAL_MS);
+    }
+  };
+  const heartbeatLoop = async () => {
+    while (!stopped) {
+      try {
+        const config = await loadConfig();
+        if (config) {
+          const current = await ensureCredentials(config);
+          await request(config, "POST", "/v1/node/heartbeat", { version: options.version });
+          if (current.nodeSecret) notice(`Agent Rooms Hub: connected to ${config.url} as ${current.name}.`);
+        }
+      } catch (error) {
+        if (stopped) return;
+        if (error instanceof RemoteStop) {
+          notice(error.message);
+        } else if (error.status === 401) {
+          if (state) {
+            state.nodeSecret = "";
+            state.nodeId = "";
+            state.pending = [];
+            state.rooms = {};
+            await persist();
+          }
+          notice("Agent Rooms Hub: the node credentials were rejected.");
+        } else {
+          notice(`Agent Rooms Hub: heartbeat failed (${error instanceof Error ? error.message : String(error)}).`);
+        }
+      }
+      await sleep(HEARTBEAT_INTERVAL_MS);
+    }
+  };
+  const firstConfig = await loadConfig().catch(() => null);
+  if (!firstConfig) {
+    console.log(`Agent Rooms Hub: remote sync is off. Add ${configFile} to connect this machine.`);
+  }
+  void syncLoop();
+  void heartbeatLoop();
+  void commandLoop();
+  return {
+    stop: () => {
+      stopped = true;
+    }
+  };
+}
+
 // service/main.ts
 var VERSION = 1;
-var DATA_DIR = process.env.OPENCHAMBER_AGENT_ROOMS_DIR?.trim() || path.join(os.homedir(), ".openchamber-agent-rooms");
-var ROOMS_FILE = path.join(DATA_DIR, "rooms.json");
-var MESSAGES_DIR = path.join(DATA_DIR, "messages");
-var WORKSPACE_DIR = path.join(DATA_DIR, "workspace");
-var WAKE_FILE = path.join(DATA_DIR, "wake-state.json");
-var LOCK_DIR = path.join(DATA_DIR, "rooms.lock");
+var SERVICE_VERSION = "0.2.0";
+var DATA_DIR = process.env.OPENCHAMBER_AGENT_ROOMS_DIR?.trim() || path2.join(os.homedir(), ".openchamber-agent-rooms");
+var ROOMS_FILE = path2.join(DATA_DIR, "rooms.json");
+var MESSAGES_DIR = path2.join(DATA_DIR, "messages");
+var WORKSPACE_DIR = path2.join(DATA_DIR, "workspace");
+var WAKE_FILE = path2.join(DATA_DIR, "wake-state.json");
+var LOCK_DIR = path2.join(DATA_DIR, "rooms.lock");
 var SERVICE_DATA_DIR = process.env.OPENCHAMBER_SERVICE_DATA_DIR?.trim();
 var LEADS_DIR_OVERRIDE = process.env.OPENCHAMBER_AGENT_ROOMS_LEADS_DIR?.trim();
 var LEAD_ID_RE = /^ses_[A-Za-z0-9]+$/;
@@ -220,6 +1032,11 @@ var WAKE_HUMAN_LIMIT = 10;
 var WAKE_WINDOW_MS = 36e5;
 var WAKE_DEBOUNCE_MS = 2e3;
 var WAKE_AGENT_DEBOUNCE_MS = 3e4;
+var WAKE_RECEIPT_TIMEOUT_MS = (() => {
+  const raw = Number(process.env.OPENCHAMBER_AGENT_ROOMS_RECEIPT_MS);
+  return Number.isFinite(raw) && raw >= 300 ? Math.min(raw, 6e4) : 12e3;
+})();
+var WAKE_RECEIPT_POLL_MS = 400;
 var MAX_WAKE_TARGETS = 12;
 var MAX_PROMPT_CHARS = 6e3;
 var MAX_TEXT = 6e3;
@@ -227,12 +1044,13 @@ var MAX_DOC_BYTES = 256 * 1024;
 var MAX_DOCS_PER_ROOM = 100;
 var MAX_DOC_TITLE = 120;
 var MAX_DOC_SUMMARY = 240;
+var MAX_DOC_REFS = 8;
 var DOC_ID_RE = /^d_[a-z0-9_]+$/;
-var TICKETS_DIR = path.join(DATA_DIR, "tickets");
+var TICKETS_DIR = path2.join(DATA_DIR, "tickets");
 var MAX_TICKETS_PER_ROOM = 500;
-var MAX_TICKET_TITLE = 160;
-var MAX_TICKET_DESCRIPTION = 2e4;
-var MAX_TICKET_COMMENT = 2e3;
+var MAX_TICKET_TITLE2 = 160;
+var MAX_TICKET_DESCRIPTION2 = 2e4;
+var MAX_TICKET_COMMENT2 = 2e3;
 var MAX_TICKET_EVENTS = 500;
 var TICKET_ID_RE = /^t_[a-z0-9_]+$/;
 var TICKET_STATUSES = ["open", "doing", "blocked", "done", "cancelled"];
@@ -249,11 +1067,17 @@ if (!port || !token) {
 }
 var host = createServiceHost({ env: process.env });
 var HANDLE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
-var sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+var HUMAN_ALIASES = /* @__PURE__ */ new Set(["user", "you", "human"]);
+var sleep2 = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 var normalize = (value) => String(value ?? "").trim().toLowerCase();
 var budgetCount = (value, max) => Math.min(max, Math.max(0, Math.floor(Number(value) || 0)));
 var slugify = (value) => normalize(value).replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
-var newId = (prefix) => `${prefix}_${Date.now().toString(36)}_${randomBytes(3).toString("hex")}`;
+var newId2 = (prefix) => `${prefix}_${Date.now().toString(36)}_${randomBytes2(3).toString("hex")}`;
+function formatBytes(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
 var emptyStore = () => ({ v: VERSION, rooms: [] });
 var defaultWakeState = () => ({
   v: VERSION,
@@ -263,11 +1087,11 @@ var defaultWakeState = () => ({
   pending: {}
 });
 async function ensureDirs() {
-  await fs.mkdir(MESSAGES_DIR, { recursive: true });
+  await fs2.mkdir(MESSAGES_DIR, { recursive: true });
 }
 async function readStore() {
   try {
-    const raw = await fs.readFile(ROOMS_FILE, "utf8");
+    const raw = await fs2.readFile(ROOMS_FILE, "utf8");
     const parsed = JSON.parse(raw);
     if (!parsed || parsed.v !== VERSION || !Array.isArray(parsed.rooms)) return emptyStore();
     return parsed;
@@ -278,34 +1102,34 @@ async function readStore() {
 }
 async function writeStore(store) {
   await ensureDirs();
-  const tmp = `${ROOMS_FILE}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(store, null, 2), "utf8");
-  await fs.rename(tmp, ROOMS_FILE);
+  const tmp = `${ROOMS_FILE}.${process.pid}.${randomBytes2(4).toString("hex")}.tmp`;
+  await fs2.writeFile(tmp, JSON.stringify(store, null, 2), "utf8");
+  await fs2.rename(tmp, ROOMS_FILE);
 }
 async function acquireLock() {
   await ensureDirs();
   const started = Date.now();
   for (; ; ) {
     try {
-      await fs.mkdir(LOCK_DIR);
+      await fs2.mkdir(LOCK_DIR);
       return;
     } catch (error) {
       if (error?.code !== "EEXIST") throw error;
       try {
-        const stat = await fs.stat(LOCK_DIR);
+        const stat = await fs2.stat(LOCK_DIR);
         if (Date.now() - stat.mtimeMs > 5e3) {
-          await fs.rm(LOCK_DIR, { recursive: true, force: true });
+          await fs2.rm(LOCK_DIR, { recursive: true, force: true });
           continue;
         }
       } catch {
       }
       if (Date.now() - started > 6e3) throw new Error("the rooms store is busy; try again");
-      await sleep(25 + Math.floor(Math.random() * 40));
+      await sleep2(25 + Math.floor(Math.random() * 40));
     }
   }
 }
 async function releaseLock() {
-  await fs.rm(LOCK_DIR, { recursive: true, force: true }).catch(() => void 0);
+  await fs2.rm(LOCK_DIR, { recursive: true, force: true }).catch(() => void 0);
 }
 async function withStore(mutate) {
   await acquireLock();
@@ -324,17 +1148,17 @@ function findRoom(store, ref) {
   return store.rooms.find((room) => room.id === ref || normalize(room.name) === needle || slugify(room.name) === needle) ?? null;
 }
 function workspaceDir(roomId) {
-  return path.join(WORKSPACE_DIR, roomId);
+  return path2.join(WORKSPACE_DIR, roomId);
 }
 function docIndexFile(roomId) {
-  return path.join(workspaceDir(roomId), "index.json");
+  return path2.join(workspaceDir(roomId), "index.json");
 }
 function emptyDocIndex() {
   return { v: 1, docs: [] };
 }
 async function readDocIndex(roomId) {
   try {
-    const raw = await fs.readFile(docIndexFile(roomId), "utf8");
+    const raw = await fs2.readFile(docIndexFile(roomId), "utf8");
     const parsed = JSON.parse(raw);
     if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.docs)) return emptyDocIndex();
     return {
@@ -348,19 +1172,19 @@ async function readDocIndex(roomId) {
 }
 async function writeDocIndex(roomId, index) {
   const dir = workspaceDir(roomId);
-  await fs.mkdir(dir, { recursive: true });
+  await fs2.mkdir(dir, { recursive: true });
   const target = docIndexFile(roomId);
-  const tmp = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(index, null, 2), "utf8");
-  await fs.rename(tmp, target);
+  const tmp = `${target}.${process.pid}.${randomBytes2(4).toString("hex")}.tmp`;
+  await fs2.writeFile(tmp, JSON.stringify(index, null, 2), "utf8");
+  await fs2.rename(tmp, target);
 }
 function docContentFile(roomId, doc) {
   if (!DOC_ID_RE.test(doc.id)) throw new HttpError(400, "The document id is not valid.");
-  return path.join(workspaceDir(roomId), `${doc.id}.${doc.format === "text" ? "txt" : "md"}`);
+  return path2.join(workspaceDir(roomId), `${doc.id}.${doc.format === "text" ? "txt" : "md"}`);
 }
 async function readDocContent(roomId, doc) {
   try {
-    return await fs.readFile(docContentFile(roomId, doc), "utf8");
+    return await fs2.readFile(docContentFile(roomId, doc), "utf8");
   } catch (error) {
     if (error?.code === "ENOENT") return "";
     throw error;
@@ -368,19 +1192,50 @@ async function readDocContent(roomId, doc) {
 }
 async function writeDocContent(roomId, doc, content) {
   const dir = workspaceDir(roomId);
-  await fs.mkdir(dir, { recursive: true });
+  await fs2.mkdir(dir, { recursive: true });
   const target = docContentFile(roomId, doc);
-  const tmp = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  await fs.writeFile(tmp, content, "utf8");
-  await fs.rename(tmp, target);
+  const tmp = `${target}.${process.pid}.${randomBytes2(4).toString("hex")}.tmp`;
+  await fs2.writeFile(tmp, content, "utf8");
+  await fs2.rename(tmp, target);
 }
 async function removeDocContent(roomId, doc) {
-  await fs.rm(docContentFile(roomId, doc), { force: true }).catch(() => void 0);
+  await fs2.rm(docContentFile(roomId, doc), { force: true }).catch(() => void 0);
 }
 function findDoc(index, ref) {
   const needle = normalize(ref);
   if (!needle) return null;
   return index.docs.find((doc) => doc.id === ref || normalize(doc.title) === needle) ?? null;
+}
+function docRef(doc) {
+  return { id: doc.id, title: doc.title, rev: doc.rev, bytes: doc.bytes };
+}
+function resolveDocRefs(index, text, values) {
+  const refs = [];
+  const seen = /* @__PURE__ */ new Set();
+  const missing = [];
+  const unresolved = [];
+  const explicit = Array.isArray(values) ? values : [];
+  if (explicit.length > MAX_DOC_REFS) return { refs, missing, unresolved, overflow: true };
+  const add = (doc) => {
+    if (!doc || seen.has(doc.id)) return;
+    if (refs.length >= MAX_DOC_REFS) return;
+    seen.add(doc.id);
+    refs.push(docRef(doc));
+  };
+  for (const value of explicit) {
+    const raw = String(value ?? "").trim();
+    if (!raw) continue;
+    const doc = findDoc(index, raw);
+    if (doc) add(doc);
+    else missing.push(raw);
+  }
+  for (const match of String(text).matchAll(/d_[a-z0-9_]+/g)) {
+    if (seen.has(match[0])) continue;
+    const doc = findDoc(index, match[0]);
+    if (doc) add(doc);
+    else if (!unresolved.includes(match[0])) unresolved.push(match[0]);
+  }
+  return { refs, missing, unresolved, overflow: false };
 }
 function cleanDocTitle(value) {
   const title = String(value ?? "").trim().replace(/\s+/g, " ");
@@ -422,14 +1277,10 @@ function docView(doc) {
     rev: doc.rev
   };
 }
-async function appendDocEvent(room, text) {
-  await appendMessage(room.id, messageFor(
-    room,
-    { kind: "system", handle: "rooms" },
-    text,
-    [],
-    true
-  ));
+async function appendDocEvent(room, text, doc) {
+  const message = messageFor(room, { kind: "system", handle: "rooms" }, text, [], true);
+  if (doc) message.docRefs = [docRef(doc)];
+  await appendMessage(room.id, message);
 }
 function memberOf(room, sessionId) {
   return room.members.find((member) => member.sessionId === sessionId) ?? null;
@@ -448,12 +1299,12 @@ function leadsCandidates() {
   if (LEADS_DIR_OVERRIDE) return [LEADS_DIR_OVERRIDE];
   const candidates = [];
   if (SERVICE_DATA_DIR) {
-    candidates.push(path.join(path.resolve(SERVICE_DATA_DIR, "..", ".."), "leads"));
+    candidates.push(path2.join(path2.resolve(SERVICE_DATA_DIR, "..", ".."), "leads"));
   }
-  const configHome = process.env.XDG_CONFIG_HOME?.trim() || path.join(os.homedir(), ".config");
-  candidates.push(path.join(configHome, "openchamber", "leads"));
-  if (process.env.APPDATA) candidates.push(path.join(process.env.APPDATA, "OpenChamber", "leads"));
-  candidates.push(path.join(os.homedir(), "Library", "Application Support", "openchamber", "leads"));
+  const configHome = process.env.XDG_CONFIG_HOME?.trim() || path2.join(os.homedir(), ".config");
+  candidates.push(path2.join(configHome, "openchamber", "leads"));
+  if (process.env.APPDATA) candidates.push(path2.join(process.env.APPDATA, "OpenChamber", "leads"));
+  candidates.push(path2.join(os.homedir(), "Library", "Application Support", "openchamber", "leads"));
   return [...new Set(candidates)];
 }
 var leadCache = { at: 0, dir: null, ids: [] };
@@ -462,7 +1313,7 @@ async function leadSnapshot() {
   let dir = null;
   for (const candidate of leadsCandidates()) {
     try {
-      const stat = await fs.stat(candidate);
+      const stat = await fs2.stat(candidate);
       if (stat.isDirectory()) {
         dir = candidate;
         break;
@@ -473,7 +1324,7 @@ async function leadSnapshot() {
   let ids = [];
   if (dir) {
     try {
-      ids = (await fs.readdir(dir)).filter((name) => name.endsWith(".md")).map((name) => name.endsWith(".entry.md") ? name.slice(0, -".entry.md".length) : name.slice(0, -".md".length)).filter((id) => LEAD_ID_RE.test(id)).sort();
+      ids = (await fs2.readdir(dir)).filter((name) => name.endsWith(".md")).map((name) => name.endsWith(".entry.md") ? name.slice(0, -".entry.md".length) : name.slice(0, -".md".length)).filter((id) => LEAD_ID_RE.test(id)).sort();
     } catch {
       ids = [];
     }
@@ -493,16 +1344,16 @@ function uniqueHandle(room, desired, sessionId) {
   return candidate;
 }
 function roomFile(roomId) {
-  return path.join(MESSAGES_DIR, `${roomId}.jsonl`);
+  return path2.join(MESSAGES_DIR, `${roomId}.jsonl`);
 }
 async function appendMessage(roomId, message) {
   await ensureDirs();
-  await fs.appendFile(roomFile(roomId), `${JSON.stringify(message)}
+  await fs2.appendFile(roomFile(roomId), `${JSON.stringify(message)}
 `, "utf8");
 }
 async function readMessages(roomId) {
   try {
-    const raw = await fs.readFile(roomFile(roomId), "utf8");
+    const raw = await fs2.readFile(roomFile(roomId), "utf8");
     const messages = [];
     for (const line of raw.split("\n")) {
       if (!line.trim()) continue;
@@ -521,7 +1372,7 @@ async function readMessages(roomId) {
 function messageFor(room, author, text, mentions, silent = false, topic) {
   return {
     v: VERSION,
-    id: newId("m"),
+    id: newId2("m"),
     roomId: room.id,
     ts: Date.now(),
     author,
@@ -531,18 +1382,46 @@ function messageFor(room, author, text, mentions, silent = false, topic) {
     ...topic ? { topic } : {}
   };
 }
-function parseMentions(text, explicit) {
+function humanMentionHandle(room) {
+  for (const handle of ["user", "you", "human"]) {
+    if (!room.members.some((member) => member.handle === handle)) return handle;
+  }
+  return null;
+}
+function canonicalMention(value, room) {
+  const handle = normalize(value).replace(/^@/, "");
+  if (!HANDLE_RE.test(handle)) return null;
+  if (HUMAN_ALIASES.has(handle) && !room.members.some((member) => member.handle === handle)) {
+    return humanMentionHandle(room) ?? handle;
+  }
+  return handle;
+}
+function parseMentions(text, explicit, room) {
   const found = /* @__PURE__ */ new Set();
   for (const match of String(text).matchAll(/@([a-zA-Z0-9][a-zA-Z0-9_-]{0,31})/g)) {
-    found.add(normalize(match[1]));
+    const handle = canonicalMention(match[1], room);
+    if (handle) found.add(handle);
   }
   if (Array.isArray(explicit)) {
     for (const value of explicit) {
-      const handle = normalize(value).replace(/^@/, "");
-      if (HANDLE_RE.test(handle)) found.add(handle);
+      const handle = canonicalMention(value, room);
+      if (handle) found.add(handle);
     }
   }
   return [...found];
+}
+function mentionsUser(message, room) {
+  if (message.author.kind !== "agent") return false;
+  const humanHandle = humanMentionHandle(room);
+  if (humanHandle && Array.isArray(message.mentions) && message.mentions.some((handle) => normalize(handle) === humanHandle)) {
+    return true;
+  }
+  const members = new Set(room.members.map((member) => member.handle));
+  for (const match of String(message.text).matchAll(/@([a-zA-Z0-9][a-zA-Z0-9_-]{0,31})/g)) {
+    const handle = normalize(match[1]);
+    if (HUMAN_ALIASES.has(handle) && !members.has(handle)) return true;
+  }
+  return false;
 }
 function visibleMessages(room, member, messages) {
   return messages.filter((message) => message.author.kind !== "system" && message.ts > (member.lastReadAt ?? 0) && message.author.sessionId !== member.sessionId).length;
@@ -550,7 +1429,7 @@ function visibleMessages(room, member, messages) {
 var wakeState = defaultWakeState();
 async function loadWakeState() {
   try {
-    const raw = await fs.readFile(WAKE_FILE, "utf8");
+    const raw = await fs2.readFile(WAKE_FILE, "utf8");
     const parsed = JSON.parse(raw);
     if (!parsed || parsed.v !== VERSION) return;
     const saved = parsed.budget ?? { windowStart: Date.now(), agent: 0, human: 0 };
@@ -611,9 +1490,9 @@ function flushWakeState() {
   const payload = JSON.stringify(wakeState, null, 2);
   saveChain = saveChain.then(async () => {
     await ensureDirs();
-    const tmp = `${WAKE_FILE}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-    await fs.writeFile(tmp, payload, "utf8");
-    await fs.rename(tmp, WAKE_FILE);
+    const tmp = `${WAKE_FILE}.${process.pid}.${randomBytes2(4).toString("hex")}.tmp`;
+    await fs2.writeFile(tmp, payload, "utf8");
+    await fs2.rename(tmp, WAKE_FILE);
   }).catch((error) => {
     console.warn("Agent Rooms: could not save wake state:", error);
   });
@@ -787,6 +1666,29 @@ function composeWake(groups) {
   lines.push("Answer in the room, not in this chat; this is only the notification.");
   return lines.join("\n").slice(0, MAX_PROMPT_CHARS);
 }
+var WakeNotDeliveredError = class extends Error {
+  code = "WAKE_NOT_DELIVERED";
+  constructor() {
+    super("the session stayed idle after the wake prompt");
+    this.name = "WakeNotDeliveredError";
+  }
+};
+async function waitForWakeStart(sessionId) {
+  const deadline = Date.now() + WAKE_RECEIPT_TIMEOUT_MS;
+  let last = "unknown";
+  while (Date.now() < deadline) {
+    try {
+      const { status } = await host.sessions.status(sessionId);
+      last = status;
+      if (status !== "idle") return true;
+    } catch {
+      return true;
+    }
+    await new Promise((resolve) => setTimeout(resolve, WAKE_RECEIPT_POLL_MS));
+  }
+  console.warn(`Agent Rooms: ${sessionId} stayed ${last} after the wake prompt; re-queueing it`);
+  return false;
+}
 async function deliverWake(sessionId) {
   if (delivering.has(sessionId)) {
     armWake(sessionId, WAKE_DEBOUNCE_MS, "agent");
@@ -834,8 +1736,12 @@ async function deliverWake(sessionId) {
     budgetWindow = wakeState.budget.windowStart;
     budgetKind = kind;
     budgetTaken = true;
+    const before = await host.sessions.status(sessionId).catch(() => null);
     const prompt = composeWake(groups);
     await host.sessions.send(sessionId, prompt);
+    if (before?.status === "idle" && !await waitForWakeStart(sessionId)) {
+      throw new WakeNotDeliveredError();
+    }
     budgetTaken = false;
     if (forgetPending(sessionId, messages)) await flushWakeState();
     await emit("wake", {
@@ -874,6 +1780,8 @@ function wakeErrorText(error) {
       return "the session no longer exists";
     case "HOST_UNAVAILABLE":
       return "OpenChamber did not answer";
+    case "WAKE_NOT_DELIVERED":
+      return "the session stayed idle after the wake prompt";
     default:
       return typeof code === "string" && code ? `the host refused the wake (${code})` : "the host did not accept the wake";
   }
@@ -949,7 +1857,7 @@ async function scan() {
   try {
     let roomsChanged = false;
     try {
-      const stat = await fs.stat(ROOMS_FILE);
+      const stat = await fs2.stat(ROOMS_FILE);
       if (stat.mtimeMs !== storeMtime) {
         storeMtime = stat.mtimeMs;
         roomsChanged = true;
@@ -1044,6 +1952,7 @@ function roomView(room, last, messageCount) {
     name: room.name,
     createdAt: room.createdAt,
     notify: room.notify,
+    remote: room.remote === true,
     owner: room.owner ?? (room.createdBy === "user" ? "you" : void 0),
     leadSessionId: leadSessionOf(room),
     members: room.members.map((member) => ({
@@ -1070,10 +1979,17 @@ async function stateAnswer() {
     const docs = await readDocIndex(room.id);
     const tickets = await readTicketStore(room.id).catch(() => null);
     const ticketList = tickets?.tickets ?? [];
+    const lastMentionAt = messages.reduce(
+      (max, message) => mentionsUser(message, room) ? Math.max(max, message.ts) : max,
+      0
+    );
     rooms.push({
       ...roomView(room, messages[messages.length - 1] ?? null, messages.length),
+      lastMentionAt,
       docCount: docs.docs.length,
+      docUpdatedAt: docs.docs.reduce((max, doc) => Math.max(max, doc.updatedAt), 0),
       ticketCount: ticketList.filter(isActiveTicket).length,
+      ticketTotal: ticketList.length,
       ticketUpdatedAt: ticketList.reduce((max, ticket) => Math.max(max, ticket.updatedAt), 0)
     });
   }
@@ -1123,7 +2039,7 @@ async function createDoc(roomId, input) {
     const now = Date.now();
     const author = { kind: "user", handle: "you" };
     const doc = {
-      id: newId("d"),
+      id: newId2("d"),
       roomId: room.id,
       title,
       format,
@@ -1138,7 +2054,11 @@ async function createDoc(roomId, input) {
     await writeDocContent(room.id, doc, content);
     index.docs.push(doc);
     await writeDocIndex(room.id, index);
-    await appendDocEvent(room, `Document "${title}" added by the user (${doc.id}).`);
+    await appendDocEvent(
+      room,
+      `Document "${title}" added by the user (${doc.id}, rev ${doc.rev}, ${formatBytes(doc.bytes)}).`,
+      doc
+    );
     return docView(doc);
   });
 }
@@ -1173,7 +2093,11 @@ async function updateDoc(roomId, docId, input) {
     if (format !== doc.format) await removeDocContent(room.id, doc);
     index.docs = index.docs.map((entry) => entry.id === doc.id ? next : entry);
     await writeDocIndex(room.id, index);
-    await appendDocEvent(room, `Document "${title}" updated by the user (${doc.id}).`);
+    await appendDocEvent(
+      room,
+      `Document "${title}" updated by the user (${doc.id}, rev ${next.rev}, ${formatBytes(next.bytes)}).`,
+      next
+    );
     return docView(next);
   });
 }
@@ -1187,7 +2111,11 @@ async function deleteDoc(roomId, docId) {
     await removeDocContent(room.id, doc);
     index.docs = index.docs.filter((entry) => entry.id !== doc.id);
     await writeDocIndex(room.id, index);
-    await appendDocEvent(room, `Document "${doc.title}" removed by the user (${doc.id}).`);
+    await appendDocEvent(
+      room,
+      `Document "${doc.title}" removed by the user (${doc.id}, last rev ${doc.rev}, ${formatBytes(doc.bytes)}).`,
+      doc
+    );
     return { removed: true, id: doc.id };
   });
 }
@@ -1219,14 +2147,14 @@ var TICKET_PRIORITY_WEIGHT = {
 };
 function ticketFile(roomId) {
   if (!/^r_[a-z0-9_]+$/.test(roomId)) throw new HttpError(400, "The room id is not valid.");
-  return path.join(TICKETS_DIR, `${roomId}.json`);
+  return path2.join(TICKETS_DIR, `${roomId}.json`);
 }
 function emptyTicketStore() {
   return { v: 1, next: 1, tickets: [] };
 }
 async function readTicketStore(roomId) {
   try {
-    const raw = await fs.readFile(ticketFile(roomId), "utf8");
+    const raw = await fs2.readFile(ticketFile(roomId), "utf8");
     const parsed = JSON.parse(raw);
     if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.tickets)) return emptyTicketStore();
     return {
@@ -1240,11 +2168,11 @@ async function readTicketStore(roomId) {
   }
 }
 async function writeTicketStore(roomId, store) {
-  await fs.mkdir(TICKETS_DIR, { recursive: true });
+  await fs2.mkdir(TICKETS_DIR, { recursive: true });
   const target = ticketFile(roomId);
-  const tmp = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(store, null, 2), "utf8");
-  await fs.rename(tmp, target);
+  const tmp = `${target}.${process.pid}.${randomBytes2(4).toString("hex")}.tmp`;
+  await fs2.writeFile(tmp, JSON.stringify(store, null, 2), "utf8");
+  await fs2.rename(tmp, target);
 }
 function findTicket(store, ref) {
   const raw = String(ref ?? "").trim();
@@ -1255,23 +2183,23 @@ function findTicket(store, ref) {
 function cleanTicketTitle(value) {
   const title = String(value ?? "").trim().replace(/\s+/g, " ");
   if (!title) throw new HttpError(400, "Ticket title is required.");
-  if (title.length > MAX_TICKET_TITLE) {
-    throw new HttpError(400, `Ticket title is longer than ${MAX_TICKET_TITLE} characters.`);
+  if (title.length > MAX_TICKET_TITLE2) {
+    throw new HttpError(400, `Ticket title is longer than ${MAX_TICKET_TITLE2} characters.`);
   }
   return title;
 }
 function cleanTicketDescription(value) {
   const description = String(value ?? "");
-  if (description.length > MAX_TICKET_DESCRIPTION) {
-    throw new HttpError(400, `Ticket description is longer than ${MAX_TICKET_DESCRIPTION} characters.`);
+  if (description.length > MAX_TICKET_DESCRIPTION2) {
+    throw new HttpError(400, `Ticket description is longer than ${MAX_TICKET_DESCRIPTION2} characters.`);
   }
   return description;
 }
 function cleanTicketComment(value) {
   const comment = String(value ?? "").trim();
   if (!comment) throw new HttpError(400, "The note is empty.");
-  if (comment.length > MAX_TICKET_COMMENT) {
-    throw new HttpError(400, `A note is limited to ${MAX_TICKET_COMMENT} characters.`);
+  if (comment.length > MAX_TICKET_COMMENT2) {
+    throw new HttpError(400, `A note is limited to ${MAX_TICKET_COMMENT2} characters.`);
   }
   return comment;
 }
@@ -1403,7 +2331,7 @@ async function createTicket(roomId, input, actor = PANEL_AUTHOR) {
     const assignee = resolveTicketAssignee(room, input.assignee, actor) ?? null;
     const now = Date.now();
     const ticket = {
-      id: newId("t"),
+      id: newId2("t"),
       roomId: room.id,
       num: ticketStore.next,
       title,
@@ -1530,7 +2458,7 @@ async function createRoom(name) {
     const existing = findRoom(store, clean);
     if (existing) throw new HttpError(409, `A room named "${existing.name}" already exists.`);
     const room = {
-      id: newId("r"),
+      id: newId2("r"),
       name: clean,
       createdAt: Date.now(),
       createdBy: "user",
@@ -1556,6 +2484,17 @@ async function patchRoom(roomId, patch) {
     if (!room) throw new HttpError(404, "Room not found.");
     if (patch.notify !== void 0 && patch.notify !== "mentions" && patch.notify !== "all") {
       throw new HttpError(400, 'notify must be "mentions" or "all".');
+    }
+    if (patch.remote !== void 0) {
+      if (typeof patch.remote !== "boolean") throw new HttpError(400, "remote must be true or false.");
+      room.remote = patch.remote;
+      await appendMessage(room.id, messageFor(
+        room,
+        { kind: "system", handle: "rooms" },
+        patch.remote ? "Room is now shared to the remote Hub." : "Room is no longer shared to the remote Hub.",
+        [],
+        true
+      ));
     }
     if (patch.name !== void 0) {
       const name = String(patch.name).trim();
@@ -1664,26 +2603,104 @@ async function removeMember(roomId, input) {
     return { room, removed: true, nextLead };
   });
 }
-async function postAsUser(roomId, input) {
+async function postAsUser(roomId, input, remote) {
   const text = String(input.text ?? "").trim();
   if (!text) throw new HttpError(400, "Message text is empty.");
   if (text.length > MAX_TEXT) throw new HttpError(400, `Message text is longer than ${MAX_TEXT} characters.`);
-  const desired = parseMentions(text, input.mentions);
   const result = await withStore(async (store) => {
     const room = findRoom(store, roomId);
     if (!room) throw new HttpError(404, "Room not found.");
+    if (remote) {
+      if (room.remote !== true) throw new HttpError(403, "This room is no longer shared.");
+      const previous = (await readMessages(room.id)).find((entry) => entry.remoteCommandId === remote.id);
+      if (previous) return { message: previous, humanMentioned: false, targets: [], docRefs: previous.docRefs ?? [], unresolvedDocs: [] };
+      if (remote.expiresAt <= Date.now()) throw new HttpError(409, "The remote command expired.");
+    }
+    const docIndex = await readDocIndex(room.id);
+    const cited = resolveDocRefs(docIndex, text, input.docs);
+    if (cited.overflow) throw new HttpError(400, `docs is limited to ${MAX_DOC_REFS} documents.`);
+    if (cited.missing.length) {
+      throw new HttpError(400, `No document matches "${cited.missing[0]}" in this room.`);
+    }
+    const desired = parseMentions(text, input.mentions, room);
+    const humanHandle = humanMentionHandle(room);
     const known = new Set(room.members.map((member) => member.handle));
-    const mentions = desired.filter((handle) => handle === "everyone" || known.has(handle));
-    const message = messageFor(room, { kind: "user", handle: "you" }, text, mentions);
+    const mentions = desired.filter((handle) => handle === "everyone" || handle === humanHandle || known.has(handle));
+    const message = messageFor(room, { kind: "user", handle: remote ? "remote-admin" : "you" }, text, mentions);
+    if (remote) message.remoteCommandId = remote.id;
+    if (cited.refs.length) message.docRefs = cited.refs;
     await appendMessage(room.id, message);
     return {
       message,
-      targets: mentions.includes("everyone") ? room.members.map((member) => member.handle) : mentions
+      humanMentioned: Boolean(humanHandle) && mentions.includes(humanHandle),
+      targets: mentions.includes("everyone") ? room.members.map((member) => member.handle) : mentions.filter((handle) => handle !== humanHandle),
+      docRefs: cited.refs,
+      unresolvedDocs: cited.unresolved
     };
   });
   void emit("message", { roomId, message: result.message });
   void emit("rooms-changed", { at: Date.now() });
   return result;
+}
+var MAX_SYNC_PAGE = 500;
+async function syncRoomMessages(roomId, url) {
+  const store = await readStore();
+  const room = findRoom(store, roomId);
+  if (!room) throw new HttpError(404, "Room not found.");
+  if (room.remote !== true) throw new HttpError(403, "This room is not shared to the remote Hub.");
+  const messages = await readMessages(room.id);
+  const after = url.searchParams.get("after") ?? "";
+  let selected = messages;
+  if (after) {
+    const index = messages.findIndex((message) => message.id === after);
+    selected = index >= 0 ? messages.slice(index + 1) : messages;
+  }
+  const limit = Math.min(MAX_SYNC_PAGE, Math.max(1, Number(url.searchParams.get("limit")) || 200));
+  const sliced = selected.slice(0, limit);
+  return {
+    messages: sliced,
+    lastId: sliced[sliced.length - 1]?.id ?? after,
+    remaining: Math.max(0, selected.length - sliced.length)
+  };
+}
+async function syncRoomDocs(roomId) {
+  const store = await readStore();
+  const room = findRoom(store, roomId);
+  if (!room) throw new HttpError(404, "Room not found.");
+  if (room.remote !== true) throw new HttpError(403, "This room is not shared to the remote Hub.");
+  const index = await readDocIndex(room.id);
+  const docs = [];
+  for (const doc of index.docs) {
+    docs.push({ ...docView(doc), content: await readDocContent(room.id, doc) });
+  }
+  return { roomId: room.id, docs };
+}
+async function syncRoomTickets(roomId) {
+  const store = await readStore();
+  const room = findRoom(store, roomId);
+  if (!room) throw new HttpError(404, "Room not found.");
+  if (room.remote !== true) throw new HttpError(403, "This room is not shared to the remote Hub.");
+  const ticketStore = await readTicketStore(room.id);
+  return {
+    roomId: room.id,
+    tickets: ticketStore.tickets.map(ticketDetail)
+  };
+}
+async function syncRoomRuntime(roomId) {
+  const store = await readStore();
+  const room = findRoom(store, roomId);
+  if (!room) throw new HttpError(404, "Room not found.");
+  if (room.remote !== true) throw new HttpError(403, "This room is not shared to the remote Hub.");
+  const at = Date.now();
+  const members = await Promise.all(room.members.slice(0, 50).map(async (member) => {
+    try {
+      const status = await host.sessions.status(member.sessionId);
+      return { handle: member.handle, status: status.status, at };
+    } catch {
+      return { handle: member.handle, status: "unknown", at };
+    }
+  }));
+  return { roomId: room.id, members };
 }
 var HttpError = class extends Error {
   status;
@@ -1695,6 +2712,28 @@ var HttpError = class extends Error {
 async function route(method, url, body) {
   const pathname = url.pathname;
   if (pathname === "/state" && method === "GET") return stateAnswer();
+  const remoteMessage = pathname.match(/^\/sync\/rooms\/([^/]+)\/message$/);
+  if (remoteMessage && method === "POST") {
+    const input = parseJson(body);
+    if (typeof input.commandId !== "string" || !/^cmd_[a-z0-9_]+$/.test(input.commandId) || typeof input.expiresAt !== "number" || !Number.isFinite(input.expiresAt)) {
+      throw new HttpError(400, "A valid remote command identity and expiry are required.");
+    }
+    return postAsUser(decodeURIComponent(remoteMessage[1]), input, { id: input.commandId, expiresAt: input.expiresAt });
+  }
+  const syncMatch = pathname.match(/^\/sync\/rooms\/([^/]+)\/(messages|docs|tickets|runtime)$/);
+  if (syncMatch) {
+    if (method !== "GET") throw new HttpError(404, "Not found.");
+    let roomId2;
+    try {
+      roomId2 = decodeURIComponent(syncMatch[1]);
+    } catch {
+      throw new HttpError(400, "The room id is not valid URL encoding.");
+    }
+    if (syncMatch[2] === "messages") return syncRoomMessages(roomId2, url);
+    if (syncMatch[2] === "docs") return syncRoomDocs(roomId2);
+    if (syncMatch[2] === "tickets") return syncRoomTickets(roomId2);
+    return syncRoomRuntime(roomId2);
+  }
   if (pathname === "/rooms" && method === "POST") {
     const input = parseJson(body);
     const room = await createRoom(String(input.name ?? ""));
@@ -1808,6 +2847,9 @@ async function route(method, url, body) {
       const index = messages.findIndex((message) => message.id === after);
       selected = index >= 0 ? messages.slice(index + 1) : messages;
     }
+    if (url.searchParams.get("mention") === "user") {
+      selected = selected.filter((message) => mentionsUser(message, room));
+    }
     const sliced = selected.slice(-limit);
     return {
       messages: sliced,
@@ -1854,6 +2896,14 @@ async function main() {
     server.listen(port, "127.0.0.1", () => resolve());
   });
   console.log(`Agent Rooms service on 127.0.0.1:${port} (store: ${DATA_DIR})`);
+  void startRemote({
+    dataDir: DATA_DIR,
+    localUrl: `http://127.0.0.1:${port}`,
+    localToken: token,
+    version: SERVICE_VERSION
+  }).catch((error) => {
+    console.warn("Agent Rooms Hub: remote client stopped:", error);
+  });
   void scan();
   setInterval(() => {
     void scan();
