@@ -10,14 +10,14 @@
 // Security boundary:
 // - only rooms with `remote: true` are mirrored;
 // - OpenCode session ids never leave this machine; only member handles do;
-// - the node opens outbound HTTPS to the Hub and never listens for the Hub;
+// - the node opens an outbound HTTPS connection to the Hub and never listens for the Hub;
 // - remote messages and ticket changes are applied by the local service, so the
 //   normal wake budget and mention rules still apply.
 
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
-import { vpnUrl } from '../shared/vpn.ts';
+import { hubUrl } from '../shared/vpn.ts';
 
 import {
   MAX_SYNC_EVENTS_PER_BATCH,
@@ -50,7 +50,7 @@ type HubConfig = {
   registrationToken?: string;
   nodeSecret?: string;
   nodeId?: string;
-  allowVpnHttp: boolean;
+  allowPrivateHttp: boolean;
   shareRuntime: boolean;
   enableTicketWrites: boolean;
 };
@@ -231,8 +231,8 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
     if (!raw) return null;
     const url = normalizeUrl(raw.url);
     try {
-      const parsed = vpnUrl(url);
-      if (parsed.protocol === 'http:' && raw.allowVpnHttp !== true) throw new Error('HTTP requires allowVpnHttp: true, and an encrypted VPN covering the entire connection.');
+      const parsed = hubUrl(url);
+      if (parsed.protocol === 'http:' && raw.allowPrivateHttp !== true && raw.allowVpnHttp !== true) throw new Error('HTTP is only allowed for a private local-development Hub; public Hub URLs must use HTTPS.');
     } catch (error) {
       notice(`Agent Rooms Hub: ${error instanceof Error ? error.message : String(error)}`);
       return null;
@@ -242,7 +242,7 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
     const nodeSecret = String(raw.nodeSecret ?? '').trim() || undefined;
     const nodeId = String(raw.nodeId ?? '').trim() || undefined;
     return { url, name, registrationToken, nodeSecret, nodeId,
-      allowVpnHttp: raw.allowVpnHttp === true, shareRuntime: raw.shareRuntime === true,
+      allowPrivateHttp: raw.allowPrivateHttp === true || raw.allowVpnHttp === true, shareRuntime: raw.shareRuntime === true,
       enableTicketWrites: raw.enableTicketWrites === true };
   };
 

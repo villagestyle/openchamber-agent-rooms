@@ -6,6 +6,7 @@
 // node acknowledgement / result flow. Also checks the console page and the
 // protocol's duplicate protection.
 import assert from 'node:assert/strict';
+import https from 'node:https';
 import { spawn } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import net from 'node:net';
@@ -14,6 +15,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const TEST_CA = await fs.readFile(path.join(ROOT, 'scripts/fixtures/tls/hub-test-cert.pem'));
 const ADMIN = 'hub-test-admin-token-0123456789abcdef-abcdefghijklmnopqrstuvwxyz';
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -48,6 +50,18 @@ const request = async (base, method, pathname, options = {}) => {
   return { status: response.status, text, data, headers: response.headers };
 };
 
+const tlsHealthRequest = (url) => new Promise((resolve, reject) => {
+  const req = https.get(url, { ca: TEST_CA, minVersion: 'TLSv1.2' }, (res) => {
+    const protocol = res.socket?.getProtocol();
+    let body = '';
+    res.setEncoding('utf8');
+    res.on('data', (chunk) => { body += chunk; });
+    res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body, protocol }));
+  });
+  req.setTimeout(5_000, () => req.destroy(new Error('TLS request timed out')));
+  req.on('error', reject);
+});
+
 const main = async () => {
   const checks = [];
   let failures = 0;
@@ -63,7 +77,187 @@ const main = async () => {
     }
   };
 
+  const startupEnv = (overrides) => ({
+    ...process.env,
+    HUB_HOST: '0.0.0.0',
+    HUB_PORT: '0',
+    HUB_DATA_DIR: path.join(os.tmpdir(), `agent-rooms-hub-startup-${process.pid}`),
+    HUB_ADMIN_TOKEN: ADMIN,
+    ...overrides,
+  });
+  const expectStartupFailure = async (extra, expected) => {
+    const child = spawn(process.execPath, ['hub/main.js'], {
+      cwd: ROOT,
+      env: startupEnv(extra),
+      stdio: ['ignore', 'ignore', 'pipe'],
+      windowsHide: true,
+    });
+    let stderr = '';
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk) => { stderr += chunk; });
+    const result = await Promise.race([
+      new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal }))),
+      sleep(10_000).then(() => ({ timeout: true })),
+    ]);
+    if ('timeout' in result) {
+      child.kill();
+      throw new Error(`Hub did not reject invalid startup configuration: ${stderr}`);
+    }
+    assert.notEqual(result.code, 0, stderr);
+    assert.match(stderr, expected);
+  };
+  await check('public HTTP and unguarded wildcard binds are refused at startup', async () => {
+    await expectStartupFailure({
+      HUB_ORIGIN: 'http://203.0.113.10',
+      HUB_ALLOW_WILDCARD_BIND: '1',
+      HUB_ALLOWED_CIDRS: '198.51.100.20/32',
+    }, /public Hub URL must use HTTPS/);
+    await expectStartupFailure({
+      HUB_ORIGIN: 'http://127.0.0.1:8787',
+      HUB_ALLOWED_CIDRS: '127.0.0.1/32',
+    }, /HUB_ALLOW_WILDCARD_BIND=1/);
+    await expectStartupFailure({
+      HUB_ORIGIN: 'http://127.0.0.1:8787',
+      HUB_ALLOW_WILDCARD_BIND: '1',
+      HUB_ALLOWED_CIDRS: '127.0.0.1/32',
+    }, /must bind to a loopback IP/);
+    await expectStartupFailure({
+      HUB_ORIGIN: 'http://127.0.0.1:8787',
+      HUB_HOST: '192.0.2.10',
+      HUB_ALLOWED_CIDRS: '198.51.100.20/32',
+    }, /network listeners require HTTPS/i);
+    await expectStartupFailure({
+      HUB_ORIGIN: 'https://127.0.0.1',
+      HUB_ALLOW_WILDCARD_BIND: '1',
+      HUB_ALLOWED_CIDRS: '0.0.0.0/1,128.0.0.0/1',
+      HUB_TLS_CERT_FILE: path.join(ROOT, 'scripts/fixtures/tls/hub-test-cert.pem'),
+      HUB_TLS_KEY_FILE: path.join(ROOT, 'scripts/fixtures/tls/hub-test-key.pem'),
+    }, /must not allow the entire Internet/);
+  });
+  await check('public HTTPS requires a certificate and private key', async () => {
+    await expectStartupFailure({
+      HUB_ORIGIN: 'https://203.0.113.10',
+      HUB_ALLOW_WILDCARD_BIND: '1',
+      HUB_ALLOWED_CIDRS: '198.51.100.20/32',
+    }, /HUB_TLS_CERT_FILE and HUB_TLS_KEY_FILE are required/);
+    await expectStartupFailure({
+      HUB_ORIGIN: 'https://127.0.0.1',
+      HUB_ALLOW_WILDCARD_BIND: '1',
+      HUB_ALLOWED_CIDRS: '127.0.0.1/32',
+      HUB_TLS_CERT_FILE: path.join(ROOT, 'scripts/fixtures/tls/hub-test-cert.pem'),
+      HUB_TLS_KEY_FILE: path.join(ROOT, 'scripts/fixtures/tls/hub-test-wrong-key.pem'),
+    }, /private key does not match/);
+    await expectStartupFailure({
+      HUB_ORIGIN: 'https://127.0.0.2',
+      HUB_ALLOW_WILDCARD_BIND: '1',
+      HUB_ALLOWED_CIDRS: '127.0.0.1/32',
+      HUB_TLS_CERT_FILE: path.join(ROOT, 'scripts/fixtures/tls/hub-test-cert.pem'),
+      HUB_TLS_KEY_FILE: path.join(ROOT, 'scripts/fixtures/tls/hub-test-key.pem'),
+    }, /SAN does not match/);
+    await expectStartupFailure({
+      HUB_ORIGIN: 'https://127.0.0.1',
+      HUB_ALLOW_WILDCARD_BIND: '1',
+      HUB_ALLOWED_CIDRS: '127.0.0.1/32',
+      HUB_TLS_CERT_FILE: path.join(ROOT, 'scripts/fixtures/tls/hub-test-expired-cert.pem'),
+      HUB_TLS_KEY_FILE: path.join(ROOT, 'scripts/fixtures/tls/hub-test-key.pem'),
+    }, /not currently valid/);
+  });
+
+  await check('HTTPS listener negotiates TLS and serves health with HSTS', async () => {
+    const port = await freePort();
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agent-rooms-hub-tls-'));
+    const base = `https://127.0.0.1:${port}`;
+    const child = spawn(process.execPath, ['hub/main.js'], {
+      cwd: ROOT,
+      env: {
+        ...process.env,
+        HUB_HOST: '127.0.0.1',
+        HUB_PORT: String(port),
+        HUB_ORIGIN: base,
+        HUB_DATA_DIR: dataDir,
+        HUB_ADMIN_TOKEN: ADMIN,
+        HUB_ALLOWED_CIDRS: '127.0.0.1/32',
+        HUB_TLS_CERT_FILE: path.join(ROOT, 'scripts/fixtures/tls/hub-test-cert.pem'),
+        HUB_TLS_KEY_FILE: path.join(ROOT, 'scripts/fixtures/tls/hub-test-key.pem'),
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    let output = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => { output += chunk; });
+    child.stderr.on('data', (chunk) => { output += chunk; });
+    let started = false;
+    try {
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        if (child.exitCode !== null) throw new Error(`TLS Hub exited: ${output}`);
+        try {
+          const response = await tlsHealthRequest(`${base}/health`);
+          assert.equal(response.status, 200, response.body);
+          assert.match(response.protocol, /^TLSv1\.[23]$/);
+          assert.equal(response.headers['strict-transport-security'], 'max-age=31536000');
+          started = true;
+          break;
+        } catch { await sleep(100); }
+      }
+      assert.equal(started, true, `TLS Hub did not start: ${output}`);
+    } finally {
+      child.kill();
+      await Promise.race([
+        new Promise((resolve) => child.once('exit', resolve)),
+        sleep(3_000),
+      ]);
+      await fs.rm(dataDir, { recursive: true, force: true }).catch(() => undefined);
+    }
+  });
+
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agent-rooms-hub-test-'));
+  const aclPort = await freePort();
+  const aclDataDir = path.join(dataDir, 'acl-denied');
+  const aclBase = `http://127.0.0.1:${aclPort}`;
+  const aclChild = spawn(process.execPath, ['hub/main.js'], {
+    cwd: ROOT,
+    env: {
+      ...process.env,
+      HUB_HOST: '127.0.0.1',
+      HUB_PORT: String(aclPort),
+      HUB_DATA_DIR: aclDataDir,
+      HUB_ADMIN_TOKEN: ADMIN,
+      HUB_ALLOWED_CIDRS: '198.51.100.20/32',
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  });
+  const aclState = { exited: false, code: null, output: '' };
+  aclChild.stdout.setEncoding('utf8');
+  aclChild.stderr.setEncoding('utf8');
+  aclChild.stdout.on('data', (chunk) => { aclState.output += chunk; });
+  aclChild.stderr.on('data', (chunk) => { aclState.output += chunk; });
+  aclChild.once('exit', (code) => { aclState.exited = true; aclState.code = code; });
+  try {
+    await check('Hub rejects a non-allowlisted socket peer and ignores spoofed forwarding headers', async () => {
+      let denied;
+      for (let attempt = 0; attempt < 100; attempt += 1) {
+        if (aclState.exited) throw new Error(`ACL Hub exited with ${aclState.code}: ${aclState.output}`);
+        try {
+          denied = await request(aclBase, 'GET', '/health');
+          break;
+        } catch { await sleep(100); }
+      }
+      assert.equal(denied?.status, 403, denied?.text || aclState.output);
+      const spoofed = await request(aclBase, 'GET', '/health', { headers: { 'x-forwarded-for': '198.51.100.20' } });
+      assert.equal(spoofed.status, 403, spoofed.text);
+    });
+  } finally {
+    aclChild.kill();
+    await Promise.race([
+      new Promise((resolve) => aclChild.once('exit', resolve)),
+      sleep(3_000),
+    ]);
+    await fs.rm(aclDataDir, { recursive: true, force: true }).catch(() => undefined);
+  }
+
   const port = await freePort();
   const base = `http://127.0.0.1:${port}`;
   const child = spawn(process.execPath, ['hub/main.js'], {
@@ -74,6 +268,7 @@ const main = async () => {
       HUB_PORT: String(port),
       HUB_DATA_DIR: dataDir,
       HUB_ADMIN_TOKEN: ADMIN,
+      HUB_ALLOWED_CIDRS: '127.0.0.1/32,::1/128',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
@@ -106,6 +301,12 @@ const main = async () => {
       assert.equal(answer.status, 200);
       assert.equal(answer.data.name, 'agent-rooms-hub');
       assert.equal(answer.data.protocolVersion, 1);
+      assert.equal(answer.data.version, '0.2.1');
+    });
+
+    await check('source IP allowlist uses the socket peer, not a forwarding header', async () => {
+      const answer = await fetch(base + '/health', { headers: { 'x-forwarded-for': '203.0.113.77' } });
+      assert.equal(answer.status, 200);
     });
 
     await check('admin routes require the admin token', async () => {
@@ -154,7 +355,7 @@ const main = async () => {
       assert.equal(token.status, 200);
       assert.ok(token.data.token);
       const registered = await request(base, 'POST', '/v1/nodes/register', {
-        body: { token: token.data.token, name: 'Test PC', version: '0.2.0' },
+        body: { token: token.data.token, name: 'Test PC', version: '0.2.1' },
       });
       assert.equal(registered.status, 200);
       assert.match(registered.data.nodeId, /^node_/);
@@ -162,7 +363,7 @@ const main = async () => {
       nodeId = registered.data.nodeId;
       secret = registered.data.nodeSecret;
       const again = await request(base, 'POST', '/v1/nodes/register', {
-        body: { token: token.data.token, name: 'Second try', version: '0.2.0' },
+        body: { token: token.data.token, name: 'Second try', version: '0.2.1' },
       });
       assert.equal(again.status, 401);
     });

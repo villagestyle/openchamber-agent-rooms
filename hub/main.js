@@ -1,27 +1,124 @@
 // hub/main.ts
 import http from "node:http";
+import https from "node:https";
+import { isIP as isIP2 } from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promises as fs } from "node:fs";
-import { createHash as createHash2, randomBytes as randomBytes2, timingSafeEqual as timingSafeEqual2 } from "node:crypto";
+import { createHash as createHash2, createPrivateKey, createPublicKey, randomBytes as randomBytes2, timingSafeEqual as timingSafeEqual2, X509Certificate } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 
 // shared/vpn.ts
 import { isIP } from "node:net";
-function isPrivateAddress(address) {
-  const ip = address.replace(/^\[|\]$/g, "").toLowerCase();
+function addressBytes(value) {
+  let ip = value.trim().replace(/^\[|\]$/g, "").toLowerCase();
   if (isIP(ip) === 4) {
-    const [a, b] = ip.split(".").map(Number);
-    return a === 127 || a === 10 || a === 172 && b >= 16 && b <= 31 || a === 192 && b === 168 || a === 100 && b >= 64 && b <= 127;
+    const parts = ip.split(".").map(Number);
+    return { family: 4, bytes: Uint8Array.from(parts) };
   }
-  return isIP(ip) === 6 && (ip === "::1" || /^(fc|fd)/.test(ip));
+  if (isIP(ip) !== 6) return null;
+  if (ip.includes(".")) {
+    const colon = ip.lastIndexOf(":");
+    if (colon < 0 || isIP(ip.slice(colon + 1)) !== 4) return null;
+    const octets = ip.slice(colon + 1).split(".").map(Number);
+    ip = `${ip.slice(0, colon)}:${(octets[0] << 8 | octets[1]).toString(16)}:${(octets[2] << 8 | octets[3]).toString(16)}`;
+  }
+  const [left, right, ...extra] = ip.split("::");
+  if (extra.length) return null;
+  const parseHalf = (half) => half ? half.split(":").map((part) => {
+    if (!/^[0-9a-f]{1,4}$/.test(part)) throw new Error("Invalid IPv6 address.");
+    return Number.parseInt(part, 16);
+  }) : [];
+  try {
+    const leftWords = parseHalf(left ?? "");
+    const rightWords = parseHalf(right ?? "");
+    const words = ip.includes("::") ? [...leftWords, ...Array(8 - leftWords.length - rightWords.length).fill(0), ...rightWords] : [...leftWords];
+    if (words.length !== 8) return null;
+    const bytes = new Uint8Array(16);
+    words.forEach((word, index) => {
+      bytes[index * 2] = word >> 8;
+      bytes[index * 2 + 1] = word & 255;
+    });
+    if (bytes.slice(0, 10).every((byte) => byte === 0) && bytes[10] === 255 && bytes[11] === 255) {
+      return { family: 4, bytes: bytes.slice(12) };
+    }
+    return { family: 6, bytes };
+  } catch {
+    return null;
+  }
 }
-function vpnUrl(value) {
+function isLoopbackAddress(address) {
+  const parsed = addressBytes(address);
+  if (!parsed) return address.trim().toLowerCase() === "localhost";
+  if (parsed.family === 4) return parsed.bytes[0] === 127;
+  return parsed.bytes.slice(0, 15).every((byte) => byte === 0) && parsed.bytes[15] === 1;
+}
+function hubUrl(value) {
   const url = new URL(value);
-  if (!["http:", "https:"].includes(url.protocol) || !isPrivateAddress(url.hostname) || url.username || url.password || url.search || url.hash || url.pathname !== "/") {
-    throw new Error("Hub URL must be an http(s) VPN/private IP origin, without credentials or a path.");
+  if (!["http:", "https:"].includes(url.protocol) || url.protocol === "http:" && !isLoopbackAddress(url.hostname) || url.username || url.password || url.search || url.hash || url.pathname !== "/") {
+    throw new Error("A public Hub URL must use HTTPS; the URL must be an origin without credentials, query, or path.");
   }
   return url;
+}
+function parseAddressRanges(value) {
+  const ranges = [];
+  for (const raw of value.split(",").map((item) => item.trim()).filter(Boolean)) {
+    const [address, prefixText, ...extra] = raw.split("/");
+    if (extra.length || !address) throw new Error(`Invalid HUB_ALLOWED_CIDRS entry: ${raw}`);
+    const parsed = addressBytes(address);
+    if (!parsed) throw new Error(`Invalid HUB_ALLOWED_CIDRS address: ${raw}`);
+    const originalAddress = address.trim().replace(/^\[|\]$/g, "").toLowerCase();
+    const mappedIpv4 = isIP(originalAddress) === 6 && parsed.family === 4;
+    if (prefixText !== void 0 && !/^\d+$/.test(prefixText)) {
+      throw new Error(`Invalid HUB_ALLOWED_CIDRS prefix: ${raw}`);
+    }
+    const inputPrefix = prefixText === void 0 ? mappedIpv4 ? 128 : parsed.family === 4 ? 32 : 128 : Number(prefixText);
+    if (mappedIpv4 && prefixText !== void 0 && inputPrefix < 96) {
+      throw new Error(`Invalid HUB_ALLOWED_CIDRS prefix for an IPv4-mapped IPv6 address: ${raw}`);
+    }
+    const prefix = mappedIpv4 ? inputPrefix - 96 : inputPrefix;
+    const max = parsed.family === 4 ? 32 : 128;
+    if (!Number.isInteger(prefix) || prefix < 0 || prefix > max) {
+      throw new Error(`Invalid HUB_ALLOWED_CIDRS prefix: ${raw}`);
+    }
+    ranges.push({ family: parsed.family, bytes: parsed.bytes, prefix });
+    if (ranges.length > 256) throw new Error("HUB_ALLOWED_CIDRS may contain at most 256 ranges.");
+  }
+  return ranges;
+}
+function allowsEntireAddressFamily(ranges, family) {
+  const matching = ranges.filter((range) => range.family === family);
+  if (!matching.length) return false;
+  const bits = family === 4 ? 32n : 128n;
+  const max = (1n << bits) - 1n;
+  const intervals = matching.map((range) => {
+    const value = range.bytes.reduce((result, byte) => result << 8n | BigInt(byte), 0n);
+    const hostBits = bits - BigInt(range.prefix);
+    const start = value >> hostBits << hostBits;
+    return { start, end: start + (1n << hostBits) - 1n };
+  }).sort((left, right) => left.start < right.start ? -1 : left.start > right.start ? 1 : 0);
+  if (intervals[0].start !== 0n) return false;
+  let end = intervals[0].end;
+  for (const interval of intervals.slice(1)) {
+    if (interval.start > end + 1n) return false;
+    if (interval.end > end) end = interval.end;
+  }
+  return end === max;
+}
+function addressAllowed(address, ranges) {
+  const parsed = addressBytes(address);
+  if (!parsed) return false;
+  return ranges.some((range) => {
+    if (range.family !== parsed.family) return false;
+    const fullBytes = Math.floor(range.prefix / 8);
+    const remaining = range.prefix % 8;
+    for (let index = 0; index < fullBytes; index += 1) {
+      if (parsed.bytes[index] !== range.bytes[index]) return false;
+    }
+    if (remaining === 0) return true;
+    const mask = 255 << 8 - remaining & 255;
+    return (parsed.bytes[fullBytes] & mask) === (range.bytes[fullBytes] & mask);
+  });
 }
 
 // hub/security.ts
@@ -177,7 +274,7 @@ function isMessageView(value) {
 }
 
 // hub/main.ts
-var HUB_VERSION = "0.2.0";
+var HUB_VERSION = "0.2.1";
 var port = Number(process.env.HUB_PORT) || 8787;
 var host = process.env.HUB_HOST?.trim() || "127.0.0.1";
 var dataDir = process.env.HUB_DATA_DIR?.trim() || path.join(process.cwd(), "hub-data");
@@ -185,9 +282,50 @@ var publicDir = process.env.HUB_PUBLIC_DIR?.trim() || path.join(path.dirname(fil
 var adminToken = process.env.HUB_ADMIN_TOKEN?.trim() || "";
 var maxBodyBytes = Number(process.env.HUB_MAX_BODY_BYTES) || 4 * 1024 * 1024;
 var ticketWrites = process.env.HUB_ENABLE_TICKET_WRITES === "1";
-var origin = vpnUrl(process.env.HUB_ORIGIN?.trim() || `http://${host.includes(":") ? `[${host}]` : host}:${port}`).origin;
-if (!isPrivateAddress(host) && !(host === "0.0.0.0" && process.env.HUB_CONTAINER_BIND === "1" && process.env.HUB_ORIGIN)) {
-  throw new Error("HUB_HOST must be a VPN/private IP. Wildcard binding is only allowed inside the explicit container deployment.");
+var normalizedHost = host.replace(/^\[|\]$/g, "");
+var origin = hubUrl(process.env.HUB_ORIGIN?.trim() || `http://${normalizedHost.includes(":") ? `[${normalizedHost}]` : normalizedHost}:${port}`).origin;
+var wildcardBind = normalizedHost === "0.0.0.0" || normalizedHost === "::";
+var allowWildcardBind = process.env.HUB_ALLOW_WILDCARD_BIND === "1";
+if (isIP2(normalizedHost) === 0 || wildcardBind && !allowWildcardBind) {
+  throw new Error("HUB_HOST must be an IP literal. Wildcard binds require HUB_ALLOW_WILDCARD_BIND=1 and a host firewall allowlist.");
+}
+if (origin.startsWith("http:") && !isLoopbackAddress(normalizedHost)) {
+  throw new Error("An HTTP development Hub must bind to a loopback IP. Network listeners require HTTPS.");
+}
+var publicOrigin = !isLoopbackAddress(new URL(origin).hostname);
+var internetFacingBind = wildcardBind || !isLoopbackAddress(normalizedHost);
+var tlsCertFile = process.env.HUB_TLS_CERT_FILE?.trim() || "";
+var tlsKeyFile = process.env.HUB_TLS_KEY_FILE?.trim() || "";
+if (internetFacingBind && origin.startsWith("http:")) {
+  throw new Error("A public Hub origin must use HTTPS.");
+}
+if (origin.startsWith("https:") && (!tlsCertFile || !tlsKeyFile)) {
+  throw new Error("HUB_TLS_CERT_FILE and HUB_TLS_KEY_FILE are required for an HTTPS Hub.");
+}
+var tlsMaterial = null;
+if (origin.startsWith("https:")) {
+  const certPem = await fs.readFile(tlsCertFile);
+  const keyPem = await fs.readFile(tlsKeyFile);
+  const certificate = new X509Certificate(certPem);
+  const hostname = new URL(origin).hostname.replace(/^\[|\]$/g, "");
+  const matchedName = isIP2(hostname) ? certificate.checkIP(hostname) : certificate.checkHost(hostname, { subject: "never" });
+  if (!matchedName) throw new Error("The TLS certificate SAN does not match HUB_ORIGIN.");
+  const now = Date.now();
+  if (now < Date.parse(certificate.validFrom) || now > Date.parse(certificate.validTo)) {
+    throw new Error("The TLS certificate is not currently valid.");
+  }
+  const privatePublicKey = createPublicKey(createPrivateKey(keyPem)).export({ type: "spki", format: "der" });
+  const certificatePublicKey = certificate.publicKey.export({ type: "spki", format: "der" });
+  if (privatePublicKey.length !== certificatePublicKey.length || !timingSafeEqual2(privatePublicKey, certificatePublicKey)) {
+    throw new Error("The TLS private key does not match the certificate.");
+  }
+  tlsMaterial = { cert: certPem, key: keyPem };
+}
+var configuredRanges = process.env.HUB_ALLOWED_CIDRS?.trim() || "";
+var allowedRanges = parseAddressRanges(configuredRanges || (isLoopbackAddress(normalizedHost) ? "127.0.0.1/32,::1/128" : ""));
+if (!allowedRanges.length) throw new Error("HUB_ALLOWED_CIDRS is required. List the fixed public source IPs/CIDRs for phones and nodes.");
+if ((publicOrigin || internetFacingBind) && (allowsEntireAddressFamily(allowedRanges, 4) || allowsEntireAddressFamily(allowedRanges, 6))) {
+  throw new Error("HUB_ALLOWED_CIDRS must not allow the entire Internet for a public Hub.");
 }
 if (!adminToken) {
   console.error("HUB_ADMIN_TOKEN is required. The Hub refuses to start without an admin token.");
@@ -1040,7 +1178,10 @@ function json(res, status, value) {
   res.end(body);
 }
 async function route(req, res) {
-  if (req.headers.host !== new URL(origin).host) throw new HttpError(403, "Unexpected Hub host. Use its configured VPN IP origin.");
+  if (!addressAllowed(req.socket.remoteAddress ?? "", allowedRanges)) {
+    throw new HttpError(403, "The client IP is not allowed by HUB_ALLOWED_CIDRS.");
+  }
+  if (req.headers.host !== new URL(origin).host) throw new HttpError(403, "Unexpected Hub host. Use its configured origin.");
   if (req.headers.origin && req.headers.origin !== origin) throw new HttpError(403, "Cross-origin access is not allowed.");
   const url = new URL(req.url ?? "/", origin);
   const method = req.method ?? "GET";
@@ -1214,20 +1355,22 @@ async function route(req, res) {
   }
   throw new HttpError(404, "Not found.");
 }
-var server = http.createServer((req, res) => {
+var handleRequest = (req, res) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.setHeader("Referrer-Policy", "no-referrer");
+  if (origin.startsWith("https:")) res.setHeader("Strict-Transport-Security", "max-age=31536000");
   route(req, res).catch((error) => {
     const status = error instanceof HttpError ? error.status : 500;
     const message = error instanceof Error ? error.message : String(error);
     if (status >= 500) console.warn("Agent Rooms Hub: request failed:", error);
     json(res, status, { error: message });
   });
-});
+};
+var server = origin.startsWith("https:") ? https.createServer({ ...tlsMaterial, minVersion: "TLSv1.2" }, handleRequest) : http.createServer(handleRequest);
 server.headersTimeout = 15e3;
 server.requestTimeout = 3e4;
-server.listen(port, host, () => {
-  console.log(`Agent Rooms Hub ${HUB_VERSION} on http://${host}:${port} (data: ${dataDir})`);
+server.listen(port, normalizedHost, () => {
+  console.log(`Agent Rooms Hub ${HUB_VERSION} on ${origin} (data: ${dataDir}; allowed: ${allowedRanges.length} source ranges)`);
 });
 for (const signal of ["SIGTERM", "SIGINT"]) {
   process.on(signal, () => {

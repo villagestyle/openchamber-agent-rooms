@@ -119,7 +119,7 @@ const main = async () => {
       url: hubBase,
       name: 'Remote test node',
       registrationToken: registration.data.token,
-      allowVpnHttp: true,
+      allowPrivateHttp: true,
     }, null, 2));
 
     service = spawn(process.execPath, ['service/main.js'], {

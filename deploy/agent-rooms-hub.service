@@ -1,0 +1,25 @@
+[Unit]
+Description=Agent Rooms HTTPS Hub
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=agent-rooms
+Group=agent-rooms
+WorkingDirectory=/opt/agent-rooms/hub
+EnvironmentFile=/etc/agent-rooms/hub.env
+ExecStart=/usr/bin/node /opt/agent-rooms/hub/main.js
+Restart=on-failure
+RestartSec=3
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/agent-rooms/hub
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+[Install]
+WantedBy=multi-user.target

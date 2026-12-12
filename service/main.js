@@ -209,18 +209,53 @@ import { randomBytes } from "node:crypto";
 
 // shared/vpn.ts
 import { isIP } from "node:net";
-function isPrivateAddress(address) {
-  const ip = address.replace(/^\[|\]$/g, "").toLowerCase();
+function addressBytes(value) {
+  let ip = value.trim().replace(/^\[|\]$/g, "").toLowerCase();
   if (isIP(ip) === 4) {
-    const [a, b] = ip.split(".").map(Number);
-    return a === 127 || a === 10 || a === 172 && b >= 16 && b <= 31 || a === 192 && b === 168 || a === 100 && b >= 64 && b <= 127;
+    const parts = ip.split(".").map(Number);
+    return { family: 4, bytes: Uint8Array.from(parts) };
   }
-  return isIP(ip) === 6 && (ip === "::1" || /^(fc|fd)/.test(ip));
+  if (isIP(ip) !== 6) return null;
+  if (ip.includes(".")) {
+    const colon = ip.lastIndexOf(":");
+    if (colon < 0 || isIP(ip.slice(colon + 1)) !== 4) return null;
+    const octets = ip.slice(colon + 1).split(".").map(Number);
+    ip = `${ip.slice(0, colon)}:${(octets[0] << 8 | octets[1]).toString(16)}:${(octets[2] << 8 | octets[3]).toString(16)}`;
+  }
+  const [left, right, ...extra] = ip.split("::");
+  if (extra.length) return null;
+  const parseHalf = (half) => half ? half.split(":").map((part) => {
+    if (!/^[0-9a-f]{1,4}$/.test(part)) throw new Error("Invalid IPv6 address.");
+    return Number.parseInt(part, 16);
+  }) : [];
+  try {
+    const leftWords = parseHalf(left ?? "");
+    const rightWords = parseHalf(right ?? "");
+    const words = ip.includes("::") ? [...leftWords, ...Array(8 - leftWords.length - rightWords.length).fill(0), ...rightWords] : [...leftWords];
+    if (words.length !== 8) return null;
+    const bytes = new Uint8Array(16);
+    words.forEach((word, index) => {
+      bytes[index * 2] = word >> 8;
+      bytes[index * 2 + 1] = word & 255;
+    });
+    if (bytes.slice(0, 10).every((byte) => byte === 0) && bytes[10] === 255 && bytes[11] === 255) {
+      return { family: 4, bytes: bytes.slice(12) };
+    }
+    return { family: 6, bytes };
+  } catch {
+    return null;
+  }
 }
-function vpnUrl(value) {
+function isLoopbackAddress(address) {
+  const parsed = addressBytes(address);
+  if (!parsed) return address.trim().toLowerCase() === "localhost";
+  if (parsed.family === 4) return parsed.bytes[0] === 127;
+  return parsed.bytes.slice(0, 15).every((byte) => byte === 0) && parsed.bytes[15] === 1;
+}
+function hubUrl(value) {
   const url = new URL(value);
-  if (!["http:", "https:"].includes(url.protocol) || !isPrivateAddress(url.hostname) || url.username || url.password || url.search || url.hash || url.pathname !== "/") {
-    throw new Error("Hub URL must be an http(s) VPN/private IP origin, without credentials or a path.");
+  if (!["http:", "https:"].includes(url.protocol) || url.protocol === "http:" && !isLoopbackAddress(url.hostname) || url.username || url.password || url.search || url.hash || url.pathname !== "/") {
+    throw new Error("A public Hub URL must use HTTPS; the URL must be an origin without credentials, query, or path.");
   }
   return url;
 }
@@ -294,10 +329,10 @@ var MESSAGE_PAGE_SIZE = 200;
 var MAX_PENDING_EVENTS = 2e4;
 var sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 var newId = (prefix) => `${prefix}_${Date.now().toString(36)}_${randomBytes(4).toString("hex")}`;
-function emptyState(hubUrl, name) {
+function emptyState(hubUrl2, name) {
   return {
     v: 1,
-    hubUrl,
+    hubUrl: hubUrl2,
     nodeId: "",
     nodeSecret: "",
     name,
@@ -358,8 +393,8 @@ async function startRemote(options) {
     if (!raw) return null;
     const url = normalizeUrl(raw.url);
     try {
-      const parsed = vpnUrl(url);
-      if (parsed.protocol === "http:" && raw.allowVpnHttp !== true) throw new Error("HTTP requires allowVpnHttp: true, and an encrypted VPN covering the entire connection.");
+      const parsed = hubUrl(url);
+      if (parsed.protocol === "http:" && raw.allowPrivateHttp !== true && raw.allowVpnHttp !== true) throw new Error("HTTP is only allowed for a private local-development Hub; public Hub URLs must use HTTPS.");
     } catch (error) {
       notice(`Agent Rooms Hub: ${error instanceof Error ? error.message : String(error)}`);
       return null;
@@ -374,7 +409,7 @@ async function startRemote(options) {
       registrationToken,
       nodeSecret,
       nodeId,
-      allowVpnHttp: raw.allowVpnHttp === true,
+      allowPrivateHttp: raw.allowPrivateHttp === true || raw.allowVpnHttp === true,
       shareRuntime: raw.shareRuntime === true,
       enableTicketWrites: raw.enableTicketWrites === true
     };
@@ -1015,7 +1050,7 @@ async function startRemote(options) {
 
 // service/main.ts
 var VERSION = 1;
-var SERVICE_VERSION = "0.2.0";
+var SERVICE_VERSION = "0.2.1";
 var DATA_DIR = process.env.OPENCHAMBER_AGENT_ROOMS_DIR?.trim() || path2.join(os.homedir(), ".openchamber-agent-rooms");
 var ROOMS_FILE = path2.join(DATA_DIR, "rooms.json");
 var MESSAGES_DIR = path2.join(DATA_DIR, "messages");

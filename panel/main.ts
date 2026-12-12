@@ -2221,7 +2221,7 @@ notifyAllEl.addEventListener('change', () => {
 remoteRoomEl.addEventListener('change', () => {
   if (!selectedId) return;
   const remote = remoteRoomEl.checked;
-  if (remote && !window.confirm('Share this room with your VPN Hub? Its messages, Docs, Tickets and member handles become readable to the Hub administrator. The Hub does not receive session ids, project paths, transcripts or shell output. The phone can post messages; ticket writes and runtime-status sharing are off by default.')) {
+  if (remote && !window.confirm('Share this room with your Hub? Its messages, Docs, Tickets and member handles become readable to the Hub administrator. The Hub does not receive session ids, project paths, transcripts or shell output. The phone can post messages; ticket writes and runtime-status sharing are off by default.')) {
     remoteRoomEl.checked = false;
     return;
   }

@@ -309,7 +309,7 @@
 <div id="login" class="gate hidden">
   <div class="gate-card">
     <h1>Remote room console</h1>
-    <p>VPN-only room console. Sign in for a 12-hour session; the admin credential is not saved in browser storage.</p>
+    <p>HTTPS room console with source-IP access control. Sign in for a 12-hour session; the admin credential is not saved in browser storage.</p>
     <label for="token">Hub admin token</label>
     <input id="token" type="password" autocomplete="current-password" placeholder="HUB_ADMIN_TOKEN">
     <div class="gate-error" id="login-error"></div>
@@ -384,7 +384,7 @@
 <div id="modal" class="modal hidden">
   <div class="modal-card">
     <h2>Add a machine</h2>
-    <p>Create a one-time registration token, then save the snippet as <code>hub.json</code> on that machine. HTTP is allowed only because the entire connection is protected by your encrypted VPN.</p>
+    <p>Create a one-time registration token, then save the snippet as <code>hub.json</code> on that machine. Public Hub connections must use HTTPS and a source IP allowed by the operator.</p>
     <div class="token-box" id="token-box">Generating…</div>
     <p style="margin-top:11px;font-size:11.5px">Data folder: <code>~/.openchamber-agent-rooms/hub.json</code> (Windows: <code>%USERPROFILE%\\.openchamber-agent-rooms\\hub.json</code>). The token expires in 15 minutes and can be used once.</p>
     <div class="modal-actions"><button class="secondary" id="copy-token">Copy snippet</button><button class="primary" id="close-modal">Done</button></div>
@@ -989,7 +989,7 @@
         url: location.origin,
         name: 'Office PC',
         registrationToken: answer.token,
-        allowVpnHttp: location.protocol === 'http:',
+        allowPrivateHttp: location.protocol === 'http:' && ['127.0.0.1', 'localhost'].includes(location.hostname),
         shareRuntime: false,
         enableTicketWrites: false,
       }, null, 2);

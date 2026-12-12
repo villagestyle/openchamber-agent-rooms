@@ -1,3 +1,6 @@
 node_modules/
 *.tmp
 *.log
+.env
+hub/tls/
+hub/hub-data/

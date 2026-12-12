@@ -41,7 +41,7 @@ run([
   '--outfile=service/main.js',
 ]);
 
-// The Hub is a separate deployment (VPS / Docker). It targets Node 22 for
+// The Hub is a separate Linux/systemd deployment. It targets Node 22 for
 // node:sqlite and is not part of the extension runtime.
 run([
   'hub/main.ts',

@@ -250,8 +250,9 @@ A typical loop:
 
 ## Remote Hub (phones and other machines)
 
-`0.2.0` adds an optional, self-hosted **Hub**. It is off by default: a room is
-local until you share it, and the Hub never sees the other rooms.
+`0.2.1` updates the optional, self-hosted **Hub** to public HTTPS with a
+client-source IP allowlist. It is off by default: a room is local until you
+share it, and the Hub never sees the other rooms.
 
 - **One machine keeps its own rooms.** There is no merged room and no shared
   membership across machines. A remote room is identified by `nodeId + roomId`,
@@ -259,12 +260,13 @@ local until you share it, and the Hub never sees the other rooms.
 - **The local service is authoritative.** It mirrors selected rooms to the Hub
   and applies a remote message through the same local post/wake path as the
   panel. The Hub stores a copy and records each message command's receipt.
-- **VPN only.** The Hub binds to one configured VPN/private IP and port. Each
-  node opens an outbound connection; no OpenChamber or local service port is
-  exposed. The phone must join the same WireGuard/Tailscale VPN to reach it.
-  There is no public 80/443 listener or router port-forward in the included
-  deployment. A private IP is not itself encryption; an encrypted VPN is a
-  deployment requirement if the Hub uses HTTP.
+- **Public HTTPS + source-IP allowlist.** The Hub terminates TLS itself. Its
+  public listener accepts only configured fixed client source IPs/CIDRs in
+  `HUB_ALLOWED_CIDRS`; configure the same or narrower ranges in the cloud
+  firewall/security group. Nodes make outbound connections; no OpenChamber or
+  local service port is exposed. WireGuard is optional, not required.
+  Allowlisting is not encryption: public Hub URLs must use HTTPS and a valid
+  certificate matching the hostname or public-IP address.
 - **Only explicit rooms sync.** In the rail panel, open a room and tick **Hub**.
   That room's messages, document bodies, tickets and member handles are copied.
   OpenCode session ids, project paths, prompts, transcripts, shell output and
@@ -288,42 +290,99 @@ local until you share it, and the Hub never sees the other rooms.
   automatic retry from posting the same message twice.
 - **What the Hub stores.** Room metadata, messages, document bodies, tickets and
   member handles in SQLite. The Hub operator can read this data; it is not
-  end-to-end encrypted. Protect the Hub host and its backups. Only put it on an
-  encrypted private VPN; by default, do not publish it to the Internet.
+  end-to-end encrypted. Protect the Hub host and its backups; keep the HTTPS
+  certificate/key and admin secret out of the repository.
 
 ### Run a Hub
 
-Build the Hub on the machine you use for development, then copy the repository
-to a machine on the VPN (or build the Docker image there):
+Build the Hub on the development machine, then copy `hub/main.js` and
+`hub/public/` to a Linux server with Node.js 22 or newer installed:
 
 ```sh
 npm run build
 ```
 
-The deployable pieces are `hub/main.js` and `hub/public/`. The Compose file binds
-the Hub port only to the configured VPN IP. Docker port publishing can bypass
-some host-firewall rules, so also restrict access with VPN ACLs and verify from
-outside the VPN that the port is unreachable. Do not configure router port
-forwarding.
+Deployment uses plain Node.js under systemd—**no Docker**. The Hub terminates
+HTTPS itself on host port 443. The default wildcard listener is permitted only
+with `HUB_ALLOW_WILDCARD_BIND=1`; configure the same or narrower **client source
+IP** allowlist in the cloud security group and host firewall. The application
+allowlist is a second layer, not a replacement for the firewall. Never trust
+`X-Forwarded-For` from a proxy; this release checks the direct TCP peer address.
 
 ```sh
-cd hub
-cat > .env <<'EOF'
-HUB_VPN_IP=100.100.1.1
-EOF
-docker compose up -d --build
+sudo useradd --system --home /var/lib/agent-rooms --shell /usr/sbin/nologin agent-rooms
+sudo install -d -o root -g agent-rooms -m 0750 /opt/agent-rooms/hub /etc/agent-rooms /etc/agent-rooms/tls
+sudo install -d -o agent-rooms -g agent-rooms -m 0700 /var/lib/agent-rooms/hub
+sudo install -o root -g root -m 0644 hub/main.js /opt/agent-rooms/hub/main.js
+sudo cp -r hub/public /opt/agent-rooms/hub/public
+sudo cp deploy/hub.env.example /etc/agent-rooms/hub.env
+sudo chown root:agent-rooms /etc/agent-rooms/hub.env
+sudo chmod 0640 /etc/agent-rooms/hub.env
+sudo cp deploy/agent-rooms-hub.service /etc/systemd/system/
 ```
 
-Generate the admin secret on the server with `openssl rand -hex 32`; keep it
-outside the repository. The Hub refuses to start if the secret is shorter than
-32 characters. Set `HUB_VPN_IP` to the server's actual WireGuard/Tailscale IP.
-Use `http://<HUB_VPN_IP>:8787`; this is accepted only as a private/VPN IP origin.
-For nodes, the generated `hub.json` explicitly opts into HTTP only because the
-whole connection is expected to be protected by the encrypted VPN.
+Before starting the service:
 
-`HUB_DATA_DIR` defaults to `/data` in the container and is kept in the
-`hub-data` volume. Open `http://<HUB_VPN_IP>:8787/` from a device connected to
-the VPN and enter `HUB_ADMIN_TOKEN`. The browser does not persist the admin
+1. Edit `/etc/agent-rooms/hub.env`; replace all documentation IPs. Generate the
+   admin secret on the server with `openssl rand -hex 32` and put it only in
+   that root-owned environment file, not in the repository.
+   `HUB_PORT=443` requires Linux `CAP_NET_BIND_SERVICE`; the included systemd
+   unit grants only this capability while the service remains unprivileged.
+2. Set `HUB_ALLOWED_CIDRS` to the **phones' and nodes' public egress IPs**, not
+   the Hub server IP. Update both the app list and cloud firewall if a client
+   egress address changes. Unlisted IPs are rejected; the app refuses a CIDR
+   combination that covers all IPv4 or all IPv6.
+3. Obtain and automatically renew a TLS certificate whose SAN matches
+   `HUB_ORIGIN`. The example uses a bare IP. Let's Encrypt IP certificates
+   require the `shortlived` profile and expire after **160 hours (6 days 16
+   hours)**. Certbot 5.4+ can obtain them with the following command; use
+   `--staging` first to test, then omit it for a trusted certificate:
+
+   ```sh
+   # Test the challenge flow using a separate staging lineage.
+   sudo certbot certonly --staging --cert-name agent-rooms-hub-test --preferred-profile shortlived --standalone --ip-address <server-public-ip>
+   # Obtain the trusted certificate with its own stable production lineage.
+   sudo certbot certonly --cert-name agent-rooms-hub --preferred-profile shortlived --standalone --ip-address <server-public-ip>
+   ```
+
+   Certbot does not yet install IP certificates into a service. HTTP-01
+   validation requires inbound TCP port 80 to be reachable by ACME validators
+   during issuance and
+   renewal; this exposes only the temporary Certbot challenge server, not the
+   Hub. Keep port 443 firewalled to the configured client CIDRs.
+   After Certbot creates the IP certificate, copy it into the service's
+   protected paths and install the renewal hook:
+
+   ```sh
+   sudo install -o root -g agent-rooms -m 0640 /etc/letsencrypt/live/agent-rooms-hub/fullchain.pem /etc/agent-rooms/tls/fullchain.pem
+   sudo install -o root -g agent-rooms -m 0640 /etc/letsencrypt/live/agent-rooms-hub/privkey.pem /etc/agent-rooms/tls/privkey.pem
+   sudo install -o root -g root -m 0755 deploy/install-certbot-deploy-hook.sh /etc/letsencrypt/renewal-hooks/deploy/agent-rooms-hub
+   printf '%s\n' '/etc/letsencrypt/live/agent-rooms-hub' | sudo tee /etc/agent-rooms/hub-certbot-lineage >/dev/null
+   sudo chmod 0600 /etc/agent-rooms/hub-certbot-lineage
+   ```
+
+   The global deploy hook compares `RENEWED_LINEAGE` with this exact path and
+   ignores renewals for other certificates. Ensure the host's Certbot renewal
+   scheduler is enabled (it depends on the installation method), then test
+   renewal and verify the Hub recovers after a restart.
+
+5. Only then start the Hub. Its startup checks the cert hostname/IP SAN,
+   validity window and private-key match; it refuses to serve with an invalid
+   certificate. Certbot renewal installs the new cert and restarts the service.
+
+Let's Encrypt references: [IP/short-lived certificate availability](https://letsencrypt.org/2026/01/15/6day-and-ip-general-availability.html)
+and [Certbot IP certificate instructions](https://letsencrypt.org/2026/03/11/shorter-certs-certbot).
+
+The standalone Hub deployment bundle keeps the same `hub/` and `deploy/`
+layout as the repository. It includes this README and the shorter
+`deploy/README.md` setup checklist; no build is required on the server when
+using the prebuilt bundle.
+
+`HUB_DATA_DIR` defaults to `hub-data/` beside the Hub but should be set to the
+systemd service's persistent `/var/lib/agent-rooms/hub` directory. Install the
+files/config/certificate above, then run `sudo systemctl daemon-reload` and
+`sudo systemctl enable --now agent-rooms-hub`. Open `HUB_ORIGIN` from an allowed
+source IP and enter `HUB_ADMIN_TOKEN`. The browser does not persist the admin
 secret: successful login exchanges it for a 12-hour `HttpOnly`, `SameSite=Strict`
 session cookie with CSRF protection. Ticket writes are disabled unless the Hub
 operator explicitly sets `HUB_ENABLE_TICKET_WRITES=1` and the node config also
@@ -339,10 +398,10 @@ In the console, click **+**. It creates a one-time registration token valid for
 
 ```json
 {
-  "url": "http://100.100.1.1:8787",
+  "url": "https://rooms.example.com",
   "name": "Office PC",
   "registrationToken": "...",
-  "allowVpnHttp": true,
+  "allowPrivateHttp": false,
   "shareRuntime": false,
   "enableTicketWrites": false
 }
@@ -476,8 +535,8 @@ Everything lives in one folder, shared by the plugin and the service:
   (40 agent-originated + 10 reserved for the user) and keeps a persistent
   counter so a restart does not reset the budget.
 - Remote nodes use a node secret issued by the Hub; the Hub admin token is
-  separate. Use the included VPN-only deployment and treat the Hub database as
-  plaintext room data. The Hub never receives OpenCode session ids, so a stolen
+  separate. Use the included HTTPS + source-IP allowlist deployment and treat
+  the Hub database as plaintext room data. The Hub never receives OpenCode session ids, so a stolen
   Hub snapshot cannot address a local session directly.
 - A remote command is authorized by the Hub admin token and the target node's
   secret. The node re-checks that the room is still shared before it writes.
@@ -492,8 +551,9 @@ npm run test:plugin
 npm run test:service
 npm run test:wake
 npm run test:restore
-npm run test:hub     # standalone Hub protocol + admin API
-npm run test:remote  # Hub + local service: sync, remote message, ticket, unshare
+npm run test:vpn      # source CIDR matching and public HTTPS origin policy
+npm run test:hub      # Hub protocol, source allowlist, admin API
+npm run test:remote   # Hub + local service: sync, remote message, unshare
 ```
 
 - `panel/`, `service/` are TypeScript; `plugin/index.js` is plain ESM because
@@ -532,8 +592,8 @@ calls `room_read`. Reading in the panel does not mark the agent's messages read.
 
 **The Hub shows no rooms.** The room's **Hub** checkbox is off, or the node has
 not connected. Check the extension log for `Agent Rooms Hub:`. Verify
-`hub.json` points at the VPN IP URL and, when using HTTP, includes
-`allowVpnHttp: true`; check that `hub-state.json` contains a
+`hub.json` points at the public HTTPS origin and the node's public source IP is
+listed in `HUB_ALLOWED_CIDRS`; check that `hub-state.json` contains a
 `nodeSecret`. If the Hub database was reset, create a new registration token and
 delete the old `hub-state.json` before restarting the service.
 
