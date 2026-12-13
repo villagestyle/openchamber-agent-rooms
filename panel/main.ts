@@ -11,6 +11,7 @@ type RoomMessage = {
   text: string;
   mentions: string[];
   docRefs?: DocRef[];
+  topic?: string;
 };
 type Member = { sessionId: string; handle: string; joinedAt: number };
 type Room = {
@@ -659,7 +660,287 @@ function appendDocRefs(node: HTMLElement, message: RoomMessage): void {
   node.append(row);
 }
 
+function renderEventInline(container: HTMLElement, text: string): void {
+  const pattern = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|https?:\/\/[^\s<>()]+)/g;
+  let last = 0;
+  for (const match of text.matchAll(pattern)) {
+    const start = match.index ?? 0;
+    if (start > last) container.append(document.createTextNode(text.slice(last, start)));
+    const token = match[0];
+    if (token.startsWith('`')) {
+      const code = document.createElement('code');
+      code.className = 'event-code';
+      code.textContent = token.slice(1, -1);
+      container.append(code);
+    } else if (token.startsWith('**')) {
+      const strong = document.createElement('strong');
+      strong.textContent = token.slice(2, -2);
+      container.append(strong);
+    } else {
+      const link = token.startsWith('[')
+        ? token.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/)
+        : null;
+      const label = link ? link[1]! : token;
+      const href = link ? link[2]! : token;
+      let safe = false;
+      try {
+        const url = new URL(href);
+        safe = url.protocol === 'http:' || url.protocol === 'https:';
+      } catch {
+        safe = false;
+      }
+      if (!safe) {
+        container.append(document.createTextNode(token));
+      } else {
+        const anchor = document.createElement('a');
+        anchor.className = 'event-link';
+        anchor.href = href;
+        anchor.target = '_blank';
+        anchor.rel = 'noopener noreferrer';
+        anchor.textContent = label;
+        container.append(anchor);
+      }
+    }
+    last = start + token.length;
+  }
+  if (last < text.length) container.append(document.createTextNode(text.slice(last)));
+}
+
+type EventListLine = { indent: number; ordered: boolean; text: string };
+
+function eventListLine(line: string): EventListLine | null {
+  const match = line.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
+  if (!match) return null;
+  const indent = match[1]!.replace(/\t/g, '    ').length;
+  return {
+    indent,
+    ordered: /^\d/.test(match[2]!),
+    text: match[3]!,
+  };
+}
+
+function renderEventList(lines: string[], start: number, container: HTMLElement): number {
+  let index = start;
+  const first = eventListLine(lines[index]!)!;
+  const root = document.createElement(first.ordered ? 'ol' : 'ul');
+  root.className = 'event-list';
+  container.append(root);
+  const indentStack = [first.indent];
+  const levelOf = (indent: number): number => {
+    while (indentStack.length > 1 && indent < indentStack[indentStack.length - 1]!) indentStack.pop();
+    if (indent > indentStack[indentStack.length - 1]!) indentStack.push(indent);
+    return indentStack.length - 1;
+  };
+  const stack: { level: number; list: HTMLUListElement | HTMLOListElement; last: HTMLLIElement | null }[] = [
+    { level: 0, list: root, last: null },
+  ];
+  while (index < lines.length) {
+    const line = lines[index]!;
+    if (!line.trim()) {
+      let look = index + 1;
+      while (look < lines.length && !lines[look]!.trim()) look += 1;
+      if (look < lines.length && eventListLine(lines[look]!)) {
+        index = look;
+        continue;
+      }
+      break;
+    }
+    const item = eventListLine(line);
+    if (!item) break;
+    const level = levelOf(item.indent);
+    while (stack.length > 1 && level < stack[stack.length - 1]!.level) stack.pop();
+    let current = stack[stack.length - 1]!;
+    if (level > current.level && current.last) {
+      const nested = document.createElement(item.ordered ? 'ol' : 'ul');
+      nested.className = 'event-list event-list-nested';
+      current.last.append(nested);
+      current = { level, list: nested, last: null };
+      stack.push(current);
+    } else if (item.ordered !== (current.list.tagName === 'OL')) {
+      // A different marker at the same indent starts a sibling list.
+      const sibling = document.createElement(item.ordered ? 'ol' : 'ul');
+      sibling.className = 'event-list';
+      const parent = stack.length > 1
+        ? stack[stack.length - 2]!.last
+        : container;
+      parent?.append(sibling);
+      current = { level: current.level, list: sibling, last: null };
+      stack[stack.length - 1] = current;
+    }
+    const li = document.createElement('li');
+    renderEventInline(li, item.text);
+    current.list.append(li);
+    current.last = li;
+    index += 1;
+  }
+  return index;
+}
+
+// Event notes use a deliberately small Markdown subset: paragraphs, real
+// (nested) lists, inline code, bold and http(s) links. Nothing becomes HTML.
+function renderEventNote(container: HTMLElement, text: string): void {
+  container.replaceChildren();
+  const lines = text.replace(/\r\n/g, '\n').split('\n');
+  let index = 0;
+  while (index < lines.length) {
+    const line = lines[index]!;
+    if (!line.trim()) {
+      index += 1;
+      continue;
+    }
+    if (/^```/.test(line)) {
+      index += 1;
+      const code: string[] = [];
+      while (index < lines.length && !/^```\s*$/.test(lines[index]!)) {
+        code.push(lines[index]!);
+        index += 1;
+      }
+      index += 1;
+      const pre = document.createElement('pre');
+      pre.className = 'event-pre';
+      const node = document.createElement('code');
+      node.textContent = code.join('\n');
+      pre.append(node);
+      container.append(pre);
+      continue;
+    }
+    if (eventListLine(line)) {
+      index = renderEventList(lines, index, container);
+      continue;
+    }
+    const paragraph: string[] = [];
+    while (index < lines.length && lines[index]!.trim() && !eventListLine(lines[index]!) && !/^```/.test(lines[index]!)) {
+      paragraph.push(lines[index]!);
+      index += 1;
+    }
+    const node = document.createElement('p');
+    node.className = 'event-p';
+    paragraph.forEach((entry, position) => {
+      if (position) node.append(document.createElement('br'));
+      renderEventInline(node, entry);
+    });
+    container.append(node);
+  }
+}
+
+type TicketSignal = {
+  num: string;
+  title: string;
+  action: 'created' | 'updated';
+  ticketId: string;
+  changes: string;
+  note: string;
+};
+
+function parseTicketSignal(text: string): TicketSignal | null {
+  const match = text.match(/^Ticket #(\d+) "([^"]*)" (created|updated)(?: \(([^)]+)\))?\.?:?\s*([\s\S]*)$/);
+  if (!match) return null;
+  const rest = (match[5] ?? '').trim();
+  let changes = rest;
+  let note = '';
+  if (match[3] === 'updated') {
+    const noteAt = rest.search(/(?:^|\s)Note:\s*/);
+    if (noteAt >= 0) {
+      changes = rest.slice(0, noteAt).trim();
+      note = rest.slice(noteAt).replace(/^\s*Note:\s*/, '').trim();
+    }
+  }
+  changes = changes.replace(/^:\s*/, '').replace(/\.\s*$/, '').trim();
+  return {
+    num: match[1]!,
+    title: match[2]!,
+    action: match[3] as 'created' | 'updated',
+    ticketId: match[4] ?? '',
+    changes,
+    note,
+  };
+}
+
+function ticketChangeLabel(signal: TicketSignal): { label: string; kind: string; detail: string } {
+  if (signal.action === 'created') {
+    return { label: 'Created', kind: 'created', detail: signal.ticketId };
+  }
+  const status = signal.changes.match(/\bStatus\s+([a-z][a-z -]*?)\s*(?:→|->)\s*([a-z][a-z -]*?)(?=\s*(?:\.|,|;|\s+Note:|$))/i);
+  if (status) {
+    return {
+      label: `Status ${status[1]!.trim()} → ${status[2]!.trim()}`,
+      kind: 'status',
+      detail: signal.changes,
+    };
+  }
+  const moved = signal.changes.match(/\bMoved to\s+([a-z][a-z -]*?)(?=\s*(?:\.|,|;|\s+Note:|$))/i);
+  if (moved) {
+    return { label: `Moved to ${moved[1]!.trim()}`, kind: 'status', detail: signal.changes };
+  }
+  const priority = signal.changes.match(/\bPriority\s+(?:raised|lowered)?\s*from\s+([a-z-]+)\s+to\s+([a-z-]+)/i);
+  if (priority) {
+    return { label: `Priority ${priority[1]} → ${priority[2]}`, kind: 'update', detail: signal.changes };
+  }
+  if (/\bRenamed from\b/i.test(signal.changes)) {
+    return { label: 'Renamed', kind: 'update', detail: signal.changes };
+  }
+  if (/\bUpdated the description\b/i.test(signal.changes)) {
+    return { label: 'Description updated', kind: 'update', detail: signal.changes };
+  }
+  return {
+    label: signal.changes ? 'Updated' : signal.note ? 'Note' : 'Event',
+    kind: 'update',
+    detail: signal.changes,
+  };
+}
+
+function ticketEventNode(message: RoomMessage): HTMLElement | null {
+  const signal = parseTicketSignal(message.text);
+  if (!signal) return null;
+  const card = document.createElement('article');
+  card.className = 'feed-event-card';
+  card.dataset.topic = 'ticket';
+
+  const head = document.createElement('div');
+  head.className = 'event-head';
+  const kind = document.createElement('span');
+  kind.className = 'event-kind';
+  kind.textContent = 'Ticket';
+
+  const object = document.createElement('span');
+  object.className = 'event-object';
+  const num = document.createElement('span');
+  num.className = 'event-num';
+  num.textContent = `#${signal.num}`;
+  const title = document.createElement('span');
+  title.className = 'event-title';
+  title.textContent = signal.title;
+  object.append(num, title);
+
+  const change = ticketChangeLabel(signal);
+  const badge = document.createElement('span');
+  badge.className = 'event-change';
+  badge.dataset.kind = change.kind;
+  badge.textContent = change.label;
+  if (change.detail) badge.title = change.detail;
+
+  const time = document.createElement('time');
+  time.className = 'event-time';
+  time.dateTime = new Date(message.ts).toISOString();
+  time.textContent = formatTime(message.ts);
+
+  head.append(kind, object, badge, time);
+  card.append(head);
+  if (signal.note) {
+    const note = document.createElement('div');
+    note.className = 'event-note';
+    renderEventNote(note, signal.note);
+    card.append(note);
+  }
+  appendDocRefs(card, message);
+  return card;
+}
+
 function messageNode(message: RoomMessage, grouped: boolean): HTMLElement {
+  if (message.topic === 'ticket') {
+    const card = ticketEventNode(message);
+    if (card) return card;
+  }
   const node = document.createElement('div');
   if (message.author.kind === 'system') {
     node.className = 'msg system';
