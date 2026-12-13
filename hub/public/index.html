@@ -214,6 +214,30 @@
   .docref { display: inline-flex; gap: 5px; align-items: center; margin: 5px 5px 0 0; padding: 2px 7px; border: 1px solid var(--line); border-radius: 999px; font-size: 11px; background: var(--panel-2); }
   .docref b { font-weight: 600; }
 
+  .new-msg-pill {
+    position: fixed;
+    right: 32px;
+    bottom: 24px;
+    z-index: 35;
+    background: var(--accent);
+    color: #fff;
+    border: 1px solid rgba(255, 255, 255, .25);
+    border-radius: 999px;
+    padding: 10px 18px;
+    font-size: 13px;
+    font-weight: 650;
+    box-shadow: 0 4px 16px rgba(15, 118, 110, .4);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 44px;
+    min-width: 44px;
+    touch-action: manipulation;
+    cursor: pointer;
+  }
+  .new-msg-pill:hover { background: var(--accent-strong); }
+  .new-msg-pill.hidden { display: none !important; }
+
   .composer { margin-top: 14px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px; }
   .composer textarea {
     width: 100%; min-height: 58px; max-height: 180px; resize: vertical; border: 0; outline: 0;
@@ -407,6 +431,12 @@
     }
 
     /* H1: Safe area insets & modal & toast */
+    .new-msg-pill {
+      left: 50%;
+      right: auto;
+      transform: translateX(-50%);
+      bottom: max(78px, calc(68px + env(safe-area-inset-bottom, 0px)));
+    }
     .chips {
       display: flex;
       flex-wrap: nowrap;
@@ -485,6 +515,9 @@
           <button class="tab" data-tab="docs" role="tab">Docs <span class="n" id="tab-docs-n"></span></button>
         </div>
         <section class="pane" id="pane-messages">
+          <button class="new-msg-pill hidden" id="new-msg-pill" type="button" aria-label="Scroll to new messages">
+            <span>↓ 有新消息 <b id="new-msg-count">1</b> 条</span>
+          </button>
           <div class="messages" id="messages"></div>
           <div class="offline-note hidden" id="offline-note">This machine is offline, or room sync is disabled. The last synced copy is readable; sending is unavailable.</div>
           <div class="composer">
@@ -567,6 +600,7 @@
     lastMessageId: '',
     ticketsSig: '',
     sidebarScrollTop: 0,
+    newMessagesCount: 0,
   };
 
   const api = async (path, options = {}) => {
@@ -636,6 +670,56 @@
   const parseHash = () => {
     const params = new URLSearchParams(location.hash.replace(/^#/, ''));
     return { nodeId: params.get('n') || '', roomId: params.get('r') || '' };
+  };
+
+  const getDistanceToBottom = () => {
+    if (window.innerWidth <= 820) {
+      const scrollY = window.scrollY || window.pageYOffset || document.documentElement.scrollTop || 0;
+      const scrollHeight = Math.max(document.documentElement.scrollHeight, document.body.scrollHeight);
+      const innerHeight = window.innerHeight;
+      return Math.max(0, scrollHeight - scrollY - innerHeight);
+    } else {
+      const main = $('.main');
+      if (!main) return 0;
+      return Math.max(0, main.scrollHeight - main.scrollTop - main.clientHeight);
+    }
+  };
+
+  const isAtBottom = (threshold = 80) => {
+    return getDistanceToBottom() <= threshold;
+  };
+
+  const showNewMsgBadge = (count) => {
+    const pill = $('#new-msg-pill');
+    const num = $('#new-msg-count');
+    if (!pill || !num) return;
+    num.textContent = String(count);
+    pill.classList.remove('hidden');
+  };
+
+  const hideNewMsgBadge = () => {
+    const pill = $('#new-msg-pill');
+    if (pill) pill.classList.add('hidden');
+    state.newMessagesCount = 0;
+  };
+
+  const scrollToBottom = (smooth = false) => {
+    const doScroll = (behavior) => {
+      if (window.innerWidth <= 820) {
+        const target = Math.max(document.documentElement.scrollHeight, document.body.scrollHeight);
+        window.scrollTo({ top: target, behavior });
+      } else {
+        const main = $('.main');
+        if (main) {
+          main.scrollTo({ top: main.scrollHeight, behavior });
+        }
+      }
+      hideNewMsgBadge();
+    };
+    requestAnimationFrame(() => {
+      doScroll(smooth ? 'smooth' : 'auto');
+      setTimeout(() => doScroll('auto'), 40);
+    });
   };
 
   const signOut = () => {
@@ -740,6 +824,7 @@
     state.detail = null;
     state.doc = null;
     state.lastMessageId = '';
+    hideNewMsgBadge();
     $('#room').classList.add('hidden');
     $('#empty').classList.remove('hidden');
     $('#app').classList.remove('in-room');
@@ -774,6 +859,7 @@
     state.nodeId = nodeId;
     state.roomId = roomId;
     state.detail = null;
+    hideNewMsgBadge();
     $('#composer-text').value = state.drafts.get(nodeId + '/' + roomId) || '';
     $('#send').disabled = true;
     state.tab = 'messages';
@@ -786,16 +872,25 @@
     setTab('messages');
     if (push) setHash();
     await loadDetail(true);
+    if (state.tab === 'messages') {
+      scrollToBottom(false);
+    }
   };
 
   const loadDetail = async (showErrors) => {
     const nodeId = state.nodeId;
     const roomId = state.roomId;
     try {
+      const wasAtBottom = isAtBottom(80);
       const detail = await api('/v1/admin/rooms/' + enc(nodeId) + '/' + enc(roomId));
       if (state.nodeId !== nodeId || state.roomId !== roomId) return;
       state.detail = detail;
       renderRoom(showErrors);
+      if (state.tab === 'messages') {
+        if (showErrors || wasAtBottom) {
+          scrollToBottom(false);
+        }
+      }
     } catch (error) {
       if (showErrors) toast(error.message, 'error');
     }
@@ -811,11 +906,23 @@
       renderSummary();
       const detail = await api('/v1/admin/rooms/' + enc(nodeId) + '/' + enc(roomId));
       if (state.nodeId !== nodeId || state.roomId !== roomId) return;
-      const previousLast = state.detail?.messages?.[state.detail.messages.length - 1]?.id || '';
+      const prevMessages = state.detail?.messages || [];
+      const previousLast = prevMessages[prevMessages.length - 1]?.id || '';
+      const nextMessages = detail.messages || [];
+      const nextLast = nextMessages[nextMessages.length - 1]?.id || '';
+      const wasAtBottom = isAtBottom(80);
       state.detail = detail;
-      const nextLast = detail.messages?.[detail.messages.length - 1]?.id || '';
       if (state.tab === 'messages' && previousLast !== nextLast) {
-        renderRoom(false);
+        const addedCount = Math.max(1, nextMessages.length - prevMessages.length);
+        renderMessages();
+        renderHeader();
+        renderSidebar();
+        if (wasAtBottom) {
+          scrollToBottom(false);
+        } else {
+          state.newMessagesCount = (state.newMessagesCount || 0) + addedCount;
+          showNewMsgBadge(state.newMessagesCount);
+        }
       } else {
         renderHeader();
         renderSidebar();
@@ -1050,7 +1157,13 @@
         setCommandStatus('Done. The machine applied the change.', 'ok');
         toast(type === 'message.post' ? 'Message delivered.' : 'Ticket saved.', 'ok');
         await sleep(700);
-        if (state.nodeId === nodeId && state.roomId === roomId) await loadDetail(false);
+        if (state.nodeId === nodeId && state.roomId === roomId) {
+          await loadDetail(false);
+          if (type === 'message.post') {
+            scrollToBottom(false);
+            $('#composer-text').focus();
+          }
+        }
         setCommandStatus('');
       } else {
         if (['failed', 'rejected', 'expired'].includes(final.status)) state.commandKeys.delete(signature);
@@ -1085,7 +1198,8 @@
   };
 
   const sendMessage = async () => {
-    const text = $('#composer-text').value.trim();
+    const textarea = $('#composer-text');
+    const text = textarea.value.trim();
     if (!text) return;
     const mentions = [];
     for (const match of text.matchAll(/@([a-z0-9][a-z0-9_-]{0,31})/gi)) {
@@ -1097,10 +1211,10 @@
       ...(mentions.length ? { mentions } : {}),
     });
     if (final?.status === 'succeeded') {
-      if ($('#composer-text').value.trim() === text) $('#composer-text').value = '';
+      if (textarea.value.trim() === text) textarea.value = '';
       renderHeader();
-      const host = $('#messages');
-      host.scrollTop = host.scrollHeight;
+      scrollToBottom(true);
+      textarea.focus();
     }
   };
 
@@ -1233,6 +1347,17 @@
   });
   $('#cancel-ticket').addEventListener('click', () => $('#ticket-form').classList.add('hidden'));
   $('#create-ticket').addEventListener('click', createTicket);
+  $('#new-msg-pill')?.addEventListener('click', () => { scrollToBottom(true); });
+
+  const onScroll = () => {
+    if (state.tab !== 'messages') return;
+    if (isAtBottom(80)) {
+      hideNewMsgBadge();
+    }
+  };
+  window.addEventListener('scroll', onScroll, { passive: true });
+  const mainEl = $('.main');
+  if (mainEl) mainEl.addEventListener('scroll', onScroll, { passive: true });
 
   if (window.visualViewport) {
     const updateVisualViewport = () => {
@@ -1262,6 +1387,7 @@
     if (state.roomId) void refreshDetailQuietly();
     else void loadAll().catch(() => {});
   }, 6000);
+  window.__refreshQuietly = refreshDetailQuietly;
   window.addEventListener('hashchange', () => {
     const wanted = parseHash();
     if (wanted.nodeId && wanted.roomId && (wanted.nodeId !== state.nodeId || wanted.roomId !== state.roomId)) {
