@@ -41,7 +41,8 @@
     "test:restore": "node scripts/test-restore.mjs",
     "test:vpn": "node scripts/test-vpn.mjs",
     "test:hub": "node scripts/test-hub.mjs",
-    "test:remote": "node scripts/test-remote.mjs"
+    "test:remote": "node scripts/test-remote.mjs",
+    "test:proxy": "node scripts/test-hub-proxy.mjs"
   },
   "dependencies": {
     "@openchamber/sdk": "2.9.1"

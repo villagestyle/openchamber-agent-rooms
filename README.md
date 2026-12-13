@@ -414,6 +414,17 @@ you delete it or the Hub database. You can also pre-provision a node by putting
 `nodeSecret` (and optionally `nodeId`) in `hub.json` instead of
 `registrationToken`.
 
+If this machine reaches the Hub only through a local proxy (a common Windows
+setup with v2rayN or Clash), add `proxy` to the same file:
+
+```json
+{ "proxy": "http://127.0.0.1:10809" }
+```
+
+`socks5://` and `socks5h://` proxies are also accepted. Only the Hub connection
+uses the proxy; room traffic stays on loopback. Proxy URLs with credentials are
+rejected: use a local proxy without authentication.
+
 Then tick **Hub** on each room you want to see remotely. A room that is not
 ticked is not sent. When unticked later, the Hub retains the last synchronized
 copy in read-only mode until you explicitly delete it in the console.
@@ -496,7 +507,7 @@ Everything lives in one folder, shared by the plugin and the service:
     <docId>.md               document body (or <docId>.txt for plain text)
   tickets\<roomId>.json      tickets, per-room numbers and append-only history
   wake-state.json            cursors, pending wakes, hourly budget (agent/human), skipped count
-  hub.json                   optional remote Hub URL, node name and one-time registration token
+  hub.json                   optional remote Hub URL, node name, registration token and proxy
   hub-state.json             optional node id/secret, sync cursors, pending events
   rooms.lock                 short-lived directory lock for rooms.json
 ```

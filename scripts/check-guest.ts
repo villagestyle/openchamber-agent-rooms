@@ -27,6 +27,15 @@ const checkPage = async (page: string): Promise<void> => {
     const script = join(dirname(path), source);
     if (source.endsWith('.ts')) problems.push(`${page} loads ${source}. Load the bundled .js file.`);
     else if (!await exists(script)) problems.push(`${page} loads ${source}, which is not built yet. Run the bundler.`);
+    else {
+      // OpenChamber sandboxes extension panels with "allow-scripts" only.
+      // Without allow-modals the browser ignores confirm/alert/prompt and
+      // returns immediately, so a control that relies on them silently fails.
+      const code = await readFile(script, 'utf8');
+      if (/\bwindow\.(?:confirm|alert|prompt)\s*\(/.test(code)) {
+        problems.push(`${page} calls a browser dialog through ${source}. OpenChamber panels are sandboxed without allow-modals; use an in-panel dialog instead.`);
+      }
+    }
   }
 };
 

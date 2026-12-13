@@ -1,5 +1,5 @@
 // service/main.ts
-import http from "node:http";
+import http2 from "node:http";
 import { promises as fs2 } from "node:fs";
 import os from "node:os";
 import path2 from "node:path";
@@ -260,6 +260,249 @@ function hubUrl(value) {
   return url;
 }
 
+// service/hub-proxy.ts
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import tls from "node:tls";
+var PROXY_PROTOCOLS = /* @__PURE__ */ new Set(["http:", "socks5:", "socks5h:"]);
+function parseHubProxy(raw) {
+  const text = String(raw ?? "").trim();
+  if (!text) return void 0;
+  let url;
+  try {
+    url = new URL(text);
+  } catch {
+    throw new Error("proxy must be a URL such as http://127.0.0.1:10809.");
+  }
+  if (!PROXY_PROTOCOLS.has(url.protocol)) {
+    throw new Error("proxy must use http://, socks5:// or socks5h://.");
+  }
+  if (url.pathname !== "" && url.pathname !== "/") {
+    throw new Error("proxy must not include a path.");
+  }
+  if (url.search || url.hash) {
+    throw new Error("proxy must not include a query or fragment.");
+  }
+  const protocol = url.protocol === "http:" ? "http:" : "socks5:";
+  const port2 = Number(url.port || (protocol === "http:" ? 80 : 1080));
+  if (!Number.isInteger(port2) || port2 < 1 || port2 > 65535) {
+    throw new Error("proxy port is invalid.");
+  }
+  const host2 = url.hostname.replace(/^\[|\]$/g, "");
+  if (!host2) throw new Error("proxy needs a host.");
+  if (url.username || /^[a-z][a-z0-9+.-]*:\/\/[^/?#]*@/i.test(url.href)) {
+    throw new Error("proxy credentials are not supported; use a local proxy without authentication.");
+  }
+  return {
+    protocol,
+    host: host2,
+    port: port2,
+    label: `${protocol}//${host2}:${port2}`
+  };
+}
+var ByteReader = class {
+  buffer = Buffer.alloc(0);
+  socket;
+  waiters = [];
+  error = null;
+  ended = false;
+  constructor(socket) {
+    this.socket = socket;
+    socket.on("data", this.onData);
+    socket.on("error", this.onError);
+    socket.on("end", this.onEnd);
+    socket.on("close", this.onClose);
+  }
+  onData = (chunk) => {
+    this.buffer = Buffer.concat([this.buffer, chunk]);
+    this.flush();
+  };
+  onError = (error) => {
+    this.error = error;
+    this.rejectWaiters(error);
+  };
+  onEnd = () => {
+    this.ended = true;
+    this.rejectWaiters(new Error("Proxy closed the connection."));
+  };
+  onClose = () => {
+    this.ended = true;
+    this.rejectWaiters(new Error("Proxy connection closed."));
+  };
+  read(length) {
+    if (this.error) return Promise.reject(this.error);
+    return new Promise((resolve, reject) => {
+      this.waiters.push({ length, resolve, reject });
+      this.flush();
+    });
+  }
+  flush() {
+    while (this.waiters.length) {
+      const waiter = this.waiters[0];
+      if (this.buffer.length < waiter.length) return;
+      this.waiters.shift();
+      const value = this.buffer.subarray(0, waiter.length);
+      this.buffer = this.buffer.subarray(waiter.length);
+      waiter.resolve(value);
+    }
+  }
+  rejectWaiters(error) {
+    while (this.waiters.length) this.waiters.shift().reject(error);
+  }
+  detach() {
+    if (this.error) throw this.error;
+    this.socket.off("data", this.onData);
+    this.socket.off("error", this.onError);
+    this.socket.off("end", this.onEnd);
+    this.socket.off("close", this.onClose);
+    if (this.buffer.length) this.socket.unshift(this.buffer);
+    this.buffer = Buffer.alloc(0);
+  }
+};
+async function readHttpHead(reader, max = 8192) {
+  let text = "";
+  while (text.length <= max) {
+    text += (await reader.read(1)).toString("latin1");
+    if (text.endsWith("\r\n\r\n")) return text;
+  }
+  throw new Error("Proxy response is too large.");
+}
+function authorityFor(host2, port2) {
+  return `${host2.includes(":") ? `[${host2}]` : host2}:${port2}`;
+}
+async function httpHandshake(socket, reader, host2, port2) {
+  const authority = authorityFor(host2, port2);
+  const lines = [
+    `CONNECT ${authority} HTTP/1.1`,
+    `Host: ${authority}`,
+    "Proxy-Connection: Keep-Alive"
+  ];
+  socket.write(`${lines.join("\r\n")}\r
+\r
+`);
+  const head = await readHttpHead(reader);
+  const status = head.split("\r\n", 1)[0] ?? "";
+  const match = /^HTTP\/\d\.\d\s+(\d{3})/.exec(status);
+  if (!match || Number(match[1]) !== 200) {
+    throw new Error(`Proxy refused the tunnel (${status || "no status"}).`);
+  }
+}
+async function socksHandshake(socket, reader, host2, port2) {
+  socket.write(Buffer.from([5, 1, 0]));
+  const greeting = await reader.read(2);
+  if (greeting[0] !== 5 || greeting[1] !== 0) {
+    throw new Error("SOCKS5 proxy requires authentication or is not SOCKS5.");
+  }
+  const hostBytes = Buffer.from(host2);
+  if (!hostBytes.length || hostBytes.length > 255) throw new Error("SOCKS5 target name is invalid.");
+  socket.write(Buffer.concat([
+    Buffer.from([5, 1, 0, 3, hostBytes.length]),
+    hostBytes,
+    Buffer.from([port2 >> 8, port2 & 255])
+  ]));
+  const reply = await reader.read(4);
+  if (reply[0] !== 5 || reply[1] !== 0) {
+    throw new Error(`SOCKS5 proxy refused the connection (code ${reply[1]}).`);
+  }
+  const addressType = reply[3];
+  if (addressType === 1) await reader.read(4);
+  else if (addressType === 4) await reader.read(16);
+  else if (addressType === 3) {
+    const length = (await reader.read(1))[0];
+    await reader.read(length);
+  } else {
+    throw new Error("SOCKS5 proxy returned an unsupported address type.");
+  }
+  await reader.read(2);
+}
+async function connectTunnel(proxy, host2, port2, timeoutMs, signal) {
+  if (signal?.aborted) throw new Error("The request was aborted.");
+  const socket = net.connect({ host: proxy.host, port: proxy.port });
+  const reader = new ByteReader(socket);
+  const timer = setTimeout(() => socket.destroy(new Error("Proxy connection timed out.")), timeoutMs);
+  const onAbort = () => socket.destroy(new Error("The request was aborted."));
+  signal?.addEventListener("abort", onAbort, { once: true });
+  try {
+    await new Promise((resolve, reject) => {
+      socket.once("connect", resolve);
+      socket.once("error", reject);
+    });
+    if (proxy.protocol === "http:") await httpHandshake(socket, reader, host2, port2);
+    else await socksHandshake(socket, reader, host2, port2);
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+    reader.detach();
+    return socket;
+  } catch (error) {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", onAbort);
+    socket.destroy();
+    throw error;
+  }
+}
+function createTunnelAgent(proxy, secure, timeoutMs, tlsOptions, signal) {
+  const connect = (host2, port2, servername) => connectTunnel(proxy, host2, port2, timeoutMs, signal).then((socket) => {
+    if (!secure) return socket;
+    return new Promise((resolve, reject) => {
+      const identity = servername || host2;
+      const secureSocket = tls.connect({
+        ...tlsOptions,
+        socket,
+        host: identity,
+        servername: net.isIP(identity) ? void 0 : identity
+      });
+      const onError = (error) => reject(error);
+      secureSocket.once("error", onError);
+      secureSocket.once("secureConnect", () => {
+        secureSocket.off("error", onError);
+        resolve(secureSocket);
+      });
+    });
+  });
+  if (secure) {
+    const agent2 = new https.Agent({ keepAlive: false, maxSockets: 1 });
+    agent2.createConnection = (options, callback) => {
+      const host2 = String(options.host ?? "");
+      const port2 = Number(options.port);
+      const servername = String(options.servername ?? host2);
+      connect(host2, port2, servername).then((socket) => callback(null, socket), (error) => callback(error));
+    };
+    return agent2;
+  }
+  const agent = new http.Agent({ keepAlive: false, maxSockets: 1 });
+  agent.createConnection = (options, callback) => {
+    const host2 = String(options.host ?? "");
+    const port2 = Number(options.port);
+    connect(host2, port2, host2).then((socket) => callback(null, socket), (error) => callback(error));
+  };
+  return agent;
+}
+function proxyRequest(url, init, proxy) {
+  const secure = url.protocol === "https:";
+  const agent = createTunnelAgent(proxy, secure, init.timeoutMs, init.tls, init.signal);
+  const requestOptions = {
+    method: init.method,
+    headers: init.headers,
+    agent,
+    signal: init.signal
+  };
+  return new Promise((resolve, reject) => {
+    const handler = (response) => {
+      let body = "";
+      response.setEncoding("utf8");
+      response.on("data", (chunk) => {
+        body += chunk;
+      });
+      response.on("end", () => resolve({ status: response.statusCode ?? 0, body }));
+      response.on("error", reject);
+    };
+    const request = secure ? https.request(url, requestOptions, handler) : http.request(url, requestOptions, handler);
+    request.on("error", reject);
+    request.end(init.body);
+  });
+}
+
 // shared/remote-protocol.ts
 var REMOTE_PROTOCOL_VERSION = 1;
 var MAX_SYNC_EVENTS_PER_BATCH = 200;
@@ -380,6 +623,7 @@ async function startRemote(options) {
   let stateLoadedFrom = "";
   let saveChain2 = Promise.resolve();
   let lastNotice = "";
+  let lastProxyLabel = "";
   let lastRuntime = {};
   let syncing = false;
   let credentialTask = null;
@@ -403,12 +647,25 @@ async function startRemote(options) {
     const registrationToken = String(raw.registrationToken ?? "").trim() || void 0;
     const nodeSecret = String(raw.nodeSecret ?? "").trim() || void 0;
     const nodeId = String(raw.nodeId ?? "").trim() || void 0;
+    let proxy;
+    try {
+      proxy = parseHubProxy(raw.proxy);
+    } catch (error) {
+      notice(`Agent Rooms Hub: ${error instanceof Error ? error.message : String(error)}`);
+      return null;
+    }
+    const proxyLabel = proxy?.label ?? "";
+    if (proxyLabel !== lastProxyLabel) {
+      lastProxyLabel = proxyLabel;
+      if (proxy) notice(`Agent Rooms Hub: using proxy ${proxy.label}.`);
+    }
     return {
       url,
       name,
       registrationToken,
       nodeSecret,
       nodeId,
+      proxy,
       allowPrivateHttp: raw.allowPrivateHttp === true || raw.allowVpnHttp === true,
       shareRuntime: raw.shareRuntime === true,
       enableTicketWrites: raw.enableTicketWrites === true
@@ -461,23 +718,40 @@ async function startRemote(options) {
       headers["content-type"] = "application/json; charset=utf-8";
       payload = JSON.stringify(body);
     }
-    const response = await fetch(`${config.url}${pathname}`, {
-      method,
-      headers,
-      body: payload,
-      redirect: "error",
-      signal: AbortSignal.timeout(timeoutMs)
-    });
-    const text = await response.text();
+    const target = `${config.url}${pathname}`;
+    const signal = AbortSignal.timeout(timeoutMs);
+    let status;
+    let text;
+    if (config.proxy) {
+      const answer = await proxyRequest(new URL(target), {
+        method,
+        headers,
+        body: payload,
+        signal,
+        timeoutMs
+      }, config.proxy);
+      status = answer.status;
+      text = answer.body;
+    } else {
+      const response = await fetch(target, {
+        method,
+        headers,
+        body: payload,
+        redirect: "error",
+        signal
+      });
+      status = response.status;
+      text = await response.text();
+    }
     let data = null;
     try {
       data = text ? JSON.parse(text) : null;
     } catch {
       data = null;
     }
-    if (!response.ok) {
-      const error = new Error(data?.error || `Hub answered ${response.status}.`);
-      error.status = response.status;
+    if (status < 200 || status >= 300) {
+      const error = new Error(data?.error || `Hub answered ${status}.`);
+      error.status = status;
       throw error;
     }
     return data;
@@ -2894,7 +3168,7 @@ async function route(method, url, body) {
   }
   throw new HttpError(404, "Not found.");
 }
-var server = http.createServer((req, res) => {
+var server = http2.createServer((req, res) => {
   if (!authorized(req.headers.authorization)) {
     json(res, 401, { error: "unauthorized" });
     return;

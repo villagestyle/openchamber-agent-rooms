@@ -95,6 +95,10 @@ const roomNameEl = $<HTMLSpanElement>('#room-name');
 const roomMetaEl = $<HTMLSpanElement>('#room-meta');
 const notifyAllEl = $<HTMLInputElement>('#notify-all');
 const remoteRoomEl = $<HTMLInputElement>('#remote-room');
+const hubOverlayEl = $<HTMLDivElement>('#hub-overlay');
+const hubShareBtn = $<HTMLButtonElement>('#hub-share');
+const hubCancelBtn = $<HTMLButtonElement>('#hub-cancel');
+const hubCloseBtn = $<HTMLButtonElement>('#hub-close');
 const addAgentBtn = $<HTMLButtonElement>('#add-agent');
 const membersEl = $<HTMLDivElement>('#members');
 const messagesEl = $<HTMLDivElement>('#messages');
@@ -917,6 +921,7 @@ function openRoom(roomId: string): void {
   closeEditor();
   closeTicket();
   closeTicketEditor();
+  closeHubOverlay();
   renderDocList();
   renderTicketList();
   if (view === 'docs') void loadDocs().catch((error) => toastError(error));
@@ -2218,20 +2223,62 @@ notifyAllEl.addEventListener('change', () => {
     });
 });
 
+let hubRoomId = '';
+let hubBusy = false;
+
+function closeHubOverlay(): void {
+  hubRoomId = '';
+  hubOverlayEl.classList.add('hidden');
+}
+
+async function setRemote(roomId: string, remote: boolean): Promise<void> {
+  try {
+    await service('PATCH', `/rooms/${encodeURIComponent(roomId)}`, { remote });
+    await refreshState();
+  } catch (error) {
+    remoteRoomEl.checked = !remote;
+    toastError(error);
+  }
+}
+
 remoteRoomEl.addEventListener('change', () => {
   if (!selectedId) return;
-  const remote = remoteRoomEl.checked;
-  if (remote && !window.confirm('Share this room with your Hub? Its messages, Docs, Tickets and member handles become readable to the Hub administrator. The Hub does not receive session ids, project paths, transcripts or shell output. The phone can post messages; ticket writes and runtime-status sharing are off by default.')) {
-    remoteRoomEl.checked = false;
+  if (!remoteRoomEl.checked) {
+    void setRemote(selectedId, false);
     return;
   }
-  void service('PATCH', `/rooms/${encodeURIComponent(selectedId)}`, { remote })
-    .then(() => refreshState())
-    .catch((error) => {
-      remoteRoomEl.checked = !remoteRoomEl.checked;
-      toastError(error);
-    });
+  hubRoomId = selectedId;
+  hubOverlayEl.classList.remove('hidden');
+  hubShareBtn.focus();
 });
+
+hubShareBtn.addEventListener('click', async () => {
+  if (!hubRoomId || hubBusy) return;
+  hubBusy = true;
+  hubShareBtn.disabled = true;
+  hubCancelBtn.disabled = true;
+  hubShareBtn.textContent = 'Sharing…';
+  try {
+    await service('PATCH', `/rooms/${encodeURIComponent(hubRoomId)}`, { remote: true });
+    closeHubOverlay();
+    await refreshState();
+  } catch (error) {
+    remoteRoomEl.checked = false;
+    toastError(error);
+  } finally {
+    hubBusy = false;
+    hubShareBtn.disabled = false;
+    hubCancelBtn.disabled = false;
+    hubShareBtn.textContent = 'Share room';
+  }
+});
+
+const cancelShare = (): void => {
+  remoteRoomEl.checked = selectedRoom()?.remote === true;
+  closeHubOverlay();
+};
+hubCancelBtn.addEventListener('click', cancelShare);
+hubCloseBtn.addEventListener('click', cancelShare);
 
 forYouEl.addEventListener('change', () => {
   forYouOnly = forYouEl.checked;
