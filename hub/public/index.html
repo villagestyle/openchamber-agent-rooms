@@ -57,6 +57,7 @@
     color: var(--text);
     font: 14px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
     min-height: 100vh;
+    overflow-x: hidden;
   }
   button, input, textarea, select { font: inherit; color: inherit; }
   button { cursor: pointer; }
@@ -68,12 +69,17 @@
     display: flex;
     align-items: center;
     gap: 12px;
-    padding: 0 18px;
+    padding: env(safe-area-inset-top, 0) 18px 0;
+    padding-left: max(18px, env(safe-area-inset-left, 0px));
+    padding-right: max(18px, env(safe-area-inset-right, 0px));
     background: var(--panel);
     border-bottom: 1px solid var(--line);
-    position: sticky;
+    position: fixed;
     top: 0;
-    z-index: 20;
+    left: 0;
+    right: 0;
+    z-index: 50;
+    box-sizing: border-box;
   }
   .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: -.01em; }
   .brand-mark {
@@ -82,22 +88,48 @@
     display: grid; place-items: center; color: white; font-size: 15px;
   }
   .top .spacer { flex: 1; }
+  .top-nav {
+    display: none;
+    align-items: center;
+    gap: 10px;
+    min-height: 44px;
+  }
+  body.in-room .top-nav,
+  .top.in-room .top-nav,
+  #app.in-room .top-nav {
+    display: flex;
+  }
+  .top-room-name {
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--text);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 220px;
+  }
   .summary { color: var(--muted); font-size: 12px; display: flex; gap: 10px; align-items: center; }
   .summary b { color: var(--text); }
   .icon-btn {
     border: 1px solid var(--line); background: var(--panel); border-radius: 9px;
-    min-width: 44px; height: 44px; padding: 0 10px; display: inline-grid; place-items: center;
+    min-width: 44px; min-height: 44px; height: 44px; padding: 0 10px; display: inline-grid; place-items: center;
+    touch-action: manipulation;
   }
   .icon-btn:hover { background: var(--panel-2); }
+  #logout { margin-left: 8px; }
   .primary {
     background: var(--accent); color: #fff; border: 1px solid transparent;
-    border-radius: 9px; padding: 8px 13px; font-weight: 600;
+    border-radius: 9px; padding: 8px 14px; font-weight: 600; min-height: 44px;
+    display: inline-flex; align-items: center; justify-content: center;
+    touch-action: manipulation;
   }
   .primary:hover { background: var(--accent-strong); }
   .primary:disabled { opacity: .45; cursor: not-allowed; }
   .secondary {
     background: var(--panel); color: var(--text); border: 1px solid var(--line);
-    border-radius: 9px; padding: 8px 12px;
+    border-radius: 9px; padding: 8px 14px; min-height: 44px;
+    display: inline-flex; align-items: center; justify-content: center;
+    touch-action: manipulation;
   }
   .secondary:hover { background: var(--panel-2); }
   .danger-link { color: var(--danger); background: none; border: 0; padding: 6px; }
@@ -107,8 +139,9 @@
     grid-template-columns: 290px minmax(0, 1fr);
     gap: 0;
     max-width: 1440px;
-    margin: 0 auto;
-    height: calc(100vh - 58px);
+    margin: calc(58px + env(safe-area-inset-top, 0px)) auto 0;
+    height: calc(100vh - 58px - env(safe-area-inset-top, 0px));
+    box-sizing: border-box;
   }
   .sidebar {
     border-right: 1px solid var(--line);
@@ -134,6 +167,18 @@
   .room-btn:hover { background: var(--panel-2); }
   .room-btn.active { background: var(--panel); border-color: var(--line); box-shadow: var(--shadow); }
   .room-btn .name { font-weight: 650; display: flex; gap: 5px; align-items: center; }
+  .room-name-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 0 1 auto; }
+  .unread-badge {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px;
+    background: var(--accent); color: #fff; font-size: 11px; font-weight: 700;
+    line-height: 1; box-sizing: border-box; margin-left: auto; flex-shrink: 0;
+  }
+  .unread-badge.hidden { display: none !important; }
+  @media (prefers-color-scheme: dark) {
+    /* White digits on the light accent pill measure 1.86:1; use near-black digits instead. */
+    .unread-badge { color: #06211e; }
+  }
   .room-btn .preview { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
   .room-btn .badges { display: flex; gap: 5px; margin-top: 5px; flex-wrap: wrap; }
   .mini { font-size: 10px; padding: 1px 6px; border-radius: 999px; background: var(--panel-2); color: var(--muted); border: 1px solid var(--line); }
@@ -172,14 +217,26 @@
 
   .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin-top: 9px; position: sticky; top: 0; background: var(--bg); z-index: 4; padding-top: 2px; }
   .tab {
-    border: 0; background: transparent; color: var(--muted); padding: 10px 11px;
+    border: 0; background: transparent; color: var(--muted); padding: 10px 14px;
     border-bottom: 2px solid transparent; font-weight: 650; font-size: 13px;
+    min-height: 44px; display: inline-flex; align-items: center; justify-content: center;
+    touch-action: manipulation;
   }
   .tab.active { color: var(--text); border-bottom-color: var(--accent); }
   .tab .n { color: var(--muted); font-weight: 500; font-size: 11px; margin-left: 3px; }
   .pane { padding-top: 15px; }
 
-  .messages { display: flex; flex-direction: column; gap: 10px; min-height: 160px; }
+  .back-btn {
+    border: 1px solid var(--line); background: var(--panel); border-radius: 9px;
+    padding: 8px 14px; font-weight: 600; font-size: 13.5px; color: var(--text);
+    display: inline-flex; align-items: center; gap: 6px; min-height: 44px; min-width: 44px;
+    touch-action: manipulation; cursor: pointer; box-sizing: border-box;
+  }
+  .back-btn:hover { background: var(--panel-2); }
+  .back-arrow { font-size: 16px; line-height: 1; }
+  .back-sub { color: var(--muted); font-weight: 400; font-size: 12.5px; }
+
+  .messages { display: flex; flex-direction: column; gap: 10px; min-height: 160px; -webkit-overflow-scrolling: touch; }
   .msg { display: flex; gap: 9px; align-items: flex-start; }
   .msg .avatar { margin-top: 2px; flex: none; width: 28px; height: 28px; font-size: 11px; }
   .msg-body { min-width: 0; flex: 1; }
@@ -188,7 +245,7 @@
   .msg-top time { font-size: 10.5px; color: var(--muted); }
   .bubble {
     margin-top: 3px; background: var(--panel); border: 1px solid var(--line);
-    border-radius: 4px 12px 12px 12px; padding: 8px 11px; overflow-wrap: anywhere;
+    border-radius: 4px 12px 12px 12px; padding: 8px 11px; overflow-wrap: anywhere; word-break: break-word;
   }
   .msg.user .bubble { background: var(--accent-soft); border-color: transparent; }
   .msg.system { justify-content: center; }
@@ -197,23 +254,55 @@
   .docref { display: inline-flex; gap: 5px; align-items: center; margin: 5px 5px 0 0; padding: 2px 7px; border: 1px solid var(--line); border-radius: 999px; font-size: 11px; background: var(--panel-2); }
   .docref b { font-weight: 600; }
 
+  .new-msg-pill {
+    position: fixed;
+    right: 32px;
+    bottom: 24px;
+    z-index: 35;
+    background: var(--accent);
+    color: #fff;
+    border: 1px solid rgba(255, 255, 255, .25);
+    border-radius: 999px;
+    padding: 10px 18px;
+    font-size: 13px;
+    font-weight: 650;
+    box-shadow: 0 4px 16px rgba(15, 118, 110, .4);
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    min-height: 44px;
+    min-width: 44px;
+    touch-action: manipulation;
+    cursor: pointer;
+  }
+  .new-msg-pill:hover { background: var(--accent-strong); }
+  .new-msg-pill.hidden { display: none !important; }
+
   .composer { margin-top: 14px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 10px; }
   .composer textarea {
     width: 100%; min-height: 58px; max-height: 180px; resize: vertical; border: 0; outline: 0;
     background: transparent; padding: 2px 4px; line-height: 1.5;
   }
-  .chips { display: flex; flex-wrap: wrap; gap: 5px; margin: 5px 0 8px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 8px; }
   .chip {
     border: 1px solid var(--line); background: var(--panel-2); color: var(--muted);
-    border-radius: 999px; min-height: 40px; padding: 6px 10px; font-size: 12px;
+    border-radius: 999px; min-height: 44px; min-width: 44px; padding: 8px 12px; font-size: 12px;
+    display: inline-flex; align-items: center; justify-content: center;
+    touch-action: manipulation;
   }
   .chip:hover { border-color: var(--accent); color: var(--accent); }
   .composer-bar { display: flex; align-items: center; gap: 8px; }
   .composer-bar .hint { color: var(--muted); font-size: 11px; flex: 1; }
   .offline-note { background: var(--warning-soft); color: var(--warning); border-radius: var(--radius); padding: 10px 12px; margin-top: 12px; font-size: 12.5px; }
 
-  .toolbar { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
+  .toolbar { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
   .toolbar h2 { font-size: 14px; margin: 0; flex: 1; }
+  .readonly-badge {
+    display: inline-flex; align-items: center; gap: 4px; font-size: 11px;
+    font-weight: 700; padding: 4px 10px; border-radius: 999px;
+    background: var(--warning-soft); color: var(--warning); border: 1px solid transparent;
+    letter-spacing: .02em;
+  }
   .ticket, .doc-item, .new-ticket, .doc-view {
     background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
   }
@@ -229,6 +318,7 @@
   .pill.cancelled { background: var(--panel-2); color: var(--muted); }
   .pill.urgent { background: var(--danger-soft); color: var(--danger); }
   .pill.high { background: var(--warning-soft); color: var(--warning); }
+  .pill.readonly { background: var(--warning-soft); color: var(--warning); }
   .ticket p { margin: 7px 0; color: var(--muted); white-space: pre-wrap; }
   .ticket-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 9px; }
   .field { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--muted); }
@@ -247,19 +337,19 @@
   .new-ticket .actions { display: flex; gap: 7px; justify-content: flex-end; }
 
   .doc-layout { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 12px; align-items: start; }
-  .doc-list { display: flex; flex-direction: column; gap: 6px; }
-  .doc-item { padding: 9px 10px; text-align: left; }
+  .doc-list { display: flex; flex-direction: column; gap: 6px; -webkit-overflow-scrolling: touch; }
+  .doc-item { padding: 9px 10px; text-align: left; min-height: 44px; touch-action: manipulation; }
   .doc-item:hover { background: var(--panel-2); }
   .doc-item.active { border-color: var(--accent); }
   .doc-item .title { font-weight: 650; font-size: 12.5px; }
   .doc-item .meta { color: var(--muted); font-size: 10.5px; margin-top: 2px; }
-  .doc-view { min-height: 220px; padding: 14px 16px; overflow: auto; }
+  .doc-view { min-height: 220px; padding: 14px 16px; overflow: auto; max-width: 100%; -webkit-overflow-scrolling: touch; }
   .doc-view h2 { margin: 0 0 4px; font-size: 18px; }
   .doc-view .meta { color: var(--muted); font-size: 11.5px; margin-bottom: 12px; }
-  .doc-body { white-space: pre-wrap; overflow-wrap: anywhere; font: 12.5px/1.6 var(--mono); margin: 0; }
+  .doc-body { white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; font: 12.5px/1.6 var(--mono); margin: 0; max-width: 100%; overflow-x: auto; }
   .empty-pane { color: var(--muted); border: 1px dashed var(--line); border-radius: var(--radius); padding: 24px; text-align: center; }
 
-  .gate { min-height: calc(100vh - 58px); display: grid; place-items: center; padding: 20px; }
+  .gate { min-height: calc(100vh - 58px); display: grid; place-items: center; padding: 20px; margin-top: 58px; box-sizing: border-box; }
   .gate-card { width: min(430px, 100%); background: var(--panel); border: 1px solid var(--line); border-radius: 18px; padding: 26px; box-shadow: var(--shadow); }
   .gate-card h1 { margin: 0 0 6px; font-size: 22px; letter-spacing: -.02em; }
   .gate-card p { color: var(--muted); margin: 0 0 16px; }
@@ -269,36 +359,235 @@
   .gate-error { color: var(--danger); font-size: 12.5px; min-height: 18px; margin-top: 9px; }
 
   .modal { position: fixed; inset: 0; background: rgba(5, 10, 14, .45); display: grid; place-items: center; padding: 18px; z-index: 50; }
-  .modal-card { width: min(590px, 100%); max-height: 86vh; overflow: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 20px; box-shadow: var(--shadow); }
+  .modal-card { width: min(590px, 100%); max-height: 86vh; overflow: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 20px; box-shadow: var(--shadow); -webkit-overflow-scrolling: touch; }
   .modal-card h2 { margin: 0 0 4px; font-size: 18px; }
   .modal-card p { color: var(--muted); margin: 0 0 13px; }
-  .token-box { font: 11.5px/1.5 var(--mono); background: var(--bg); border: 1px solid var(--line); border-radius: 9px; padding: 10px; overflow: auto; white-space: pre; max-height: 210px; }
+  .token-box { font: 11.5px/1.5 var(--mono); background: var(--bg); border: 1px solid var(--line); border-radius: 9px; padding: 10px; overflow-x: auto; overflow-y: auto; white-space: pre; max-height: 210px; max-width: 100%; -webkit-overflow-scrolling: touch; }
   .modal-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 13px; }
   .toast { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); background: var(--text); color: var(--bg); border-radius: 10px; padding: 9px 14px; font-size: 12.5px; z-index: 80; box-shadow: var(--shadow); max-width: min(520px, calc(100vw - 32px)); }
   .toast.error { background: var(--danger); color: #fff; }
   .toast.ok { background: var(--ok); color: #fff; }
 
   @media (max-width: 820px) {
-    .top { padding: 0 12px; gap: 8px; }
+    .top { padding-left: max(12px, env(safe-area-inset-left, 0px)); padding-right: max(12px, env(safe-area-inset-right, 0px)); gap: 8px; }
     .summary { display: none; }
-    .shell { grid-template-columns: 1fr; height: auto; }
-    .sidebar { border-right: 0; border-bottom: 1px solid var(--line); max-height: 30vh; padding: 10px 10px 12px; }
-    .node { margin-bottom: 8px; }
-    .room-btn { min-height: 44px; padding: 9px 8px; }
-    .main { padding: 0 13px 26px; overflow: visible; }
-    .room-head { padding-top: 16px; }
+    #logout { margin-left: 2px; }
+    .shell {
+      grid-template-columns: 1fr;
+      height: auto;
+      min-height: calc(var(--vvh, 100vh) - 58px - env(safe-area-inset-top, 0px));
+      margin-top: calc(58px + env(safe-area-inset-top, 0px));
+    }
+
+    body.in-room .brand,
+    .top.in-room .brand,
+    #app.in-room .brand {
+      display: none !important;
+    }
+    body.in-room #add-node,
+    .top.in-room #add-node,
+    #app.in-room #add-node {
+      display: none !important;
+    }
+    body.in-room .spacer,
+    .top.in-room .spacer {
+      display: none !important;
+    }
+    body.in-room .top-nav,
+    .top.in-room .top-nav,
+    #app.in-room .top-nav {
+      display: flex !important;
+      flex: 1 1 auto;
+      min-width: 0;
+      gap: 6px;
+    }
+    body.in-room .top-room-name,
+    .top.in-room .top-room-name,
+    #app.in-room .top-room-name {
+      display: inline-block !important;
+      flex: 1 1 auto;
+      min-width: 0;
+      max-width: none !important;
+      font-size: 13.5px;
+      font-weight: 700;
+      color: var(--text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    body.in-room .back-btn,
+    .top.in-room .back-btn,
+    #app.in-room .back-btn {
+      padding: 6px 10px;
+      font-size: 13px;
+      gap: 4px;
+      flex: 0 0 auto;
+    }
+    body.in-room .back-rooms,
+    .top.in-room .back-rooms,
+    #app.in-room .back-rooms {
+      display: none !important;
+    }
+    body.in-room .back-sub,
+    .top.in-room .back-sub,
+    #app.in-room .back-sub {
+      color: var(--text);
+      font-weight: 600;
+      font-size: 13px;
+    }
+
+    /* H2: Hierarchical navigation on narrow screens - don't keep 30vh sidebar when viewing room */
+    #app:has(#room:not(.hidden)) .sidebar,
+    #app.in-room .sidebar {
+      display: none !important;
+    }
+    #app:has(#room.hidden) .sidebar,
+    #app:not(.in-room) .sidebar {
+      display: block !important;
+      height: calc(100vh - 58px - env(safe-area-inset-top, 0px));
+      max-height: calc(100vh - 58px - env(safe-area-inset-top, 0px)) !important;
+      overflow-y: auto !important;
+      border-right: 0;
+      border-bottom: 0;
+      padding: 12px 12px calc(24px + env(safe-area-inset-bottom, 0px));
+      -webkit-overflow-scrolling: touch;
+    }
+    #app:has(#room.hidden) .main,
+    #app:not(.in-room) .main {
+      display: none !important;
+    }
+    #app:has(#room:not(.hidden)) .main,
+    #app.in-room .main {
+      display: block !important;
+      padding: 0 13px max(26px, calc(16px + env(safe-area-inset-bottom, 0px)));
+      overflow: visible;
+    }
+
+    .node { margin-bottom: 10px; }
+    .room-btn { min-height: 48px; padding: 10px 10px; }
+    .room-head { padding-top: 8px; }
     .tabs { top: 58px; }
-    .ticket-grid { grid-template-columns: 1fr; }
-    .doc-layout { grid-template-columns: 1fr; }
-    .doc-list { max-height: 34vh; overflow: auto; }
-    .new-ticket .row { grid-template-columns: 1fr; }
+
+    /* H3 & H5: Form inputs >= 16px to prevent iOS auto-zoom, touch targets >= 44px */
+    input, textarea, select,
+    .field select, .field input,
+    .new-ticket input, .new-ticket textarea, .new-ticket select,
+    .ticket-actions input,
+    .composer textarea,
+    .gate-card input {
+      font-size: 16px !important;
+    }
+
+    .field select, .field input,
+    .new-ticket input, .new-ticket select,
+    .ticket-actions input {
+      min-height: 44px;
+      padding: 8px 10px;
+    }
+    .ticket-actions button {
+      min-height: 44px;
+      padding: 0 16px;
+    }
+
+    .ticket-grid { grid-template-columns: 1fr; gap: 10px; }
+    .new-ticket .row { grid-template-columns: 1fr; gap: 10px; }
     .gate { min-height: 70vh; }
+
+    /* H4: Mobile docs reader doesn't eat 34vh with vertical list; horizontal strip */
+    .doc-layout { grid-template-columns: 1fr; gap: 10px; }
+    .doc-list {
+      display: flex;
+      flex-direction: row;
+      overflow-x: auto;
+      overflow-y: hidden;
+      max-height: none !important;
+      gap: 8px;
+      padding-bottom: 6px;
+      -webkit-overflow-scrolling: touch;
+    }
+    .doc-item {
+      flex: 0 0 auto;
+      min-width: 170px;
+      max-width: 260px;
+      min-height: 44px;
+      padding: 8px 12px;
+    }
+    .doc-view { min-height: 220px; padding: 12px 14px; overflow-x: auto; max-width: 100%; }
+    .doc-body {
+      white-space: pre-wrap;
+      overflow-wrap: break-word;
+      word-break: break-word;
+      font: 13px/1.6 var(--mono);
+      margin: 0;
+      max-width: 100%;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+    }
+
+    /* H1: Safe area insets & modal & toast */
+    .new-msg-pill {
+      left: 50%;
+      right: auto;
+      transform: translateX(-50%);
+      bottom: calc(var(--composer-h, 140px) + var(--keyboard-offset, 0px) + 12px) !important;
+    }
+    .chips {
+      display: flex;
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      gap: 6px;
+      padding-bottom: 3px;
+    }
+    .chip {
+      flex: 0 0 auto;
+    }
+    .composer {
+      position: fixed !important;
+      left: 0;
+      right: 0;
+      bottom: var(--keyboard-offset, 0px) !important;
+      z-index: 40;
+      margin: 0 !important;
+      border-radius: 0 !important;
+      border-left: 0 !important;
+      border-right: 0 !important;
+      border-bottom: 0 !important;
+      border-top: 1px solid var(--line) !important;
+      background: var(--panel) !important;
+      padding: 8px 12px calc(8px + env(safe-area-inset-bottom, 0px)) !important;
+      box-shadow: 0 -2px 10px rgba(0, 0, 0, 0.05);
+      box-sizing: border-box;
+    }
+    .composer textarea {
+      min-height: 48px;
+      max-height: 110px;
+    }
+    .composer .hint {
+      display: none;
+    }
+    #pane-messages {
+      padding-bottom: calc(var(--composer-h, 140px) + 24px) !important;
+    }
+    .toast {
+      bottom: max(22px, calc(12px + env(safe-area-inset-bottom, 0px)));
+      max-width: min(520px, calc(100vw - 24px));
+    }
+    .modal { padding: 12px; }
+    .modal-card { padding: 16px; max-width: 100%; }
+    .token-box { max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
   }
 </style>
 </head>
 <body>
 <header class="top">
   <div class="brand"><span class="brand-mark">◈</span><span>Agent Rooms <span style="color:var(--muted);font-weight:500">Remote</span></span></div>
+  <div class="top-nav" id="top-nav">
+    <button class="back-btn secondary" id="back-to-rooms" type="button" aria-label="Back to rooms list">
+      <span class="back-arrow">←</span> <span class="back-rooms">Rooms / </span><span class="back-sub">房间列表</span>
+    </button>
+    <span class="top-room-name" id="top-room-name"></span>
+  </div>
   <div class="spacer"></div>
   <div class="summary" id="summary"></div>
   <button class="icon-btn" id="refresh" title="Refresh" aria-label="Refresh">↻</button>
@@ -345,6 +634,9 @@
           <button class="tab" data-tab="docs" role="tab">Docs <span class="n" id="tab-docs-n"></span></button>
         </div>
         <section class="pane" id="pane-messages">
+          <button class="new-msg-pill hidden" id="new-msg-pill" type="button" aria-label="Scroll to new messages">
+            <span>↓ 有新消息 <b id="new-msg-count">1</b> 条</span>
+          </button>
           <div class="messages" id="messages"></div>
           <div class="offline-note hidden" id="offline-note">This machine is offline, or room sync is disabled. The last synced copy is readable; sending is unavailable.</div>
           <div class="composer">
@@ -358,7 +650,11 @@
           </div>
         </section>
         <section class="pane hidden" id="pane-tickets">
-          <div class="toolbar"><h2>Room tickets</h2><button class="secondary hidden" id="new-ticket">New ticket</button></div>
+          <div class="toolbar">
+            <h2>Room tickets</h2>
+            <span class="readonly-badge hidden" id="tickets-readonly-badge">只读 · Read-only</span>
+            <button class="secondary hidden" id="new-ticket">New ticket</button>
+          </div>
           <div class="new-ticket hidden" id="ticket-form">
             <input id="ticket-title" maxlength="160" placeholder="Ticket title">
             <textarea id="ticket-description" maxlength="20000" placeholder="What needs to happen?"></textarea>
@@ -422,6 +718,8 @@
     pollTimer: null,
     lastMessageId: '',
     ticketsSig: '',
+    sidebarScrollTop: 0,
+    newMessagesCount: 0,
   };
 
   const api = async (path, options = {}) => {
@@ -493,6 +791,56 @@
     return { nodeId: params.get('n') || '', roomId: params.get('r') || '' };
   };
 
+  const getDistanceToBottom = () => {
+    if (window.innerWidth <= 820) {
+      const scrollY = window.scrollY || window.pageYOffset || document.documentElement.scrollTop || 0;
+      const scrollHeight = Math.max(document.documentElement.scrollHeight, document.body.scrollHeight);
+      const innerHeight = window.innerHeight;
+      return Math.max(0, scrollHeight - scrollY - innerHeight);
+    } else {
+      const main = $('.main');
+      if (!main) return 0;
+      return Math.max(0, main.scrollHeight - main.scrollTop - main.clientHeight);
+    }
+  };
+
+  const isAtBottom = (threshold = 80) => {
+    return getDistanceToBottom() <= threshold;
+  };
+
+  const showNewMsgBadge = (count) => {
+    const pill = $('#new-msg-pill');
+    const num = $('#new-msg-count');
+    if (!pill || !num) return;
+    num.textContent = String(count);
+    pill.classList.remove('hidden');
+  };
+
+  const hideNewMsgBadge = () => {
+    const pill = $('#new-msg-pill');
+    if (pill) pill.classList.add('hidden');
+    state.newMessagesCount = 0;
+  };
+
+  const scrollToBottom = (smooth = false) => {
+    const doScroll = (behavior) => {
+      if (window.innerWidth <= 820) {
+        const target = Math.max(document.documentElement.scrollHeight, document.body.scrollHeight);
+        window.scrollTo({ top: target, behavior });
+      } else {
+        const main = $('.main');
+        if (main) {
+          main.scrollTo({ top: main.scrollHeight, behavior });
+        }
+      }
+      hideNewMsgBadge();
+    };
+    requestAnimationFrame(() => {
+      doScroll(smooth ? 'smooth' : 'auto');
+      setTimeout(() => doScroll('auto'), 40);
+    });
+  };
+
   const signOut = () => {
     state.authenticated = false;
     state.csrf = '';
@@ -507,6 +855,8 @@
     $('#token-box').textContent = '';
     $('#token-box').dataset.snippet = '';
     $('#app').classList.add('hidden');
+    document.body.classList.remove('in-room');
+    $('.top')?.classList.remove('in-room');
     $('#login').classList.remove('hidden');
     $('#login-error').textContent = '';
   };
@@ -531,6 +881,54 @@
     }
   };
 
+  const READ_KEY = 'hub_read_counts';
+  const getReadCounts = () => {
+    try {
+      const raw = localStorage.getItem(READ_KEY);
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  };
+  const setReadCounts = (counts) => {
+    try {
+      localStorage.setItem(READ_KEY, JSON.stringify(counts));
+    } catch {}
+  };
+  const markRoomAsRead = (nodeId, roomId, count) => {
+    if (!nodeId || !roomId) return;
+    const key = nodeId + '/' + roomId;
+    const readCounts = getReadCounts();
+    if (count === undefined) {
+      const r = state.rooms.find((rm) => rm.nodeId === nodeId && rm.roomId === roomId);
+      count = r ? r.messageCount : 0;
+    }
+    readCounts[key] = count;
+    setReadCounts(readCounts);
+    updateRoomButtonsInPlace();
+  };
+  const syncReadCountsInit = () => {
+    const readCounts = getReadCounts();
+    let changed = false;
+    for (const room of state.rooms) {
+      const key = room.nodeId + '/' + room.roomId;
+      if (readCounts[key] === undefined) {
+        readCounts[key] = room.messageCount;
+        changed = true;
+      }
+    }
+    if (state.nodeId && state.roomId) {
+      const activeRoom = state.rooms.find((r) => r.nodeId === state.nodeId && r.roomId === state.roomId);
+      if (activeRoom && readCounts[state.nodeId + '/' + state.roomId] !== activeRoom.messageCount) {
+        readCounts[state.nodeId + '/' + state.roomId] = activeRoom.messageCount;
+        changed = true;
+      }
+    }
+    if (changed) {
+      setReadCounts(readCounts);
+    }
+  };
+
   const loadAll = async () => {
     const [nodes, rooms] = await Promise.all([
       api('/v1/admin/nodes'),
@@ -538,16 +936,30 @@
     ]);
     state.nodes = Array.isArray(nodes?.nodes) ? nodes.nodes : [];
     state.rooms = Array.isArray(rooms?.rooms) ? rooms.rooms : [];
+    syncReadCountsInit();
     renderSummary();
     renderSidebar();
-    const wanted = parseHash();
-    if (wanted.nodeId && wanted.roomId && state.rooms.some((room) => room.nodeId === wanted.nodeId && room.roomId === wanted.roomId)) {
-      if (state.nodeId !== wanted.nodeId || state.roomId !== wanted.roomId) await selectRoom(wanted.nodeId, wanted.roomId, false);
-    } else if (state.nodeId && state.roomId) {
-      const still = state.rooms.some((room) => room.nodeId === state.nodeId && room.roomId === state.roomId);
-      if (still) await loadDetail(true); else clearRoom();
-    } else if (state.rooms.length) {
-      await selectRoom(state.rooms[0].nodeId, state.rooms[0].roomId, true);
+    const isNarrow = window.innerWidth <= 820;
+    if (isNarrow) {
+      // 窄屏（<=820px）下任何路径都不得自动进房：登录、刷新、轮询、新消息、重渲染都不行，只有用户点击房间才进。
+      if (state.nodeId && state.roomId) {
+        const still = state.rooms.some((room) => room.nodeId === state.nodeId && room.roomId === state.roomId);
+        if (still) await loadDetail(true); else clearRoom();
+      } else {
+        if ($('#app').classList.contains('in-room') || !$('#room').classList.contains('hidden')) {
+          clearRoom();
+        }
+      }
+    } else {
+      const wanted = parseHash();
+      if (wanted.nodeId && wanted.roomId && state.rooms.some((room) => room.nodeId === wanted.nodeId && room.roomId === wanted.roomId)) {
+        if (state.nodeId !== wanted.nodeId || state.roomId !== wanted.roomId) await selectRoom(wanted.nodeId, wanted.roomId, false);
+      } else if (state.nodeId && state.roomId) {
+        const still = state.rooms.some((room) => room.nodeId === state.nodeId && room.roomId === state.roomId);
+        if (still) await loadDetail(true); else clearRoom();
+      } else if (state.rooms.length) {
+        await selectRoom(state.rooms[0].nodeId, state.rooms[0].roomId, true);
+      }
     }
   };
 
@@ -557,20 +969,108 @@
     $('#room-total').textContent = state.rooms.length ? String(state.rooms.length) : '';
   };
 
+  const updateRoomButtonsInPlace = () => {
+    const host = $('#nodes');
+    if (!host) return;
+    const readCounts = getReadCounts();
+    const buttons = host.querySelectorAll('.room-btn');
+    buttons.forEach((button) => {
+      const nodeId = button.dataset.node;
+      const roomId = button.dataset.room;
+      const room = state.rooms.find((r) => r.nodeId === nodeId && r.roomId === roomId);
+      if (!room) return;
+      const active = room.nodeId === state.nodeId && room.roomId === state.roomId;
+      button.classList.toggle('active', active);
+
+      const waiting = room.members.some((member) => member.runtime === 'waiting');
+      const nameEl = button.querySelector('.name');
+      if (nameEl) {
+        let waitingEl = nameEl.querySelector('.approval-badge');
+        if (waiting && !waitingEl) {
+          waitingEl = document.createElement('span');
+          waitingEl.className = 'mini approval-badge';
+          waitingEl.style.cssText = 'background:var(--warning-soft);color:var(--warning);border-color:transparent';
+          waitingEl.textContent = 'approval';
+          const unreadEl = nameEl.querySelector('.unread-badge');
+          if (unreadEl) nameEl.insertBefore(waitingEl, unreadEl);
+          else nameEl.appendChild(waitingEl);
+        } else if (!waiting && waitingEl) {
+          waitingEl.remove();
+        }
+
+        const key = nodeId + '/' + roomId;
+        const read = readCounts[key] ?? room.messageCount;
+        const unread = Math.max(0, (room.messageCount || 0) - read);
+        let unreadEl = nameEl.querySelector('.unread-badge');
+        if (!unreadEl) {
+          unreadEl = document.createElement('span');
+          unreadEl.className = 'unread-badge';
+          nameEl.appendChild(unreadEl);
+        }
+        if (unread > 0) {
+          unreadEl.classList.remove('hidden');
+          const unreadText = unread > 99 ? '99+' : String(unread);
+          if (unreadEl.textContent !== unreadText) unreadEl.textContent = unreadText;
+          const aria = `${unread} unread messages`;
+          if (unreadEl.getAttribute('aria-label') !== aria) unreadEl.setAttribute('aria-label', aria);
+        } else {
+          unreadEl.classList.add('hidden');
+          unreadEl.textContent = '';
+          unreadEl.removeAttribute('aria-label');
+        }
+      }
+
+      const previewEl = button.querySelector('.preview');
+      if (previewEl) {
+        const last = room.lastMessage?.text || 'No messages yet';
+        const newPreview = last.slice(0, 90);
+        if (previewEl.textContent !== newPreview) previewEl.textContent = newPreview;
+      }
+
+      const badgesEl = button.querySelector('.badges');
+      if (badgesEl) {
+        const newBadgesHtml = '<span class="mini">' + room.members.length + ' members</span><span class="mini">' + room.messageCount + ' msgs</span>' +
+          (room.ticketCount ? '<span class="mini">' + room.ticketCount + ' tickets</span>' : '');
+        if (badgesEl.innerHTML !== newBadgesHtml) badgesEl.innerHTML = newBadgesHtml;
+      }
+    });
+  };
+
   const renderSidebar = () => {
+    const sidebar = $('.sidebar');
+    const prevScroll = (sidebar && sidebar.scrollTop > 0) ? sidebar.scrollTop : (state.sidebarScrollTop || 0);
     const host = $('#nodes');
     if (!state.nodes.length) {
       host.innerHTML = '<div class="side-hint">No machines registered yet. Use + to create a registration token.</div>';
       return;
     }
+
+    const existingButtons = host.querySelectorAll('.room-btn');
+    const currentKeys = state.rooms.map((r) => r.nodeId + '/' + r.roomId).join(',');
+    const domKeys = Array.from(existingButtons).map((b) => (b.dataset.node || '') + '/' + (b.dataset.room || '')).join(',');
+
+    if (existingButtons.length === state.rooms.length && currentKeys === domKeys && existingButtons.length > 0) {
+      updateRoomButtonsInPlace();
+      return;
+    }
+
+    const readCounts = getReadCounts();
     host.innerHTML = state.nodes.map((node) => {
       const rooms = state.rooms.filter((room) => room.nodeId === node.id);
       const roomHtml = rooms.map((room) => {
         const active = room.nodeId === state.nodeId && room.roomId === state.roomId;
         const waiting = room.members.some((member) => member.runtime === 'waiting');
         const last = room.lastMessage?.text || 'No messages yet';
+        const key = node.id + '/' + room.roomId;
+        const read = readCounts[key] ?? room.messageCount;
+        const unread = Math.max(0, (room.messageCount || 0) - read);
+        const unreadHtml = unread > 0
+          ? '<span class="unread-badge" aria-label="' + unread + ' unread messages">' + (unread > 99 ? '99+' : unread) + '</span>'
+          : '<span class="unread-badge hidden"></span>';
         return '<button class="room-btn' + (active ? ' active' : '') + '" data-node="' + esc(node.id) + '" data-room="' + esc(room.roomId) + '">' +
-          '<div class="name">' + esc(room.name) + (waiting ? ' <span class="mini" style="background:var(--warning-soft);color:var(--warning);border-color:transparent">approval</span>' : '') + '</div>' +
+          '<div class="name"><span class="room-name-text">' + esc(room.name) + '</span>' +
+          (waiting ? ' <span class="mini approval-badge" style="background:var(--warning-soft);color:var(--warning);border-color:transparent">approval</span>' : '') +
+          unreadHtml + '</div>' +
           '<div class="preview">' + esc(last.slice(0, 90)) + '</div>' +
           '<div class="badges"><span class="mini">' + room.members.length + ' members</span><span class="mini">' + room.messageCount + ' msgs</span>' +
           (room.ticketCount ? '<span class="mini">' + room.ticketCount + ' tickets</span>' : '') + '</div>' +
@@ -582,6 +1082,9 @@
     host.querySelectorAll('.room-btn').forEach((button) => {
       button.addEventListener('click', () => selectRoom(button.dataset.node, button.dataset.room, true));
     });
+    if (sidebar && prevScroll > 0) {
+      sidebar.scrollTop = prevScroll;
+    }
   };
 
   const clearRoom = () => {
@@ -590,17 +1093,50 @@
     state.detail = null;
     state.doc = null;
     state.lastMessageId = '';
+    hideNewMsgBadge();
+    const topName = $('#top-room-name');
+    if (topName) topName.textContent = '';
     $('#room').classList.add('hidden');
     $('#empty').classList.remove('hidden');
+    $('#app').classList.remove('in-room');
+    document.body.classList.remove('in-room');
+    $('.top')?.classList.remove('in-room');
     setHash();
     renderSidebar();
   };
 
+  const backToRooms = () => {
+    const scroll = state.sidebarScrollTop || 0;
+    const winScroll = state.windowScrollY || 0;
+    clearRoom();
+    const sidebar = $('.sidebar');
+    if (sidebar && scroll > 0) {
+      sidebar.scrollTop = scroll;
+      requestAnimationFrame(() => {
+        sidebar.scrollTop = scroll;
+      });
+      setTimeout(() => {
+        sidebar.scrollTop = scroll;
+      }, 50);
+    }
+    if (winScroll > 0) {
+      window.scrollTo(0, winScroll);
+    }
+  };
+
   const selectRoom = async (nodeId, roomId, push) => {
+    const sidebar = $('.sidebar');
+    if (sidebar && sidebar.scrollTop > 0) state.sidebarScrollTop = sidebar.scrollTop;
+    if (window.scrollY > 0) state.windowScrollY = window.scrollY;
     if (state.nodeId && state.roomId) state.drafts.set(state.nodeId + '/' + state.roomId, $('#composer-text').value);
     state.nodeId = nodeId;
     state.roomId = roomId;
+    const curRoom = state.rooms.find((r) => r.nodeId === nodeId && r.roomId === roomId);
+    const topName = $('#top-room-name');
+    if (topName && curRoom) topName.textContent = curRoom.name;
+    markRoomAsRead(nodeId, roomId, curRoom ? curRoom.messageCount : undefined);
     state.detail = null;
+    hideNewMsgBadge();
     $('#composer-text').value = state.drafts.get(nodeId + '/' + roomId) || '';
     $('#send').disabled = true;
     state.tab = 'messages';
@@ -608,20 +1144,35 @@
     state.lastMessageId = '';
     $('#empty').classList.add('hidden');
     $('#room').classList.remove('hidden');
+    $('#app').classList.add('in-room');
+    document.body.classList.add('in-room');
+    $('.top')?.classList.add('in-room');
     renderSidebar();
     setTab('messages');
     if (push) setHash();
     await loadDetail(true);
+    if (state.tab === 'messages') {
+      scrollToBottom(false);
+    }
   };
 
   const loadDetail = async (showErrors) => {
     const nodeId = state.nodeId;
     const roomId = state.roomId;
     try {
+      const wasAtBottom = isAtBottom(80);
       const detail = await api('/v1/admin/rooms/' + enc(nodeId) + '/' + enc(roomId));
       if (state.nodeId !== nodeId || state.roomId !== roomId) return;
       state.detail = detail;
+      if (detail && Array.isArray(detail.messages)) {
+        markRoomAsRead(nodeId, roomId, detail.messages.length);
+      }
       renderRoom(showErrors);
+      if (state.tab === 'messages') {
+        if (showErrors || wasAtBottom) {
+          scrollToBottom(false);
+        }
+      }
     } catch (error) {
       if (showErrors) toast(error.message, 'error');
     }
@@ -634,14 +1185,30 @@
       const overview = await Promise.all([api('/v1/admin/nodes'), api('/v1/admin/rooms')]);
       state.nodes = overview[0].nodes;
       state.rooms = overview[1].rooms;
+      syncReadCountsInit();
       renderSummary();
       const detail = await api('/v1/admin/rooms/' + enc(nodeId) + '/' + enc(roomId));
       if (state.nodeId !== nodeId || state.roomId !== roomId) return;
-      const previousLast = state.detail?.messages?.[state.detail.messages.length - 1]?.id || '';
+      if (detail && Array.isArray(detail.messages)) {
+        markRoomAsRead(nodeId, roomId, detail.messages.length);
+      }
+      const prevMessages = state.detail?.messages || [];
+      const previousLast = prevMessages[prevMessages.length - 1]?.id || '';
+      const nextMessages = detail.messages || [];
+      const nextLast = nextMessages[nextMessages.length - 1]?.id || '';
+      const wasAtBottom = isAtBottom(80);
       state.detail = detail;
-      const nextLast = detail.messages?.[detail.messages.length - 1]?.id || '';
       if (state.tab === 'messages' && previousLast !== nextLast) {
-        renderRoom(false);
+        const addedCount = Math.max(1, nextMessages.length - prevMessages.length);
+        renderMessages();
+        renderHeader();
+        renderSidebar();
+        if (wasAtBottom) {
+          scrollToBottom(false);
+        } else {
+          state.newMessagesCount = (state.newMessagesCount || 0) + addedCount;
+          showNewMsgBadge(state.newMessagesCount);
+        }
       } else {
         renderHeader();
         renderSidebar();
@@ -675,6 +1242,8 @@
     $('#node-pill').title = room.nodeId;
     $('#room-id').textContent = room.roomId;
     $('#room-name').textContent = room.name;
+    const topName = $('#top-room-name');
+    if (topName) topName.textContent = room.name;
     $('#room-meta').innerHTML = [
       room.members.length + ' members',
       room.messageCount + ' messages',
@@ -755,6 +1324,8 @@
 
   const renderTickets = () => {
     $('#new-ticket').classList.toggle('hidden', !state.ticketWrites);
+    const badge = $('#tickets-readonly-badge');
+    if (badge) badge.classList.toggle('hidden', state.ticketWrites);
     const host = $('#tickets');
     const tickets = (state.detail?.tickets || []).slice().sort((a, b) => {
       const active = Number(a.status === 'done' || a.status === 'cancelled') - Number(b.status === 'done' || b.status === 'cancelled');
@@ -782,7 +1353,9 @@
       const offline = nodeOffline();
       return '<article class="ticket" data-ticket="' + esc(ticket.id) + '">' +
         '<div class="ticket-top"><span class="num">#' + ticket.num + '</span><h3>' + esc(ticket.title) + '</h3>' +
-        '<span class="pill ' + esc(ticket.status) + '">' + esc(ticket.status) + '</span><span class="pill ' + esc(ticket.priority) + '">' + esc(ticket.priority) + '</span></div>' +
+        '<span class="pill ' + esc(ticket.status) + '">' + esc(ticket.status) + '</span><span class="pill ' + esc(ticket.priority) + '">' + esc(ticket.priority) + '</span>' +
+        (!state.ticketWrites ? '<span class="pill readonly">只读</span>' : '') +
+        '</div>' +
         (ticket.description ? '<p>' + esc(ticket.description) + '</p>' : '') +
         '<div class="ticket-grid' + (state.ticketWrites ? '' : ' hidden') + '">' +
           '<label class="field">Status<select data-field="status"' + (offline ? ' disabled' : '') + '>' + ['open','doing','blocked','done','cancelled'].map((status) => '<option value="' + status + '"' + (ticket.status === status ? ' selected' : '') + '>' + status + '</option>').join('') + '</select></label>' +
@@ -872,7 +1445,13 @@
         setCommandStatus('Done. The machine applied the change.', 'ok');
         toast(type === 'message.post' ? 'Message delivered.' : 'Ticket saved.', 'ok');
         await sleep(700);
-        if (state.nodeId === nodeId && state.roomId === roomId) await loadDetail(false);
+        if (state.nodeId === nodeId && state.roomId === roomId) {
+          await loadDetail(false);
+          if (type === 'message.post') {
+            scrollToBottom(false);
+            $('#composer-text').focus();
+          }
+        }
         setCommandStatus('');
       } else {
         if (['failed', 'rejected', 'expired'].includes(final.status)) state.commandKeys.delete(signature);
@@ -907,7 +1486,8 @@
   };
 
   const sendMessage = async () => {
-    const text = $('#composer-text').value.trim();
+    const textarea = $('#composer-text');
+    const text = textarea.value.trim();
     if (!text) return;
     const mentions = [];
     for (const match of text.matchAll(/@([a-z0-9][a-z0-9_-]{0,31})/gi)) {
@@ -919,10 +1499,10 @@
       ...(mentions.length ? { mentions } : {}),
     });
     if (final?.status === 'succeeded') {
-      if ($('#composer-text').value.trim() === text) $('#composer-text').value = '';
+      if (textarea.value.trim() === text) textarea.value = '';
       renderHeader();
-      const host = $('#messages');
-      host.scrollTop = host.scrollHeight;
+      scrollToBottom(true);
+      textarea.focus();
     }
   };
 
@@ -1038,10 +1618,16 @@
   });
   $('#send').addEventListener('click', sendMessage);
   $('#composer-text').addEventListener('input', renderHeader);
+  $('#composer-text').addEventListener('focus', () => {
+    setTimeout(() => {
+      $('#send').scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
+    }, 120);
+  });
   $('#purge-copy').addEventListener('click', () => { void purgeCopy(); });
   $('#composer-text').addEventListener('keydown', (event) => {
     if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') { event.preventDefault(); void sendMessage(); }
   });
+  $('#back-to-rooms').addEventListener('click', backToRooms);
   document.querySelectorAll('.tab').forEach((button) => button.addEventListener('click', () => setTab(button.dataset.tab)));
   $('#new-ticket').addEventListener('click', () => {
     $('#ticket-form').classList.toggle('hidden');
@@ -1049,16 +1635,82 @@
   });
   $('#cancel-ticket').addEventListener('click', () => $('#ticket-form').classList.add('hidden'));
   $('#create-ticket').addEventListener('click', createTicket);
+  $('#new-msg-pill')?.addEventListener('click', () => { scrollToBottom(true); });
+
+  const onScroll = () => {
+    if (state.tab !== 'messages') return;
+    if (isAtBottom(80)) {
+      hideNewMsgBadge();
+    }
+  };
+  window.addEventListener('scroll', onScroll, { passive: true });
+  const mainEl = $('.main');
+  if (mainEl) mainEl.addEventListener('scroll', onScroll, { passive: true });
+
+  const updateComposerHeight = () => {
+    const comp = $('.composer');
+    if (comp && window.innerWidth <= 820) {
+      const h = comp.offsetHeight || 130;
+      document.documentElement.style.setProperty('--composer-h', `${h}px`);
+    }
+  };
+
+  const composerEl = $('.composer');
+  if (composerEl && window.ResizeObserver) {
+    new ResizeObserver(() => {
+      updateComposerHeight();
+    }).observe(composerEl);
+  }
+  window.addEventListener('resize', updateComposerHeight);
+  updateComposerHeight();
+
+  if (window.visualViewport) {
+    const updateVisualViewport = () => {
+      const vv = window.visualViewport;
+      document.documentElement.style.setProperty('--vvh', `${vv.height}px`);
+      if (window.innerWidth <= 820) {
+        const bottomOffset = Math.max(0, window.innerHeight - (vv.height + vv.offsetTop));
+        document.documentElement.style.setProperty('--keyboard-offset', `${bottomOffset}px`);
+      } else {
+        document.documentElement.style.setProperty('--keyboard-offset', '0px');
+      }
+      const active = document.activeElement;
+      if (active && (active.id === 'composer-text' || active.closest?.('.composer'))) {
+        $('#send').scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
+      }
+    };
+    window.visualViewport.addEventListener('resize', updateVisualViewport);
+    window.visualViewport.addEventListener('scroll', updateVisualViewport);
+    updateVisualViewport();
+  }
+
+  const roomEl = $('#room');
+  if (roomEl) {
+    const roomObserver = new MutationObserver(() => {
+      const isRoomOpen = !roomEl.classList.contains('hidden');
+      $('#app').classList.toggle('in-room', isRoomOpen);
+      document.body.classList.toggle('in-room', isRoomOpen);
+      $('.top')?.classList.toggle('in-room', isRoomOpen);
+    });
+    roomObserver.observe(roomEl, { attributes: true, attributeFilter: ['class'] });
+  }
 
   state.pollTimer = setInterval(() => {
     if (!state.authenticated || document.hidden) return;
     if (state.roomId) void refreshDetailQuietly();
     else void loadAll().catch(() => {});
   }, 6000);
+  window.__refreshQuietly = refreshDetailQuietly;
+  window.__loadAll = loadAll;
   window.addEventListener('hashchange', () => {
+    const isNarrow = window.innerWidth <= 820;
     const wanted = parseHash();
     if (wanted.nodeId && wanted.roomId && (wanted.nodeId !== state.nodeId || wanted.roomId !== state.roomId)) {
-      void selectRoom(wanted.nodeId, wanted.roomId, false);
+      if (!isNarrow) {
+        void selectRoom(wanted.nodeId, wanted.roomId, false);
+      }
+    } else if (!wanted.nodeId || !wanted.roomId) {
+      if (state.roomId) backToRooms();
     }
   });
 
