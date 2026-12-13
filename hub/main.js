@@ -274,7 +274,7 @@ function isMessageView(value) {
 }
 
 // hub/main.ts
-var HUB_VERSION = "0.2.1";
+var HUB_VERSION = "0.2.3";
 var port = Number(process.env.HUB_PORT) || 8787;
 var host = process.env.HUB_HOST?.trim() || "127.0.0.1";
 var dataDir = process.env.HUB_DATA_DIR?.trim() || path.join(process.cwd(), "hub-data");

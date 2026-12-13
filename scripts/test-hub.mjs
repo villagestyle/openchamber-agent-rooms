@@ -15,6 +15,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const PACKAGE_VERSION = JSON.parse(await fs.readFile(path.join(ROOT, 'package.json'), 'utf8')).version;
 const TEST_CA = await fs.readFile(path.join(ROOT, 'scripts/fixtures/tls/hub-test-cert.pem'));
 const ADMIN = 'hub-test-admin-token-0123456789abcdef-abcdefghijklmnopqrstuvwxyz';
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -301,7 +302,7 @@ const main = async () => {
       assert.equal(answer.status, 200);
       assert.equal(answer.data.name, 'agent-rooms-hub');
       assert.equal(answer.data.protocolVersion, 1);
-      assert.equal(answer.data.version, '0.2.1');
+      assert.equal(answer.data.version, PACKAGE_VERSION);
     });
 
     await check('source IP allowlist uses the socket peer, not a forwarding header', async () => {

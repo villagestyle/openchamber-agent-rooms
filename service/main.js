@@ -1324,7 +1324,7 @@ async function startRemote(options) {
 
 // service/main.ts
 var VERSION = 1;
-var SERVICE_VERSION = "0.2.1";
+var SERVICE_VERSION = "0.2.3";
 var DATA_DIR = process.env.OPENCHAMBER_AGENT_ROOMS_DIR?.trim() || path2.join(os.homedir(), ".openchamber-agent-rooms");
 var ROOMS_FILE = path2.join(DATA_DIR, "rooms.json");
 var MESSAGES_DIR = path2.join(DATA_DIR, "messages");
