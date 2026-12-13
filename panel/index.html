@@ -198,6 +198,20 @@
         </div>
       </div>
 
+      <div id="hub-overlay" class="overlay hidden" role="dialog" aria-modal="true" aria-label="Share room with the Hub">
+        <div class="overlay-head">
+          <strong>Share this room with your Hub?</strong>
+          <button id="hub-close" class="icon-btn" type="button" aria-label="Close">&times;</button>
+        </div>
+        <div class="hub-note">
+          Its messages, Docs, Tickets and member handles become readable to the Hub administrator. The Hub does not receive session ids, project paths, transcripts or shell output. The phone can post messages; ticket writes and runtime-status sharing are off by default.
+        </div>
+        <div class="send-row">
+          <button id="hub-cancel" class="secondary" type="button">Cancel</button>
+          <button id="hub-share" class="primary" type="button">Share room</button>
+        </div>
+      </div>
+
       <div id="overlay" class="overlay hidden" role="dialog" aria-modal="true" aria-label="Add an agent">
         <div class="overlay-head">
           <strong>Add an agent</strong>
