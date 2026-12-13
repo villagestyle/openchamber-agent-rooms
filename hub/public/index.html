@@ -175,6 +175,10 @@
     line-height: 1; box-sizing: border-box; margin-left: auto; flex-shrink: 0;
   }
   .unread-badge.hidden { display: none !important; }
+  @media (prefers-color-scheme: dark) {
+    /* White digits on the light accent pill measure 1.86:1; use near-black digits instead. */
+    .unread-badge { color: #06211e; }
+  }
   .room-btn .preview { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
   .room-btn .badges { display: flex; gap: 5px; margin-top: 5px; flex-wrap: wrap; }
   .mini { font-size: 10px; padding: 1px 6px; border-radius: 999px; background: var(--panel-2); color: var(--muted); border: 1px solid var(--line); }
