@@ -778,8 +778,16 @@ function renderEventList(lines: string[], start: number, container: HTMLElement)
 
 // Event notes use a deliberately small Markdown subset: paragraphs, real
 // (nested) lists, inline code, bold and http(s) links. Nothing becomes HTML.
+let eventNoteSeq = 0;
+
 function renderEventNote(container: HTMLElement, text: string): void {
   container.replaceChildren();
+  const content = document.createElement('div');
+  content.className = 'event-note-content';
+  content.id = `event-note-${++eventNoteSeq}`;
+  container.dataset.noteLength = String(text.length);
+  container.dataset.notePending = 'true';
+
   const lines = text.replace(/\r\n/g, '\n').split('\n');
   let index = 0;
   while (index < lines.length) {
@@ -801,11 +809,11 @@ function renderEventNote(container: HTMLElement, text: string): void {
       const node = document.createElement('code');
       node.textContent = code.join('\n');
       pre.append(node);
-      container.append(pre);
+      content.append(pre);
       continue;
     }
     if (eventListLine(line)) {
-      index = renderEventList(lines, index, container);
+      index = renderEventList(lines, index, content);
       continue;
     }
     const paragraph: string[] = [];
@@ -819,8 +827,44 @@ function renderEventNote(container: HTMLElement, text: string): void {
       if (position) node.append(document.createElement('br'));
       renderEventInline(node, entry);
     });
-    container.append(node);
+    content.append(node);
   }
+
+  const toggle = document.createElement('button');
+  toggle.type = 'button';
+  toggle.className = 'event-note-toggle';
+  toggle.hidden = true;
+  toggle.textContent = '展开';
+  toggle.setAttribute('aria-expanded', 'false');
+  toggle.setAttribute('aria-controls', content.id);
+  toggle.addEventListener('click', () => {
+    const collapsed = content.classList.toggle('is-collapsed');
+    toggle.setAttribute('aria-expanded', String(!collapsed));
+    toggle.textContent = collapsed ? '展开' : '收起';
+  });
+
+  container.append(content, toggle);
+}
+
+function applyEventNoteCollapse(root: HTMLElement = messagesEl): void {
+  const notes = root.querySelectorAll<HTMLElement>('.event-note[data-note-pending]');
+  notes.forEach((note) => {
+    const content = note.querySelector<HTMLElement>('.event-note-content');
+    const toggle = note.querySelector<HTMLButtonElement>('.event-note-toggle');
+    if (!content || !toggle) return;
+    const style = getComputedStyle(content);
+    const fontSize = Number.parseFloat(style.fontSize) || 12;
+    const lineHeight = Number.parseFloat(style.lineHeight) || fontSize * 1.5;
+    const longText = Number(note.dataset.noteLength ?? '0') > 500;
+    const tall = content.scrollHeight > lineHeight * 6 + 1;
+    delete note.dataset.notePending;
+    if (!longText && !tall) {
+      toggle.remove();
+      return;
+    }
+    content.classList.add('is-collapsed');
+    toggle.hidden = false;
+  });
 }
 
 type TicketSignal = {
@@ -1048,6 +1092,7 @@ function renderMessages(stickToBottom: boolean): void {
       previous = message.author.kind === 'system' ? null : message;
     }
   }
+  applyEventNoteCollapse(messagesEl);
   if (stickToBottom || nearBottom) messagesEl.scrollTop = messagesEl.scrollHeight;
   else messagesEl.scrollTop = previousScroll;
 }

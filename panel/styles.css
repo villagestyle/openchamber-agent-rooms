@@ -1541,6 +1541,44 @@ textarea::placeholder,
   text-align: left;
 }
 
+.event-note-content.is-collapsed {
+  max-height: calc(6 * 1.5em);
+  overflow: hidden;
+}
+
+.event-note-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 64px;
+  min-height: 44px;
+  margin: 2px 0 0;
+  padding: 0 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--oc-primary-text, var(--oc-primary, #4c8eff));
+  font: inherit;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  line-height: 1;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.event-note-toggle:hover {
+  background: var(--oc-hover, rgba(127, 127, 127, 0.12));
+}
+
+.event-note-toggle:focus-visible {
+  outline: 2px solid var(--oc-primary-text, var(--oc-primary, #4c8eff));
+  outline-offset: 2px;
+}
+
+.event-note-toggle[hidden] {
+  display: none;
+}
+
 .event-note .event-p {
   margin: 0 0 0.55em;
 }
