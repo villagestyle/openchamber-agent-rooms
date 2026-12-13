@@ -377,19 +377,31 @@
     #app.in-room #add-node {
       display: none !important;
     }
+    body.in-room .spacer,
+    .top.in-room .spacer {
+      display: none !important;
+    }
     body.in-room .top-nav,
     .top.in-room .top-nav,
     #app.in-room .top-nav {
       display: flex !important;
-      flex: 1;
+      flex: 1 1 auto;
       min-width: 0;
       gap: 6px;
     }
     body.in-room .top-room-name,
     .top.in-room .top-room-name,
     #app.in-room .top-room-name {
+      display: inline-block !important;
+      flex: 1 1 auto;
+      min-width: 0;
+      max-width: none !important;
       font-size: 13.5px;
-      max-width: 85px;
+      font-weight: 700;
+      color: var(--text);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
     }
     body.in-room .back-btn,
     .top.in-room .back-btn,
@@ -397,7 +409,19 @@
       padding: 6px 10px;
       font-size: 13px;
       gap: 4px;
-      flex-shrink: 0;
+      flex: 0 0 auto;
+    }
+    body.in-room .back-rooms,
+    .top.in-room .back-rooms,
+    #app.in-room .back-rooms {
+      display: none !important;
+    }
+    body.in-room .back-sub,
+    .top.in-room .back-sub,
+    #app.in-room .back-sub {
+      color: var(--text);
+      font-weight: 600;
+      font-size: 13px;
     }
 
     /* H2: Hierarchical navigation on narrow screens - don't keep 30vh sidebar when viewing room */
@@ -548,7 +572,7 @@
   <div class="brand"><span class="brand-mark">◈</span><span>Agent Rooms <span style="color:var(--muted);font-weight:500">Remote</span></span></div>
   <div class="top-nav" id="top-nav">
     <button class="back-btn secondary" id="back-to-rooms" type="button" aria-label="Back to rooms list">
-      <span class="back-arrow">←</span> <span>Rooms</span> <span class="back-sub">/ 房间列表</span>
+      <span class="back-arrow">←</span> <span class="back-rooms">Rooms / </span><span class="back-sub">房间列表</span>
     </button>
     <span class="top-room-name" id="top-room-name"></span>
   </div>
