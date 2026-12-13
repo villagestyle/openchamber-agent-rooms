@@ -18,6 +18,7 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { hubUrl } from '../shared/vpn.ts';
+import { parseHubProxy, proxyRequest, type HubProxy } from './hub-proxy.ts';
 
 import {
   MAX_SYNC_EVENTS_PER_BATCH,
@@ -53,6 +54,7 @@ type HubConfig = {
   allowPrivateHttp: boolean;
   shareRuntime: boolean;
   enableTicketWrites: boolean;
+  proxy?: HubProxy;
 };
 
 type KnownRoom = {
@@ -216,6 +218,7 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
   let stateLoadedFrom = '';
   let saveChain: Promise<void> = Promise.resolve();
   let lastNotice = '';
+  let lastProxyLabel = '';
   let lastRuntime: Record<string, Record<string, string>> = {};
   let syncing = false;
   let credentialTask: Promise<HubState> | null = null;
@@ -241,7 +244,19 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
     const registrationToken = String(raw.registrationToken ?? '').trim() || undefined;
     const nodeSecret = String(raw.nodeSecret ?? '').trim() || undefined;
     const nodeId = String(raw.nodeId ?? '').trim() || undefined;
-    return { url, name, registrationToken, nodeSecret, nodeId,
+    let proxy: HubProxy | undefined;
+    try {
+      proxy = parseHubProxy(raw.proxy);
+    } catch (error) {
+      notice(`Agent Rooms Hub: ${error instanceof Error ? error.message : String(error)}`);
+      return null;
+    }
+    const proxyLabel = proxy?.label ?? '';
+    if (proxyLabel !== lastProxyLabel) {
+      lastProxyLabel = proxyLabel;
+      if (proxy) notice(`Agent Rooms Hub: using proxy ${proxy.label}.`);
+    }
+    return { url, name, registrationToken, nodeSecret, nodeId, proxy,
       allowPrivateHttp: raw.allowPrivateHttp === true || raw.allowVpnHttp === true, shareRuntime: raw.shareRuntime === true,
       enableTicketWrites: raw.enableTicketWrites === true };
   };
@@ -305,23 +320,36 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
       headers['content-type'] = 'application/json; charset=utf-8';
       payload = JSON.stringify(body);
     }
-    const response = await fetch(`${config.url}${pathname}`, {
-      method,
-      headers,
-      body: payload,
-      redirect: 'error',
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    const text = await response.text();
+    const target = `${config.url}${pathname}`;
+    const signal = AbortSignal.timeout(timeoutMs);
+    let status: number;
+    let text: string;
+    if (config.proxy) {
+      const answer = await proxyRequest(new URL(target), {
+        method, headers, body: payload, signal, timeoutMs,
+      }, config.proxy);
+      status = answer.status;
+      text = answer.body;
+    } else {
+      const response = await fetch(target, {
+        method,
+        headers,
+        body: payload,
+        redirect: 'error',
+        signal,
+      });
+      status = response.status;
+      text = await response.text();
+    }
     let data: any = null;
     try {
       data = text ? JSON.parse(text) : null;
     } catch {
       data = null;
     }
-    if (!response.ok) {
-      const error = new Error(data?.error || `Hub answered ${response.status}.`);
-      (error as { status?: number }).status = response.status;
+    if (status < 200 || status >= 300) {
+      const error = new Error(data?.error || `Hub answered ${status}.`);
+      (error as { status?: number }).status = status;
       throw error;
     }
     return data;
