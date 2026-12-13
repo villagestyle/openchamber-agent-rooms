@@ -167,6 +167,14 @@
   .room-btn:hover { background: var(--panel-2); }
   .room-btn.active { background: var(--panel); border-color: var(--line); box-shadow: var(--shadow); }
   .room-btn .name { font-weight: 650; display: flex; gap: 5px; align-items: center; }
+  .room-name-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 0 1 auto; }
+  .unread-badge {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-width: 18px; height: 18px; padding: 0 5px; border-radius: 999px;
+    background: var(--accent); color: #fff; font-size: 11px; font-weight: 700;
+    line-height: 1; box-sizing: border-box; margin-left: auto; flex-shrink: 0;
+  }
+  .unread-badge.hidden { display: none !important; }
   .room-btn .preview { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 2px; }
   .room-btn .badges { display: flex; gap: 5px; margin-top: 5px; flex-wrap: wrap; }
   .mini { font-size: 10px; padding: 1px 6px; border-radius: 999px; background: var(--panel-2); color: var(--muted); border: 1px solid var(--line); }
@@ -869,6 +877,54 @@
     }
   };
 
+  const READ_KEY = 'hub_read_counts';
+  const getReadCounts = () => {
+    try {
+      const raw = localStorage.getItem(READ_KEY);
+      return raw ? JSON.parse(raw) : {};
+    } catch {
+      return {};
+    }
+  };
+  const setReadCounts = (counts) => {
+    try {
+      localStorage.setItem(READ_KEY, JSON.stringify(counts));
+    } catch {}
+  };
+  const markRoomAsRead = (nodeId, roomId, count) => {
+    if (!nodeId || !roomId) return;
+    const key = nodeId + '/' + roomId;
+    const readCounts = getReadCounts();
+    if (count === undefined) {
+      const r = state.rooms.find((rm) => rm.nodeId === nodeId && rm.roomId === roomId);
+      count = r ? r.messageCount : 0;
+    }
+    readCounts[key] = count;
+    setReadCounts(readCounts);
+    updateRoomButtonsInPlace();
+  };
+  const syncReadCountsInit = () => {
+    const readCounts = getReadCounts();
+    let changed = false;
+    for (const room of state.rooms) {
+      const key = room.nodeId + '/' + room.roomId;
+      if (readCounts[key] === undefined) {
+        readCounts[key] = room.messageCount;
+        changed = true;
+      }
+    }
+    if (state.nodeId && state.roomId) {
+      const activeRoom = state.rooms.find((r) => r.nodeId === state.nodeId && r.roomId === state.roomId);
+      if (activeRoom && readCounts[state.nodeId + '/' + state.roomId] !== activeRoom.messageCount) {
+        readCounts[state.nodeId + '/' + state.roomId] = activeRoom.messageCount;
+        changed = true;
+      }
+    }
+    if (changed) {
+      setReadCounts(readCounts);
+    }
+  };
+
   const loadAll = async () => {
     const [nodes, rooms] = await Promise.all([
       api('/v1/admin/nodes'),
@@ -876,6 +932,7 @@
     ]);
     state.nodes = Array.isArray(nodes?.nodes) ? nodes.nodes : [];
     state.rooms = Array.isArray(rooms?.rooms) ? rooms.rooms : [];
+    syncReadCountsInit();
     renderSummary();
     renderSidebar();
     const isNarrow = window.innerWidth <= 820;
@@ -908,6 +965,73 @@
     $('#room-total').textContent = state.rooms.length ? String(state.rooms.length) : '';
   };
 
+  const updateRoomButtonsInPlace = () => {
+    const host = $('#nodes');
+    if (!host) return;
+    const readCounts = getReadCounts();
+    const buttons = host.querySelectorAll('.room-btn');
+    buttons.forEach((button) => {
+      const nodeId = button.dataset.node;
+      const roomId = button.dataset.room;
+      const room = state.rooms.find((r) => r.nodeId === nodeId && r.roomId === roomId);
+      if (!room) return;
+      const active = room.nodeId === state.nodeId && room.roomId === state.roomId;
+      button.classList.toggle('active', active);
+
+      const waiting = room.members.some((member) => member.runtime === 'waiting');
+      const nameEl = button.querySelector('.name');
+      if (nameEl) {
+        let waitingEl = nameEl.querySelector('.approval-badge');
+        if (waiting && !waitingEl) {
+          waitingEl = document.createElement('span');
+          waitingEl.className = 'mini approval-badge';
+          waitingEl.style.cssText = 'background:var(--warning-soft);color:var(--warning);border-color:transparent';
+          waitingEl.textContent = 'approval';
+          const unreadEl = nameEl.querySelector('.unread-badge');
+          if (unreadEl) nameEl.insertBefore(waitingEl, unreadEl);
+          else nameEl.appendChild(waitingEl);
+        } else if (!waiting && waitingEl) {
+          waitingEl.remove();
+        }
+
+        const key = nodeId + '/' + roomId;
+        const read = readCounts[key] ?? room.messageCount;
+        const unread = Math.max(0, (room.messageCount || 0) - read);
+        let unreadEl = nameEl.querySelector('.unread-badge');
+        if (!unreadEl) {
+          unreadEl = document.createElement('span');
+          unreadEl.className = 'unread-badge';
+          nameEl.appendChild(unreadEl);
+        }
+        if (unread > 0) {
+          unreadEl.classList.remove('hidden');
+          const unreadText = unread > 99 ? '99+' : String(unread);
+          if (unreadEl.textContent !== unreadText) unreadEl.textContent = unreadText;
+          const aria = `${unread} unread messages`;
+          if (unreadEl.getAttribute('aria-label') !== aria) unreadEl.setAttribute('aria-label', aria);
+        } else {
+          unreadEl.classList.add('hidden');
+          unreadEl.textContent = '';
+          unreadEl.removeAttribute('aria-label');
+        }
+      }
+
+      const previewEl = button.querySelector('.preview');
+      if (previewEl) {
+        const last = room.lastMessage?.text || 'No messages yet';
+        const newPreview = last.slice(0, 90);
+        if (previewEl.textContent !== newPreview) previewEl.textContent = newPreview;
+      }
+
+      const badgesEl = button.querySelector('.badges');
+      if (badgesEl) {
+        const newBadgesHtml = '<span class="mini">' + room.members.length + ' members</span><span class="mini">' + room.messageCount + ' msgs</span>' +
+          (room.ticketCount ? '<span class="mini">' + room.ticketCount + ' tickets</span>' : '');
+        if (badgesEl.innerHTML !== newBadgesHtml) badgesEl.innerHTML = newBadgesHtml;
+      }
+    });
+  };
+
   const renderSidebar = () => {
     const sidebar = $('.sidebar');
     const prevScroll = (sidebar && sidebar.scrollTop > 0) ? sidebar.scrollTop : (state.sidebarScrollTop || 0);
@@ -916,14 +1040,33 @@
       host.innerHTML = '<div class="side-hint">No machines registered yet. Use + to create a registration token.</div>';
       return;
     }
+
+    const existingButtons = host.querySelectorAll('.room-btn');
+    const currentKeys = state.rooms.map((r) => r.nodeId + '/' + r.roomId).join(',');
+    const domKeys = Array.from(existingButtons).map((b) => (b.dataset.node || '') + '/' + (b.dataset.room || '')).join(',');
+
+    if (existingButtons.length === state.rooms.length && currentKeys === domKeys && existingButtons.length > 0) {
+      updateRoomButtonsInPlace();
+      return;
+    }
+
+    const readCounts = getReadCounts();
     host.innerHTML = state.nodes.map((node) => {
       const rooms = state.rooms.filter((room) => room.nodeId === node.id);
       const roomHtml = rooms.map((room) => {
         const active = room.nodeId === state.nodeId && room.roomId === state.roomId;
         const waiting = room.members.some((member) => member.runtime === 'waiting');
         const last = room.lastMessage?.text || 'No messages yet';
+        const key = node.id + '/' + room.roomId;
+        const read = readCounts[key] ?? room.messageCount;
+        const unread = Math.max(0, (room.messageCount || 0) - read);
+        const unreadHtml = unread > 0
+          ? '<span class="unread-badge" aria-label="' + unread + ' unread messages">' + (unread > 99 ? '99+' : unread) + '</span>'
+          : '<span class="unread-badge hidden"></span>';
         return '<button class="room-btn' + (active ? ' active' : '') + '" data-node="' + esc(node.id) + '" data-room="' + esc(room.roomId) + '">' +
-          '<div class="name">' + esc(room.name) + (waiting ? ' <span class="mini" style="background:var(--warning-soft);color:var(--warning);border-color:transparent">approval</span>' : '') + '</div>' +
+          '<div class="name"><span class="room-name-text">' + esc(room.name) + '</span>' +
+          (waiting ? ' <span class="mini approval-badge" style="background:var(--warning-soft);color:var(--warning);border-color:transparent">approval</span>' : '') +
+          unreadHtml + '</div>' +
           '<div class="preview">' + esc(last.slice(0, 90)) + '</div>' +
           '<div class="badges"><span class="mini">' + room.members.length + ' members</span><span class="mini">' + room.messageCount + ' msgs</span>' +
           (room.ticketCount ? '<span class="mini">' + room.ticketCount + ' tickets</span>' : '') + '</div>' +
@@ -987,6 +1130,7 @@
     const curRoom = state.rooms.find((r) => r.nodeId === nodeId && r.roomId === roomId);
     const topName = $('#top-room-name');
     if (topName && curRoom) topName.textContent = curRoom.name;
+    markRoomAsRead(nodeId, roomId, curRoom ? curRoom.messageCount : undefined);
     state.detail = null;
     hideNewMsgBadge();
     $('#composer-text').value = state.drafts.get(nodeId + '/' + roomId) || '';
@@ -1016,6 +1160,9 @@
       const detail = await api('/v1/admin/rooms/' + enc(nodeId) + '/' + enc(roomId));
       if (state.nodeId !== nodeId || state.roomId !== roomId) return;
       state.detail = detail;
+      if (detail && Array.isArray(detail.messages)) {
+        markRoomAsRead(nodeId, roomId, detail.messages.length);
+      }
       renderRoom(showErrors);
       if (state.tab === 'messages') {
         if (showErrors || wasAtBottom) {
@@ -1034,9 +1181,13 @@
       const overview = await Promise.all([api('/v1/admin/nodes'), api('/v1/admin/rooms')]);
       state.nodes = overview[0].nodes;
       state.rooms = overview[1].rooms;
+      syncReadCountsInit();
       renderSummary();
       const detail = await api('/v1/admin/rooms/' + enc(nodeId) + '/' + enc(roomId));
       if (state.nodeId !== nodeId || state.roomId !== roomId) return;
+      if (detail && Array.isArray(detail.messages)) {
+        markRoomAsRead(nodeId, roomId, detail.messages.length);
+      }
       const prevMessages = state.detail?.messages || [];
       const previousLast = prevMessages[prevMessages.length - 1]?.id || '';
       const nextMessages = detail.messages || [];
@@ -1546,6 +1697,7 @@
     else void loadAll().catch(() => {});
   }, 6000);
   window.__refreshQuietly = refreshDetailQuietly;
+  window.__loadAll = loadAll;
   window.addEventListener('hashchange', () => {
     const isNarrow = window.innerWidth <= 820;
     const wanted = parseHash();
