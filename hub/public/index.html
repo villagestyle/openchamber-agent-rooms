@@ -57,6 +57,7 @@
     color: var(--text);
     font: 14px/1.45 ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
     min-height: 100vh;
+    overflow-x: hidden;
   }
   button, input, textarea, select { font: inherit; color: inherit; }
   button { cursor: pointer; }
@@ -68,12 +69,15 @@
     display: flex;
     align-items: center;
     gap: 12px;
-    padding: 0 18px;
+    padding: env(safe-area-inset-top, 0) 18px 0;
+    padding-left: max(18px, env(safe-area-inset-left, 0px));
+    padding-right: max(18px, env(safe-area-inset-right, 0px));
     background: var(--panel);
     border-bottom: 1px solid var(--line);
     position: sticky;
     top: 0;
     z-index: 20;
+    box-sizing: border-box;
   }
   .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; letter-spacing: -.01em; }
   .brand-mark {
@@ -86,18 +90,24 @@
   .summary b { color: var(--text); }
   .icon-btn {
     border: 1px solid var(--line); background: var(--panel); border-radius: 9px;
-    min-width: 44px; height: 44px; padding: 0 10px; display: inline-grid; place-items: center;
+    min-width: 44px; min-height: 44px; height: 44px; padding: 0 10px; display: inline-grid; place-items: center;
+    touch-action: manipulation;
   }
   .icon-btn:hover { background: var(--panel-2); }
+  #logout { margin-left: 8px; }
   .primary {
     background: var(--accent); color: #fff; border: 1px solid transparent;
-    border-radius: 9px; padding: 8px 13px; font-weight: 600;
+    border-radius: 9px; padding: 8px 14px; font-weight: 600; min-height: 44px;
+    display: inline-flex; align-items: center; justify-content: center;
+    touch-action: manipulation;
   }
   .primary:hover { background: var(--accent-strong); }
   .primary:disabled { opacity: .45; cursor: not-allowed; }
   .secondary {
     background: var(--panel); color: var(--text); border: 1px solid var(--line);
-    border-radius: 9px; padding: 8px 12px;
+    border-radius: 9px; padding: 8px 14px; min-height: 44px;
+    display: inline-flex; align-items: center; justify-content: center;
+    touch-action: manipulation;
   }
   .secondary:hover { background: var(--panel-2); }
   .danger-link { color: var(--danger); background: none; border: 0; padding: 6px; }
@@ -172,14 +182,21 @@
 
   .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin-top: 9px; position: sticky; top: 0; background: var(--bg); z-index: 4; padding-top: 2px; }
   .tab {
-    border: 0; background: transparent; color: var(--muted); padding: 10px 11px;
+    border: 0; background: transparent; color: var(--muted); padding: 10px 14px;
     border-bottom: 2px solid transparent; font-weight: 650; font-size: 13px;
+    min-height: 44px; display: inline-flex; align-items: center; justify-content: center;
+    touch-action: manipulation;
   }
   .tab.active { color: var(--text); border-bottom-color: var(--accent); }
   .tab .n { color: var(--muted); font-weight: 500; font-size: 11px; margin-left: 3px; }
   .pane { padding-top: 15px; }
 
-  .messages { display: flex; flex-direction: column; gap: 10px; min-height: 160px; }
+  .room-nav { display: none; }
+  .back-btn { display: none; }
+  .back-arrow { font-size: 16px; line-height: 1; }
+  .back-sub { color: var(--muted); font-weight: 400; font-size: 12.5px; }
+
+  .messages { display: flex; flex-direction: column; gap: 10px; min-height: 160px; -webkit-overflow-scrolling: touch; }
   .msg { display: flex; gap: 9px; align-items: flex-start; }
   .msg .avatar { margin-top: 2px; flex: none; width: 28px; height: 28px; font-size: 11px; }
   .msg-body { min-width: 0; flex: 1; }
@@ -188,7 +205,7 @@
   .msg-top time { font-size: 10.5px; color: var(--muted); }
   .bubble {
     margin-top: 3px; background: var(--panel); border: 1px solid var(--line);
-    border-radius: 4px 12px 12px 12px; padding: 8px 11px; overflow-wrap: anywhere;
+    border-radius: 4px 12px 12px 12px; padding: 8px 11px; overflow-wrap: anywhere; word-break: break-word;
   }
   .msg.user .bubble { background: var(--accent-soft); border-color: transparent; }
   .msg.system { justify-content: center; }
@@ -202,18 +219,26 @@
     width: 100%; min-height: 58px; max-height: 180px; resize: vertical; border: 0; outline: 0;
     background: transparent; padding: 2px 4px; line-height: 1.5;
   }
-  .chips { display: flex; flex-wrap: wrap; gap: 5px; margin: 5px 0 8px; }
+  .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 8px; }
   .chip {
     border: 1px solid var(--line); background: var(--panel-2); color: var(--muted);
-    border-radius: 999px; min-height: 40px; padding: 6px 10px; font-size: 12px;
+    border-radius: 999px; min-height: 44px; min-width: 44px; padding: 8px 12px; font-size: 12px;
+    display: inline-flex; align-items: center; justify-content: center;
+    touch-action: manipulation;
   }
   .chip:hover { border-color: var(--accent); color: var(--accent); }
   .composer-bar { display: flex; align-items: center; gap: 8px; }
   .composer-bar .hint { color: var(--muted); font-size: 11px; flex: 1; }
   .offline-note { background: var(--warning-soft); color: var(--warning); border-radius: var(--radius); padding: 10px 12px; margin-top: 12px; font-size: 12.5px; }
 
-  .toolbar { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
+  .toolbar { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
   .toolbar h2 { font-size: 14px; margin: 0; flex: 1; }
+  .readonly-badge {
+    display: inline-flex; align-items: center; gap: 4px; font-size: 11px;
+    font-weight: 700; padding: 4px 10px; border-radius: 999px;
+    background: var(--warning-soft); color: var(--warning); border: 1px solid transparent;
+    letter-spacing: .02em;
+  }
   .ticket, .doc-item, .new-ticket, .doc-view {
     background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
   }
@@ -229,6 +254,7 @@
   .pill.cancelled { background: var(--panel-2); color: var(--muted); }
   .pill.urgent { background: var(--danger-soft); color: var(--danger); }
   .pill.high { background: var(--warning-soft); color: var(--warning); }
+  .pill.readonly { background: var(--warning-soft); color: var(--warning); }
   .ticket p { margin: 7px 0; color: var(--muted); white-space: pre-wrap; }
   .ticket-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 9px; }
   .field { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--muted); }
@@ -247,16 +273,16 @@
   .new-ticket .actions { display: flex; gap: 7px; justify-content: flex-end; }
 
   .doc-layout { display: grid; grid-template-columns: 260px minmax(0, 1fr); gap: 12px; align-items: start; }
-  .doc-list { display: flex; flex-direction: column; gap: 6px; }
-  .doc-item { padding: 9px 10px; text-align: left; }
+  .doc-list { display: flex; flex-direction: column; gap: 6px; -webkit-overflow-scrolling: touch; }
+  .doc-item { padding: 9px 10px; text-align: left; min-height: 44px; touch-action: manipulation; }
   .doc-item:hover { background: var(--panel-2); }
   .doc-item.active { border-color: var(--accent); }
   .doc-item .title { font-weight: 650; font-size: 12.5px; }
   .doc-item .meta { color: var(--muted); font-size: 10.5px; margin-top: 2px; }
-  .doc-view { min-height: 220px; padding: 14px 16px; overflow: auto; }
+  .doc-view { min-height: 220px; padding: 14px 16px; overflow: auto; max-width: 100%; -webkit-overflow-scrolling: touch; }
   .doc-view h2 { margin: 0 0 4px; font-size: 18px; }
   .doc-view .meta { color: var(--muted); font-size: 11.5px; margin-bottom: 12px; }
-  .doc-body { white-space: pre-wrap; overflow-wrap: anywhere; font: 12.5px/1.6 var(--mono); margin: 0; }
+  .doc-body { white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; font: 12.5px/1.6 var(--mono); margin: 0; max-width: 100%; overflow-x: auto; }
   .empty-pane { color: var(--muted); border: 1px dashed var(--line); border-radius: var(--radius); padding: 24px; text-align: center; }
 
   .gate { min-height: calc(100vh - 58px); display: grid; place-items: center; padding: 20px; }
@@ -269,30 +295,139 @@
   .gate-error { color: var(--danger); font-size: 12.5px; min-height: 18px; margin-top: 9px; }
 
   .modal { position: fixed; inset: 0; background: rgba(5, 10, 14, .45); display: grid; place-items: center; padding: 18px; z-index: 50; }
-  .modal-card { width: min(590px, 100%); max-height: 86vh; overflow: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 20px; box-shadow: var(--shadow); }
+  .modal-card { width: min(590px, 100%); max-height: 86vh; overflow: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 20px; box-shadow: var(--shadow); -webkit-overflow-scrolling: touch; }
   .modal-card h2 { margin: 0 0 4px; font-size: 18px; }
   .modal-card p { color: var(--muted); margin: 0 0 13px; }
-  .token-box { font: 11.5px/1.5 var(--mono); background: var(--bg); border: 1px solid var(--line); border-radius: 9px; padding: 10px; overflow: auto; white-space: pre; max-height: 210px; }
+  .token-box { font: 11.5px/1.5 var(--mono); background: var(--bg); border: 1px solid var(--line); border-radius: 9px; padding: 10px; overflow-x: auto; overflow-y: auto; white-space: pre; max-height: 210px; max-width: 100%; -webkit-overflow-scrolling: touch; }
   .modal-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 13px; }
   .toast { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); background: var(--text); color: var(--bg); border-radius: 10px; padding: 9px 14px; font-size: 12.5px; z-index: 80; box-shadow: var(--shadow); max-width: min(520px, calc(100vw - 32px)); }
   .toast.error { background: var(--danger); color: #fff; }
   .toast.ok { background: var(--ok); color: #fff; }
 
   @media (max-width: 820px) {
-    .top { padding: 0 12px; gap: 8px; }
+    .top { padding-left: max(12px, env(safe-area-inset-left, 0px)); padding-right: max(12px, env(safe-area-inset-right, 0px)); gap: 10px; }
     .summary { display: none; }
-    .shell { grid-template-columns: 1fr; height: auto; }
-    .sidebar { border-right: 0; border-bottom: 1px solid var(--line); max-height: 30vh; padding: 10px 10px 12px; }
-    .node { margin-bottom: 8px; }
-    .room-btn { min-height: 44px; padding: 9px 8px; }
-    .main { padding: 0 13px 26px; overflow: visible; }
-    .room-head { padding-top: 16px; }
+    #logout { margin-left: 6px; }
+    .shell { grid-template-columns: 1fr; height: auto; min-height: calc(var(--vvh, 100vh) - 58px); }
+
+    /* H2: Hierarchical navigation on narrow screens - don't keep 30vh sidebar when viewing room */
+    #app:has(#room:not(.hidden)) .sidebar,
+    #app.in-room .sidebar {
+      display: none !important;
+    }
+    #app:has(#room.hidden) .sidebar,
+    #app:not(.in-room) .sidebar {
+      display: block !important;
+      height: calc(100vh - 58px);
+      max-height: calc(100vh - 58px) !important;
+      overflow-y: auto !important;
+      border-right: 0;
+      border-bottom: 0;
+      padding: 12px 12px calc(24px + env(safe-area-inset-bottom, 0px));
+      -webkit-overflow-scrolling: touch;
+    }
+    #app:has(#room.hidden) .main,
+    #app:not(.in-room) .main {
+      display: none !important;
+    }
+    #app:has(#room:not(.hidden)) .main,
+    #app.in-room .main {
+      display: block !important;
+      padding: 0 13px max(26px, calc(16px + env(safe-area-inset-bottom, 0px)));
+      overflow: visible;
+    }
+
+    .room-nav { display: flex; align-items: center; padding: 12px 0 4px; }
+    .back-btn {
+      border: 1px solid var(--line); background: var(--panel); border-radius: 9px;
+      padding: 8px 14px; font-weight: 600; font-size: 13.5px; color: var(--text);
+      display: inline-flex; align-items: center; gap: 6px; min-height: 44px;
+      touch-action: manipulation;
+    }
+    .back-btn:hover { background: var(--panel-2); }
+    .node { margin-bottom: 10px; }
+    .room-btn { min-height: 48px; padding: 10px 10px; }
+    .room-head { padding-top: 8px; }
     .tabs { top: 58px; }
-    .ticket-grid { grid-template-columns: 1fr; }
-    .doc-layout { grid-template-columns: 1fr; }
-    .doc-list { max-height: 34vh; overflow: auto; }
-    .new-ticket .row { grid-template-columns: 1fr; }
+
+    /* H3 & H5: Form inputs >= 16px to prevent iOS auto-zoom, touch targets >= 44px */
+    input, textarea, select,
+    .field select, .field input,
+    .new-ticket input, .new-ticket textarea, .new-ticket select,
+    .ticket-actions input,
+    .composer textarea,
+    .gate-card input {
+      font-size: 16px !important;
+    }
+
+    .field select, .field input,
+    .new-ticket input, .new-ticket select,
+    .ticket-actions input {
+      min-height: 44px;
+      padding: 8px 10px;
+    }
+    .ticket-actions button {
+      min-height: 44px;
+      padding: 0 16px;
+    }
+
+    .ticket-grid { grid-template-columns: 1fr; gap: 10px; }
+    .new-ticket .row { grid-template-columns: 1fr; gap: 10px; }
     .gate { min-height: 70vh; }
+
+    /* H4: Mobile docs reader doesn't eat 34vh with vertical list; horizontal strip */
+    .doc-layout { grid-template-columns: 1fr; gap: 10px; }
+    .doc-list {
+      display: flex;
+      flex-direction: row;
+      overflow-x: auto;
+      overflow-y: hidden;
+      max-height: none !important;
+      gap: 8px;
+      padding-bottom: 6px;
+      -webkit-overflow-scrolling: touch;
+    }
+    .doc-item {
+      flex: 0 0 auto;
+      min-width: 170px;
+      max-width: 260px;
+      min-height: 44px;
+      padding: 8px 12px;
+    }
+    .doc-view { min-height: 220px; padding: 12px 14px; overflow-x: auto; max-width: 100%; }
+    .doc-body {
+      white-space: pre-wrap;
+      overflow-wrap: break-word;
+      word-break: break-word;
+      font: 13px/1.6 var(--mono);
+      margin: 0;
+      max-width: 100%;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+    }
+
+    /* H1: Safe area insets & modal & toast */
+    .chips {
+      display: flex;
+      flex-wrap: nowrap;
+      overflow-x: auto;
+      -webkit-overflow-scrolling: touch;
+      gap: 6px;
+      padding-bottom: 3px;
+    }
+    .chip {
+      flex: 0 0 auto;
+    }
+    .composer {
+      margin-bottom: max(12px, env(safe-area-inset-bottom, 0px));
+    }
+    .toast {
+      bottom: max(22px, calc(12px + env(safe-area-inset-bottom, 0px)));
+      max-width: min(520px, calc(100vw - 24px));
+    }
+    .modal { padding: 12px; }
+    .modal-card { padding: 16px; max-width: 100%; }
+    .token-box { max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
   }
 </style>
 </head>
@@ -331,6 +466,11 @@
         <p>Choose a machine and a room on the left. Each room stays owned by its machine; the Hub keeps a synced copy.</p>
       </div>
       <div id="room" class="room hidden">
+        <div class="room-nav">
+          <button class="back-btn secondary" id="back-to-rooms" type="button" aria-label="Back to rooms list">
+            <span class="back-arrow">←</span> <span>Rooms</span> <span class="back-sub">/ 房间列表</span>
+          </button>
+        </div>
         <div class="room-head">
           <div class="room-kicker"><span class="node-pill" id="node-pill"></span><span id="room-id"></span></div>
           <h1 id="room-name"></h1>
@@ -358,7 +498,11 @@
           </div>
         </section>
         <section class="pane hidden" id="pane-tickets">
-          <div class="toolbar"><h2>Room tickets</h2><button class="secondary hidden" id="new-ticket">New ticket</button></div>
+          <div class="toolbar">
+            <h2>Room tickets</h2>
+            <span class="readonly-badge hidden" id="tickets-readonly-badge">只读 · Read-only</span>
+            <button class="secondary hidden" id="new-ticket">New ticket</button>
+          </div>
           <div class="new-ticket hidden" id="ticket-form">
             <input id="ticket-title" maxlength="160" placeholder="Ticket title">
             <textarea id="ticket-description" maxlength="20000" placeholder="What needs to happen?"></textarea>
@@ -422,6 +566,7 @@
     pollTimer: null,
     lastMessageId: '',
     ticketsSig: '',
+    sidebarScrollTop: 0,
   };
 
   const api = async (path, options = {}) => {
@@ -558,6 +703,8 @@
   };
 
   const renderSidebar = () => {
+    const sidebar = $('.sidebar');
+    const prevScroll = (sidebar && sidebar.scrollTop > 0) ? sidebar.scrollTop : (state.sidebarScrollTop || 0);
     const host = $('#nodes');
     if (!state.nodes.length) {
       host.innerHTML = '<div class="side-hint">No machines registered yet. Use + to create a registration token.</div>';
@@ -582,6 +729,9 @@
     host.querySelectorAll('.room-btn').forEach((button) => {
       button.addEventListener('click', () => selectRoom(button.dataset.node, button.dataset.room, true));
     });
+    if (sidebar && prevScroll > 0) {
+      sidebar.scrollTop = prevScroll;
+    }
   };
 
   const clearRoom = () => {
@@ -592,11 +742,34 @@
     state.lastMessageId = '';
     $('#room').classList.add('hidden');
     $('#empty').classList.remove('hidden');
+    $('#app').classList.remove('in-room');
     setHash();
     renderSidebar();
   };
 
+  const backToRooms = () => {
+    const scroll = state.sidebarScrollTop || 0;
+    const winScroll = state.windowScrollY || 0;
+    clearRoom();
+    const sidebar = $('.sidebar');
+    if (sidebar && scroll > 0) {
+      sidebar.scrollTop = scroll;
+      requestAnimationFrame(() => {
+        sidebar.scrollTop = scroll;
+      });
+      setTimeout(() => {
+        sidebar.scrollTop = scroll;
+      }, 50);
+    }
+    if (winScroll > 0) {
+      window.scrollTo(0, winScroll);
+    }
+  };
+
   const selectRoom = async (nodeId, roomId, push) => {
+    const sidebar = $('.sidebar');
+    if (sidebar && sidebar.scrollTop > 0) state.sidebarScrollTop = sidebar.scrollTop;
+    if (window.scrollY > 0) state.windowScrollY = window.scrollY;
     if (state.nodeId && state.roomId) state.drafts.set(state.nodeId + '/' + state.roomId, $('#composer-text').value);
     state.nodeId = nodeId;
     state.roomId = roomId;
@@ -608,6 +781,7 @@
     state.lastMessageId = '';
     $('#empty').classList.add('hidden');
     $('#room').classList.remove('hidden');
+    $('#app').classList.add('in-room');
     renderSidebar();
     setTab('messages');
     if (push) setHash();
@@ -755,6 +929,8 @@
 
   const renderTickets = () => {
     $('#new-ticket').classList.toggle('hidden', !state.ticketWrites);
+    const badge = $('#tickets-readonly-badge');
+    if (badge) badge.classList.toggle('hidden', state.ticketWrites);
     const host = $('#tickets');
     const tickets = (state.detail?.tickets || []).slice().sort((a, b) => {
       const active = Number(a.status === 'done' || a.status === 'cancelled') - Number(b.status === 'done' || b.status === 'cancelled');
@@ -782,7 +958,9 @@
       const offline = nodeOffline();
       return '<article class="ticket" data-ticket="' + esc(ticket.id) + '">' +
         '<div class="ticket-top"><span class="num">#' + ticket.num + '</span><h3>' + esc(ticket.title) + '</h3>' +
-        '<span class="pill ' + esc(ticket.status) + '">' + esc(ticket.status) + '</span><span class="pill ' + esc(ticket.priority) + '">' + esc(ticket.priority) + '</span></div>' +
+        '<span class="pill ' + esc(ticket.status) + '">' + esc(ticket.status) + '</span><span class="pill ' + esc(ticket.priority) + '">' + esc(ticket.priority) + '</span>' +
+        (!state.ticketWrites ? '<span class="pill readonly">只读</span>' : '') +
+        '</div>' +
         (ticket.description ? '<p>' + esc(ticket.description) + '</p>' : '') +
         '<div class="ticket-grid' + (state.ticketWrites ? '' : ' hidden') + '">' +
           '<label class="field">Status<select data-field="status"' + (offline ? ' disabled' : '') + '>' + ['open','doing','blocked','done','cancelled'].map((status) => '<option value="' + status + '"' + (ticket.status === status ? ' selected' : '') + '>' + status + '</option>').join('') + '</select></label>' +
@@ -1038,10 +1216,16 @@
   });
   $('#send').addEventListener('click', sendMessage);
   $('#composer-text').addEventListener('input', renderHeader);
+  $('#composer-text').addEventListener('focus', () => {
+    setTimeout(() => {
+      $('#send').scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
+    }, 120);
+  });
   $('#purge-copy').addEventListener('click', () => { void purgeCopy(); });
   $('#composer-text').addEventListener('keydown', (event) => {
     if ((event.metaKey || event.ctrlKey) && event.key === 'Enter') { event.preventDefault(); void sendMessage(); }
   });
+  $('#back-to-rooms').addEventListener('click', backToRooms);
   document.querySelectorAll('.tab').forEach((button) => button.addEventListener('click', () => setTab(button.dataset.tab)));
   $('#new-ticket').addEventListener('click', () => {
     $('#ticket-form').classList.toggle('hidden');
@@ -1049,6 +1233,29 @@
   });
   $('#cancel-ticket').addEventListener('click', () => $('#ticket-form').classList.add('hidden'));
   $('#create-ticket').addEventListener('click', createTicket);
+
+  if (window.visualViewport) {
+    const updateVisualViewport = () => {
+      const vv = window.visualViewport;
+      document.documentElement.style.setProperty('--vvh', `${vv.height}px`);
+      const active = document.activeElement;
+      if (active && (active.id === 'composer-text' || active.closest?.('.composer'))) {
+        $('#send').scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'smooth' });
+      }
+    };
+    window.visualViewport.addEventListener('resize', updateVisualViewport);
+    window.visualViewport.addEventListener('scroll', updateVisualViewport);
+    updateVisualViewport();
+  }
+
+  const roomEl = $('#room');
+  if (roomEl) {
+    const roomObserver = new MutationObserver(() => {
+      const isRoomOpen = !roomEl.classList.contains('hidden');
+      $('#app').classList.toggle('in-room', isRoomOpen);
+    });
+    roomObserver.observe(roomEl, { attributes: true, attributeFilter: ['class'] });
+  }
 
   state.pollTimer = setInterval(() => {
     if (!state.authenticated || document.hidden) return;
