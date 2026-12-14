@@ -2,12 +2,12 @@
 // End-to-end test for the 0.3.1 wake scheduler.
 //
 // Covers the acceptance matrix in the product note (§6.1):
-//   - three independent pools: agent 50 / human 10 / force 10, total 70
+//   - three independent pools: agent 100 (40 per room) / human 10 / force 10, total 120
 //   - agent mentions coalesce for 30 s; human and force wakes take 2 s
 //   - a full pool queues the message, posts a visible room notice and emits
 //     wake-skipped with resetAt/queued/rooms/sessions/noticeId
 //   - a notice counts as unread and as a new message
-//   - force wakes still send at agent 50/50 + human 10/10 (total 61/70)
+//   - force wakes still send at agent 100/100 + human 10/10 (total 111/120)
 //   - the 11th force and 11th human wake are refused, pending is kept
 //   - POST /rooms/:id/wake force-sends a queued mention and clears pending
 //   - a prompt the host accepts without starting the target is held after one
@@ -36,6 +36,7 @@ const HEALTH_TIMEOUT_MS = 10_000;
 const AGENT_WINDOW_MS = 30_000;
 const RECEIPT_TIMEOUT_MS = 1_500;
 const ROOM_ID = 'r_waketest1';
+const ROOM_TWO = 'r_waketest2';
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -359,6 +360,14 @@ const writeWakeState = async (dataDir, state) => {
   await fs.writeFile(wakeFile(dataDir), JSON.stringify(state, null, 2), 'utf8');
 };
 
+const writeConfig = async (dataDir, config) => {
+  await fs.writeFile(
+    path.join(dataDir, 'config.json'),
+    typeof config === 'string' ? config : JSON.stringify(config, null, 2),
+    'utf8',
+  );
+};
+
 const baseWakeState = (overrides = {}) => ({
   v: 1,
   budget: {
@@ -431,10 +440,10 @@ const main = async () => {
       assert.ok(String(send.input?.prompt).includes('agent two also needs a review'), send.input?.prompt);
       assert.equal(sends(phase).length, 1, 'two agent mentions became two prompts');
       const state = await phase.api('GET', '/state');
-      assert.deepEqual(state.json.wake.agent, { used: 1, limit: 50 });
+      assert.deepEqual(state.json.wake.agent, { used: 1, limit: 100 });
       assert.deepEqual(state.json.wake.human, { used: 0, limit: 10 });
       assert.deepEqual(state.json.wake.force, { used: 0, limit: 10 });
-      assert.deepEqual(state.json.wake.total, { used: 1, limit: 70 });
+      assert.deepEqual(state.json.wake.total, { used: 1, limit: 120 });
     });
   });
 
@@ -450,7 +459,7 @@ const main = async () => {
       await sleep(4_000);
       assert.equal(sends(phase).length, 0, 'addressing the human must not send a session prompt');
       const state = await phase.api('GET', '/state');
-      assert.deepEqual(state.json.wake.agent, { used: 0, limit: 50 });
+      assert.deepEqual(state.json.wake.agent, { used: 0, limit: 100 });
       assert.deepEqual(state.json.wake.human, { used: 0, limit: 10 });
       const room = state.json.rooms.find((entry) => entry.id === roomId);
       assert.ok(room?.lastMentionAt > 0, `lastMentionAt missing: ${JSON.stringify(room)}`);
@@ -478,8 +487,8 @@ const main = async () => {
       assert.equal(sends(phase).length, 1, 'the human wake and the queued agent message must share one prompt');
       const state = await phase.api('GET', '/state');
       assert.deepEqual(state.json.wake.human, { used: 1, limit: 10 });
-      assert.deepEqual(state.json.wake.agent, { used: 0, limit: 50 });
-      assert.deepEqual(state.json.wake.total, { used: 1, limit: 70 });
+      assert.deepEqual(state.json.wake.agent, { used: 0, limit: 100 });
+      assert.deepEqual(state.json.wake.total, { used: 1, limit: 120 });
     });
   });
 
@@ -491,7 +500,7 @@ const main = async () => {
       text: 'agent message while the agent pool is full',
     });
     await writeWakeState(dataDir, baseWakeState({
-      budget: { agent: 50, human: 0, force: 0 },
+      budget: { agent: 100, human: 0, force: 0 },
       pending: { ses_bbbb: [{ roomId, id: message.id, attempts: 0 }] },
     }));
 
@@ -520,7 +529,7 @@ const main = async () => {
       assert.equal(notice.notice, true);
       assert.deepEqual(notice.mentions, []);
       assert.match(notice.text, /^\[唤醒排队\]/, notice.text);
-      assert.ok(notice.text.includes('50/50'), notice.text);
+      assert.ok(notice.text.includes('100/100'), notice.text);
       assert.ok(notice.text.includes('Wake now'), notice.text);
       assert.ok(!notice.text.includes('@'), `notice must not mention anyone: ${notice.text}`);
 
@@ -550,11 +559,11 @@ const main = async () => {
         const response = await phase.api('GET', '/state');
         return response.json.wake.pending.length === 0 ? response.json : null;
       }, 8_000, 'the cleared queue');
-      assert.deepEqual(after.wake.agent, { used: 50, limit: 50 });
+      assert.deepEqual(after.wake.agent, { used: 100, limit: 100 });
       assert.deepEqual(after.wake.human, { used: 1, limit: 10 });
       assert.deepEqual(after.wake.force, { used: 0, limit: 10 });
-      assert.deepEqual(after.wake.total, { used: 51, limit: 70 });
-      assert.equal(after.wake.used, 51, 'the legacy used alias must report the total');
+      assert.deepEqual(after.wake.total, { used: 101, limit: 120 });
+      assert.equal(after.wake.used, 101, 'the legacy used alias must report the total');
 
       const clear = await waitFor(async () => {
         const messages = await readRoomMessages(dataDir, roomId);
@@ -571,7 +580,7 @@ const main = async () => {
     }
   });
 
-  await check('agent wake:"now" at 50/50 + 10/10 spends force, clears pending and audits the wake', async () => {
+  await check('agent wake:"now" at 100/100 + 10/10 spends force, clears pending and audits the wake', async () => {
     const dataDir = await makeDataDir('force');
     const roomId = await seedRoom(dataDir, 'force');
     const message = await appendAgentMessage(dataDir, roomId, {
@@ -580,7 +589,7 @@ const main = async () => {
       wake: 'now',
     });
     await writeWakeState(dataDir, baseWakeState({
-      budget: { agent: 50, human: 10, force: 0 },
+      budget: { agent: 100, human: 10, force: 0 },
       pending: { ses_bbbb: [{ roomId, id: message.id, attempts: 0 }] },
     }));
 
@@ -595,10 +604,10 @@ const main = async () => {
       assert.deepEqual(wakeEvent.input.data.handles, ['backend']);
 
       const state = await phase.api('GET', '/state');
-      assert.deepEqual(state.json.wake.agent, { used: 50, limit: 50 });
+      assert.deepEqual(state.json.wake.agent, { used: 100, limit: 100 });
       assert.deepEqual(state.json.wake.human, { used: 10, limit: 10 });
       assert.deepEqual(state.json.wake.force, { used: 1, limit: 10 });
-      assert.deepEqual(state.json.wake.total, { used: 61, limit: 70 });
+      assert.deepEqual(state.json.wake.total, { used: 111, limit: 120 });
       assert.deepEqual(state.json.wake.pending, []);
 
       const messages = await readRoomMessages(dataDir, roomId);
@@ -650,7 +659,7 @@ const main = async () => {
       text: 'waiting for the human Wake now',
     });
     await writeWakeState(dataDir, baseWakeState({
-      budget: { agent: 50, human: 10, force: 0 },
+      budget: { agent: 100, human: 10, force: 0 },
       pending: { ses_bbbb: [{ roomId, id: message.id, attempts: 0 }] },
     }));
 
@@ -1168,7 +1177,7 @@ const main = async () => {
     });
     await withPhase(dataDir, async (phase) => {
       const state = await phase.api('GET', '/state');
-      assert.deepEqual(state.json.wake.agent, { used: 50, limit: 50 });
+      assert.deepEqual(state.json.wake.agent, { used: 50, limit: 100 });
       assert.deepEqual(state.json.wake.human, { used: 0, limit: 10 });
       assert.deepEqual(state.json.wake.force, { used: 0, limit: 10 });
       assert.equal(state.json.wake.used, 50);
@@ -1186,10 +1195,10 @@ const main = async () => {
     });
     await withPhase(dataDir, async (phase) => {
       const state = await phase.api('GET', '/state');
-      assert.deepEqual(state.json.wake.agent, { used: 40, limit: 50 });
+      assert.deepEqual(state.json.wake.agent, { used: 40, limit: 100 });
       assert.deepEqual(state.json.wake.human, { used: 10, limit: 10 });
       assert.deepEqual(state.json.wake.force, { used: 0, limit: 10 });
-      assert.deepEqual(state.json.wake.total, { used: 50, limit: 70 });
+      assert.deepEqual(state.json.wake.total, { used: 50, limit: 120 });
     });
   });
 
@@ -1218,6 +1227,327 @@ const main = async () => {
       assert.ok(!notice.text.includes('@'), notice.text);
       assert.equal(message.mentions[0], 'everyone');
     });
+  });
+
+  await check('default wake budgets are 100/hour globally and 40/hour per room', async () => {
+    const dataDir = await makeDataDir('defaults');
+    await seedRoom(dataDir, 'defaults');
+    await withPhase(dataDir, async (phase) => {
+      const state = await phase.api('GET', '/state');
+      assert.deepEqual(state.json.wake.agent, { used: 0, limit: 100 });
+      assert.deepEqual(state.json.wake.agentRooms, { limit: 40, used: {} });
+      assert.deepEqual(state.json.wake.human, { used: 0, limit: 10 });
+      assert.deepEqual(state.json.wake.force, { used: 0, limit: 10 });
+      assert.deepEqual(state.json.wake.total, { used: 0, limit: 120 });
+      assert.ok(state.json.wake.metrics, '24h metrics must be present');
+      assert.equal(typeof state.json.wake.metrics.byRoom, 'object');
+      assert.equal(typeof state.json.wake.metrics.bySession, 'object');
+      assert.equal(typeof state.json.wake.metrics.byReason, 'object');
+    });
+  });
+
+  await check('config.json overrides the global and per-room agent limits', async () => {
+    const dataDir = await makeDataDir('config');
+    await seedRoom(dataDir, 'config');
+    await writeConfig(dataDir, { wake: { agentLimit: 7, roomLimit: 2 } });
+    await withPhase(dataDir, async (phase) => {
+      const state = await phase.api('GET', '/state');
+      assert.deepEqual(state.json.wake.agent, { used: 0, limit: 7 });
+      assert.deepEqual(state.json.wake.agentRooms, { limit: 2, used: {} });
+      assert.deepEqual(state.json.wake.total, { used: 0, limit: 27 });
+    });
+  });
+
+  await check('environment overrides config and the bare WAKE_* aliases work', async () => {
+    const prefixed = await makeDataDir('env-prefixed');
+    await seedRoom(prefixed, 'env-prefixed');
+    await writeConfig(prefixed, { wake: { agentLimit: 7, roomLimit: 2 } });
+    await withPhase(prefixed, async (phase) => {
+      const state = await phase.api('GET', '/state');
+      // The prefixed names win over both the config and the bare aliases.
+      assert.deepEqual(state.json.wake.agent, { used: 0, limit: 9 });
+      assert.deepEqual(state.json.wake.agentRooms, { limit: 3, used: {} });
+    }, {
+      OPENCHAMBER_AGENT_ROOMS_WAKE_AGENT_LIMIT: '9',
+      OPENCHAMBER_AGENT_ROOMS_WAKE_ROOM_LIMIT: '3',
+      WAKE_AGENT_LIMIT: '11',
+      WAKE_ROOM_LIMIT: '4',
+    });
+
+    const bare = await makeDataDir('env-bare');
+    await seedRoom(bare, 'env-bare');
+    await withPhase(bare, async (phase) => {
+      const state = await phase.api('GET', '/state');
+      assert.deepEqual(state.json.wake.agent, { used: 0, limit: 6 });
+      assert.deepEqual(state.json.wake.agentRooms, { limit: 1, used: {} });
+    }, { WAKE_AGENT_LIMIT: '6', WAKE_ROOM_LIMIT: '1' });
+  });
+
+  await check('invalid config and environment values fall back to defaults with warnings', async () => {
+    const malformed = await makeDataDir('config-broken');
+    await seedRoom(malformed, 'config-broken');
+    await writeConfig(malformed, '{ not valid json');
+    await withPhase(malformed, async (phase) => {
+      const state = await phase.api('GET', '/state');
+      assert.deepEqual(state.json.wake.agent, { used: 0, limit: 100 });
+      assert.deepEqual(state.json.wake.agentRooms, { limit: 40, used: {} });
+      assert.match(phase.service.logs.stderr, /could not read .*config\.json/);
+      assert.match(phase.service.logs.stderr, /using default wake limits/);
+    });
+
+    const outOfRange = await makeDataDir('config-range');
+    await seedRoom(outOfRange, 'config-range');
+    await writeConfig(outOfRange, { wake: { agentLimit: 0, roomLimit: 1001 } });
+    await withPhase(outOfRange, async (phase) => {
+      const state = await phase.api('GET', '/state');
+      assert.deepEqual(state.json.wake.agent, { used: 0, limit: 100 });
+      assert.deepEqual(state.json.wake.agentRooms, { limit: 40, used: {} });
+      assert.match(phase.service.logs.stderr, /wake\.agentLimit=0 is invalid/);
+      assert.match(phase.service.logs.stderr, /wake\.roomLimit=1001 is invalid/);
+    });
+
+    const badEnv = await makeDataDir('env-invalid');
+    await seedRoom(badEnv, 'env-invalid');
+    await withPhase(badEnv, async (phase) => {
+      const state = await phase.api('GET', '/state');
+      assert.deepEqual(state.json.wake.agent, { used: 0, limit: 100 });
+      assert.deepEqual(state.json.wake.agentRooms, { limit: 40, used: {} });
+      assert.match(phase.service.logs.stderr, /WAKE_AGENT_LIMIT="0" is invalid/);
+      assert.match(phase.service.logs.stderr, /WAKE_ROOM_LIMIT="1001" is invalid/);
+    }, { WAKE_AGENT_LIMIT: '0', WAKE_ROOM_LIMIT: '1001' });
+  });
+
+  await check('a room at its agent quota queues alone while another room still wakes', async () => {
+    const dataDir = await makeDataDir('fairness');
+    const roomA = await seedRoom(dataDir, 'fairness-a');
+    const roomB = await addRoom(dataDir, ROOM_TWO, 'fairness-b');
+    const messageA = await appendAgentMessage(dataDir, roomA, {
+      id: 'm_fair_a',
+      text: 'room A is over its quota',
+    });
+    const messageB = await appendAgentMessage(dataDir, roomB, {
+      id: 'm_fair_b',
+      text: 'room B still has capacity',
+    });
+    await writeWakeState(dataDir, baseWakeState({
+      budget: { agent: 10, human: 0, force: 0, rooms: { [roomA]: 40, [roomB]: 0 } },
+      pending: {
+        ses_bbbb: [
+          { roomId: roomA, id: messageA.id, attempts: 0 },
+          { roomId: roomB, id: messageB.id, attempts: 0 },
+        ],
+      },
+    }));
+
+    await withPhase(dataDir, async (phase) => {
+      const send = await waitFor(() => sends(phase)[0], 8_000, 'the room B wake');
+      const prompt = String(send.input?.prompt);
+      assert.ok(prompt.includes('room B still has capacity'), prompt);
+      assert.ok(!prompt.includes('room A is over its quota'), 'a quota-full room must not ride another room\'s prompt');
+
+      const skip = await waitFor(() => phase.host.calls.find((call) => (
+        call.method === 'panels.emit'
+        && call.input?.topic === 'wake-skipped'
+        && call.input?.data?.reason === 'room-budget'
+      )), 8_000, 'the room-budget receipt');
+      assert.deepEqual(skip.input.data.rooms, [roomA]);
+      assert.equal(skip.input.data.queued, 1);
+      assert.equal(skip.input.data.roomLimit, 40);
+      assert.ok(skip.input.data.resetAt > Date.now(), 'room-budget must carry retryAt');
+
+      const noticesA = noticesIn(await readRoomMessages(dataDir, roomA))
+        .filter((entry) => entry.text.startsWith('[唤醒排队]'));
+      assert.equal(noticesA.length, 1);
+      assert.ok(noticesA[0].text.includes('40/40'), noticesA[0].text);
+      assert.ok(!noticesA[0].text.includes('@'), `notice must not mention anyone: ${noticesA[0].text}`);
+      const noticesB = noticesIn(await readRoomMessages(dataDir, roomB))
+        .filter((entry) => entry.text.startsWith('[唤醒排队]'));
+      assert.equal(noticesB.length, 0, 'the room that woke must not get a queue notice');
+
+      const state = await phase.api('GET', '/state');
+      assert.deepEqual(state.json.wake.agent, { used: 11, limit: 100 });
+      assert.deepEqual(state.json.wake.agentRooms, { limit: 40, used: { [roomA]: 40, [roomB]: 1 } });
+      assert.equal(state.json.wake.pending.length, 1);
+      assert.equal(state.json.wake.pending[0].roomId, roomA);
+      assert.equal(state.json.wake.pending[0].count, 1);
+      assert.ok(state.json.wake.metrics.byRoom[roomA] >= 1, 'metrics must count the queued room');
+      assert.ok(state.json.wake.metrics.bySession.ses_bbbb >= 1, 'metrics must count the session');
+      assert.ok(state.json.wake.metrics.byReason['room-budget'] >= 1, 'metrics must count the reason');
+    });
+  });
+
+  await check('both rooms queue at 40 and every room queues once the global agent pool is at 100', async () => {
+    const roomQuota = await makeDataDir('both-rooms');
+    const roomA = await seedRoom(roomQuota, 'both-rooms-a');
+    const roomB = await addRoom(roomQuota, ROOM_TWO, 'both-rooms-b');
+    const firstA = await appendAgentMessage(roomQuota, roomA, { id: 'm_both_a', text: 'room A at forty' });
+    const firstB = await appendAgentMessage(roomQuota, roomB, { id: 'm_both_b', text: 'room B at forty' });
+    await writeWakeState(roomQuota, baseWakeState({
+      budget: { agent: 80, human: 0, force: 0, rooms: { [roomA]: 40, [roomB]: 40 } },
+      pending: {
+        ses_bbbb: [
+          { roomId: roomA, id: firstA.id, attempts: 0 },
+          { roomId: roomB, id: firstB.id, attempts: 0 },
+        ],
+      },
+    }));
+
+    await withPhase(roomQuota, async (phase) => {
+      const skip = await waitFor(() => phase.host.calls.find((call) => (
+        call.method === 'panels.emit'
+        && call.input?.topic === 'wake-skipped'
+        && call.input?.data?.reason === 'room-budget'
+      )), 8_000, 'the two-room quota receipt');
+      assert.deepEqual(new Set(skip.input.data.rooms), new Set([roomA, roomB]));
+      assert.equal(skip.input.data.queued, 2);
+      assert.ok(skip.input.data.resetAt > Date.now());
+      await sleep(400);
+      assert.equal(sends(phase).length, 0, 'neither room may send at its room quota');
+      const state = await phase.api('GET', '/state');
+      assert.deepEqual(state.json.wake.agent, { used: 80, limit: 100 });
+      assert.deepEqual(state.json.wake.agentRooms, { limit: 40, used: { [roomA]: 40, [roomB]: 40 } });
+      assert.equal(state.json.wake.pending.length, 2, 'both rooms keep their pending mentions');
+      for (const roomId of [roomA, roomB]) {
+        const notice = noticesIn(await readRoomMessages(roomQuota, roomId))
+          .find((entry) => entry.text.startsWith('[唤醒排队]'));
+        assert.ok(notice, `room ${roomId} needs a queue notice`);
+        assert.ok(notice.text.includes('40/40'), notice.text);
+      }
+    });
+
+    const globalFull = await makeDataDir('global-full');
+    const globalA = await seedRoom(globalFull, 'global-full-a');
+    const globalB = await addRoom(globalFull, ROOM_TWO, 'global-full-b');
+    const secondA = await appendAgentMessage(globalFull, globalA, { id: 'm_global_a', text: 'room A under quota' });
+    const secondB = await appendAgentMessage(globalFull, globalB, { id: 'm_global_b', text: 'room B under quota' });
+    await writeWakeState(globalFull, baseWakeState({
+      budget: { agent: 100, human: 0, force: 0, rooms: { [globalA]: 39, [globalB]: 39 } },
+      pending: {
+        ses_bbbb: [
+          { roomId: globalA, id: secondA.id, attempts: 0 },
+          { roomId: globalB, id: secondB.id, attempts: 0 },
+        ],
+      },
+    }));
+
+    await withPhase(globalFull, async (phase) => {
+      const skip = await waitFor(() => phase.host.calls.find((call) => (
+        call.method === 'panels.emit'
+        && call.input?.topic === 'wake-skipped'
+        && call.input?.data?.reason === 'agent-budget'
+      )), 8_000, 'the global agent receipt');
+      assert.deepEqual(new Set(skip.input.data.rooms), new Set([globalA, globalB]));
+      assert.equal(skip.input.data.queued, 2);
+      assert.ok(skip.input.data.resetAt > Date.now());
+      assert.equal(sends(phase).length, 0, 'a full global agent pool must not send');
+      const state = await phase.api('GET', '/state');
+      assert.deepEqual(state.json.wake.agent, { used: 100, limit: 100 });
+      assert.equal(state.json.wake.pending.length, 2);
+      for (const roomId of [globalA, globalB]) {
+        const notice = noticesIn(await readRoomMessages(globalFull, roomId))
+          .find((entry) => entry.text.startsWith('[唤醒排队]'));
+        assert.ok(notice, `room ${roomId} needs a global-budget notice`);
+        assert.ok(notice.text.includes('100/100'), notice.text);
+      }
+    });
+  });
+
+  await check('a full room agent quota does not block human or force wakes', async () => {
+    const humanDir = await makeDataDir('human-bypass');
+    const humanRoom = await seedRoom(humanDir, 'human-bypass');
+    const humanMessage = await appendUserMessage(humanDir, humanRoom, {
+      id: 'm_bypass_human',
+      text: 'the user still needs this now',
+    });
+    await writeWakeState(humanDir, baseWakeState({
+      budget: { agent: 100, human: 0, force: 0, rooms: { [humanRoom]: 40 } },
+      pending: { ses_bbbb: [{ roomId: humanRoom, id: humanMessage.id, attempts: 0 }] },
+    }));
+    await withPhase(humanDir, async (phase) => {
+      const send = await waitFor(() => sends(phase)[0], 8_000, 'the human wake above the room quota');
+      assert.ok(String(send.input?.prompt).includes('the user still needs this now'), send.input?.prompt);
+      const state = await phase.api('GET', '/state');
+      assert.deepEqual(state.json.wake.human, { used: 1, limit: 10 });
+      assert.deepEqual(state.json.wake.agent, { used: 100, limit: 100 });
+      assert.deepEqual(state.json.wake.agentRooms, { limit: 40, used: { [humanRoom]: 40 } });
+      assert.equal(
+        phase.host.calls.some((call) => call.input?.topic === 'wake-skipped' && call.input?.data?.reason === 'room-budget'),
+        false,
+        'a human wake must not be reported as room-budget',
+      );
+    });
+
+    const forceDir = await makeDataDir('force-bypass');
+    const forceRoom = await seedRoom(forceDir, 'force-bypass');
+    const forceMessage = await appendAgentMessage(forceDir, forceRoom, {
+      id: 'm_bypass_force',
+      text: 'force this wake above the room quota',
+      wake: 'now',
+    });
+    await writeWakeState(forceDir, baseWakeState({
+      budget: { agent: 100, human: 0, force: 0, rooms: { [forceRoom]: 40 } },
+      pending: { ses_bbbb: [{ roomId: forceRoom, id: forceMessage.id, attempts: 0 }] },
+    }));
+    await withPhase(forceDir, async (phase) => {
+      const send = await waitFor(() => sends(phase)[0], 8_000, 'the force wake above the room quota');
+      assert.ok(String(send.input?.prompt).includes('force this wake above the room quota'), send.input?.prompt);
+      const state = await phase.api('GET', '/state');
+      assert.deepEqual(state.json.wake.force, { used: 1, limit: 10 });
+      assert.deepEqual(state.json.wake.agent, { used: 100, limit: 100 });
+      assert.deepEqual(state.json.wake.agentRooms, { limit: 40, used: { [forceRoom]: 40 } });
+      assert.equal(
+        phase.host.calls.some((call) => call.input?.topic === 'wake-skipped' && call.input?.data?.reason === 'room-budget'),
+        false,
+        'a force wake must not be reported as room-budget',
+      );
+    });
+  });
+
+  await check('old wake state without per-room counts starts at zero and keeps counts across a restart', async () => {
+    const dataDir = await makeDataDir('room-persist');
+    const roomId = await seedRoom(dataDir, 'room-persist');
+    const message = await appendAgentMessage(dataDir, roomId, {
+      id: 'm_room_persist',
+      text: 'count this room once',
+    });
+    await writeWakeState(dataDir, {
+      v: 1,
+      budget: { windowStart: Date.now(), agent: 5, human: 0, force: 0 },
+      cursors: {},
+      skipped: 0,
+      pending: { ses_bbbb: [{ roomId, id: message.id, attempts: 0 }] },
+    });
+
+    const first = await launch(dataDir);
+    try {
+      await waitFor(() => sends(first)[0], 8_000, 'the first room-counted wake');
+      await waitFor(async () => (await first.api('GET', '/state')).json.wake.pending.length === 0, 5_000, 'the cleared queue');
+      const state = await first.api('GET', '/state');
+      assert.deepEqual(state.json.wake.agentRooms, { limit: 40, used: { [roomId]: 1 } });
+      assert.ok(state.json.wake.metrics, 'old state must gain an empty metrics block');
+      assert.ok(state.json.wake.metrics.byRoom[roomId] >= 1);
+      assert.deepEqual(state.json.wake.agent, { used: 6, limit: 100 });
+    } finally {
+      await stopPhase(first);
+    }
+
+    const saved = await waitFor(async () => {
+      const state = JSON.parse(await fs.readFile(wakeFile(dataDir), 'utf8'));
+      return state.budget.rooms?.[roomId] === 1 ? state : null;
+    }, 3_000, 'the persisted per-room count');
+    assert.equal(saved.budget.rooms?.[roomId], 1, 'the per-room count must be persisted');
+
+    const second = await launch(dataDir);
+    try {
+      await sleep(2_000);
+      assert.equal(sends(second).length, 0, 'a restart must not wake the delivered message again');
+      const state = await second.api('GET', '/state');
+      assert.deepEqual(state.json.wake.agentRooms, { limit: 40, used: { [roomId]: 1 } });
+      assert.deepEqual(state.json.wake.agent, { used: 6, limit: 100 });
+    } finally {
+      await stopPhase(second);
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
   });
 
   console.log('');

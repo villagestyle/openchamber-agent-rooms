@@ -856,7 +856,7 @@ await check('room_post reports a scheduled wake while the service has not delive
 });
 
 await check('room_post reports queued, a retry time and "not delivered" when the agent pool is full', async () => {
-  await writeWakeState({ budget: { agent: 50, human: 0, force: 0 } });
+  await writeWakeState({ budget: { agent: 100, human: 0, force: 0 } });
   try {
     const content = await call('room_post', { room: roomId, text: 'receipt queued @backend' }, SESSION.lead);
     assert.ok(content.includes('Wake receipt: queued'), content);
@@ -868,6 +868,20 @@ await check('room_post reports queued, a retry time and "not delivered" when the
     assert.ok(content.includes('"reason":"agent-budget"'), content);
     const { messages } = await readRoomFile(roomId);
     assert.equal(messages[messages.length - 1].text, 'receipt queued @backend');
+  } finally {
+    await deleteWakeState();
+  }
+});
+
+await check('room_post reports a room-budget queue when only this room is at 40', async () => {
+  await writeWakeState({ budget: { agent: 60, human: 0, force: 0, rooms: { [roomId]: 40 } } });
+  try {
+    const content = await call('room_post', { room: roomId, text: 'receipt room queued @backend' }, SESSION.lead);
+    assert.ok(content.includes('Wake receipt: queued'), content);
+    assert.ok(content.includes('已排队，预计'), content);
+    assert.ok(content.includes('不是已送达'), content);
+    assert.ok(content.includes('本房 agent 池 40/小时已满'), content);
+    assert.ok(content.includes('"reason":"room-budget"'), content);
   } finally {
     await deleteWakeState();
   }

@@ -5,7 +5,7 @@
 // writes the same files, so the store works even while this process restarts.
 
 import http from 'node:http';
-import { promises as fs } from 'node:fs';
+import { promises as fs, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
@@ -45,13 +45,14 @@ import {
 } from './hub-admin.ts';
 
 const VERSION = 1;
-const SERVICE_VERSION = '0.3.2';
+const SERVICE_VERSION = '0.3.3';
 const DATA_DIR = process.env.OPENCHAMBER_AGENT_ROOMS_DIR?.trim()
   || path.join(os.homedir(), '.openchamber-agent-rooms');
 const ROOMS_FILE = path.join(DATA_DIR, 'rooms.json');
 const MESSAGES_DIR = path.join(DATA_DIR, 'messages');
 const WORKSPACE_DIR = path.join(DATA_DIR, 'workspace');
 const WAKE_FILE = path.join(DATA_DIR, 'wake-state.json');
+const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
 const LOCK_DIR = path.join(DATA_DIR, 'rooms.lock');
 
 // OpenChamber keeps one brief per lead (负责人) in <app data>/leads/<session>.md.
@@ -63,15 +64,92 @@ const LEAD_ID_RE = /^ses_[A-Za-z0-9]+$/;
 const LEAD_CACHE_MS = 5_000;
 
 // Three independent hourly pools. Agent chatter, the user's own mentions and an
-// explicit force-wake never take a slot from each other; the 70 ceiling is
-// display and audit only, never a gate. The host allows 60 prompts an hour per
-// extension, so the pools are a soft guard against a runaway storm and every
-// skipped delivery leaves a visible room notice instead of failing silently.
-const WAKE_AGENT_LIMIT = 50;
+// explicit force-wake never take a slot from each other. The agent pool also has
+// a per-room fair share: one busy room must not exhaust every other room's
+// wakes. Both agent limits are configuration (data-dir config.json) and can be
+// overridden by the environment; human and force stay fixed. The total is
+// display and audit only, never a gate.
+const WAKE_AGENT_DEFAULT = 100;
+const WAKE_AGENT_MIN = 1;
+const WAKE_AGENT_MAX = 1_000;
+const WAKE_ROOM_DEFAULT = 40;
+const WAKE_ROOM_MIN = 0;
+const WAKE_ROOM_MAX = 1_000;
 const WAKE_HUMAN_LIMIT = 10;
 const WAKE_FORCE_LIMIT = 10;
+
+function configuredWakeLimit(value: unknown, min: number, max: number, field: string, fallback: number): number {
+  if (value === undefined) return fallback;
+  if (typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max) return value;
+  console.warn(`Agent Rooms: config.json ${field}=${JSON.stringify(value)} is invalid (expected an integer ${min}-${max}); using ${fallback}`);
+  return fallback;
+}
+
+function readWakeLimitConfig(): { agentLimit: number; roomLimit: number } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(readFileSync(CONFIG_FILE, 'utf8'));
+  } catch (error) {
+    // A missing file is the normal case. A broken file must not stop the
+    // service; say why the defaults apply and keep going.
+    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      console.warn(`Agent Rooms: could not read ${CONFIG_FILE}; using default wake limits:`, error);
+    }
+    return { agentLimit: WAKE_AGENT_DEFAULT, roomLimit: WAKE_ROOM_DEFAULT };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    console.warn('Agent Rooms: config.json must be a JSON object; using default wake limits');
+    return { agentLimit: WAKE_AGENT_DEFAULT, roomLimit: WAKE_ROOM_DEFAULT };
+  }
+  const wake = (parsed as { wake?: unknown }).wake;
+  if (wake === undefined) return { agentLimit: WAKE_AGENT_DEFAULT, roomLimit: WAKE_ROOM_DEFAULT };
+  if (!wake || typeof wake !== 'object' || Array.isArray(wake)) {
+    console.warn('Agent Rooms: config.json wake must be an object; using default wake limits');
+    return { agentLimit: WAKE_AGENT_DEFAULT, roomLimit: WAKE_ROOM_DEFAULT };
+  }
+  const values = wake as { agentLimit?: unknown; roomLimit?: unknown };
+  return {
+    agentLimit: configuredWakeLimit(values.agentLimit, WAKE_AGENT_MIN, WAKE_AGENT_MAX, 'wake.agentLimit', WAKE_AGENT_DEFAULT),
+    roomLimit: configuredWakeLimit(values.roomLimit, WAKE_ROOM_MIN, WAKE_ROOM_MAX, 'wake.roomLimit', WAKE_ROOM_DEFAULT),
+  };
+}
+
+// The canonical prefix follows the other OPENCHAMBER_AGENT_ROOMS_* settings;
+// the bare names are accepted too so `WAKE_AGENT_LIMIT` / `WAKE_ROOM_LIMIT`
+// work as documented in the ticket. The first variable that is set wins.
+function envWakeLimit(names: string[], fallback: number, min: number, max: number): number {
+  for (const name of names) {
+    const raw = process.env[name];
+    if (raw === undefined) continue;
+    const text = raw.trim();
+    if (/^\d+$/.test(text)) {
+      const value = Number(text);
+      if (Number.isInteger(value) && value >= min && value <= max) return value;
+    }
+    console.warn(`Agent Rooms: ${name}=${JSON.stringify(raw)} is invalid (expected an integer ${min}-${max}); using ${fallback}`);
+    return fallback;
+  }
+  return fallback;
+}
+
+const WAKE_CONFIG = readWakeLimitConfig();
+const WAKE_AGENT_LIMIT = envWakeLimit(
+  ['OPENCHAMBER_AGENT_ROOMS_WAKE_AGENT_LIMIT', 'WAKE_AGENT_LIMIT'],
+  WAKE_CONFIG.agentLimit,
+  WAKE_AGENT_MIN,
+  WAKE_AGENT_MAX,
+);
+const WAKE_ROOM_LIMIT = envWakeLimit(
+  ['OPENCHAMBER_AGENT_ROOMS_WAKE_ROOM_LIMIT', 'WAKE_ROOM_LIMIT'],
+  WAKE_CONFIG.roomLimit,
+  WAKE_ROOM_MIN,
+  WAKE_ROOM_MAX,
+);
+console.log(`Agent Rooms: wake limits agent ${WAKE_AGENT_LIMIT}/h, room ${WAKE_ROOM_LIMIT === 0 ? 'unlimited' : `${WAKE_ROOM_LIMIT}/h`} (env > config.json > default)`);
 const WAKE_TOTAL_CEILING = WAKE_AGENT_LIMIT + WAKE_HUMAN_LIMIT + WAKE_FORCE_LIMIT;
 const WAKE_WINDOW_MS = 3_600_000;
+const WAKE_METRICS_WINDOW_MS = 24 * 60 * 60 * 1_000;
+const WAKE_ROOM_COUNT_MAX = 1_000;
 // One notice per room and pool per episode. After the window a further queue
 // event may post an updated count, so a long outage stays visible without
 // flooding the room.
@@ -276,7 +354,25 @@ type PendingRef = {
 
 type WakeKind = 'human' | 'agent' | 'force';
 
-type WakeBudget = { windowStart: number; agent: number; human: number; force: number };
+type WakeBudget = {
+  windowStart: number;
+  agent: number;
+  human: number;
+  force: number;
+  // Agent wakes charged in this window, per room. Older state files have no
+  // field; it starts empty, which reads as zero for every room.
+  rooms?: Record<string, number>;
+};
+
+type WakeMetricCounts = Record<string, number>;
+type WakeMetrics = {
+  // A rolling 24-hour observation window. It is not a gate: it only records
+  // what the wake scheduler did, by room, session and reason.
+  windowStart: number;
+  byRoom: WakeMetricCounts;
+  bySession: WakeMetricCounts;
+  byReason: WakeMetricCounts;
+};
 
 type WakeNotice = { at: number; pool: WakeKind; count: number };
 
@@ -290,6 +386,10 @@ type WakeState = {
   // `"<roomId>|unconfirmed|<sessionId>"` → a held-wake notice. Persisted so a
   // restart neither repeats the notice nor forgets that an episode is open.
   notices?: Record<string, WakeNotice>;
+  metrics?: WakeMetrics;
+  // Effective limits for this process, so the plugin can give an honest tool
+  // receipt even when the values come from env or config.json.
+  limits?: { agentLimit: number; roomLimit: number };
 };
 
 const HANDLE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -297,6 +397,18 @@ const HUMAN_ALIASES = new Set(['user', 'you', 'human']);
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const normalize = (value: unknown) => String(value ?? '').trim().toLowerCase();
 const budgetCount = (value: unknown, max: number) => Math.min(max, Math.max(0, Math.floor(Number(value) || 0)));
+const metricCount = (value: unknown) => Math.max(0, Math.min(1_000_000_000, Math.floor(Number(value) || 0)));
+
+function readCountRecord(value: unknown): Record<string, number> {
+  const counts: Record<string, number> = {};
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return counts;
+  for (const [key, raw] of Object.entries(value)) {
+    if (!key) continue;
+    const count = metricCount(raw);
+    if (count > 0) counts[key] = count;
+  }
+  return counts;
+}
 
 const slugify = (value: unknown) => normalize(value)
   .replace(/[^a-z0-9]+/g, '-')
@@ -313,13 +425,22 @@ function formatBytes(bytes: number): string {
 
 const emptyStore = (): Store => ({ v: VERSION, rooms: [] });
 
+const emptyWakeMetrics = (): WakeMetrics => ({
+  windowStart: Date.now(),
+  byRoom: {},
+  bySession: {},
+  byReason: {},
+});
+
 const defaultWakeState = (): WakeState => ({
   v: VERSION,
-  budget: { windowStart: Date.now(), agent: 0, human: 0, force: 0 },
+  budget: { windowStart: Date.now(), agent: 0, human: 0, force: 0, rooms: {} },
   cursors: {},
   skipped: 0,
   pending: {},
   notices: {},
+  metrics: emptyWakeMetrics(),
+  limits: { agentLimit: WAKE_AGENT_LIMIT, roomLimit: WAKE_ROOM_LIMIT },
 });
 
 async function ensureDirs(): Promise<void> {
@@ -780,6 +901,9 @@ async function loadWakeState(): Promise<void> {
     // 0.3.0 state has no force pool; it starts at zero without resetting the
     // hourly window the other two pools already share.
     const force = split ? budgetCount((saved as { force?: unknown }).force, WAKE_FORCE_LIMIT) : 0;
+    // 0.3.1 state has no per-room agent counts; an empty map means every room
+    // starts this window at zero instead of the load failing.
+    const rooms = readCountRecord((saved as { rooms?: unknown }).rooms);
     const notices: Record<string, WakeNotice> = {};
     if (parsed.notices && typeof parsed.notices === 'object') {
       for (const [key, value] of Object.entries(parsed.notices)) {
@@ -791,6 +915,16 @@ async function loadWakeState(): Promise<void> {
         notices[key] = { at, pool, count: Math.max(0, Math.floor(Number(entry.count) || 0)) };
       }
     }
+    const savedMetrics = parsed.metrics;
+    const metricsStart = Number(savedMetrics?.windowStart) || Date.now();
+    const metrics = savedMetrics && Date.now() - metricsStart < WAKE_METRICS_WINDOW_MS
+      ? {
+        windowStart: metricsStart,
+        byRoom: readCountRecord(savedMetrics.byRoom),
+        bySession: readCountRecord(savedMetrics.bySession),
+        byReason: readCountRecord(savedMetrics.byReason),
+      }
+      : emptyWakeMetrics();
     wakeState = {
       v: VERSION,
       budget: {
@@ -798,11 +932,14 @@ async function loadWakeState(): Promise<void> {
         agent,
         human,
         force,
+        rooms,
       },
       cursors: parsed.cursors && typeof parsed.cursors === 'object' ? parsed.cursors : {},
       skipped: Number(parsed.skipped) || 0,
       pending: parsed.pending && typeof parsed.pending === 'object' ? parsed.pending : {},
       notices,
+      metrics,
+      limits: { agentLimit: WAKE_AGENT_LIMIT, roomLimit: WAKE_ROOM_LIMIT },
     };
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
@@ -849,10 +986,10 @@ async function restorePendingWakes(): Promise<void> {
     // An entry that already used every automatic attempt, or whose prompt the
     // host accepted without starting the target, stays visible but is not
     // retried by a restart; a new mention sends only its own messages, and only
-    // Wake now resends a held prompt.
-    const attempts = refs.reduce((max, ref) => Math.max(max, Number(ref.attempts) || 0), 0);
-    if (attempts > MAX_WAKE_ATTEMPTS) continue;
-    if (refs.every((ref) => ref.hold)) continue;
+    // Wake now resends a held prompt. A mixed batch still restores the refs
+    // that have attempts left.
+    const eligible = refs.some((ref) => !ref.hold && (Number(ref.attempts) || 0) <= MAX_WAKE_ATTEMPTS);
+    if (!eligible) continue;
     armWake(sessionId, RESTORE_WAKE_DELAY_MS, 'agent');
   }
   if (changed) await flushWakeState();
@@ -991,6 +1128,83 @@ function refundBudget(windowStart: number, kind: WakeKind): void {
   scheduleSave();
 }
 
+function wakeWindowExpired(now = Date.now()): boolean {
+  return now - wakeState.budget.windowStart >= WAKE_WINDOW_MS;
+}
+
+function resetWakeWindow(now: number): void {
+  const budget = wakeState.budget;
+  budget.windowStart = now;
+  budget.agent = 0;
+  budget.human = 0;
+  budget.force = 0;
+  budget.rooms = {};
+}
+
+function roomAgentUsed(roomId: string): number {
+  if (wakeWindowExpired()) return 0;
+  return budgetCount(wakeState.budget.rooms?.[roomId], WAKE_ROOM_COUNT_MAX);
+}
+
+function roomAgentFull(roomId: string): boolean {
+  return WAKE_ROOM_LIMIT > 0 && roomAgentUsed(roomId) >= WAKE_ROOM_LIMIT;
+}
+
+// Called only for agent deliveries that are about to be sent. A room is
+// charged once per prompt that carries its messages, not once per message.
+function takeRoomAgentBudgets(roomIds: string[]): void {
+  const budget = wakeState.budget;
+  if (!budget.rooms) budget.rooms = {};
+  for (const roomId of new Set(roomIds)) {
+    budget.rooms[roomId] = budgetCount(budget.rooms[roomId], WAKE_ROOM_COUNT_MAX) + 1;
+  }
+  scheduleSave();
+}
+
+function refundRoomAgentBudgets(windowStart: number, roomIds: string[]): void {
+  if (wakeState.budget.windowStart !== windowStart) return;
+  const rooms = wakeState.budget.rooms;
+  if (!rooms) return;
+  let changed = false;
+  for (const roomId of new Set(roomIds)) {
+    const used = budgetCount(rooms[roomId], WAKE_ROOM_COUNT_MAX);
+    if (used <= 0) continue;
+    if (used === 1) delete rooms[roomId];
+    else rooms[roomId] = used - 1;
+    changed = true;
+  }
+  if (changed) scheduleSave();
+}
+
+function activeMetrics(now = Date.now()): WakeMetrics {
+  if (!wakeState.metrics || now - wakeState.metrics.windowStart >= WAKE_METRICS_WINDOW_MS) {
+    wakeState.metrics = { ...emptyWakeMetrics(), windowStart: now };
+    scheduleSave();
+  }
+  return wakeState.metrics;
+}
+
+function bumpMetric(counts: WakeMetricCounts, key: string, by = 1): void {
+  counts[key] = (counts[key] ?? 0) + by;
+}
+
+// 24-hour observability only: the scheduler's outcome by room, session and
+// reason. It never gates a wake. Persisted in wake-state.json and exposed in
+// GET /state as wake.metrics; no panel or Hub UI depends on it.
+function recordWakeMetric(roomIds: string[], sessionId: string | null, reason: string): void {
+  const metrics = activeMetrics();
+  for (const roomId of new Set(roomIds)) {
+    if (roomId) bumpMetric(metrics.byRoom, roomId);
+  }
+  if (sessionId) bumpMetric(metrics.bySession, sessionId);
+  bumpMetric(metrics.byReason, reason);
+  scheduleSave();
+}
+
+function metricsView(): WakeMetrics {
+  return activeMetrics();
+}
+
 function poolLimit(kind: WakeKind): number {
   return kind === 'human'
     ? WAKE_HUMAN_LIMIT
@@ -1001,10 +1215,11 @@ function poolLimit(kind: WakeKind): number {
 
 function budgetView() {
   const now = Date.now();
-  const expired = now - wakeState.budget.windowStart >= WAKE_WINDOW_MS;
+  const expired = wakeWindowExpired(now);
   const agent = expired ? 0 : wakeState.budget.agent;
   const human = expired ? 0 : wakeState.budget.human;
   const force = expired ? 0 : wakeState.budget.force;
+  const rooms = expired ? {} : { ...(wakeState.budget.rooms ?? {}) };
   const total = agent + human + force;
   return {
     windowStart: expired ? now : wakeState.budget.windowStart,
@@ -1013,6 +1228,9 @@ function budgetView() {
     agent: { used: agent, limit: WAKE_AGENT_LIMIT },
     human: { used: human, limit: WAKE_HUMAN_LIMIT },
     force: { used: force, limit: WAKE_FORCE_LIMIT },
+    // Per-room agent usage in the same hourly window. The panel does not need
+    // it yet; state and tests use it to explain a room-budget queue.
+    agentRooms: { limit: WAKE_ROOM_LIMIT, used: rooms },
     total: { used: total, limit: WAKE_TOTAL_CEILING },
     // Kept beside the pools so an older panel still shows a sane number.
     used: total,
@@ -1023,15 +1241,10 @@ function budgetView() {
 function takeBudget(kind: WakeKind): boolean {
   const now = Date.now();
   const budget = wakeState.budget;
-  if (now - budget.windowStart >= WAKE_WINDOW_MS) {
-    budget.windowStart = now;
-    budget.agent = 0;
-    budget.human = 0;
-    budget.force = 0;
-  }
-  // Only this pool gates this delivery. There is deliberately no shared
-  // `used >= 50` test: a full agent pool must never block the human or force
-  // pool, and vice versa.
+  if (wakeWindowExpired(now)) resetWakeWindow(now);
+  // Only this pool gates this delivery. There is deliberately no shared total
+  // test: a full agent pool must never block the human or force pool, and vice
+  // versa. The room quota is checked only for agent wakes, before this call.
   if (budget[kind] >= poolLimit(kind)) {
     wakeState.skipped += 1;
     scheduleSave();
@@ -1045,28 +1258,45 @@ function takeBudget(kind: WakeKind): boolean {
 // ---------------------------------------------------------------------------
 // Waking
 
-type WakeTimer = { timer: NodeJS.Timeout; dueAt: number };
+type WakeTimer = { timer: NodeJS.Timeout; dueAt: number; roomBlocked?: boolean };
 
 // One timer per target session. A human mention shortens an agent coalescing
 // window, so the user's @ is never queued behind agent chatter.
 const wakeTimers = new Map<string, WakeTimer>();
 const delivering = new Set<string>();
 
-function armWake(sessionId: string, delay: number, kind: WakeKind): void {
+function armWake(
+  sessionId: string,
+  delay: number,
+  kind: WakeKind,
+  options: { roomBlocked?: boolean } = {},
+): void {
   const existing = wakeTimers.get(sessionId);
+  const wait = Math.max(0, delay);
   if (existing) {
     const remaining = existing.dueAt - Date.now();
-    // A human or force wake jumps ahead of an agent coalescing window.
-    if (kind === 'agent' || remaining <= WAKE_DEBOUNCE_MS) return;
+    if (kind === 'agent') {
+      // Agent chatter keeps its coalescing window, but a session held for one
+      // room's quota must not delay a newer mention from another room until
+      // the hourly reset. A new mention may shorten a room-blocked timer.
+      if (!existing.roomBlocked) return;
+      if (wait >= remaining) return;
+    } else if (remaining <= WAKE_DEBOUNCE_MS) {
+      // A human or force wake jumps ahead of an agent coalescing window.
+      return;
+    }
     clearTimeout(existing.timer);
   }
-  const wait = Math.max(0, delay);
   const timer = setTimeout(() => {
     wakeTimers.delete(sessionId);
     void deliverWake(sessionId);
   }, wait);
   timer.unref?.();
-  wakeTimers.set(sessionId, { timer, dueAt: Date.now() + wait });
+  wakeTimers.set(sessionId, {
+    timer,
+    dueAt: Date.now() + wait,
+    ...(options.roomBlocked ? { roomBlocked: true } : {}),
+  });
 }
 
 function disarmWake(sessionId: string): void {
@@ -1085,7 +1315,7 @@ function disarmWake(sessionId: string): void {
 // room and pool get at most one notice per ten minutes, persisted in
 // wake-state.json so a restart neither repeats nor forgets it.
 
-type WakeQueueReason = 'agent-budget' | 'human-budget' | 'force-budget' | 'recipient-limit' | 'send-failed';
+type WakeQueueReason = 'agent-budget' | 'room-budget' | 'human-budget' | 'force-budget' | 'recipient-limit' | 'send-failed';
 
 const POOL_LABEL: Record<WakeKind, string> = { agent: 'agent', human: 'human', force: 'force' };
 
@@ -1128,9 +1358,13 @@ function noticeText(input: {
   if (input.reason === 'send-failed') {
     return `[唤醒排队] ${who} 的 ${input.queued} 条提及唤醒失败（已重试 ${MAX_WAKE_ATTEMPTS} 次）。打开面板房间头部点「Wake now」重试。`;
   }
+  const when = formatNoticeClock(input.retryAt ?? budgetView().resetAt);
+  if (input.reason === 'room-budget') {
+    const used = roomAgentUsed(input.room.id);
+    return `[唤醒排队] ${who} 有 ${input.queued} 条提及排队：本房 agent 池 ${used}/${WAKE_ROOM_LIMIT} 已满（全局 agent ${budgetView().agent.used}/${WAKE_AGENT_LIMIT}），${when} 自动重试。打开面板房间头部点「Wake now」可立即唤醒。`;
+  }
   const view = budgetView();
   const pool = view[input.pool];
-  const when = formatNoticeClock(input.retryAt ?? view.resetAt);
   return `[唤醒排队] ${who} 有 ${input.queued} 条提及排队：${POOL_LABEL[input.pool]} 池 ${pool.used}/${pool.limit} 已满，${when} 自动重试。打开面板房间头部点「Wake now」可立即唤醒。`;
 }
 
@@ -1305,6 +1539,7 @@ function scheduleWake(room: Room, message: Message): void {
         dropped: dropped.map((member) => member.handle),
         noticeId,
       });
+      recordWakeMetric([room.id], null, 'recipient-limit');
     })().catch((error) => console.warn('Agent Rooms: could not report a recipient limit:', error));
   }
   // Only ordinary agent chatter coalesces for 30 s. A human mention, an
@@ -1374,8 +1609,47 @@ type WakeDeliveryOutcome = {
   message?: string;
 };
 
+type WakeGroup = { room: Room; member: Member; messages: Message[] };
+
 function pendingCountForSession(sessionId: string): number {
   return wakeState.pending?.[sessionId]?.length ?? 0;
+}
+
+// One visible queue notice per room and one wake-skipped receipt for the batch.
+// The room's messages stay pending; this helper only explains the wait.
+async function queueRoomBudgetGroups(
+  sessionId: string,
+  groups: WakeGroup[],
+  retryAt: number,
+): Promise<{ noticeId: string | null; queued: number; rooms: string[] }> {
+  const rooms = groups.map((group) => group.room.id);
+  const queued = groups.reduce((sum, group) => sum + group.messages.length, 0);
+  let noticeId: string | null = null;
+  for (const group of groups) {
+    const result = await queueNotice({
+      room: group.room,
+      pool: 'agent',
+      reason: 'room-budget',
+      handles: [group.member.handle],
+      retryAt,
+    });
+    if (result.noticeId) noticeId = result.noticeId;
+  }
+  await emit('wake-skipped', {
+    sessionId,
+    reason: 'room-budget',
+    kind: 'agent',
+    resetAt: retryAt,
+    queued,
+    rooms,
+    sessions: [sessionId],
+    pending: pendingCountForSession(sessionId),
+    noticeId,
+    roomLimit: WAKE_ROOM_LIMIT,
+    roomUsed: Object.fromEntries(rooms.map((roomId) => [roomId, roomAgentUsed(roomId)])),
+  });
+  recordWakeMetric(rooms, sessionId, 'room-budget');
+  return { noticeId, queued, rooms };
 }
 
 async function deliverWake(sessionId: string, options: { force?: boolean; forcedBy?: string; manual?: boolean } = {}): Promise<WakeDeliveryOutcome> {
@@ -1396,6 +1670,10 @@ async function deliverWake(sessionId: string, options: { force?: boolean; forced
   let budgetKind: WakeKind = 'agent';
   let budgetTaken = false;
   let messages: Message[] = [];
+  let sendMessages: Message[] = [];
+  let roomBlockedGroups: WakeGroup[] = [];
+  let roomBudgetWindow = 0;
+  let roomBudgetRooms: string[] = [];
   try {
     const resolved = await resolvePending(sessionId);
     messages = resolved.messages;
@@ -1403,7 +1681,7 @@ async function deliverWake(sessionId: string, options: { force?: boolean; forced
       return { status: 'nothing', delivered: 0, queued: 0, reason: 'nothing-pending', resetAt: budgetView().resetAt };
     }
     const store = await readStore();
-    const groups: { room: Room; member: Member; messages: Message[] }[] = [];
+    const groups: WakeGroup[] = [];
     for (const message of messages) {
       const room = store.rooms.find((entry) => entry.id === message.roomId);
       if (!room) continue;
@@ -1431,6 +1709,23 @@ async function deliverWake(sessionId: string, options: { force?: boolean; forced
         : messageWantsForce
           ? 'force'
           : 'agent';
+    // Fairness is an agent-pool rule only. A room at its quota keeps its own
+    // pending mentions, while another room in the same batch still goes out.
+    // Human and force wakes are never held by the per-room quota.
+    let sendGroups = groups;
+    if (kind === 'agent' && WAKE_ROOM_LIMIT > 0) {
+      sendGroups = groups.filter((group) => !roomAgentFull(group.room.id));
+      roomBlockedGroups = groups.filter((group) => roomAgentFull(group.room.id));
+    }
+    const retryAt = budgetView().resetAt;
+    const retryWait = () => Math.min(WAKE_WINDOW_MS, Math.max(30_000, retryAt - Date.now() + 5_000));
+    if (!sendGroups.length) {
+      // Every room in this batch is at its agent quota. Nothing is sent or
+      // charged globally; the messages stay pending until the window resets.
+      const { noticeId, queued } = await queueRoomBudgetGroups(sessionId, roomBlockedGroups, retryAt);
+      armWake(sessionId, retryWait(), 'agent', { roomBlocked: true });
+      return { status: 'queued', delivered: 0, queued, reason: 'room-budget', resetAt: retryAt, noticeId };
+    }
     if (!takeBudget(kind)) {
       const rooms = groups.map((group) => group.room.id);
       const resetAt = budgetView().resetAt;
@@ -1456,6 +1751,7 @@ async function deliverWake(sessionId: string, options: { force?: boolean; forced
         pending: pendingCountForSession(sessionId),
         noticeId,
       });
+      recordWakeMetric(rooms, sessionId, reasonForPool(kind));
       // Keep the messages pending and try again when the hourly window resets.
       const wait = Math.min(WAKE_WINDOW_MS, Math.max(30_000, resetAt - Date.now() + 5_000));
       armWake(sessionId, wait, 'agent');
@@ -1464,26 +1760,37 @@ async function deliverWake(sessionId: string, options: { force?: boolean; forced
     budgetWindow = wakeState.budget.windowStart;
     budgetKind = kind;
     budgetTaken = true;
+    // Charge the per-room agent quota only for the groups that are about to be
+    // sent. A failed or unconfirmed send refunds both the global slot and these
+    // room slots, so the quota follows real deliveries, not attempts.
+    if (kind === 'agent' && sendGroups.length) {
+      roomBudgetWindow = wakeState.budget.windowStart;
+      roomBudgetRooms = sendGroups.map((group) => group.room.id);
+      takeRoomAgentBudgets(roomBudgetRooms);
+    }
+    sendMessages = sendGroups.flatMap((group) => group.messages);
     // Ask before sending: only an idle target gives a clear receipt (it must
     // leave idle). A busy target already has a run; its prompt queues, and a
     // status that stays busy proves nothing either way.
     const before = await host.sessions.status(sessionId).catch(() => null);
-    const prompt = composeWake(groups);
+    const prompt = composeWake(sendGroups);
     await host.sessions.send(sessionId, prompt);
     if (before?.status === 'idle' && !(await waitForWakeStart(sessionId))) {
       // The host accepted the prompt but the target never left idle. Sending it
       // again would only duplicate the prompt; the refs stay owed and visible,
       // automatic delivery stops, and only Wake now resends them.
       if (budgetTaken) refundBudget(budgetWindow, budgetKind);
+      if (roomBudgetRooms.length) refundRoomAgentBudgets(roomBudgetWindow, roomBudgetRooms);
       budgetTaken = false;
-      setPendingHold(sessionId, messages, true);
+      roomBudgetRooms = [];
+      setPendingHold(sessionId, sendMessages, true);
       if (!options.manual) {
         // The automatic path is the one the Hub and phones cannot see from the
         // panel banner. Write the room notice before emitting, so a reader that
         // reacts to the event already finds it in the message flow.
         let noticeId: string | null = null;
         try {
-          for (const group of groups) {
+          for (const group of sendGroups) {
             const id = await unconfirmedNotice({
               room: group.room,
               sessionId,
@@ -1497,28 +1804,36 @@ async function deliverWake(sessionId: string, options: { force?: boolean; forced
         }
         await emit('wake-unconfirmed', {
           sessionId,
-          rooms: groups.map((group) => group.room.id),
-          handles: groups.map((group) => group.member.handle),
-          queued: messages.length,
+          rooms: sendGroups.map((group) => group.room.id),
+          handles: sendGroups.map((group) => group.member.handle),
+          queued: sendMessages.length,
           noticeId,
         });
+      }
+      recordWakeMetric(sendGroups.map((group) => group.room.id), sessionId, 'unconfirmed');
+      // A held prompt stops automatic delivery, but a room-quota hold is not a
+      // hold: those messages were never sent and still retry at the reset.
+      if (roomBlockedGroups.length) {
+        await queueRoomBudgetGroups(sessionId, roomBlockedGroups, retryAt);
+        armWake(sessionId, retryWait(), 'agent', { roomBlocked: true });
       }
       return {
         status: 'queued',
         delivered: 0,
-        queued: messages.length,
+        queued: pendingCountForSession(sessionId),
         reason: 'unconfirmed',
         resetAt: budgetView().resetAt,
         message: 'the host accepted the wake prompt, but the session stayed idle',
       };
     }
     budgetTaken = false;
-    if (forgetPending(sessionId, messages)) await flushWakeState();
-    await notifyQueueClearedFor(groups.map((group) => group.room.id));
+    roomBudgetRooms = [];
+    if (forgetPending(sessionId, sendMessages)) await flushWakeState();
+    await notifyQueueClearedFor(sendGroups.map((group) => group.room.id));
     if (kind === 'force') {
-      const forceMessage = messages.find((message) => message.wake === 'now');
+      const forceMessage = sendMessages.find((message) => message.wake === 'now');
       const who = options.forcedBy ?? (forceMessage?.author.handle || 'an agent');
-      for (const group of groups) {
+      for (const group of sendGroups) {
         await announceForcedWake(group.room, [group.member.handle], who).catch((error) => {
           console.warn('Agent Rooms: could not write the force-wake audit notice:', error);
         });
@@ -1526,44 +1841,55 @@ async function deliverWake(sessionId: string, options: { force?: boolean; forced
     }
     await emit('wake', {
       sessionId,
-      rooms: groups.map((group) => group.room.id),
-      handles: groups.map((group) => group.member.handle),
+      rooms: sendGroups.map((group) => group.room.id),
+      handles: sendGroups.map((group) => group.member.handle),
       kind,
     });
+    recordWakeMetric(sendGroups.map((group) => group.room.id), sessionId, `delivered-${kind}`);
+    // The rooms that were over quota wait for the window; their messages were
+    // never part of this prompt and stay pending.
+    if (roomBlockedGroups.length) {
+      await queueRoomBudgetGroups(sessionId, roomBlockedGroups, retryAt);
+      armWake(sessionId, retryWait(), 'agent', { roomBlocked: true });
+    }
     return {
       status: 'delivered',
-      delivered: messages.length,
+      delivered: sendMessages.length,
       queued: pendingCountForSession(sessionId),
       resetAt: budgetView().resetAt,
     };
   } catch (error) {
     if (budgetTaken) refundBudget(budgetWindow, budgetKind);
+    if (roomBudgetRooms.length) refundRoomAgentBudgets(roomBudgetWindow, roomBudgetRooms);
+    const attempted = sendMessages.length ? sendMessages : messages;
     const detail = error instanceof Error ? error.message : String(error);
     if (options.manual) {
       // One click gets one answer. Retrying a hard send error here would turn
       // the click into a multi-minute request and could duplicate the prompt.
       console.warn(`Agent Rooms: Wake now could not wake ${sessionId}:`, detail);
       await emit('wake-failed', { sessionId, message: wakeErrorText(error), retrying: false, manual: true });
+      recordWakeMetric([...new Set(attempted.map((message) => message.roomId))], sessionId, 'send-failed');
       return {
         status: 'queued',
         delivered: 0,
-        queued: messages.length,
+        queued: pendingCountForSession(sessionId),
         reason: 'send-failed',
         resetAt: budgetView().resetAt,
         message: wakeErrorText(error),
       };
     }
-    const attempts = bumpAttempts(sessionId, messages);
+    const attempts = bumpAttempts(sessionId, attempted);
     console.warn(`Agent Rooms: could not wake ${sessionId} (attempt ${attempts}):`, detail);
     if (attempts <= MAX_WAKE_ATTEMPTS) {
       scheduleSave();
       const delay = Math.min(60_000, WAKE_RETRY_BASE_MS * 2 ** Math.max(0, attempts - 1));
       armWake(sessionId, delay, 'agent');
       await emit('wake-failed', { sessionId, message: wakeErrorText(error), retrying: true });
+      recordWakeMetric([...new Set(attempted.map((message) => message.roomId))], sessionId, 'send-failed');
       return {
         status: 'queued',
         delivered: 0,
-        queued: messages.length,
+        queued: pendingCountForSession(sessionId),
         reason: 'send-failed',
         resetAt: budgetView().resetAt,
       };
@@ -1574,7 +1900,7 @@ async function deliverWake(sessionId: string, options: { force?: boolean; forced
     let noticeId: string | null = null;
     try {
       const store = await readStore();
-      const rooms = new Set(messages.map((message) => message.roomId));
+      const rooms = new Set(attempted.map((message) => message.roomId));
       for (const roomId of rooms) {
         const room = store.rooms.find((entry) => entry.id === roomId);
         if (!room) continue;
@@ -1591,10 +1917,17 @@ async function deliverWake(sessionId: string, options: { force?: boolean; forced
       console.warn('Agent Rooms: could not write the failed-wake notice:', noticeError);
     }
     await emit('wake-failed', { sessionId, message: wakeErrorText(error), retrying: false, noticeId });
+    recordWakeMetric([...new Set(attempted.map((message) => message.roomId))], sessionId, 'send-failed');
+    // A room-quota hold is independent of the failed send: those messages were
+    // never attempted and still get their window retry.
+    if (roomBlockedGroups.length) {
+      await queueRoomBudgetGroups(sessionId, roomBlockedGroups, budgetView().resetAt);
+      armWake(sessionId, Math.min(WAKE_WINDOW_MS, Math.max(30_000, budgetView().resetAt - Date.now() + 5_000)), 'agent', { roomBlocked: true });
+    }
     return {
       status: 'queued',
       delivered: 0,
-      queued: messages.length,
+      queued: pendingCountForSession(sessionId),
       reason: 'send-failed',
       resetAt: budgetView().resetAt,
       noticeId,
@@ -1686,7 +2019,7 @@ async function pendingView(resetAt: number): Promise<WakePendingView[]> {
 
 async function wakeView() {
   const view = budgetView();
-  return { ...view, pending: await pendingView(view.resetAt) };
+  return { ...view, pending: await pendingView(view.resetAt), metrics: metricsView() };
 }
 
 // Wake one session now, on the force pool, regardless of the agent or human
@@ -3828,6 +4161,9 @@ async function main(): Promise<void> {
   await loadWakeState();
   await restorePendingWakes();
   await seedExistingCursors();
+  // Persist the effective limits (and the fresh metrics block) even when there
+  // is no pending wake yet, so the plugin can give an honest room-budget receipt.
+  await flushWakeState();
   await expireApprovals().catch((error) => {
     console.warn('Agent Rooms: could not sweep expired approvals at startup:', error);
   });

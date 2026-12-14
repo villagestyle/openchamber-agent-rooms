@@ -11,7 +11,7 @@
 // Keeping the store on disk means a tool call still works when the service is
 // restarting, and every session in every project sees the same rooms.
 
-import { promises as fs } from 'node:fs';
+import { promises as fs, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
@@ -21,6 +21,7 @@ const DATA_DIR = process.env.OPENCHAMBER_AGENT_ROOMS_DIR?.trim()
   || path.join(os.homedir(), '.openchamber-agent-rooms');
 const ROOMS_FILE = path.join(DATA_DIR, 'rooms.json');
 const WAKE_FILE = path.join(DATA_DIR, 'wake-state.json');
+const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
 const MESSAGES_DIR = path.join(DATA_DIR, 'messages');
 const WORKSPACE_DIR = path.join(DATA_DIR, 'workspace');
 const TICKETS_DIR = path.join(DATA_DIR, 'tickets');
@@ -502,7 +503,75 @@ function parseMentions(text, explicit, room) {
 // queued.
 
 const MAX_WAKE_TARGETS = 12;
-const WAKE_POOL_LIMITS = { agent: 50, human: 10, force: 10 };
+const WAKE_AGENT_DEFAULT = 100;
+const WAKE_AGENT_MIN = 1;
+const WAKE_AGENT_MAX = 1_000;
+const WAKE_ROOM_DEFAULT = 40;
+const WAKE_ROOM_MIN = 0;
+const WAKE_ROOM_MAX = 1_000;
+
+function configuredWakeLimit(value, min, max, field, fallback) {
+  if (value === undefined) return fallback;
+  if (typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max) return value;
+  console.warn(`Agent Rooms plugin: config.json ${field}=${JSON.stringify(value)} is invalid (expected an integer ${min}-${max}); using ${fallback}`);
+  return fallback;
+}
+
+function readWakeLimitConfig() {
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(CONFIG_FILE, 'utf8'));
+  } catch (error) {
+    if (error?.code !== 'ENOENT') {
+      console.warn(`Agent Rooms plugin: could not read ${CONFIG_FILE}; using default wake limits:`, error);
+    }
+    return { agentLimit: WAKE_AGENT_DEFAULT, roomLimit: WAKE_ROOM_DEFAULT };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    console.warn('Agent Rooms plugin: config.json must be a JSON object; using default wake limits');
+    return { agentLimit: WAKE_AGENT_DEFAULT, roomLimit: WAKE_ROOM_DEFAULT };
+  }
+  const wake = parsed.wake;
+  if (wake === undefined) return { agentLimit: WAKE_AGENT_DEFAULT, roomLimit: WAKE_ROOM_DEFAULT };
+  if (!wake || typeof wake !== 'object' || Array.isArray(wake)) {
+    console.warn('Agent Rooms plugin: config.json wake must be an object; using default wake limits');
+    return { agentLimit: WAKE_AGENT_DEFAULT, roomLimit: WAKE_ROOM_DEFAULT };
+  }
+  return {
+    agentLimit: configuredWakeLimit(wake.agentLimit, WAKE_AGENT_MIN, WAKE_AGENT_MAX, 'wake.agentLimit', WAKE_AGENT_DEFAULT),
+    roomLimit: configuredWakeLimit(wake.roomLimit, WAKE_ROOM_MIN, WAKE_ROOM_MAX, 'wake.roomLimit', WAKE_ROOM_DEFAULT),
+  };
+}
+
+function envWakeLimit(names, fallback, min, max) {
+  for (const name of names) {
+    const raw = process.env[name];
+    if (raw === undefined) continue;
+    const text = raw.trim();
+    if (/^\d+$/.test(text)) {
+      const value = Number(text);
+      if (Number.isInteger(value) && value >= min && value <= max) return value;
+    }
+    console.warn(`Agent Rooms plugin: ${name}=${JSON.stringify(raw)} is invalid (expected an integer ${min}-${max}); using ${fallback}`);
+    return fallback;
+  }
+  return fallback;
+}
+
+const WAKE_CONFIG = readWakeLimitConfig();
+const WAKE_AGENT_LIMIT = envWakeLimit(
+  ['OPENCHAMBER_AGENT_ROOMS_WAKE_AGENT_LIMIT', 'WAKE_AGENT_LIMIT'],
+  WAKE_CONFIG.agentLimit,
+  WAKE_AGENT_MIN,
+  WAKE_AGENT_MAX,
+);
+const WAKE_ROOM_LIMIT = envWakeLimit(
+  ['OPENCHAMBER_AGENT_ROOMS_WAKE_ROOM_LIMIT', 'WAKE_ROOM_LIMIT'],
+  WAKE_CONFIG.roomLimit,
+  WAKE_ROOM_MIN,
+  WAKE_ROOM_MAX,
+);
+const WAKE_POOL_LIMITS = { agent: WAKE_AGENT_LIMIT, human: 10, force: 10 };
 const WAKE_RECEIPT_WAIT_MS = (() => {
   const raw = Number(process.env.OPENCHAMBER_AGENT_ROOMS_RECEIPT_MS);
   return Number.isFinite(raw) && raw >= 250 ? Math.min(raw, 30_000) : 6_000;
@@ -525,9 +594,31 @@ async function readWakeState() {
   }
 }
 
+function effectiveAgentLimit(state) {
+  const saved = Number(state?.limits?.agentLimit);
+  return Number.isInteger(saved) && saved >= WAKE_AGENT_MIN && saved <= WAKE_AGENT_MAX
+    ? saved
+    : WAKE_AGENT_LIMIT;
+}
+
+function effectiveRoomLimit(state) {
+  const saved = Number(state?.limits?.roomLimit);
+  return Number.isInteger(saved) && saved >= WAKE_ROOM_MIN && saved <= WAKE_ROOM_MAX
+    ? saved
+    : WAKE_ROOM_LIMIT;
+}
+
 function wakePoolFull(state, pool) {
   const used = Number(state?.budget?.[pool]);
-  return Number.isFinite(used) && used >= WAKE_POOL_LIMITS[pool];
+  const limit = pool === 'agent' ? effectiveAgentLimit(state) : WAKE_POOL_LIMITS[pool];
+  return Number.isFinite(used) && used >= limit;
+}
+
+function wakeRoomFull(state, roomId) {
+  const limit = effectiveRoomLimit(state);
+  if (limit <= 0) return false;
+  const used = Number(state?.budget?.rooms?.[roomId]);
+  return Number.isFinite(used) && used >= limit;
 }
 
 function pendingRefsFor(state, roomId, sessionIds) {
@@ -561,13 +652,16 @@ async function wakeReceipt({ room, message, targetMembers, wakeNow }) {
     queuedCount: initialRefs.length,
     retryAt: wakeNow ? undefined : Date.now() + 30_000,
   };
-  if (initial && wakePoolFull(initial, pool)) {
+  const poolFull = Boolean(initial && wakePoolFull(initial, pool));
+  const roomFull = pool === 'agent' && Boolean(initial && wakeRoomFull(initial, room.id));
+  if (poolFull || roomFull) {
     return {
       status: 'queued',
       pool,
       queuedCount: Math.max(initialRefs.length, targetMembers.length),
       retryAt: retryAtFor(initial, 0),
-      reason: `${pool}-budget`,
+      reason: roomFull ? 'room-budget' : `${pool}-budget`,
+      ...(roomFull ? { roomLimit: effectiveRoomLimit(initial) } : {}),
     };
   }
   if (!wakeNow) return base;
@@ -627,7 +721,9 @@ function wakeReceiptText(receipt, targets) {
     ? `超过单条消息 ${MAX_WAKE_TARGETS} 个唤醒目标的上限，${receipt.queuedCount} 个目标未排队；房间 notice 已记录明细`
     : receipt.reason === 'send-failed'
       ? '上次投递未成功，服务会按退避重试'
-      : `${receipt.reason ?? `${receipt.pool}-budget`} 池已满`;
+      : receipt.reason === 'room-budget'
+        ? `本房 agent 池 ${receipt.roomLimit ?? WAKE_ROOM_LIMIT}/小时已满（会自动重试）`
+        : `${receipt.reason ?? `${receipt.pool}-budget`} 池已满`;
   const retry = when ? `预计 ${when} 重试，` : '';
   return `Wake receipt: queued. 已排队，${retry}不是已送达。原因：${reason}。打开面板房间头部点「Wake now」可立即唤醒。`;
 }

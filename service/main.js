@@ -1,6 +1,6 @@
 // service/main.ts
 import http2 from "node:http";
-import { promises as fs3 } from "node:fs";
+import { promises as fs3, readFileSync } from "node:fs";
 import os from "node:os";
 import path3 from "node:path";
 import { randomBytes as randomBytes3, timingSafeEqual } from "node:crypto";
@@ -1761,22 +1761,90 @@ function hubAdminRevoke(dataDir, nodeId) {
 
 // service/main.ts
 var VERSION = 1;
-var SERVICE_VERSION = "0.3.2";
+var SERVICE_VERSION = "0.3.3";
 var DATA_DIR = process.env.OPENCHAMBER_AGENT_ROOMS_DIR?.trim() || path3.join(os.homedir(), ".openchamber-agent-rooms");
 var ROOMS_FILE = path3.join(DATA_DIR, "rooms.json");
 var MESSAGES_DIR = path3.join(DATA_DIR, "messages");
 var WORKSPACE_DIR = path3.join(DATA_DIR, "workspace");
 var WAKE_FILE = path3.join(DATA_DIR, "wake-state.json");
+var CONFIG_FILE2 = path3.join(DATA_DIR, "config.json");
 var LOCK_DIR = path3.join(DATA_DIR, "rooms.lock");
 var SERVICE_DATA_DIR = process.env.OPENCHAMBER_SERVICE_DATA_DIR?.trim();
 var LEADS_DIR_OVERRIDE = process.env.OPENCHAMBER_AGENT_ROOMS_LEADS_DIR?.trim();
 var LEAD_ID_RE = /^ses_[A-Za-z0-9]+$/;
 var LEAD_CACHE_MS = 5e3;
-var WAKE_AGENT_LIMIT = 50;
+var WAKE_AGENT_DEFAULT = 100;
+var WAKE_AGENT_MIN = 1;
+var WAKE_AGENT_MAX = 1e3;
+var WAKE_ROOM_DEFAULT = 40;
+var WAKE_ROOM_MIN = 0;
+var WAKE_ROOM_MAX = 1e3;
 var WAKE_HUMAN_LIMIT = 10;
 var WAKE_FORCE_LIMIT = 10;
+function configuredWakeLimit(value, min, max, field, fallback) {
+  if (value === void 0) return fallback;
+  if (typeof value === "number" && Number.isInteger(value) && value >= min && value <= max) return value;
+  console.warn(`Agent Rooms: config.json ${field}=${JSON.stringify(value)} is invalid (expected an integer ${min}-${max}); using ${fallback}`);
+  return fallback;
+}
+function readWakeLimitConfig() {
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(CONFIG_FILE2, "utf8"));
+  } catch (error) {
+    if (error?.code !== "ENOENT") {
+      console.warn(`Agent Rooms: could not read ${CONFIG_FILE2}; using default wake limits:`, error);
+    }
+    return { agentLimit: WAKE_AGENT_DEFAULT, roomLimit: WAKE_ROOM_DEFAULT };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    console.warn("Agent Rooms: config.json must be a JSON object; using default wake limits");
+    return { agentLimit: WAKE_AGENT_DEFAULT, roomLimit: WAKE_ROOM_DEFAULT };
+  }
+  const wake = parsed.wake;
+  if (wake === void 0) return { agentLimit: WAKE_AGENT_DEFAULT, roomLimit: WAKE_ROOM_DEFAULT };
+  if (!wake || typeof wake !== "object" || Array.isArray(wake)) {
+    console.warn("Agent Rooms: config.json wake must be an object; using default wake limits");
+    return { agentLimit: WAKE_AGENT_DEFAULT, roomLimit: WAKE_ROOM_DEFAULT };
+  }
+  const values = wake;
+  return {
+    agentLimit: configuredWakeLimit(values.agentLimit, WAKE_AGENT_MIN, WAKE_AGENT_MAX, "wake.agentLimit", WAKE_AGENT_DEFAULT),
+    roomLimit: configuredWakeLimit(values.roomLimit, WAKE_ROOM_MIN, WAKE_ROOM_MAX, "wake.roomLimit", WAKE_ROOM_DEFAULT)
+  };
+}
+function envWakeLimit(names, fallback, min, max) {
+  for (const name of names) {
+    const raw = process.env[name];
+    if (raw === void 0) continue;
+    const text = raw.trim();
+    if (/^\d+$/.test(text)) {
+      const value = Number(text);
+      if (Number.isInteger(value) && value >= min && value <= max) return value;
+    }
+    console.warn(`Agent Rooms: ${name}=${JSON.stringify(raw)} is invalid (expected an integer ${min}-${max}); using ${fallback}`);
+    return fallback;
+  }
+  return fallback;
+}
+var WAKE_CONFIG = readWakeLimitConfig();
+var WAKE_AGENT_LIMIT = envWakeLimit(
+  ["OPENCHAMBER_AGENT_ROOMS_WAKE_AGENT_LIMIT", "WAKE_AGENT_LIMIT"],
+  WAKE_CONFIG.agentLimit,
+  WAKE_AGENT_MIN,
+  WAKE_AGENT_MAX
+);
+var WAKE_ROOM_LIMIT = envWakeLimit(
+  ["OPENCHAMBER_AGENT_ROOMS_WAKE_ROOM_LIMIT", "WAKE_ROOM_LIMIT"],
+  WAKE_CONFIG.roomLimit,
+  WAKE_ROOM_MIN,
+  WAKE_ROOM_MAX
+);
+console.log(`Agent Rooms: wake limits agent ${WAKE_AGENT_LIMIT}/h, room ${WAKE_ROOM_LIMIT === 0 ? "unlimited" : `${WAKE_ROOM_LIMIT}/h`} (env > config.json > default)`);
 var WAKE_TOTAL_CEILING = WAKE_AGENT_LIMIT + WAKE_HUMAN_LIMIT + WAKE_FORCE_LIMIT;
 var WAKE_WINDOW_MS = 36e5;
+var WAKE_METRICS_WINDOW_MS = 24 * 60 * 60 * 1e3;
+var WAKE_ROOM_COUNT_MAX = 1e3;
 var WAKE_NOTICE_WINDOW_MS = (() => {
   const raw = Number(process.env.OPENCHAMBER_AGENT_ROOMS_NOTICE_MS);
   return Number.isFinite(raw) && raw >= 250 ? Math.min(raw, 36e5) : 6e5;
@@ -1837,6 +1905,17 @@ var HUMAN_ALIASES = /* @__PURE__ */ new Set(["user", "you", "human"]);
 var sleep2 = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 var normalize = (value) => String(value ?? "").trim().toLowerCase();
 var budgetCount = (value, max) => Math.min(max, Math.max(0, Math.floor(Number(value) || 0)));
+var metricCount = (value) => Math.max(0, Math.min(1e9, Math.floor(Number(value) || 0)));
+function readCountRecord(value) {
+  const counts = {};
+  if (!value || typeof value !== "object" || Array.isArray(value)) return counts;
+  for (const [key, raw] of Object.entries(value)) {
+    if (!key) continue;
+    const count = metricCount(raw);
+    if (count > 0) counts[key] = count;
+  }
+  return counts;
+}
 var slugify = (value) => normalize(value).replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
 var newId2 = (prefix) => `${prefix}_${Date.now().toString(36)}_${randomBytes3(3).toString("hex")}`;
 function formatBytes(bytes) {
@@ -1845,13 +1924,21 @@ function formatBytes(bytes) {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 var emptyStore = () => ({ v: VERSION, rooms: [] });
+var emptyWakeMetrics = () => ({
+  windowStart: Date.now(),
+  byRoom: {},
+  bySession: {},
+  byReason: {}
+});
 var defaultWakeState = () => ({
   v: VERSION,
-  budget: { windowStart: Date.now(), agent: 0, human: 0, force: 0 },
+  budget: { windowStart: Date.now(), agent: 0, human: 0, force: 0, rooms: {} },
   cursors: {},
   skipped: 0,
   pending: {},
-  notices: {}
+  notices: {},
+  metrics: emptyWakeMetrics(),
+  limits: { agentLimit: WAKE_AGENT_LIMIT, roomLimit: WAKE_ROOM_LIMIT }
 });
 async function ensureDirs() {
   await fs3.mkdir(MESSAGES_DIR, { recursive: true });
@@ -2209,6 +2296,7 @@ async function loadWakeState() {
     const agent = split ? budgetCount(saved.agent, WAKE_AGENT_LIMIT) : Math.min(legacy, WAKE_AGENT_LIMIT);
     const human = split ? budgetCount(saved.human, WAKE_HUMAN_LIMIT) : Math.min(Math.max(0, legacy - agent), WAKE_HUMAN_LIMIT);
     const force = split ? budgetCount(saved.force, WAKE_FORCE_LIMIT) : 0;
+    const rooms = readCountRecord(saved.rooms);
     const notices = {};
     if (parsed.notices && typeof parsed.notices === "object") {
       for (const [key, value] of Object.entries(parsed.notices)) {
@@ -2220,18 +2308,29 @@ async function loadWakeState() {
         notices[key] = { at, pool, count: Math.max(0, Math.floor(Number(entry.count) || 0)) };
       }
     }
+    const savedMetrics = parsed.metrics;
+    const metricsStart = Number(savedMetrics?.windowStart) || Date.now();
+    const metrics = savedMetrics && Date.now() - metricsStart < WAKE_METRICS_WINDOW_MS ? {
+      windowStart: metricsStart,
+      byRoom: readCountRecord(savedMetrics.byRoom),
+      bySession: readCountRecord(savedMetrics.bySession),
+      byReason: readCountRecord(savedMetrics.byReason)
+    } : emptyWakeMetrics();
     wakeState = {
       v: VERSION,
       budget: {
         windowStart: Number(saved.windowStart) || Date.now(),
         agent,
         human,
-        force
+        force,
+        rooms
       },
       cursors: parsed.cursors && typeof parsed.cursors === "object" ? parsed.cursors : {},
       skipped: Number(parsed.skipped) || 0,
       pending: parsed.pending && typeof parsed.pending === "object" ? parsed.pending : {},
-      notices
+      notices,
+      metrics,
+      limits: { agentLimit: WAKE_AGENT_LIMIT, roomLimit: WAKE_ROOM_LIMIT }
     };
   } catch (error) {
     if (error?.code !== "ENOENT") {
@@ -2265,9 +2364,8 @@ async function restorePendingWakes() {
       changed = true;
       continue;
     }
-    const attempts = refs.reduce((max, ref) => Math.max(max, Number(ref.attempts) || 0), 0);
-    if (attempts > MAX_WAKE_ATTEMPTS) continue;
-    if (refs.every((ref) => ref.hold)) continue;
+    const eligible = refs.some((ref) => !ref.hold && (Number(ref.attempts) || 0) <= MAX_WAKE_ATTEMPTS);
+    if (!eligible) continue;
     armWake(sessionId, RESTORE_WAKE_DELAY_MS, "agent");
   }
   if (changed) await flushWakeState();
@@ -2375,15 +2473,78 @@ function refundBudget(windowStart, kind) {
   wakeState.budget[kind] -= 1;
   scheduleSave();
 }
+function wakeWindowExpired(now = Date.now()) {
+  return now - wakeState.budget.windowStart >= WAKE_WINDOW_MS;
+}
+function resetWakeWindow(now) {
+  const budget = wakeState.budget;
+  budget.windowStart = now;
+  budget.agent = 0;
+  budget.human = 0;
+  budget.force = 0;
+  budget.rooms = {};
+}
+function roomAgentUsed(roomId) {
+  if (wakeWindowExpired()) return 0;
+  return budgetCount(wakeState.budget.rooms?.[roomId], WAKE_ROOM_COUNT_MAX);
+}
+function roomAgentFull(roomId) {
+  return WAKE_ROOM_LIMIT > 0 && roomAgentUsed(roomId) >= WAKE_ROOM_LIMIT;
+}
+function takeRoomAgentBudgets(roomIds) {
+  const budget = wakeState.budget;
+  if (!budget.rooms) budget.rooms = {};
+  for (const roomId of new Set(roomIds)) {
+    budget.rooms[roomId] = budgetCount(budget.rooms[roomId], WAKE_ROOM_COUNT_MAX) + 1;
+  }
+  scheduleSave();
+}
+function refundRoomAgentBudgets(windowStart, roomIds) {
+  if (wakeState.budget.windowStart !== windowStart) return;
+  const rooms = wakeState.budget.rooms;
+  if (!rooms) return;
+  let changed = false;
+  for (const roomId of new Set(roomIds)) {
+    const used = budgetCount(rooms[roomId], WAKE_ROOM_COUNT_MAX);
+    if (used <= 0) continue;
+    if (used === 1) delete rooms[roomId];
+    else rooms[roomId] = used - 1;
+    changed = true;
+  }
+  if (changed) scheduleSave();
+}
+function activeMetrics(now = Date.now()) {
+  if (!wakeState.metrics || now - wakeState.metrics.windowStart >= WAKE_METRICS_WINDOW_MS) {
+    wakeState.metrics = { ...emptyWakeMetrics(), windowStart: now };
+    scheduleSave();
+  }
+  return wakeState.metrics;
+}
+function bumpMetric(counts, key, by = 1) {
+  counts[key] = (counts[key] ?? 0) + by;
+}
+function recordWakeMetric(roomIds, sessionId, reason) {
+  const metrics = activeMetrics();
+  for (const roomId of new Set(roomIds)) {
+    if (roomId) bumpMetric(metrics.byRoom, roomId);
+  }
+  if (sessionId) bumpMetric(metrics.bySession, sessionId);
+  bumpMetric(metrics.byReason, reason);
+  scheduleSave();
+}
+function metricsView() {
+  return activeMetrics();
+}
 function poolLimit(kind) {
   return kind === "human" ? WAKE_HUMAN_LIMIT : kind === "force" ? WAKE_FORCE_LIMIT : WAKE_AGENT_LIMIT;
 }
 function budgetView() {
   const now = Date.now();
-  const expired = now - wakeState.budget.windowStart >= WAKE_WINDOW_MS;
+  const expired = wakeWindowExpired(now);
   const agent = expired ? 0 : wakeState.budget.agent;
   const human = expired ? 0 : wakeState.budget.human;
   const force = expired ? 0 : wakeState.budget.force;
+  const rooms = expired ? {} : { ...wakeState.budget.rooms ?? {} };
   const total = agent + human + force;
   return {
     windowStart: expired ? now : wakeState.budget.windowStart,
@@ -2392,6 +2553,9 @@ function budgetView() {
     agent: { used: agent, limit: WAKE_AGENT_LIMIT },
     human: { used: human, limit: WAKE_HUMAN_LIMIT },
     force: { used: force, limit: WAKE_FORCE_LIMIT },
+    // Per-room agent usage in the same hourly window. The panel does not need
+    // it yet; state and tests use it to explain a room-budget queue.
+    agentRooms: { limit: WAKE_ROOM_LIMIT, used: rooms },
     total: { used: total, limit: WAKE_TOTAL_CEILING },
     // Kept beside the pools so an older panel still shows a sane number.
     used: total,
@@ -2401,12 +2565,7 @@ function budgetView() {
 function takeBudget(kind) {
   const now = Date.now();
   const budget = wakeState.budget;
-  if (now - budget.windowStart >= WAKE_WINDOW_MS) {
-    budget.windowStart = now;
-    budget.agent = 0;
-    budget.human = 0;
-    budget.force = 0;
-  }
+  if (wakeWindowExpired(now)) resetWakeWindow(now);
   if (budget[kind] >= poolLimit(kind)) {
     wakeState.skipped += 1;
     scheduleSave();
@@ -2418,20 +2577,29 @@ function takeBudget(kind) {
 }
 var wakeTimers = /* @__PURE__ */ new Map();
 var delivering = /* @__PURE__ */ new Set();
-function armWake(sessionId, delay, kind) {
+function armWake(sessionId, delay, kind, options = {}) {
   const existing = wakeTimers.get(sessionId);
+  const wait = Math.max(0, delay);
   if (existing) {
     const remaining = existing.dueAt - Date.now();
-    if (kind === "agent" || remaining <= WAKE_DEBOUNCE_MS) return;
+    if (kind === "agent") {
+      if (!existing.roomBlocked) return;
+      if (wait >= remaining) return;
+    } else if (remaining <= WAKE_DEBOUNCE_MS) {
+      return;
+    }
     clearTimeout(existing.timer);
   }
-  const wait = Math.max(0, delay);
   const timer = setTimeout(() => {
     wakeTimers.delete(sessionId);
     void deliverWake(sessionId);
   }, wait);
   timer.unref?.();
-  wakeTimers.set(sessionId, { timer, dueAt: Date.now() + wait });
+  wakeTimers.set(sessionId, {
+    timer,
+    dueAt: Date.now() + wait,
+    ...options.roomBlocked ? { roomBlocked: true } : {}
+  });
 }
 function disarmWake(sessionId) {
   const existing = wakeTimers.get(sessionId);
@@ -2468,9 +2636,13 @@ function noticeText(input) {
   if (input.reason === "send-failed") {
     return `[\u5524\u9192\u6392\u961F] ${who} \u7684 ${input.queued} \u6761\u63D0\u53CA\u5524\u9192\u5931\u8D25\uFF08\u5DF2\u91CD\u8BD5 ${MAX_WAKE_ATTEMPTS} \u6B21\uFF09\u3002\u6253\u5F00\u9762\u677F\u623F\u95F4\u5934\u90E8\u70B9\u300CWake now\u300D\u91CD\u8BD5\u3002`;
   }
+  const when = formatNoticeClock(input.retryAt ?? budgetView().resetAt);
+  if (input.reason === "room-budget") {
+    const used = roomAgentUsed(input.room.id);
+    return `[\u5524\u9192\u6392\u961F] ${who} \u6709 ${input.queued} \u6761\u63D0\u53CA\u6392\u961F\uFF1A\u672C\u623F agent \u6C60 ${used}/${WAKE_ROOM_LIMIT} \u5DF2\u6EE1\uFF08\u5168\u5C40 agent ${budgetView().agent.used}/${WAKE_AGENT_LIMIT}\uFF09\uFF0C${when} \u81EA\u52A8\u91CD\u8BD5\u3002\u6253\u5F00\u9762\u677F\u623F\u95F4\u5934\u90E8\u70B9\u300CWake now\u300D\u53EF\u7ACB\u5373\u5524\u9192\u3002`;
+  }
   const view = budgetView();
   const pool = view[input.pool];
-  const when = formatNoticeClock(input.retryAt ?? view.resetAt);
   return `[\u5524\u9192\u6392\u961F] ${who} \u6709 ${input.queued} \u6761\u63D0\u53CA\u6392\u961F\uFF1A${POOL_LABEL[input.pool]} \u6C60 ${pool.used}/${pool.limit} \u5DF2\u6EE1\uFF0C${when} \u81EA\u52A8\u91CD\u8BD5\u3002\u6253\u5F00\u9762\u677F\u623F\u95F4\u5934\u90E8\u70B9\u300CWake now\u300D\u53EF\u7ACB\u5373\u5524\u9192\u3002`;
 }
 async function queueNotice(input) {
@@ -2604,6 +2776,7 @@ function scheduleWake(room, message) {
         dropped: dropped.map((member) => member.handle),
         noticeId
       });
+      recordWakeMetric([room.id], null, "recipient-limit");
     })().catch((error) => console.warn("Agent Rooms: could not report a recipient limit:", error));
   }
   const delay = message.author.kind === "agent" && message.wake !== "now" ? WAKE_AGENT_DEBOUNCE_MS : WAKE_DEBOUNCE_MS;
@@ -2648,6 +2821,36 @@ async function waitForWakeStart(sessionId) {
 function pendingCountForSession(sessionId) {
   return wakeState.pending?.[sessionId]?.length ?? 0;
 }
+async function queueRoomBudgetGroups(sessionId, groups, retryAt) {
+  const rooms = groups.map((group) => group.room.id);
+  const queued = groups.reduce((sum, group) => sum + group.messages.length, 0);
+  let noticeId = null;
+  for (const group of groups) {
+    const result = await queueNotice({
+      room: group.room,
+      pool: "agent",
+      reason: "room-budget",
+      handles: [group.member.handle],
+      retryAt
+    });
+    if (result.noticeId) noticeId = result.noticeId;
+  }
+  await emit("wake-skipped", {
+    sessionId,
+    reason: "room-budget",
+    kind: "agent",
+    resetAt: retryAt,
+    queued,
+    rooms,
+    sessions: [sessionId],
+    pending: pendingCountForSession(sessionId),
+    noticeId,
+    roomLimit: WAKE_ROOM_LIMIT,
+    roomUsed: Object.fromEntries(rooms.map((roomId) => [roomId, roomAgentUsed(roomId)]))
+  });
+  recordWakeMetric(rooms, sessionId, "room-budget");
+  return { noticeId, queued, rooms };
+}
 async function deliverWake(sessionId, options = {}) {
   if (delivering.has(sessionId)) {
     armWake(sessionId, WAKE_DEBOUNCE_MS, "agent");
@@ -2664,6 +2867,10 @@ async function deliverWake(sessionId, options = {}) {
   let budgetKind = "agent";
   let budgetTaken = false;
   let messages = [];
+  let sendMessages = [];
+  let roomBlockedGroups = [];
+  let roomBudgetWindow = 0;
+  let roomBudgetRooms = [];
   try {
     const resolved = await resolvePending(sessionId);
     messages = resolved.messages;
@@ -2690,6 +2897,18 @@ async function deliverWake(sessionId, options = {}) {
     }
     const messageWantsForce = messages.some((message) => message.wake === "now");
     const kind = options.force ? "force" : messages.some((message) => message.author.kind === "user") ? "human" : messageWantsForce ? "force" : "agent";
+    let sendGroups = groups;
+    if (kind === "agent" && WAKE_ROOM_LIMIT > 0) {
+      sendGroups = groups.filter((group) => !roomAgentFull(group.room.id));
+      roomBlockedGroups = groups.filter((group) => roomAgentFull(group.room.id));
+    }
+    const retryAt = budgetView().resetAt;
+    const retryWait = () => Math.min(WAKE_WINDOW_MS, Math.max(3e4, retryAt - Date.now() + 5e3));
+    if (!sendGroups.length) {
+      const { noticeId, queued } = await queueRoomBudgetGroups(sessionId, roomBlockedGroups, retryAt);
+      armWake(sessionId, retryWait(), "agent", { roomBlocked: true });
+      return { status: "queued", delivered: 0, queued, reason: "room-budget", resetAt: retryAt, noticeId };
+    }
     if (!takeBudget(kind)) {
       const rooms = groups.map((group) => group.room.id);
       const resetAt = budgetView().resetAt;
@@ -2715,6 +2934,7 @@ async function deliverWake(sessionId, options = {}) {
         pending: pendingCountForSession(sessionId),
         noticeId
       });
+      recordWakeMetric(rooms, sessionId, reasonForPool(kind));
       const wait = Math.min(WAKE_WINDOW_MS, Math.max(3e4, resetAt - Date.now() + 5e3));
       armWake(sessionId, wait, "agent");
       return { status: "queued", delivered: 0, queued: messages.length, reason: reasonForPool(kind), resetAt, noticeId };
@@ -2722,17 +2942,25 @@ async function deliverWake(sessionId, options = {}) {
     budgetWindow = wakeState.budget.windowStart;
     budgetKind = kind;
     budgetTaken = true;
+    if (kind === "agent" && sendGroups.length) {
+      roomBudgetWindow = wakeState.budget.windowStart;
+      roomBudgetRooms = sendGroups.map((group) => group.room.id);
+      takeRoomAgentBudgets(roomBudgetRooms);
+    }
+    sendMessages = sendGroups.flatMap((group) => group.messages);
     const before = await host.sessions.status(sessionId).catch(() => null);
-    const prompt = composeWake(groups);
+    const prompt = composeWake(sendGroups);
     await host.sessions.send(sessionId, prompt);
     if (before?.status === "idle" && !await waitForWakeStart(sessionId)) {
       if (budgetTaken) refundBudget(budgetWindow, budgetKind);
+      if (roomBudgetRooms.length) refundRoomAgentBudgets(roomBudgetWindow, roomBudgetRooms);
       budgetTaken = false;
-      setPendingHold(sessionId, messages, true);
+      roomBudgetRooms = [];
+      setPendingHold(sessionId, sendMessages, true);
       if (!options.manual) {
         let noticeId = null;
         try {
-          for (const group of groups) {
+          for (const group of sendGroups) {
             const id = await unconfirmedNotice({
               room: group.room,
               sessionId,
@@ -2746,28 +2974,34 @@ async function deliverWake(sessionId, options = {}) {
         }
         await emit("wake-unconfirmed", {
           sessionId,
-          rooms: groups.map((group) => group.room.id),
-          handles: groups.map((group) => group.member.handle),
-          queued: messages.length,
+          rooms: sendGroups.map((group) => group.room.id),
+          handles: sendGroups.map((group) => group.member.handle),
+          queued: sendMessages.length,
           noticeId
         });
+      }
+      recordWakeMetric(sendGroups.map((group) => group.room.id), sessionId, "unconfirmed");
+      if (roomBlockedGroups.length) {
+        await queueRoomBudgetGroups(sessionId, roomBlockedGroups, retryAt);
+        armWake(sessionId, retryWait(), "agent", { roomBlocked: true });
       }
       return {
         status: "queued",
         delivered: 0,
-        queued: messages.length,
+        queued: pendingCountForSession(sessionId),
         reason: "unconfirmed",
         resetAt: budgetView().resetAt,
         message: "the host accepted the wake prompt, but the session stayed idle"
       };
     }
     budgetTaken = false;
-    if (forgetPending(sessionId, messages)) await flushWakeState();
-    await notifyQueueClearedFor(groups.map((group) => group.room.id));
+    roomBudgetRooms = [];
+    if (forgetPending(sessionId, sendMessages)) await flushWakeState();
+    await notifyQueueClearedFor(sendGroups.map((group) => group.room.id));
     if (kind === "force") {
-      const forceMessage = messages.find((message) => message.wake === "now");
+      const forceMessage = sendMessages.find((message) => message.wake === "now");
       const who = options.forcedBy ?? (forceMessage?.author.handle || "an agent");
-      for (const group of groups) {
+      for (const group of sendGroups) {
         await announceForcedWake(group.room, [group.member.handle], who).catch((error) => {
           console.warn("Agent Rooms: could not write the force-wake audit notice:", error);
         });
@@ -2775,42 +3009,51 @@ async function deliverWake(sessionId, options = {}) {
     }
     await emit("wake", {
       sessionId,
-      rooms: groups.map((group) => group.room.id),
-      handles: groups.map((group) => group.member.handle),
+      rooms: sendGroups.map((group) => group.room.id),
+      handles: sendGroups.map((group) => group.member.handle),
       kind
     });
+    recordWakeMetric(sendGroups.map((group) => group.room.id), sessionId, `delivered-${kind}`);
+    if (roomBlockedGroups.length) {
+      await queueRoomBudgetGroups(sessionId, roomBlockedGroups, retryAt);
+      armWake(sessionId, retryWait(), "agent", { roomBlocked: true });
+    }
     return {
       status: "delivered",
-      delivered: messages.length,
+      delivered: sendMessages.length,
       queued: pendingCountForSession(sessionId),
       resetAt: budgetView().resetAt
     };
   } catch (error) {
     if (budgetTaken) refundBudget(budgetWindow, budgetKind);
+    if (roomBudgetRooms.length) refundRoomAgentBudgets(roomBudgetWindow, roomBudgetRooms);
+    const attempted = sendMessages.length ? sendMessages : messages;
     const detail = error instanceof Error ? error.message : String(error);
     if (options.manual) {
       console.warn(`Agent Rooms: Wake now could not wake ${sessionId}:`, detail);
       await emit("wake-failed", { sessionId, message: wakeErrorText(error), retrying: false, manual: true });
+      recordWakeMetric([...new Set(attempted.map((message) => message.roomId))], sessionId, "send-failed");
       return {
         status: "queued",
         delivered: 0,
-        queued: messages.length,
+        queued: pendingCountForSession(sessionId),
         reason: "send-failed",
         resetAt: budgetView().resetAt,
         message: wakeErrorText(error)
       };
     }
-    const attempts = bumpAttempts(sessionId, messages);
+    const attempts = bumpAttempts(sessionId, attempted);
     console.warn(`Agent Rooms: could not wake ${sessionId} (attempt ${attempts}):`, detail);
     if (attempts <= MAX_WAKE_ATTEMPTS) {
       scheduleSave();
       const delay = Math.min(6e4, WAKE_RETRY_BASE_MS * 2 ** Math.max(0, attempts - 1));
       armWake(sessionId, delay, "agent");
       await emit("wake-failed", { sessionId, message: wakeErrorText(error), retrying: true });
+      recordWakeMetric([...new Set(attempted.map((message) => message.roomId))], sessionId, "send-failed");
       return {
         status: "queued",
         delivered: 0,
-        queued: messages.length,
+        queued: pendingCountForSession(sessionId),
         reason: "send-failed",
         resetAt: budgetView().resetAt
       };
@@ -2818,7 +3061,7 @@ async function deliverWake(sessionId, options = {}) {
     let noticeId = null;
     try {
       const store = await readStore();
-      const rooms = new Set(messages.map((message) => message.roomId));
+      const rooms = new Set(attempted.map((message) => message.roomId));
       for (const roomId of rooms) {
         const room = store.rooms.find((entry) => entry.id === roomId);
         if (!room) continue;
@@ -2835,10 +3078,15 @@ async function deliverWake(sessionId, options = {}) {
       console.warn("Agent Rooms: could not write the failed-wake notice:", noticeError);
     }
     await emit("wake-failed", { sessionId, message: wakeErrorText(error), retrying: false, noticeId });
+    recordWakeMetric([...new Set(attempted.map((message) => message.roomId))], sessionId, "send-failed");
+    if (roomBlockedGroups.length) {
+      await queueRoomBudgetGroups(sessionId, roomBlockedGroups, budgetView().resetAt);
+      armWake(sessionId, Math.min(WAKE_WINDOW_MS, Math.max(3e4, budgetView().resetAt - Date.now() + 5e3)), "agent", { roomBlocked: true });
+    }
     return {
       status: "queued",
       delivered: 0,
-      queued: messages.length,
+      queued: pendingCountForSession(sessionId),
       reason: "send-failed",
       resetAt: budgetView().resetAt,
       noticeId
@@ -2912,7 +3160,7 @@ async function pendingView(resetAt) {
 }
 async function wakeView() {
   const view = budgetView();
-  return { ...view, pending: await pendingView(view.resetAt) };
+  return { ...view, pending: await pendingView(view.resetAt), metrics: metricsView() };
 }
 async function wakeNow(roomId, sessionId) {
   const store = await readStore();
@@ -4729,6 +4977,7 @@ async function main() {
   await loadWakeState();
   await restorePendingWakes();
   await seedExistingCursors();
+  await flushWakeState();
   await expireApprovals().catch((error) => {
     console.warn("Agent Rooms: could not sweep expired approvals at startup:", error);
   });

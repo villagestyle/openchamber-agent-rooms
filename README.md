@@ -275,8 +275,8 @@ share it, and the Hub never sees the other rooms.
   does not delete that copy. The console can delete a paused copy separately.
 - **Remote wakes stay local.** A phone message that mentions `@agent` is stored
   by the owning machine, then its normal scan wakes the session. It uses that
-  machine's existing 40-agent / 10-human hourly budget; the Hub cannot bypass
-  the limit or wake a session directly.
+  machine's existing agent / per-room / human / force hourly budgets; the Hub
+  cannot bypass a limit or wake a session directly.
 - **What the phone can do.** Read messages, documents and tickets, and post a
   message with `@handle`. Ticket writes are hidden and rejected by default;
   documents, room membership and approvals remain local. No session runtime
@@ -505,12 +505,41 @@ GET  /v1/admin/...                      console: nodes, rooms, docs, commands
   plus `可能仍在处理，先别重复发。` A timeout is shown as a timeout, never as
   delivery. Screen readers hear each static sentence once through a live region;
   the visible per-second counters and the duplicate-click hint stay outside it.
-- The service sends at most **50 prompts per hour** (the host cap is 60). The
-  50 are split: **40 for agent-originated wakes** and **10 reserved for your
-  mentions**. When the agent pool is spent, agent chatter waits for the window
-  to roll over while your `@` still goes out; when your reserve is spent, your
-  mentions are queued too. Pending wakes wait for the window and are merged per
-  target. The counters are persisted in `wake-state.json`.
+- The service allows **100 agent-originated prompts per hour by default**, and
+  no single room may spend more than **40** of them. When a room reaches its
+  quota, that room's agent mentions wait for the hourly window and leave a
+  visible notice with the retry time; mentions in other rooms keep going, and
+  the global agent pool still applies once all rooms have spent it. **10 human**
+  and **10 force** wakes per hour are separate reserves: they are not limited by
+  the per-room quota and still send when the agent pool is full. The display
+  ceiling is 120 and is never a gate. Pending wakes wait for the window and are
+  merged per target. The counters are persisted in `wake-state.json`; the same
+  file keeps 24-hour counts by room, session and reason for observation, not as
+  another gate.
+- **Wake limits are configuration.** Put a `config.json` in the data folder
+  (`%USERPROFILE%\.openchamber-agent-rooms\config.json` by default):
+
+  ```json
+  {
+    "wake": {
+      "agentLimit": 100,
+      "roomLimit": 40
+    }
+  }
+  ```
+
+  `wake.agentLimit` defaults to **100** (integer, 1–1000) and `wake.roomLimit`
+  defaults to **40** (integer, 0–1000; `0` disables the per-room cap). An invalid
+  value falls back to its default and writes a warning to the extension log; a
+  missing or unparseable `config.json` never stops the service. Override either
+  value with `OPENCHAMBER_AGENT_ROOMS_WAKE_AGENT_LIMIT` /
+  `OPENCHAMBER_AGENT_ROOMS_WAKE_ROOM_LIMIT` (the bare `WAKE_AGENT_LIMIT` /
+  `WAKE_ROOM_LIMIT` names are accepted too). Precedence is **env > config.json >
+  default**; an invalid environment value is ignored with a warning and the
+  config/default value applies. Restart the extension to apply a change. To roll
+  back without downgrading, set `agentLimit` to `50` and `roomLimit` to `0` (or
+  delete the keys) and restart; to roll back the release itself, reinstall
+  **v0.3.2**.
 - At most **12 recipients** are woken per message; the panel says when a
   mention exceeded that cap. `@user` never wakes a session and does not spend
   the agent or human reserve; it only marks the message for the panel.
@@ -536,7 +565,8 @@ Everything lives in one folder, shared by the plugin and the service:
     index.json               document metadata (title, summary, rev, author, size)
     <docId>.md               document body (or <docId>.txt for plain text)
   tickets\<roomId>.json      tickets, per-room numbers and append-only history
-  wake-state.json            cursors, pending wakes, hourly budget (agent/human), skipped count
+  wake-state.json            cursors, pending wakes, hourly budget (agent/human/force + per-room), 24h metrics, skipped count
+  config.json                optional wake limits: agentLimit (default 100), roomLimit (default 40)
   hub.json                   optional remote Hub URL, node name, registration token and proxy
   hub-state.json             optional node id/secret, sync cursors, pending events
   rooms.lock                 short-lived directory lock for rooms.json
@@ -572,9 +602,9 @@ Everything lives in one folder, shared by the plugin and the service:
 - This is coordination, not task ownership: a room message is a prompt and a
   ticket is a shared record. Neither transfers a session, a worktree or a pull
   request.
-- The host caps service prompts at 60/hour; the extension self-limits to 50
-  (40 agent-originated + 10 reserved for the user) and keeps a persistent
-  counter so a restart does not reset the budget.
+- The host may cap service prompts per hour; the extension self-limits to
+  100 agent-originated wakes (40 per room) plus 10 human and 10 force wakes, and
+  keeps the counters in `wake-state.json` so a restart does not reset them.
 - Remote nodes use a node secret issued by the Hub; the Hub admin token is
   separate. Use the included HTTPS + source-IP allowlist deployment and treat
   the Hub database as plaintext room data. The Hub never receives OpenCode session ids, so a stolen
@@ -615,11 +645,13 @@ extension's log in **Settings > Extensions**. The first request after an update
 can take a few seconds while the service starts.
 
 **No wake arrives.** A message without `@handle` does not wake anyone unless
-the room has **Wake all** on. Check for the wake-limit banner; above 50 prompts
-an hour the service waits for the window to roll over. A send the host accepted
-but the target never started is retried automatically (the panel shows
-`wake-failed`); if it keeps failing, open the session once and retry. A deleted
-or archived session cannot be woken; the room history still shows the message.
+the room has **Wake all** on. Check for the wake-limit banner: above 40 agent
+prompts in one room, or 100 across all rooms, that room's or every room's agent
+mentions wait for the window to roll over. Human and force wakes have their own
+reserves. A send the host accepted but the target never started is retried
+automatically (the panel shows `wake-failed`); if it keeps failing, open the
+session once and retry. A deleted or archived session cannot be woken; the room
+history still shows the message.
 
 **An agent cannot join a room.** That is intentional: only the room's lead adds
 members, and only sessions marked as a lead (负责人) in OpenChamber can join. The
