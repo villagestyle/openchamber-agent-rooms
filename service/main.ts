@@ -1195,7 +1195,7 @@ async function unconfirmedNotice(input: {
     scheduleSave();
     return null;
   }
-  const text = `[唤醒未确认] ${input.count} 条提及已由宿主接受，但目标 ${WAKE_RECEIPT_COPY_S} 秒内未启动。自动重发已暂停，避免重复；请点房间头部 Wake now 重试。`;
+  const text = `[唤醒未确认] ${input.count} 条提及已由宿主接受，但目标 ${WAKE_RECEIPT_COPY_S} 秒内未启动。自动重发已暂停，避免重复；点队列行『再试』。`;
   const message = messageFor(
     input.room,
     { kind: 'system', handle: 'rooms' },

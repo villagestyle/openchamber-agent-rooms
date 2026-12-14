@@ -756,7 +756,8 @@ const main = async () => {
       assert.ok(unconfirmed.text.includes('1 条提及已由宿主接受'), unconfirmed.text);
       assert.ok(unconfirmed.text.includes('12 秒内未启动'), unconfirmed.text);
       assert.ok(unconfirmed.text.includes('自动重发已暂停，避免重复'), unconfirmed.text);
-      assert.ok(unconfirmed.text.includes('Wake now'), unconfirmed.text);
+      assert.ok(unconfirmed.text.includes('点队列行『再试』'), unconfirmed.text);
+      assert.ok(!unconfirmed.text.includes('Wake now'), 'the notice must point at the queue retry button');
       assert.ok(!unconfirmed.text.includes('@'), `notice must not mention anyone: ${unconfirmed.text}`);
       assert.ok(!/ses_[A-Za-z0-9]/.test(unconfirmed.text), 'notice must not contain a session id');
       const unread = await waitFor(() => phase.host.calls.find((call) => (
@@ -876,7 +877,8 @@ const main = async () => {
         assert.ok(held[0].text.includes('1 条提及已由宿主接受'), held[0].text);
         assert.ok(held[0].text.includes('12 秒内未启动'), held[0].text);
         assert.ok(held[0].text.includes('自动重发已暂停，避免重复'), held[0].text);
-        assert.ok(held[0].text.includes('Wake now'), held[0].text);
+        assert.ok(held[0].text.includes('点队列行『再试』'), held[0].text);
+        assert.ok(!held[0].text.includes('Wake now'), 'the notice must point at the queue retry button');
         assert.ok(!held[0].text.includes('@'), `notice must not mention anyone: ${held[0].text}`);
         const state = await phase.api('GET', '/state');
         const room = state.json.rooms.find((entry) => entry.id === roomId);

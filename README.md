@@ -478,7 +478,7 @@ GET  /v1/admin/...                      console: nodes, rooms, docs, commands
   messages, but a held prompt is resent only by the panel's **Wake now**; a
   restart leaves it held. The automatic retry loop only covers hard send
   errors. Each affected room also gets one visible `[唤醒未确认]` notice:
-  `[唤醒未确认] N 条提及已由宿主接受，但目标 12 秒内未启动。自动重发已暂停，避免重复；请点房间头部 Wake now 重试。`
+  `[唤醒未确认] N 条提及已由宿主接受，但目标 12 秒内未启动。自动重发已暂停，避免重复；点队列行『再试』。`
   The notice counts as unread and syncs through the existing room message flow,
   so the Hub and the phone see it. Per room and session it is posted once; a
   later hold updates its count instead of posting another notice, and
@@ -488,7 +488,9 @@ GET  /v1/admin/...                      console: nodes, rooms, docs, commands
   answer, refuses to send a second request while one is running, and then shows
   success, still queued or the failure reason with the next step. A held or
   unconfirmed session shows **再试** on both its entry button and the room
-  banner button; the click still calls Wake now. While it is running, the queue
+  banner button; the click still calls Wake now. Its queue row stays short
+  (`N 条提及未确认`) and the full explanation appears once, in the receipt
+  below it. While it is running, the queue
   banner says 正在唤醒 N 条提及…, the header chip says 唤醒中 and every Wake now
   button in the room shows the same elapsed clock in a neutral style. A second
   click while it runs answers next to the receipt with

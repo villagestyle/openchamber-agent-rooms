@@ -1423,7 +1423,9 @@ function renderWake(): void {
   bannerText.textContent = failed
     ? `${total} 条提及唤醒失败，仍在队列，点 Wake now 重试。`
     : held
-      ? `${total} 条提及尚未确认（宿主已接受，目标 ${WAKE_RECEIPT_TIMEOUT_S} 秒内未启动）；队列仍有 ${total} 条。`
+      // U1: the queue row only names the state. The full explanation lives in
+      // the receipt below, so the two rows do not read as a duplicate render.
+      ? `${total} 条提及未确认`
       : pool
         ? `${pool} 池已满，${total} 条提及排队到 ${formatWakeClock(nextAt)}。${forceFullNote}`
         : `${total} 条提及在唤醒队列，${formatWakeClock(nextAt)} 重试。${forceFullNote}`;
