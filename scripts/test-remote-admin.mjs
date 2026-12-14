@@ -404,6 +404,14 @@ const main = async () => {
       assert.equal(answer.data.code, 'forbidden');
     });
 
+    await check('an HTTPS probe against a plain HTTP Hub reports a TLS error', async () => {
+      const answer = await api('POST', '/hub/admin/test', {
+        body: { url: `https://127.0.0.1:${hubPort}`, token: ADMIN, allowPrivateHttp: true },
+      });
+      assert.equal(answer.status, 502, answer.text);
+      assert.equal(answer.data.code, 'tls');
+    });
+
     await check('connect saves hub-admin.json and reports the node count', async () => {
       const answer = await api('POST', '/hub/admin/connect', {
         body: { url: hubUrl, name: 'Local test Hub', token: ADMIN, allowPrivateHttp: true },

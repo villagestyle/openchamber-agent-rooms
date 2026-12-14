@@ -131,8 +131,8 @@ function cleanInput(input: HubAdminInput): { url: string; name: string; token: s
 }
 
 function isTlsCode(code: string): boolean {
-  return code.startsWith('CERT_') || code.startsWith('ERR_TLS_') || code.startsWith('UNABLE_') || code.startsWith('DEPTH_')
-    || code === 'SELF_SIGNED_CERT_IN_CHAIN' || code === 'HOSTNAME_MISMATCH';
+  return code.startsWith('CERT_') || code.startsWith('ERR_TLS_') || code.startsWith('ERR_SSL_') || code.startsWith('UNABLE_')
+    || code.startsWith('DEPTH_') || code === 'EPROTO' || code === 'SELF_SIGNED_CERT_IN_CHAIN' || code === 'HOSTNAME_MISMATCH';
 }
 
 function transportError(error: unknown): HubAdminError {

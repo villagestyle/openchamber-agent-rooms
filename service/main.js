@@ -1472,7 +1472,7 @@ function cleanInput(input) {
   return { url, name: cleanName(input.name, url), token: token2, allowPrivateHttp };
 }
 function isTlsCode(code) {
-  return code.startsWith("CERT_") || code.startsWith("ERR_TLS_") || code.startsWith("UNABLE_") || code.startsWith("DEPTH_") || code === "SELF_SIGNED_CERT_IN_CHAIN" || code === "HOSTNAME_MISMATCH";
+  return code.startsWith("CERT_") || code.startsWith("ERR_TLS_") || code.startsWith("ERR_SSL_") || code.startsWith("UNABLE_") || code.startsWith("DEPTH_") || code === "EPROTO" || code === "SELF_SIGNED_CERT_IN_CHAIN" || code === "HOSTNAME_MISMATCH";
 }
 function transportError(error) {
   const source = error;
@@ -3883,7 +3883,7 @@ function approvalHubView(approval) {
     body: approval.body,
     options: approval.options,
     requestedBy: { handle: approval.requestedBy.handle },
-    assignee: { handle: approval.assignee.handle },
+    assignee: { sessionId: null, handle: approval.assignee.handle },
     ...approval.decision ? { decision: approval.decision } : {},
     expiresAt: approval.expiresAt,
     version: approval.version,

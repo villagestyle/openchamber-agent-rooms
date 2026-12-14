@@ -2760,7 +2760,7 @@ function approvalHubView(approval: Approval) {
     body: approval.body,
     options: approval.options,
     requestedBy: { handle: approval.requestedBy.handle },
-    assignee: { handle: approval.assignee.handle },
+    assignee: { sessionId: null, handle: approval.assignee.handle },
     ...(approval.decision ? { decision: approval.decision } : {}),
     expiresAt: approval.expiresAt,
     version: approval.version,
