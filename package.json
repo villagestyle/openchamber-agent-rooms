@@ -1,6 +1,6 @@
 {
   "name": "agent-rooms",
-  "version": "0.2.3",
+  "version": "0.3.0",
   "private": true,
   "type": "module",
   "description": "Shared agent rooms for OpenChamber: room tools, @mention wake-ups, tickets, docs and an optional remote Hub.",
