@@ -2,10 +2,10 @@
 import http from "node:http";
 import https from "node:https";
 import { isIP as isIP2 } from "node:net";
-import path from "node:path";
+import path2 from "node:path";
 import { fileURLToPath } from "node:url";
-import { promises as fs } from "node:fs";
-import { createHash as createHash2, createPrivateKey, createPublicKey, randomBytes as randomBytes2, timingSafeEqual as timingSafeEqual2, X509Certificate } from "node:crypto";
+import { promises as fs2 } from "node:fs";
+import { createHash as createHash2, createPrivateKey as createPrivateKey2, createPublicKey as createPublicKey2, randomBytes as randomBytes3, timingSafeEqual as timingSafeEqual2, X509Certificate } from "node:crypto";
 import { DatabaseSync } from "node:sqlite";
 
 // shared/vpn.ts
@@ -181,6 +181,309 @@ function createBrowserAuth(adminToken2, origin2) {
   };
 }
 
+// shared/approval-protocol.ts
+var APPROVAL_ID_RE = /^a_[a-f0-9]{12}$/;
+var MAX_APPROVAL_TITLE = 200;
+var MAX_APPROVAL_BODY = 4e3;
+var MAX_APPROVAL_MESSAGE = 2e3;
+var MAX_APPROVAL_OPTIONS = 6;
+var MAX_APPROVAL_EVENTS = 50;
+var isFiniteNumber = (value) => typeof value === "number" && Number.isFinite(value);
+var isBoundedString = (value, min, max) => typeof value === "string" && value.length >= min && value.length <= max;
+function isApprovalKind(value) {
+  return value === "approval" || value === "inquiry";
+}
+function isApprovalStatus(value) {
+  return value === "pending" || value === "approved" || value === "denied" || value === "answered" || value === "expired" || value === "cancelled";
+}
+function isApprovalEventKind(value) {
+  return value === "created" || value === "decided" || value === "expired" || value === "cancelled";
+}
+function isApprovalOption(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const option = value;
+  return isBoundedString(option.value, 1, 64) && isBoundedString(option.label, 1, 80);
+}
+function isApprovalDecision(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const decision = value;
+  const by = decision.by;
+  if (!by || typeof by !== "object" || Array.isArray(by)) return false;
+  const author = by;
+  if (author.kind !== "user" && author.kind !== "remote-admin") return false;
+  if (!isBoundedString(author.handle, 1, 32)) return false;
+  if (!isFiniteNumber(decision.at)) return false;
+  if (!isBoundedString(decision.value, 1, MAX_APPROVAL_MESSAGE)) return false;
+  if (decision.message !== void 0 && !isBoundedString(decision.message, 0, MAX_APPROVAL_MESSAGE)) return false;
+  if (decision.source !== "panel" && decision.source !== "hub") return false;
+  if (decision.ip !== void 0 && !isBoundedString(decision.ip, 1, 120)) return false;
+  if (decision.commandId !== void 0 && !isBoundedString(decision.commandId, 1, 80)) return false;
+  if (!isBoundedString(decision.decisionId, 1, 120)) return false;
+  return true;
+}
+function isApprovalEvent(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const event = value;
+  if (!isFiniteNumber(event.ts) || !isApprovalEventKind(event.kind)) return false;
+  if (!isBoundedString(event.by, 1, 80)) return false;
+  if (event.text !== void 0 && !isBoundedString(event.text, 0, MAX_APPROVAL_MESSAGE)) return false;
+  return true;
+}
+function isApprovalView(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const approval = value;
+  if (typeof approval.id !== "string" || !APPROVAL_ID_RE.test(approval.id)) return false;
+  if (!isBoundedString(approval.roomId, 1, 64)) return false;
+  if (!isApprovalKind(approval.kind) || !isApprovalStatus(approval.status)) return false;
+  if (!isBoundedString(approval.title, 1, MAX_APPROVAL_TITLE)) return false;
+  if (typeof approval.body !== "string" || approval.body.length > MAX_APPROVAL_BODY) return false;
+  if (!Array.isArray(approval.options) || approval.options.length > MAX_APPROVAL_OPTIONS) return false;
+  if (!approval.options.every(isApprovalOption)) return false;
+  const optionValues = approval.options.map((option) => option.value);
+  if (new Set(optionValues).size !== optionValues.length) return false;
+  const requestedBy = approval.requestedBy;
+  if (!requestedBy || typeof requestedBy !== "object" || Array.isArray(requestedBy)) return false;
+  const requester = requestedBy;
+  if (!isBoundedString(requester.handle, 1, 32)) return false;
+  if (requester.sessionId !== void 0 && !isBoundedString(requester.sessionId, 1, 120)) return false;
+  const assignee = approval.assignee;
+  if (!assignee || typeof assignee !== "object" || Array.isArray(assignee)) return false;
+  const target = assignee;
+  if (target.sessionId !== null) return false;
+  if (!isBoundedString(target.handle, 1, 32)) return false;
+  if (!isFiniteNumber(approval.expiresAt) || !isFiniteNumber(approval.createdAt) || !isFiniteNumber(approval.updatedAt)) return false;
+  if (!isFiniteNumber(approval.version) || approval.version < 1 || !Number.isInteger(approval.version)) return false;
+  if (!Array.isArray(approval.events) || approval.events.length > MAX_APPROVAL_EVENTS) return false;
+  if (!approval.events.every(isApprovalEvent)) return false;
+  if (approval.decision !== void 0 && approval.decision !== null && !isApprovalDecision(approval.decision)) return false;
+  if (["approved", "denied", "answered"].includes(approval.status) && !approval.decision) return false;
+  return true;
+}
+function isApprovalDecidePayload(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const payload = value;
+  if (typeof payload.approvalId !== "string" || !APPROVAL_ID_RE.test(payload.approvalId)) return false;
+  if (!isBoundedString(payload.value, 1, MAX_APPROVAL_MESSAGE)) return false;
+  if (payload.message !== void 0 && !isBoundedString(payload.message, 0, MAX_APPROVAL_MESSAGE)) return false;
+  if (!isBoundedString(payload.decisionId, 1, 120)) return false;
+  if (payload.expectedVersion !== void 0 && (!isFiniteNumber(payload.expectedVersion) || !Number.isInteger(payload.expectedVersion))) return false;
+  if (payload.sourceIp !== void 0 && !isBoundedString(payload.sourceIp, 1, 120)) return false;
+  return true;
+}
+
+// hub/web-push.ts
+import { execFileSync } from "node:child_process";
+import {
+  createCipheriv,
+  createECDH,
+  createHmac,
+  createPrivateKey,
+  generateKeyPairSync,
+  randomBytes as randomBytes2,
+  sign
+} from "node:crypto";
+import { promises as fs } from "node:fs";
+import path from "node:path";
+var PUSH_TTL_SECONDS = 60 * 60;
+var PUSH_TIMEOUT_MS = 1e4;
+var MAX_PUSH_BODY = 3e3;
+var b64u = (value) => value.toString("base64url");
+var unb64u = (value) => Buffer.from(value, "base64url");
+function hkdfExpand(prk, info, length) {
+  const infoBytes = Buffer.isBuffer(info) ? info : Buffer.from(info, "utf8");
+  const chunks = [];
+  let previous = Buffer.alloc(0);
+  let counter = 1;
+  let total = 0;
+  while (total < length) {
+    previous = createHmac("sha256", prk).update(Buffer.concat([previous, infoBytes, Buffer.from([counter])])).digest();
+    chunks.push(previous);
+    total += previous.length;
+    counter += 1;
+  }
+  return Buffer.concat(chunks).subarray(0, length);
+}
+function isLoopbackHostname(hostname) {
+  const value = hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  return value === "localhost" || value === "127.0.0.1" || value === "::1" || value.endsWith(".localhost");
+}
+function publicKeyFromJwk(jwk) {
+  const x = typeof jwk.x === "string" ? unb64u(jwk.x) : Buffer.alloc(0);
+  const y = typeof jwk.y === "string" ? unb64u(jwk.y) : Buffer.alloc(0);
+  if (x.length !== 32 || y.length !== 32) throw new Error("The VAPID key is not a P-256 key.");
+  return b64u(Buffer.concat([Buffer.from([4]), x, y]));
+}
+async function restrictVapidFile(file) {
+  await fs.chmod(file, 384).catch(() => void 0);
+  if (process.platform !== "win32") return;
+  const user = process.env.USERNAME;
+  if (!user) return;
+  try {
+    execFileSync("icacls", [file, "/inheritance:r", "/grant:r", `${user}:F`], { stdio: "ignore", windowsHide: true });
+  } catch {
+  }
+}
+async function loadOrCreateVapidKeys(dataDir2, subject) {
+  const file = path.join(dataDir2, "push-vapid.json");
+  let existing = null;
+  try {
+    existing = await fs.readFile(file, "utf8");
+  } catch (error) {
+    if (error.code !== "ENOENT") throw error;
+  }
+  if (existing) {
+    let parsed;
+    try {
+      parsed = JSON.parse(existing);
+    } catch {
+      throw new Error("push-vapid.json is not valid JSON. Restore the file or remove it to rotate the key.");
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("push-vapid.json is invalid. Restore the file or remove it to rotate the key.");
+    }
+    const record2 = parsed;
+    const jwk = record2.privateKeyJwk;
+    if (!jwk || typeof jwk !== "object" || Array.isArray(jwk) || typeof jwk.d !== "string") {
+      throw new Error("push-vapid.json has no private key. Restore the file or remove it to rotate the key.");
+    }
+    const privateKeyJwk2 = jwk;
+    createPrivateKey({ key: privateKeyJwk2, format: "jwk" });
+    return {
+      privateKeyJwk: privateKeyJwk2,
+      publicKey: publicKeyFromJwk(privateKeyJwk2),
+      subject,
+      createdAt: typeof record2.createdAt === "number" ? record2.createdAt : Date.now()
+    };
+  }
+  const pair = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const privateKeyJwk = pair.privateKey.export({ format: "jwk" });
+  const publicKey = publicKeyFromJwk(privateKeyJwk);
+  const record = { privateKeyJwk, publicKey, subject, createdAt: Date.now() };
+  try {
+    await fs.writeFile(file, JSON.stringify(record, null, 2) + "\n", { mode: 384, flag: "wx" });
+  } catch (error) {
+    if (error.code === "EEXIST") return loadOrCreateVapidKeys(dataDir2, subject);
+    throw error;
+  }
+  await restrictVapidFile(file);
+  return record;
+}
+function vapidAuthorization(keys, endpoint) {
+  const audience = new URL(endpoint).origin;
+  const header = b64u(Buffer.from(JSON.stringify({ typ: "JWT", alg: "ES256" })));
+  const claims = b64u(Buffer.from(JSON.stringify({
+    aud: audience,
+    exp: Math.floor(Date.now() / 1e3) + 12 * 60 * 60,
+    sub: keys.subject
+  })));
+  const unsigned = `${header}.${claims}`;
+  const signature = sign("sha256", Buffer.from(unsigned), {
+    key: createPrivateKey({ key: keys.privateKeyJwk, format: "jwk" }),
+    dsaEncoding: "ieee-p1363"
+  });
+  return `vapid t=${unsigned}.${b64u(signature)}, k=${keys.publicKey}`;
+}
+function encryptPushBody(payload, p256dh, auth) {
+  if (payload.length > MAX_PUSH_BODY) throw new Error("The push payload is too large.");
+  const userAgentPublic = unb64u(p256dh);
+  const authSecret = unb64u(auth);
+  if (userAgentPublic.length !== 65 || userAgentPublic[0] !== 4) throw new Error("The subscription p256dh key is invalid.");
+  if (authSecret.length !== 16) throw new Error("The subscription auth secret is invalid.");
+  const ephemeral = createECDH("prime256v1");
+  const applicationServerPublic = ephemeral.generateKeys();
+  const sharedSecret = ephemeral.computeSecret(userAgentPublic);
+  const authInfo = Buffer.concat([
+    Buffer.from("WebPush: info\0", "utf8"),
+    userAgentPublic,
+    applicationServerPublic
+  ]);
+  const prkKey = createHmac("sha256", authSecret).update(sharedSecret).digest();
+  const ikm = hkdfExpand(prkKey, authInfo, 32);
+  const salt = randomBytes2(16);
+  const prk = createHmac("sha256", salt).update(ikm).digest();
+  const cek = hkdfExpand(prk, "Content-Encoding: aes128gcm\0", 16);
+  const nonce = hkdfExpand(prk, "Content-Encoding: nonce\0", 12);
+  const record = Buffer.concat([payload, Buffer.from([2])]);
+  const cipher = createCipheriv("aes-128-gcm", cek, nonce);
+  const ciphertext = Buffer.concat([cipher.update(record), cipher.final(), cipher.getAuthTag()]);
+  const recordSize = Buffer.alloc(4);
+  recordSize.writeUInt32BE(4096, 0);
+  return Buffer.concat([
+    salt,
+    recordSize,
+    Buffer.from([applicationServerPublic.length]),
+    applicationServerPublic,
+    ciphertext
+  ]);
+}
+function normalizePushSubscription(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("A push subscription is invalid.");
+  const input = value;
+  if (typeof input.endpoint !== "string" || input.endpoint.length < 12 || input.endpoint.length > 2048) {
+    throw new Error("The push endpoint is invalid.");
+  }
+  let endpoint;
+  try {
+    endpoint = new URL(input.endpoint);
+  } catch {
+    throw new Error("The push endpoint is invalid.");
+  }
+  if (endpoint.protocol !== "https:" && !(endpoint.protocol === "http:" && isLoopbackHostname(endpoint.hostname))) {
+    throw new Error("Push endpoints must use HTTPS (HTTP is allowed only for a loopback test endpoint).");
+  }
+  const keys = input.keys;
+  if (!keys || typeof keys !== "object" || Array.isArray(keys)) throw new Error("The push subscription keys are invalid.");
+  const keyRecord = keys;
+  if (typeof keyRecord.p256dh !== "string" || typeof keyRecord.auth !== "string") {
+    throw new Error("The push subscription keys are invalid.");
+  }
+  const p256dh = unb64u(keyRecord.p256dh);
+  const auth = unb64u(keyRecord.auth);
+  if (p256dh.length !== 65 || p256dh[0] !== 4) throw new Error("The push p256dh key is invalid.");
+  if (auth.length !== 16) throw new Error("The push auth secret is invalid.");
+  const expirationTime = input.expirationTime;
+  if (expirationTime !== void 0 && expirationTime !== null && (typeof expirationTime !== "number" || !Number.isFinite(expirationTime))) {
+    throw new Error("The push expiration time is invalid.");
+  }
+  return {
+    endpoint: endpoint.toString(),
+    p256dh: keyRecord.p256dh,
+    auth: keyRecord.auth,
+    expirationTime: typeof expirationTime === "number" ? expirationTime : null
+  };
+}
+async function sendWebPush(subscription, payload, keys) {
+  let body;
+  try {
+    body = encryptPushBody(Buffer.from(JSON.stringify(payload), "utf8"), subscription.p256dh, subscription.auth);
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+  try {
+    const response = await fetch(subscription.endpoint, {
+      method: "POST",
+      headers: {
+        authorization: vapidAuthorization(keys, subscription.endpoint),
+        "content-encoding": "aes128gcm",
+        "content-type": "application/octet-stream",
+        "content-length": String(body.length),
+        ttl: String(PUSH_TTL_SECONDS),
+        urgency: "high"
+      },
+      body,
+      signal: AbortSignal.timeout(PUSH_TIMEOUT_MS)
+    });
+    const text = await response.text().catch(() => "");
+    return {
+      ok: response.ok,
+      status: response.status,
+      ...response.ok ? {} : { error: text.slice(0, 300) || `Push service answered ${response.status}.` }
+    };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
 // shared/remote-protocol.ts
 var REMOTE_PROTOCOL_VERSION = 1;
 var MAX_SYNC_EVENTS_PER_BATCH = 200;
@@ -289,8 +592,8 @@ function isMessageView(value) {
 var HUB_VERSION = "0.2.3";
 var port = Number(process.env.HUB_PORT) || 8787;
 var host = process.env.HUB_HOST?.trim() || "127.0.0.1";
-var dataDir = process.env.HUB_DATA_DIR?.trim() || path.join(process.cwd(), "hub-data");
-var publicDir = process.env.HUB_PUBLIC_DIR?.trim() || path.join(path.dirname(fileURLToPath(import.meta.url)), "public");
+var dataDir = process.env.HUB_DATA_DIR?.trim() || path2.join(process.cwd(), "hub-data");
+var publicDir = process.env.HUB_PUBLIC_DIR?.trim() || path2.join(path2.dirname(fileURLToPath(import.meta.url)), "public");
 var adminToken = process.env.HUB_ADMIN_TOKEN?.trim() || "";
 var maxBodyBytes = Number(process.env.HUB_MAX_BODY_BYTES) || 4 * 1024 * 1024;
 var ticketWrites = process.env.HUB_ENABLE_TICKET_WRITES === "1";
@@ -316,8 +619,8 @@ if (origin.startsWith("https:") && (!tlsCertFile || !tlsKeyFile)) {
 }
 var tlsMaterial = null;
 if (origin.startsWith("https:")) {
-  const certPem = await fs.readFile(tlsCertFile);
-  const keyPem = await fs.readFile(tlsKeyFile);
+  const certPem = await fs2.readFile(tlsCertFile);
+  const keyPem = await fs2.readFile(tlsKeyFile);
   const certificate = new X509Certificate(certPem);
   const hostname = new URL(origin).hostname.replace(/^\[|\]$/g, "");
   const matchedName = isIP2(hostname) ? certificate.checkIP(hostname) : certificate.checkHost(hostname, { subject: "never" });
@@ -326,7 +629,7 @@ if (origin.startsWith("https:")) {
   if (now < Date.parse(certificate.validFrom) || now > Date.parse(certificate.validTo)) {
     throw new Error("The TLS certificate is not currently valid.");
   }
-  const privatePublicKey = createPublicKey(createPrivateKey(keyPem)).export({ type: "spki", format: "der" });
+  const privatePublicKey = createPublicKey2(createPrivateKey2(keyPem)).export({ type: "spki", format: "der" });
   const certificatePublicKey = certificate.publicKey.export({ type: "spki", format: "der" });
   if (privatePublicKey.length !== certificatePublicKey.length || !timingSafeEqual2(privatePublicKey, certificatePublicKey)) {
     throw new Error("The TLS private key does not match the certificate.");
@@ -348,8 +651,10 @@ if (adminToken.length < 32) {
   process.exit(1);
 }
 var browserAuth = createBrowserAuth(adminToken, origin);
-await fs.mkdir(dataDir, { recursive: true });
-var db = new DatabaseSync(path.join(dataDir, "hub.sqlite"));
+await fs2.mkdir(dataDir, { recursive: true });
+var vapidSubject = process.env.HUB_VAPID_SUBJECT?.trim() || `mailto:admin@${new URL(origin).hostname}`;
+var vapid = await loadOrCreateVapidKeys(dataDir, vapidSubject);
+var db = new DatabaseSync(path2.join(dataDir, "hub.sqlite"));
 db.exec("PRAGMA journal_mode = WAL;");
 db.exec("PRAGMA foreign_keys = ON;");
 db.exec(`
@@ -472,6 +777,30 @@ db.exec(`
     node_id TEXT PRIMARY KEY,
     last_seq INTEGER NOT NULL DEFAULT 0
   );
+
+  CREATE TABLE IF NOT EXISTS approvals (
+    node_id TEXT NOT NULL,
+    room_id TEXT NOT NULL,
+    approval_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    pushed_at INTEGER,
+    PRIMARY KEY (node_id, room_id, approval_id)
+  );
+  CREATE INDEX IF NOT EXISTS approvals_status ON approvals(status, updated_at);
+  CREATE INDEX IF NOT EXISTS approvals_room ON approvals(node_id, room_id, status);
+
+  CREATE TABLE IF NOT EXISTS push_subscriptions (
+    endpoint TEXT PRIMARY KEY,
+    p256dh TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    expiration_time INTEGER,
+    user_agent TEXT
+  );
 `);
 if (!db.prepare("PRAGMA table_info(rooms)").all().some((column) => column.name === "sync_enabled")) {
   db.exec("ALTER TABLE rooms ADD COLUMN sync_enabled INTEGER NOT NULL DEFAULT 1");
@@ -483,7 +812,7 @@ var HttpError = class extends Error {
     this.status = status;
   }
 };
-var newId = (prefix) => `${prefix}_${Date.now().toString(36)}_${randomBytes2(4).toString("hex")}`;
+var newId = (prefix) => `${prefix}_${Date.now().toString(36)}_${randomBytes3(4).toString("hex")}`;
 var hash = (value) => createHash2("sha256").update(value).digest("hex");
 var sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 function bearer(req) {
@@ -620,6 +949,26 @@ function publicCommand(row) {
     ...row.idempotency_key ? { idempotencyKey: row.idempotency_key } : {}
   };
 }
+function publicApproval(row) {
+  const approval = JSON.parse(row.payload_json);
+  return {
+    ...approval,
+    nodeId: row.node_id,
+    nodeName: row.node_name || row.node_id,
+    roomName: row.room_name || approval.roomId
+  };
+}
+function approvalRow(nodeId, roomId, approvalId) {
+  const row = db.prepare(`
+    SELECT a.*, r.name AS room_name, n.name AS node_name
+    FROM approvals a
+    LEFT JOIN rooms r ON r.node_id = a.node_id AND r.room_id = a.room_id
+    LEFT JOIN nodes n ON n.id = a.node_id
+    WHERE a.node_id = ? AND a.room_id = ? AND a.approval_id = ?
+  `).get(nodeId, roomId, approvalId);
+  if (!row) throw new HttpError(404, "Approval not found.");
+  return row;
+}
 function getRoom(nodeId, roomId) {
   const row = db.prepare("SELECT * FROM rooms WHERE node_id = ? AND room_id = ?").get(nodeId, roomId);
   if (!row) throw new HttpError(404, "Room not found.");
@@ -745,6 +1094,12 @@ function validateTicket(value) {
 }
 function validateSyncEvent(value) {
   if (!isRecord(value) || typeof value.type !== "string") throw new HttpError(400, "A sync event is invalid.");
+  if (value.type === "approval.upsert") {
+    if (!isApprovalView(value.approval)) throw new HttpError(400, "An approval snapshot is invalid.");
+    const roomId = asString(value.roomId, "roomId", 64);
+    if (value.approval.roomId !== roomId) throw new HttpError(400, "An approval roomId does not match its envelope.");
+    return { type: "approval.upsert", roomId, approval: value.approval };
+  }
   switch (value.type) {
     case "room.upsert":
       return { type: "room.upsert", room: validateRoom(value.room) };
@@ -784,7 +1139,7 @@ function validateSyncEvent(value) {
       throw new HttpError(400, `Unknown sync event type "${value.type}".`);
   }
 }
-function applyEvent(nodeId, event) {
+function applyEvent(nodeId, event, pushJobs = []) {
   if (event.type === "room.pause") {
     db.prepare("UPDATE rooms SET sync_enabled = 0 WHERE node_id = ? AND room_id = ?").run(nodeId, event.roomId);
     db.prepare("UPDATE commands SET status = 'rejected', completed_at = ?, error = 'Room sync was disabled.' WHERE node_id = ? AND room_id = ? AND status IN ('queued', 'running')").run(Date.now(), nodeId, event.roomId);
@@ -829,6 +1184,7 @@ function applyEvent(nodeId, event) {
       db.prepare("DELETE FROM messages WHERE node_id = ? AND room_id = ?").run(nodeId, event.roomId);
       db.prepare("DELETE FROM docs WHERE node_id = ? AND room_id = ?").run(nodeId, event.roomId);
       db.prepare("DELETE FROM tickets WHERE node_id = ? AND room_id = ?").run(nodeId, event.roomId);
+      db.prepare("DELETE FROM approvals WHERE node_id = ? AND room_id = ?").run(nodeId, event.roomId);
       db.prepare("DELETE FROM members WHERE node_id = ? AND room_id = ?").run(nodeId, event.roomId);
       db.prepare("DELETE FROM rooms WHERE node_id = ? AND room_id = ?").run(nodeId, event.roomId);
       return;
@@ -922,6 +1278,48 @@ function applyEvent(nodeId, event) {
       refreshTicketCount(nodeId, event.roomId);
       return;
     }
+    case "approval.upsert": {
+      ensureRoom(nodeId, event.roomId);
+      const approval = event.approval;
+      const existing = db.prepare(`
+        SELECT * FROM approvals WHERE node_id = ? AND room_id = ? AND approval_id = ?
+      `).get(nodeId, event.roomId, approval.id);
+      if (existing && existing.version >= approval.version) return;
+      const pushedAt = existing?.pushed_at ?? null;
+      db.prepare(`
+        INSERT INTO approvals (node_id, room_id, approval_id, status, version, payload_json, updated_at, pushed_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(node_id, room_id, approval_id) DO UPDATE SET
+          status = excluded.status,
+          version = excluded.version,
+          payload_json = excluded.payload_json,
+          updated_at = excluded.updated_at
+      `).run(
+        nodeId,
+        event.roomId,
+        approval.id,
+        approval.status,
+        approval.version,
+        JSON.stringify(approval),
+        Date.now(),
+        pushedAt
+      );
+      if (approval.status === "pending" && approval.expiresAt > Date.now() && pushedAt === null) {
+        db.prepare("UPDATE approvals SET pushed_at = ? WHERE node_id = ? AND room_id = ? AND approval_id = ?").run(Date.now(), nodeId, event.roomId, approval.id);
+        const room = db.prepare("SELECT name FROM rooms WHERE node_id = ? AND room_id = ?").get(nodeId, event.roomId);
+        const count = db.prepare(`
+          SELECT count(*) AS n FROM approvals
+          WHERE node_id = ? AND room_id = ? AND status = 'pending'
+        `).get(nodeId, event.roomId);
+        pushJobs.push({
+          nodeId,
+          roomId: event.roomId,
+          roomName: room?.name || event.roomId,
+          count: count.n
+        });
+      }
+      return;
+    }
     case "runtime.update": {
       ensureRoom(nodeId, event.roomId);
       const update = db.prepare(`
@@ -937,6 +1335,67 @@ function applyEvent(nodeId, event) {
     }
   }
 }
+var pushQueue = [];
+var pushDraining = false;
+function enqueueApprovalPush(job) {
+  pushQueue.push(job);
+  void drainPushQueue();
+}
+function pushSubscriptions() {
+  const rows = db.prepare("SELECT * FROM push_subscriptions ORDER BY created_at ASC LIMIT 200").all();
+  return rows.map((row) => ({
+    endpoint: row.endpoint,
+    p256dh: row.p256dh,
+    auth: row.auth,
+    expirationTime: row.expiration_time
+  }));
+}
+async function deliverPush(payload) {
+  console.log(`Agent Rooms Hub: push payload ${JSON.stringify(payload)}`);
+  const subscriptions = pushSubscriptions();
+  let sent = 0;
+  let failed = 0;
+  for (const subscription of subscriptions) {
+    const result = await sendWebPush(subscription, payload, vapid);
+    if (result.ok) {
+      sent += 1;
+    } else {
+      failed += 1;
+      let host2 = "unknown";
+      try {
+        host2 = new URL(subscription.endpoint).host;
+      } catch {
+      }
+      console.warn(`Agent Rooms Hub: push failed for ${host2}: ${result.error || result.status || "unknown error"}`);
+    }
+  }
+  return { sent, failed };
+}
+async function drainPushQueue() {
+  if (pushDraining) return;
+  pushDraining = true;
+  try {
+    while (pushQueue.length) {
+      const job = pushQueue.shift();
+      await deliverPush({
+        v: 1,
+        type: "approval.pending",
+        nodeId: job.nodeId,
+        roomId: job.roomId,
+        roomName: job.roomName,
+        count: job.count
+      });
+    }
+  } finally {
+    pushDraining = false;
+    if (pushQueue.length) void drainPushQueue();
+  }
+}
+async function sendTestPush() {
+  const subscriptions = pushSubscriptions();
+  const result = await deliverPush({ v: 1, type: "push.test" });
+  return { ok: true, ...result, subscriptions: subscriptions.length };
+}
 async function syncBatch(node, body) {
   const input = parseJson(body);
   if (!Array.isArray(input.events) || input.events.length > MAX_SYNC_EVENTS_PER_BATCH) {
@@ -945,6 +1404,7 @@ async function syncBatch(node, body) {
   let accepted = 0;
   let duplicates = 0;
   let lastSeq = 0;
+  const pushJobs = [];
   db.exec("BEGIN");
   try {
     for (const envelope of input.events) {
@@ -960,7 +1420,7 @@ async function syncBatch(node, body) {
         continue;
       }
       const event = validateSyncEvent(envelope.event);
-      applyEvent(node.id, event);
+      applyEvent(node.id, event, pushJobs);
       db.prepare("INSERT INTO sync_events (event_id, node_id, seq, received_at) VALUES (?, ?, ?, ?)").run(storedId, node.id, envelope.seq, Date.now());
       accepted += 1;
       lastSeq = Math.max(lastSeq, envelope.seq);
@@ -972,6 +1432,7 @@ async function syncBatch(node, body) {
       ON CONFLICT(node_id) DO UPDATE SET last_seq = excluded.last_seq
     `).run(node.id, nextSeq);
     db.exec("COMMIT");
+    for (const job of pushJobs) enqueueApprovalPush(job);
     return { accepted, duplicates, lastSeq: nextSeq };
   } catch (error) {
     db.exec("ROLLBACK");
@@ -1071,7 +1532,7 @@ function docDetail(nodeId, roomId, docId) {
 function createRegistrationToken(body) {
   const input = parseJson(body);
   const ttl = typeof input.ttlSeconds === "number" && input.ttlSeconds > 0 ? Math.min(input.ttlSeconds * 1e3, 24 * 60 * 60 * 1e3) : REGISTRATION_TTL_MS;
-  const token = randomBytes2(24).toString("base64url");
+  const token = randomBytes3(24).toString("base64url");
   const now = Date.now();
   db.prepare("INSERT INTO registration_tokens (token_hash, created_at, expires_at) VALUES (?, ?, ?)").run(hash(token), now, now + ttl);
   return { token, expiresAt: now + ttl };
@@ -1090,7 +1551,7 @@ function registerNode(body) {
   if (!row) throw new HttpError(401, "The registration token is invalid or expired.");
   db.prepare("UPDATE registration_tokens SET used_at = ? WHERE token_hash = ?").run(now, row.token_hash);
   const nodeId = newId("node");
-  const nodeSecret = randomBytes2(32).toString("base64url");
+  const nodeSecret = randomBytes3(32).toString("base64url");
   db.prepare(`
     INSERT INTO nodes (id, name, version, secret_hash, created_at, last_seen_at)
     VALUES (?, ?, ?, ?, ?, ?)
@@ -1101,23 +1562,10 @@ function registerNode(body) {
     protocolVersion: REMOTE_PROTOCOL_VERSION
   };
 }
-function createCommand(nodeId, roomId, body) {
-  if (getRoom(nodeId, roomId).sync_enabled !== 1) throw new HttpError(403, "Room sync was disabled. The stored copy is read-only.");
-  const input = parseJson(body);
-  if (!isCommandInput(input)) throw new HttpError(400, "The command payload is invalid.");
-  if (input.type !== "message.post" && !ticketWrites) throw new HttpError(403, "Remote ticket writes are disabled.");
-  const idempotencyKey = typeof input.idempotencyKey === "string" && input.idempotencyKey.trim() ? input.idempotencyKey.trim().slice(0, 120) : null;
-  if (idempotencyKey) {
-    const existing = db.prepare("SELECT * FROM commands WHERE node_id = ? AND idempotency_key = ?").get(nodeId, idempotencyKey);
-    if (existing) {
-      if (existing.room_id !== roomId || existing.type !== input.type || existing.payload_json !== JSON.stringify(input.payload)) {
-        throw new HttpError(409, "This idempotency key was already used for another request.");
-      }
-      return publicCommand(existing);
-    }
-  }
+function queueCommand(nodeId, roomId, type, payload, idempotencyKey, allowOffline) {
   const node = db.prepare("SELECT * FROM nodes WHERE id = ?").get(nodeId);
-  if (!node || Date.now() - node.last_seen_at > NODE_OFFLINE_AFTER_MS) {
+  if (!node) throw new HttpError(404, "Node not found.");
+  if (!allowOffline && Date.now() - node.last_seen_at > NODE_OFFLINE_AFTER_MS) {
     throw new HttpError(409, "The machine is offline. No command was queued.");
   }
   const command = {
@@ -1134,14 +1582,115 @@ function createCommand(nodeId, roomId, body) {
     command.id,
     nodeId,
     roomId,
-    input.type,
-    JSON.stringify(input.payload),
+    type,
+    JSON.stringify(payload),
     command.createdAt,
     command.expiresAt,
     idempotencyKey
   );
-  const row = db.prepare("SELECT * FROM commands WHERE id = ?").get(command.id);
-  return publicCommand(row);
+  return db.prepare("SELECT * FROM commands WHERE id = ?").get(command.id);
+}
+function createCommand(nodeId, roomId, body) {
+  if (getRoom(nodeId, roomId).sync_enabled !== 1) throw new HttpError(403, "Room sync was disabled. The stored copy is read-only.");
+  const input = parseJson(body);
+  if (!isCommandInput(input)) throw new HttpError(400, "The command payload is invalid.");
+  if (input.type !== "message.post" && !ticketWrites) throw new HttpError(403, "Remote ticket writes are disabled.");
+  const idempotencyKey = typeof input.idempotencyKey === "string" && input.idempotencyKey.trim() ? input.idempotencyKey.trim().slice(0, 120) : null;
+  if (idempotencyKey) {
+    const existing = db.prepare("SELECT * FROM commands WHERE node_id = ? AND idempotency_key = ?").get(nodeId, idempotencyKey);
+    if (existing) {
+      if (existing.room_id !== roomId || existing.type !== input.type || existing.payload_json !== JSON.stringify(input.payload)) {
+        throw new HttpError(409, "This idempotency key was already used for another request.");
+      }
+      return publicCommand(existing);
+    }
+  }
+  return publicCommand(queueCommand(nodeId, roomId, input.type, input.payload, idempotencyKey, false));
+}
+function listApprovals(url, scope) {
+  const rawStatus = (url.searchParams.get("status") || "").trim();
+  if (rawStatus && !isApprovalStatus(rawStatus)) throw new HttpError(400, "status is invalid.");
+  const limit = Math.min(200, Math.max(1, Number(url.searchParams.get("limit")) || 100));
+  const scopeWhere = scope ? "a.node_id = ? AND a.room_id = ?" : "";
+  const scopeParams = scope ? [scope.nodeId, scope.roomId] : [];
+  const select = `
+    SELECT a.*, r.name AS room_name, n.name AS node_name
+    FROM approvals a
+    LEFT JOIN rooms r ON r.node_id = a.node_id AND r.room_id = a.room_id
+    LEFT JOIN nodes n ON n.id = a.node_id
+  `;
+  let rows;
+  if (rawStatus) {
+    const where = [scopeWhere, "a.status = ?"].filter(Boolean).join(" AND ");
+    rows = db.prepare(`${select} WHERE ${where} ORDER BY a.updated_at DESC LIMIT ?`).all(...scopeParams, rawStatus, limit);
+  } else {
+    const pendingWhere = [scopeWhere, "a.status = 'pending'"].filter(Boolean).join(" AND ");
+    const pending = db.prepare(`${select} WHERE ${pendingWhere} ORDER BY a.updated_at DESC LIMIT ?`).all(...scopeParams, Math.min(limit, 100));
+    const decidedWhere = [scopeWhere, "a.status <> 'pending'"].filter(Boolean).join(" AND ");
+    const decided = db.prepare(`${select} WHERE ${decidedWhere} ORDER BY a.updated_at DESC LIMIT ?`).all(...scopeParams, Math.min(limit, 20));
+    rows = [...pending, ...decided];
+  }
+  const countWhere = [scopeWhere, "status = 'pending'"].filter(Boolean).join(" AND ");
+  const pendingCount = db.prepare(`SELECT count(*) AS n FROM approvals a WHERE ${countWhere}`).get(...scopeParams);
+  return { approvals: rows.map(publicApproval), pendingCount: pendingCount.n };
+}
+function decideApproval(nodeId, roomId, approvalId, req, body) {
+  const room = getRoom(nodeId, roomId);
+  if (room.sync_enabled !== 1) throw new HttpError(403, "Room sync was disabled. The stored copy is read-only.");
+  const row = approvalRow(nodeId, roomId, approvalId);
+  const approval = JSON.parse(row.payload_json);
+  const input = parseJson(body);
+  if (!isApprovalDecidePayload({
+    approvalId,
+    value: input.value,
+    message: input.message,
+    decisionId: input.decisionId,
+    expectedVersion: input.expectedVersion,
+    sourceIp: input.sourceIp
+  })) {
+    throw new HttpError(400, "The decision payload is invalid.");
+  }
+  const decisionId = input.decisionId;
+  const value = input.value;
+  const message = typeof input.message === "string" ? input.message.trim() : "";
+  const expectedVersion = typeof input.expectedVersion === "number" ? input.expectedVersion : void 0;
+  const idempotencyKey = `approval.decide:${decisionId}`;
+  const existing = db.prepare("SELECT * FROM commands WHERE node_id = ? AND idempotency_key = ?").get(nodeId, idempotencyKey);
+  if (existing) {
+    let previous = {};
+    try {
+      previous = JSON.parse(existing.payload_json);
+    } catch {
+    }
+    if (previous.approvalId !== approvalId || previous.value !== value) {
+      throw new HttpError(409, "This decision id was already used for another approval or value.");
+    }
+    return { command: publicCommand(existing), approval: publicApproval(row) };
+  }
+  if (approval.status !== "pending") {
+    throw new HttpError(409, `The approval is already ${approval.status}.`);
+  }
+  if (expectedVersion !== void 0 && expectedVersion !== approval.version) {
+    throw new HttpError(409, "The approval changed. Refresh before deciding.");
+  }
+  if (approval.kind === "approval" && value !== "approve" && value !== "deny") {
+    throw new HttpError(400, "An approval value must be approve or deny.");
+  }
+  if (approval.kind === "inquiry" && !value.trim()) {
+    throw new HttpError(400, "An inquiry needs an answer.");
+  }
+  const sourceIp = typeof req.socket.remoteAddress === "string" ? req.socket.remoteAddress.replace(/^::ffff:/, "") : void 0;
+  const payload = {
+    approvalId,
+    value,
+    decisionId,
+    ...message ? { message } : {},
+    ...expectedVersion !== void 0 ? { expectedVersion } : {},
+    ...sourceIp ? { sourceIp } : {}
+  };
+  const command = queueCommand(nodeId, roomId, "approval.decide", payload, idempotencyKey, true);
+  console.log(`Agent Rooms Hub: approval decision queued ${command.id} ${approvalId} (${decisionId})`);
+  return { command: publicCommand(command), approval: publicApproval(row) };
 }
 function expireCommands() {
   const now = Date.now();
@@ -1220,8 +1769,8 @@ async function route(req, res) {
   }
   if ((url.pathname === "/" || url.pathname === "/index.html") && method === "GET") {
     try {
-      const nonce = randomBytes2(18).toString("base64");
-      const page = (await fs.readFile(path.join(publicDir, "index.html"), "utf8")).replace("<script>", `<script nonce="${nonce}">`);
+      const nonce = randomBytes3(18).toString("base64");
+      const page = (await fs2.readFile(path2.join(publicDir, "index.html"), "utf8")).replace("<script>", `<script nonce="${nonce}">`);
       res.writeHead(200, {
         "content-type": "text/html; charset=utf-8",
         "content-length": Buffer.byteLength(page),
@@ -1229,7 +1778,7 @@ async function route(req, res) {
         "x-content-type-options": "nosniff",
         "x-frame-options": "DENY",
         "referrer-policy": "no-referrer",
-        "content-security-policy": `default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'nonce-${nonce}'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`
+        "content-security-policy": `default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'nonce-${nonce}'; img-src 'self' data:; connect-src 'self'; worker-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`
       });
       res.end(page);
     } catch {
@@ -1240,6 +1789,77 @@ async function route(req, res) {
   if (url.pathname === "/favicon.ico" && method === "GET") {
     res.writeHead(204);
     res.end();
+    return;
+  }
+  if (method === "GET" && ["/manifest.webmanifest", "/sw.js", "/icon-192.png", "/icon-512.png", "/apple-touch-icon.png"].includes(url.pathname)) {
+    const name = url.pathname.slice(1);
+    const types = {
+      "manifest.webmanifest": "application/manifest+json",
+      "sw.js": "text/javascript; charset=utf-8",
+      "icon-192.png": "image/png",
+      "icon-512.png": "image/png",
+      "apple-touch-icon.png": "image/png"
+    };
+    try {
+      const body = await fs2.readFile(path2.join(publicDir, name));
+      res.writeHead(200, {
+        "content-type": types[name],
+        "content-length": body.length,
+        "cache-control": name === "sw.js" ? "no-cache" : "no-store",
+        "x-content-type-options": "nosniff",
+        ...name === "sw.js" ? { "service-worker-allowed": "/" } : {}
+      });
+      res.end(body);
+    } catch {
+      json(res, 404, { error: `${name} is not installed.` });
+    }
+    return;
+  }
+  if (url.pathname === "/v1/push/public-key" && method === "GET") {
+    json(res, 200, { publicKey: vapid.publicKey });
+    return;
+  }
+  if (url.pathname === "/v1/push/subscribe" && method === "POST") {
+    if (!isAdmin(req)) throw new HttpError(401, "Admin credentials are required.");
+    let subscription;
+    try {
+      subscription = normalizePushSubscription(parseJson(await readBody(req)));
+    } catch (error) {
+      throw new HttpError(400, error instanceof Error ? error.message : "A push subscription is invalid.");
+    }
+    const now = Date.now();
+    db.prepare(`
+      INSERT INTO push_subscriptions (endpoint, p256dh, auth, created_at, updated_at, expiration_time, user_agent)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(endpoint) DO UPDATE SET
+        p256dh = excluded.p256dh,
+        auth = excluded.auth,
+        updated_at = excluded.updated_at,
+        expiration_time = excluded.expiration_time,
+        user_agent = excluded.user_agent
+    `).run(
+      subscription.endpoint,
+      subscription.p256dh,
+      subscription.auth,
+      now,
+      now,
+      subscription.expirationTime,
+      String(req.headers["user-agent"] || "").slice(0, 300)
+    );
+    json(res, 201, { ok: true });
+    return;
+  }
+  if (url.pathname === "/v1/push/unsubscribe" && method === "POST") {
+    if (!isAdmin(req)) throw new HttpError(401, "Admin credentials are required.");
+    const input = parseJson(await readBody(req));
+    if (typeof input.endpoint !== "string" || !input.endpoint) throw new HttpError(400, "endpoint is required.");
+    db.prepare("DELETE FROM push_subscriptions WHERE endpoint = ?").run(input.endpoint);
+    json(res, 200, { ok: true });
+    return;
+  }
+  if (url.pathname === "/v1/push/test" && method === "POST") {
+    if (!isAdmin(req)) throw new HttpError(401, "Admin credentials are required.");
+    json(res, 201, await sendTestPush());
     return;
   }
   if (url.pathname === "/health" && method === "GET") {
@@ -1263,6 +1883,40 @@ async function route(req, res) {
   }
   if (url.pathname.startsWith("/v1/admin/")) {
     if (!isAdmin(req)) throw new HttpError(401, "Admin credentials are required.");
+    if (url.pathname === "/v1/admin/approvals" && method === "GET") {
+      json(res, 200, listApprovals(url));
+      return;
+    }
+    const approvalDecide = url.pathname.match(/^\/v1\/admin\/rooms\/([^/]+)\/([^/]+)\/approvals\/([^/]+)\/decide$/);
+    if (approvalDecide && method === "POST") {
+      json(res, 200, decideApproval(
+        decodeURIComponent(approvalDecide[1]),
+        decodeURIComponent(approvalDecide[2]),
+        decodeURIComponent(approvalDecide[3]),
+        req,
+        await readBody(req)
+      ));
+      return;
+    }
+    const approvalDetail = url.pathname.match(/^\/v1\/admin\/rooms\/([^/]+)\/([^/]+)\/approvals\/([^/]+)$/);
+    if (approvalDetail && method === "GET") {
+      json(res, 200, {
+        approval: publicApproval(approvalRow(
+          decodeURIComponent(approvalDetail[1]),
+          decodeURIComponent(approvalDetail[2]),
+          decodeURIComponent(approvalDetail[3])
+        ))
+      });
+      return;
+    }
+    const approvalList = url.pathname.match(/^\/v1\/admin\/rooms\/([^/]+)\/([^/]+)\/approvals$/);
+    if (approvalList && method === "GET") {
+      json(res, 200, listApprovals(url, {
+        nodeId: decodeURIComponent(approvalList[1]),
+        roomId: decodeURIComponent(approvalList[2])
+      }));
+      return;
+    }
     if (url.pathname === "/v1/admin/nodes" && method === "GET") {
       json(res, 200, { nodes: listNodes() });
       return;
@@ -1270,7 +1924,7 @@ async function route(req, res) {
     const revoke = url.pathname.match(/^\/v1\/admin\/nodes\/([^/]+)\/revoke$/);
     if (revoke && method === "POST") {
       const nodeId = decodeURIComponent(revoke[1]);
-      const changed = db.prepare("UPDATE nodes SET secret_hash = ?, last_seen_at = 0 WHERE id = ?").run(hash(randomBytes2(32).toString("hex")), nodeId);
+      const changed = db.prepare("UPDATE nodes SET secret_hash = ?, last_seen_at = 0 WHERE id = ?").run(hash(randomBytes3(32).toString("hex")), nodeId);
       if (!changed.changes) throw new HttpError(404, "Node not found.");
       db.prepare("UPDATE rooms SET sync_enabled = 0 WHERE node_id = ?").run(nodeId);
       db.prepare("UPDATE commands SET status = 'rejected', completed_at = ?, error = 'Node access was revoked.' WHERE node_id = ? AND status IN ('queued', 'running')").run(Date.now(), nodeId);

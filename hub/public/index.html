@@ -4,6 +4,13 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="color-scheme" content="light dark">
+<meta name="theme-color" content="#0f766e">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Agent Rooms">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <title>Agent Rooms · Remote</title>
 <style>
   :root {
@@ -368,6 +375,133 @@
   .toast.error { background: var(--danger); color: #fff; }
   .toast.ok { background: var(--ok); color: #fff; }
 
+  .inbox-entry {
+    display: inline-flex; align-items: center; gap: 7px; min-height: 44px;
+    border: 1px solid var(--line); background: var(--panel); color: var(--text);
+    border-radius: 9px; padding: 0 12px; font-weight: 650; touch-action: manipulation;
+  }
+  .inbox-entry:hover { background: var(--panel-2); }
+  .inbox-entry .count {
+    display: inline-flex; align-items: center; justify-content: center;
+    min-width: 20px; height: 20px; padding: 0 6px; border-radius: 999px;
+    background: var(--warning); color: #fff; font-size: 11px; font-weight: 800; line-height: 1;
+  }
+  .inbox-entry .count.zero { background: var(--panel-2); color: var(--muted); }
+  .room-approvals-badge {
+    display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+    min-height: 32px; padding: 3px 11px; border: 1px solid transparent; border-radius: 999px;
+    background: var(--warning-soft); color: var(--warning); font-size: 12px; font-weight: 700;
+    cursor: pointer; touch-action: manipulation;
+  }
+  .room-approvals-badge:hover { border-color: var(--warning); }
+  .room-approvals-badge.hidden { display: none !important; }
+
+  .approvals { max-width: 1080px; margin: 0 auto; padding: 18px 0 40px; }
+  .approvals-head {
+    display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-start;
+    justify-content: space-between; padding: 4px 0 14px;
+  }
+  .approvals-kicker { color: var(--muted); font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+  .approvals-head h1 { margin: 4px 0 3px; font-size: clamp(21px, 3vw, 28px); letter-spacing: -.02em; }
+  .approvals-sub { color: var(--muted); font-size: 12.5px; display: flex; flex-wrap: wrap; gap: 5px 12px; }
+  .approvals-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; justify-content: flex-end; }
+  .push-note { color: var(--muted); font-size: 12px; max-width: 340px; line-height: 1.45; }
+  .approvals-grid {
+    display: grid; grid-template-columns: minmax(280px, 380px) minmax(0, 1fr);
+    gap: 14px; align-items: start;
+  }
+  .approval-list { display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+  .approval-item {
+    width: 100%; min-height: 64px; text-align: left; background: var(--panel);
+    border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px;
+    color: var(--text); touch-action: manipulation;
+  }
+  .approval-item:hover { border-color: var(--accent); }
+  .approval-item.active { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+  .approval-item .item-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .approval-item .title { display: block; font-weight: 700; margin: 5px 0 3px; overflow-wrap: anywhere; }
+  .approval-item .sub { display: block; color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+  .approval-item .deadline { color: var(--muted); font-size: 11.5px; white-space: nowrap; }
+  .approval-item .deadline.soon { color: var(--danger); font-weight: 700; }
+  .status-chip {
+    display: inline-flex; align-items: center; border-radius: 999px; padding: 2px 8px;
+    font-size: 10.5px; font-weight: 800; letter-spacing: .02em; text-transform: uppercase;
+    background: var(--panel-2); color: var(--muted); white-space: nowrap;
+  }
+  .status-chip.pending { background: var(--warning-soft); color: var(--warning); }
+  .status-chip.approved { background: var(--ok-soft); color: var(--ok); }
+  .status-chip.denied { background: var(--danger-soft); color: var(--danger); }
+  .status-chip.answered { background: var(--info-soft); color: var(--info); }
+  .status-chip.expired, .status-chip.cancelled { background: var(--panel-2); color: var(--muted); }
+  .approval-detail-panel {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 14px;
+    padding: 18px; min-height: 240px; min-width: 0;
+  }
+  .approval-detail-panel h1 { margin: 8px 0; font-size: clamp(18px, 2.6vw, 24px); overflow-wrap: anywhere; }
+  .approval-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .approval-back { display: none; }
+  .approval-jump { margin-top: 8px; }
+  .approval-detail-meta { color: var(--muted); font-size: 12.5px; display: flex; flex-wrap: wrap; gap: 5px 12px; }
+  .approval-body { margin: 14px 0; line-height: 1.6; overflow-wrap: anywhere; }
+  .approval-body .mention { color: var(--accent); font-weight: 600; }
+  .approval-options { display: flex; flex-direction: column; gap: 8px; margin: 12px 0; }
+  .approval-option {
+    min-height: 44px; display: flex; align-items: center; gap: 9px; text-align: left;
+    border: 1px solid var(--line); border-radius: 10px; background: var(--panel);
+    padding: 10px 12px; color: var(--text); touch-action: manipulation;
+  }
+  .approval-option:hover { border-color: var(--accent); }
+  .approval-option.selected { border-color: var(--accent); background: var(--accent-soft); }
+  .approval-field { display: block; margin-top: 12px; color: var(--muted); font-size: 12.5px; font-weight: 600; }
+  .approval-field textarea, .approval-field input {
+    display: block; width: 100%; margin-top: 5px; border: 1px solid var(--line);
+    border-radius: 9px; background: var(--panel); color: var(--text); padding: 9px 10px;
+    min-height: 64px; resize: vertical;
+  }
+  .approval-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 13px; }
+  .approval-submit-status {
+    margin-top: 11px; padding: 8px 11px; border-radius: 9px; font-size: 12.5px;
+    background: var(--info-soft); color: var(--info); border: 1px solid transparent; overflow-wrap: anywhere;
+  }
+  .approval-submit-status.error { background: var(--danger-soft); color: var(--danger); }
+  .approval-submit-status.ok { background: var(--ok-soft); color: var(--ok); }
+  .approval-decision {
+    margin-top: 14px; padding: 12px; border-radius: 10px; background: var(--panel-2);
+    font-size: 13px; line-height: 1.55; overflow-wrap: anywhere;
+  }
+  .approval-decision b { color: var(--text); }
+  .approval-decision .command { font: 11.5px/1.5 var(--mono); color: var(--muted); word-break: break-all; }
+  .approval-empty { color: var(--muted); font-size: 13px; padding: 18px 4px; }
+  .approval-back { margin-bottom: 10px; }
+
+  @media (prefers-color-scheme: dark) {
+    .inbox-entry .count { color: #1a1302; }
+  }
+
+  @media (max-width: 820px) {
+    #app.approvals-open .sidebar { display: none !important; }
+    #app.approvals-open .main {
+      display: block !important;
+      padding: 0 13px max(26px, calc(16px + env(safe-area-inset-bottom, 0px)));
+      overflow: visible;
+    }
+    #app.approvals-open .approvals-grid { grid-template-columns: 1fr; }
+    #app.approvals-open .approvals.detail-open .approval-list { display: none !important; }
+    #app.approvals-open .approvals:not(.detail-open) .approval-detail-panel { display: none !important; }
+    .approvals { padding-top: 8px; }
+    .approvals-head { align-items: stretch; }
+    .approvals-actions { justify-content: flex-start; }
+    .room-approvals-badge { min-height: 44px; }
+    .approval-item, .approval-option, .approval-actions button { min-height: 44px; }
+    .approval-back { display: inline-flex; }
+  }
+
+  @media (max-width: 480px) {
+    .brand > span:last-child { display: none !important; }
+    .top { gap: 6px; }
+    .inbox-entry { padding: 0 9px; gap: 5px; }
+  }
+
   @media (max-width: 820px) {
     .top { padding-left: max(12px, env(safe-area-inset-left, 0px)); padding-right: max(12px, env(safe-area-inset-right, 0px)); gap: 8px; }
     .summary { display: none; }
@@ -441,8 +575,8 @@
     #app.in-room .sidebar {
       display: none !important;
     }
-    #app:has(#room.hidden) .sidebar,
-    #app:not(.in-room) .sidebar {
+    #app:has(#room.hidden):not(.approvals-open) .sidebar,
+    #app:not(.in-room):not(.approvals-open) .sidebar {
       display: block !important;
       height: calc(100vh - 58px - env(safe-area-inset-top, 0px));
       max-height: calc(100vh - 58px - env(safe-area-inset-top, 0px)) !important;
@@ -452,12 +586,18 @@
       padding: 12px 12px calc(24px + env(safe-area-inset-bottom, 0px));
       -webkit-overflow-scrolling: touch;
     }
-    #app:has(#room.hidden) .main,
-    #app:not(.in-room) .main {
+    #app:has(#room.hidden):not(.approvals-open) .main,
+    #app:not(.in-room):not(.approvals-open) .main {
       display: none !important;
     }
     #app:has(#room:not(.hidden)) .main,
     #app.in-room .main {
+      display: block !important;
+      padding: 0 13px max(26px, calc(16px + env(safe-area-inset-bottom, 0px)));
+      overflow: visible;
+    }
+    #app.approvals-open .sidebar { display: none !important; }
+    #app.approvals-open .main {
       display: block !important;
       padding: 0 13px max(26px, calc(16px + env(safe-area-inset-bottom, 0px)));
       overflow: visible;
@@ -589,6 +729,9 @@
     <span class="top-room-name" id="top-room-name"></span>
   </div>
   <div class="spacer"></div>
+  <button class="inbox-entry hidden" id="approvals-open" type="button" aria-label="Open the approval inbox">
+    <span>待批</span><b class="count zero" id="approvals-count">0</b>
+  </button>
   <div class="summary" id="summary"></div>
   <button class="icon-btn" id="refresh" title="Refresh" aria-label="Refresh">↻</button>
   <button class="icon-btn" id="add-node" title="Add a machine" aria-label="Add a machine">+</button>
@@ -625,6 +768,7 @@
           <h1 id="room-name"></h1>
           <div class="room-meta" id="room-meta"></div>
           <div class="members" id="members"></div>
+          <button class="room-approvals-badge hidden" id="room-approvals-badge" type="button">待批 <b id="room-approvals-count">0</b></button>
           <div class="cmd-status hidden" id="cmd-status"></div>
           <button class="secondary hidden" id="purge-copy" type="button">Delete stored Hub copy…</button>
         </div>
@@ -673,6 +817,29 @@
           </div>
         </section>
       </div>
+      <div id="approvals" class="approvals hidden">
+        <div class="approvals-head">
+          <div>
+            <div class="approvals-kicker">Approval inbox</div>
+            <h1>待批 <span id="approvals-head-count">0</span></h1>
+            <div class="approvals-sub" id="approvals-sub"></div>
+          </div>
+          <div class="approvals-actions">
+            <span id="push-hint" class="push-note hidden"></span>
+            <button id="push-enable" class="secondary hidden" type="button">开启推送</button>
+            <button id="push-test" class="secondary hidden" type="button">测试推送</button>
+            <button id="approvals-all" class="secondary hidden" type="button">全部房间</button>
+            <button id="approvals-refresh" class="secondary" type="button">刷新</button>
+            <button id="approvals-close" class="secondary" type="button">返回</button>
+          </div>
+        </div>
+        <div class="approvals-grid" id="approvals-grid">
+          <div class="approval-list" id="approval-list"></div>
+          <div class="approval-detail-panel" id="approval-detail-panel">
+            <div class="approval-empty">选择一条待批查看详情。</div>
+          </div>
+        </div>
+      </div>
     </main>
   </div>
 </div>
@@ -709,6 +876,23 @@
     commandKeys: new Map(),
     nodes: [],
     rooms: [],
+    pendingApprovals: [],
+    approvalSig: '',
+    approvalsOpen: false,
+    approvalsScope: null,
+    approvals: [],
+    approvalsSelected: null,
+    approvalNotice: null,
+    approvalBusy: false,
+    approvalDecisionIds: new Map(),
+    approvalChoice: '',
+    approvalNote: '',
+    approvalFreeAnswer: '',
+    approvalFormKey: '',
+    approvalsReturn: null,
+    pushSupported: false,
+    pushEnabled: false,
+    swRegistration: null,
     nodeId: '',
     roomId: '',
     detail: null,
@@ -778,6 +962,25 @@
     return !node || node.status === 'offline' || currentRoom()?.syncEnabled === false;
   };
 
+  const approvalKey = (nodeId, roomId) => String(nodeId || '') + '/' + String(roomId || '');
+  const roomApprovalCount = (nodeId, roomId) => state.pendingApprovals.filter(
+    (approval) => approval.nodeId === nodeId && approval.roomId === roomId,
+  ).length;
+  const roomsWithPending = () => {
+    const counts = new Map();
+    for (const approval of state.pendingApprovals) {
+      const key = approvalKey(approval.nodeId, approval.roomId);
+      counts.set(key, (counts.get(key) || 0) + 1);
+    }
+    return counts;
+  };
+  const setAppBadge = (count) => {
+    try {
+      if (count > 0 && typeof navigator.setAppBadge === 'function') navigator.setAppBadge(count).catch(() => {});
+      else if (count <= 0 && typeof navigator.clearAppBadge === 'function') navigator.clearAppBadge().catch(() => {});
+    } catch { /* Badging is optional. */ }
+  };
+
   const setHash = () => {
     if (!state.nodeId || !state.roomId) {
       history.replaceState(null, '', location.pathname + location.search);
@@ -786,9 +989,26 @@
     history.replaceState(null, '', '#n=' + enc(state.nodeId) + '&r=' + enc(state.roomId));
   };
 
+  const setApprovalsHash = (scope) => {
+    const value = scope
+      ? '#room=' + enc(scope.nodeId + '/' + scope.roomId) + '&tab=approvals'
+      : '#tab=approvals';
+    history.replaceState(null, '', value);
+  };
+
   const parseHash = () => {
     const params = new URLSearchParams(location.hash.replace(/^#/, ''));
-    return { nodeId: params.get('n') || '', roomId: params.get('r') || '' };
+    let nodeId = params.get('n') || '';
+    let roomId = params.get('r') || '';
+    const room = params.get('room') || '';
+    if (room) {
+      const cut = room.indexOf('/');
+      if (cut > 0) {
+        nodeId = room.slice(0, cut);
+        roomId = room.slice(cut + 1);
+      }
+    }
+    return { nodeId, roomId, tab: params.get('tab') || '' };
   };
 
   const getDistanceToBottom = () => {
@@ -846,6 +1066,17 @@
     state.csrf = '';
     state.nodes = [];
     state.rooms = [];
+    state.pendingApprovals = [];
+    state.approvalsOpen = false;
+    state.approvalsScope = null;
+    state.approvals = [];
+    state.approvalsSelected = null;
+    state.approvalNotice = null;
+    state.approvalChoice = '';
+    state.approvalNote = '';
+    state.approvalFreeAnswer = '';
+    state.approvalFormKey = '';
+    state.approvalsReturn = null;
     state.detail = null;
     state.nodeId = '';
     state.roomId = '';
@@ -854,6 +1085,18 @@
     $('#modal').classList.add('hidden');
     $('#token-box').textContent = '';
     $('#token-box').dataset.snippet = '';
+    $('#approvals').classList.add('hidden');
+    $('#app').classList.remove('approvals-open');
+    $('#approvals-open').classList.add('hidden');
+    $('#approvals-count').textContent = '0';
+    $('#approvals-count').classList.add('zero');
+    $('#push-enable').classList.add('hidden');
+    $('#push-test').classList.add('hidden');
+    $('#push-hint').classList.add('hidden');
+    state.pushSupported = false;
+    state.pushEnabled = false;
+    state.swRegistration = null;
+    setAppBadge(0);
     $('#app').classList.add('hidden');
     document.body.classList.remove('in-room');
     $('.top')?.classList.remove('in-room');
@@ -873,8 +1116,10 @@
       $('#token').value = '';
       $('#login').classList.add('hidden');
       $('#app').classList.remove('hidden');
+      $('#approvals-open').classList.remove('hidden');
       $('#login-error').textContent = '';
       await loadAll();
+      await initPushUi();
     } catch (error) {
       state.authenticated = false;
       $('#login-error').textContent = error.message;
@@ -930,15 +1175,31 @@
   };
 
   const loadAll = async () => {
-    const [nodes, rooms] = await Promise.all([
+    const [nodes, rooms, pending] = await Promise.all([
       api('/v1/admin/nodes'),
       api('/v1/admin/rooms'),
+      api('/v1/admin/approvals?status=pending&limit=100'),
     ]);
     state.nodes = Array.isArray(nodes?.nodes) ? nodes.nodes : [];
     state.rooms = Array.isArray(rooms?.rooms) ? rooms.rooms : [];
+    state.pendingApprovals = Array.isArray(pending?.approvals) ? pending.approvals : [];
     syncReadCountsInit();
     renderSummary();
+    renderApprovalBadges();
     renderSidebar();
+    if (state.approvalsOpen) {
+      await refreshApprovals(false);
+      return;
+    }
+    const wanted = parseHash();
+    if (wanted.tab === 'approvals') {
+      const scope = wanted.nodeId && wanted.roomId
+        && state.rooms.some((room) => room.nodeId === wanted.nodeId && room.roomId === wanted.roomId)
+        ? { nodeId: wanted.nodeId, roomId: wanted.roomId }
+        : null;
+      await openApprovals(scope, false);
+      return;
+    }
     const isNarrow = window.innerWidth <= 820;
     if (isNarrow) {
       // 窄屏（<=820px）下任何路径都不得自动进房：登录、刷新、轮询、新消息、重渲染都不行，只有用户点击房间才进。
@@ -951,7 +1212,6 @@
         }
       }
     } else {
-      const wanted = parseHash();
       if (wanted.nodeId && wanted.roomId && state.rooms.some((room) => room.nodeId === wanted.nodeId && room.roomId === wanted.roomId)) {
         if (state.nodeId !== wanted.nodeId || state.roomId !== wanted.roomId) await selectRoom(wanted.nodeId, wanted.roomId, false);
       } else if (state.nodeId && state.roomId) {
@@ -969,6 +1229,29 @@
     $('#room-total').textContent = state.rooms.length ? String(state.rooms.length) : '';
   };
 
+  const renderApprovalBadges = () => {
+    const total = state.pendingApprovals.length;
+    const top = $('#approvals-count');
+    if (top) {
+      top.textContent = String(total);
+      top.classList.toggle('zero', total === 0);
+    }
+    const button = $('#approvals-open');
+    if (button) {
+      button.setAttribute('aria-label', total > 0 ? `Open the approval inbox, ${total} pending` : 'Open the approval inbox');
+    }
+    const roomCount = state.nodeId && state.roomId ? roomApprovalCount(state.nodeId, state.roomId) : 0;
+    const roomBadge = $('#room-approvals-badge');
+    if (roomBadge) {
+      roomBadge.classList.toggle('hidden', roomCount === 0);
+      const roomNumber = $('#room-approvals-count');
+      if (roomNumber) roomNumber.textContent = String(roomCount);
+      roomBadge.setAttribute('aria-label', roomCount > 0 ? `Room approval inbox, ${roomCount} pending` : 'Room approval inbox');
+    }
+    setAppBadge(total);
+    renderSidebar();
+  };
+
   const updateRoomButtonsInPlace = () => {
     const host = $('#nodes');
     if (!host) return;
@@ -983,20 +1266,22 @@
       button.classList.toggle('active', active);
 
       const waiting = room.members.some((member) => member.runtime === 'waiting');
+      const pending = roomApprovalCount(room.nodeId, room.roomId);
       const nameEl = button.querySelector('.name');
       if (nameEl) {
+        const label = pending > 0 ? '待批 ' + pending : (waiting ? 'approval' : '');
         let waitingEl = nameEl.querySelector('.approval-badge');
-        if (waiting && !waitingEl) {
+        if (label && !waitingEl) {
           waitingEl = document.createElement('span');
           waitingEl.className = 'mini approval-badge';
           waitingEl.style.cssText = 'background:var(--warning-soft);color:var(--warning);border-color:transparent';
-          waitingEl.textContent = 'approval';
           const unreadEl = nameEl.querySelector('.unread-badge');
           if (unreadEl) nameEl.insertBefore(waitingEl, unreadEl);
           else nameEl.appendChild(waitingEl);
-        } else if (!waiting && waitingEl) {
+        } else if (!label && waitingEl) {
           waitingEl.remove();
         }
+        if (waitingEl && waitingEl.textContent !== label) waitingEl.textContent = label;
 
         const key = nodeId + '/' + roomId;
         const read = readCounts[key] ?? room.messageCount;
@@ -1048,11 +1333,14 @@
     const existingButtons = host.querySelectorAll('.room-btn');
     const currentKeys = state.rooms.map((r) => r.nodeId + '/' + r.roomId).join(',');
     const domKeys = Array.from(existingButtons).map((b) => (b.dataset.node || '') + '/' + (b.dataset.room || '')).join(',');
+    const approvalSig = state.rooms.map((room) => roomApprovalCount(room.nodeId, room.roomId)).join(',');
 
-    if (existingButtons.length === state.rooms.length && currentKeys === domKeys && existingButtons.length > 0) {
+    if (existingButtons.length === state.rooms.length && currentKeys === domKeys && existingButtons.length > 0
+      && state.approvalSig === approvalSig) {
       updateRoomButtonsInPlace();
       return;
     }
+    state.approvalSig = approvalSig;
 
     const readCounts = getReadCounts();
     host.innerHTML = state.nodes.map((node) => {
@@ -1060,6 +1348,7 @@
       const roomHtml = rooms.map((room) => {
         const active = room.nodeId === state.nodeId && room.roomId === state.roomId;
         const waiting = room.members.some((member) => member.runtime === 'waiting');
+        const pending = roomApprovalCount(room.nodeId, room.roomId);
         const last = room.lastMessage?.text || 'No messages yet';
         const key = node.id + '/' + room.roomId;
         const read = readCounts[key] ?? room.messageCount;
@@ -1067,10 +1356,12 @@
         const unreadHtml = unread > 0
           ? '<span class="unread-badge" aria-label="' + unread + ' unread messages">' + (unread > 99 ? '99+' : unread) + '</span>'
           : '<span class="unread-badge hidden"></span>';
+        const approvalHtml = pending > 0
+          ? '<span class="mini approval-badge" style="background:var(--warning-soft);color:var(--warning);border-color:transparent">待批 ' + pending + '</span>'
+          : (waiting ? '<span class="mini approval-badge" style="background:var(--warning-soft);color:var(--warning);border-color:transparent">approval</span>' : '');
         return '<button class="room-btn' + (active ? ' active' : '') + '" data-node="' + esc(node.id) + '" data-room="' + esc(room.roomId) + '">' +
           '<div class="name"><span class="room-name-text">' + esc(room.name) + '</span>' +
-          (waiting ? ' <span class="mini approval-badge" style="background:var(--warning-soft);color:var(--warning);border-color:transparent">approval</span>' : '') +
-          unreadHtml + '</div>' +
+          approvalHtml + unreadHtml + '</div>' +
           '<div class="preview">' + esc(last.slice(0, 90)) + '</div>' +
           '<div class="badges"><span class="mini">' + room.members.length + ' members</span><span class="mini">' + room.messageCount + ' msgs</span>' +
           (room.ticketCount ? '<span class="mini">' + room.ticketCount + ' tickets</span>' : '') + '</div>' +
@@ -1096,6 +1387,7 @@
     hideNewMsgBadge();
     const topName = $('#top-room-name');
     if (topName) topName.textContent = '';
+    $('#room-approvals-badge').classList.add('hidden');
     $('#room').classList.add('hidden');
     $('#empty').classList.remove('hidden');
     $('#app').classList.remove('in-room');
@@ -1125,6 +1417,16 @@
   };
 
   const selectRoom = async (nodeId, roomId, push) => {
+    if (state.approvalsOpen) {
+      state.approvalsOpen = false;
+      state.approvalsScope = null;
+      state.approvalsSelected = null;
+      state.approvalNotice = null;
+      state.approvalsReturn = null;
+      $('#approvals').classList.add('hidden');
+      $('#approvals').classList.remove('detail-open');
+      $('#app').classList.remove('approvals-open');
+    }
     const sidebar = $('.sidebar');
     if (sidebar && sidebar.scrollTop > 0) state.sidebarScrollTop = sidebar.scrollTop;
     if (window.scrollY > 0) state.windowScrollY = window.scrollY;
@@ -1182,11 +1484,17 @@
     const nodeId = state.nodeId;
     const roomId = state.roomId;
     try {
-      const overview = await Promise.all([api('/v1/admin/nodes'), api('/v1/admin/rooms')]);
+      const overview = await Promise.all([
+        api('/v1/admin/nodes'),
+        api('/v1/admin/rooms'),
+        api('/v1/admin/approvals?status=pending&limit=100'),
+      ]);
       state.nodes = overview[0].nodes;
       state.rooms = overview[1].rooms;
+      state.pendingApprovals = Array.isArray(overview[2]?.approvals) ? overview[2].approvals : [];
       syncReadCountsInit();
       renderSummary();
+      renderApprovalBadges();
       const detail = await api('/v1/admin/rooms/' + enc(nodeId) + '/' + enc(roomId));
       if (state.nodeId !== nodeId || state.roomId !== roomId) return;
       if (detail && Array.isArray(detail.messages)) {
@@ -1260,6 +1568,9 @@
     $('#tab-messages-n').textContent = room.messageCount;
     $('#tab-tickets-n').textContent = room.ticketCount;
     $('#tab-docs-n').textContent = room.docCount;
+    const roomPending = roomApprovalCount(room.nodeId, room.roomId);
+    $('#room-approvals-badge').classList.toggle('hidden', roomPending === 0);
+    $('#room-approvals-count').textContent = String(roomPending);
     const offline = nodeOffline();
     const purge = $('#purge-copy');
     purge.classList.toggle('hidden', room.syncEnabled !== false);
@@ -1301,7 +1612,11 @@
     }
     host.innerHTML = messages.map((message) => {
       if (message.author?.kind === 'system') {
-        return '<div class="msg system"><div class="bubble">' + renderText(message.text) + '<div class="msg-top" style="justify-content:center"><time>' + fmtTime(message.ts) + '</time></div></div></div>';
+        const approvalRequest = /^审批请求[:：]/.test(message.text) || Boolean(message.approvalId);
+        const action = approvalRequest
+          ? '<button class="secondary approval-jump" type="button" data-approval-jump="1">去处理</button>'
+          : '';
+        return '<div class="msg system"><div class="bubble">' + renderText(message.text) + action + '<div class="msg-top" style="justify-content:center"><time>' + fmtTime(message.ts) + '</time></div></div></div>';
       }
       const mine = message.author?.kind === 'user';
       const refs = (message.docRefs || []).map((doc) =>
@@ -1312,6 +1627,12 @@
         '<div class="msg-body"><div class="msg-top"><b>' + (mine ? esc(message.author?.handle || 'You') : '@' + esc(message.author?.handle)) + '</b><time title="' + esc(fmtFull(message.ts)) + '">' + fmtTime(message.ts) + '</time></div>' +
         '<div class="bubble">' + renderText(message.text) + refs + '</div></div></div>';
     }).join('');
+    host.querySelectorAll('[data-approval-jump]').forEach((button) => {
+      button.addEventListener('click', () => {
+        const room = currentRoom();
+        if (room) openApprovals({ nodeId: room.nodeId, roomId: room.roomId });
+      });
+    });
     if (atBottom) host.scrollTop = host.scrollHeight;
   };
 
@@ -1546,6 +1867,497 @@
       '<pre class="doc-body">' + esc(doc.content || '') + '</pre>';
   };
 
+  const approvalStatusLabel = (status) => ({
+    pending: '待批',
+    approved: '已批准',
+    denied: '已驳回',
+    answered: '已回答',
+    expired: '已过期',
+    cancelled: '已取消',
+  }[status] || status);
+
+  const approvalValueLabel = (approval, value) => {
+    if (value === 'approve') return '批准';
+    if (value === 'deny') return '驳回';
+    const option = (approval.options || []).find((entry) => entry.value === value);
+    return option ? option.label : value;
+  };
+
+  const approvalDeadline = (approval) => {
+    if (approval.status !== 'pending') return { text: fmtTime(approval.updatedAt), soon: false };
+    const left = approval.expiresAt - Date.now();
+    if (left <= 0) return { text: '已超时 · 待节点确认', soon: true };
+    if (left < 3_600_000) return { text: '剩 ' + Math.max(1, Math.ceil(left / 60_000)) + ' 分钟', soon: left < 15 * 60_000 };
+    return { text: '剩 ' + Math.ceil(left / 3_600_000) + ' 小时', soon: false };
+  };
+
+  const approvalScopeLabel = () => {
+    const scope = state.approvalsScope;
+    if (!scope) return '全部机器 · 所有房间';
+    const node = nodeById(scope.nodeId);
+    const room = state.rooms.find((entry) => entry.nodeId === scope.nodeId && entry.roomId === scope.roomId);
+    return (node ? node.name : scope.nodeId) + ' · ' + (room ? room.name : scope.roomId);
+  };
+
+  const approvalDetailPath = (approval) => '/v1/admin/rooms/' + enc(approval.nodeId) + '/' + enc(approval.roomId) + '/approvals/' + enc(approval.id);
+
+  const renderApprovalsHead = (pendingCount) => {
+    $('#approvals-head-count').textContent = String(pendingCount || 0);
+    $('#approvals-sub').innerHTML = '<span>' + esc(approvalScopeLabel()) + '</span><span>' + state.approvals.length + ' 条记录</span>';
+    $('#approvals-all').classList.toggle('hidden', !state.approvalsScope);
+    $('#approvals-close').textContent = state.approvalsReturn ? '返回房间' : '返回';
+  };
+
+  const renderApprovalList = () => {
+    const host = $('#approval-list');
+    if (!host) return;
+    if (!state.approvals.length) {
+      host.innerHTML = '<div class="approval-empty">这里还没有待批。Agent 发起审批后，会在 6 秒内出现在这里。</div>';
+      return;
+    }
+    host.innerHTML = state.approvals.map((approval) => {
+      const active = state.approvalsSelected
+        && state.approvalsSelected.id === approval.id
+        && state.approvalsSelected.nodeId === approval.nodeId
+        && state.approvalsSelected.roomId === approval.roomId;
+      const deadline = approvalDeadline(approval);
+      return '<button class="approval-item' + (active ? ' active' : '') + '" type="button" aria-pressed="' + (active ? 'true' : 'false') + '"' +
+        ' data-approval="' + esc(approval.id) + '" data-node="' + esc(approval.nodeId) + '" data-room="' + esc(approval.roomId) + '">' +
+        '<span class="item-top"><span class="status-chip ' + esc(approval.status) + '">' + esc(approvalStatusLabel(approval.status)) + '</span>' +
+        '<span class="deadline' + (deadline.soon ? ' soon' : '') + '">' + esc(deadline.text) + '</span></span>' +
+        '<span class="title">' + esc(approval.title) + '</span>' +
+        '<span class="sub">' + esc(approval.nodeName) + ' · ' + esc(approval.roomName) + ' · @' + esc(approval.requestedBy?.handle || '') + '</span>' +
+        '</button>';
+    }).join('');
+    host.querySelectorAll('[data-approval]').forEach((button) => {
+      button.addEventListener('click', () => {
+        void openApprovalDetail(button.dataset.node, button.dataset.room, button.dataset.approval);
+      });
+    });
+  };
+
+  const renderApprovalDetail = () => {
+    const panel = $('#approval-detail-panel');
+    if (!panel) return;
+    const approval = state.approvalsSelected;
+    if (!approval) {
+      panel.innerHTML = '<div class="approval-empty">选择一条待批查看详情。</div>';
+      return;
+    }
+    const pending = approval.status === 'pending';
+    const busy = state.approvalBusy;
+    const formKey = approval.nodeId + '/' + approval.roomId + '/' + approval.id;
+    if (state.approvalFormKey !== formKey) {
+      state.approvalFormKey = formKey;
+      state.approvalChoice = '';
+      state.approvalNote = '';
+      state.approvalFreeAnswer = '';
+    } else if (pending) {
+      const noteEl = $('#approval-note');
+      if (noteEl) state.approvalNote = noteEl.value;
+      const freeEl = $('#approval-free-answer');
+      if (freeEl) state.approvalFreeAnswer = freeEl.value;
+    }
+    const deadline = approvalDeadline(approval);
+    const notice = state.approvalNotice;
+    const noticeHtml = notice
+      ? '<div class="approval-submit-status ' + esc(notice.kind || '') + '">' + esc(notice.text)
+        + (notice.commandId ? '<br><span class="command">命令 ' + esc(notice.commandId) + '</span>' : '')
+        + '</div>'
+      : '';
+    const decision = approval.decision;
+    let decisionHtml = '';
+    if (decision) {
+      const by = decision.by?.kind === 'remote-admin' ? '远程管理员' : '面板用户';
+      decisionHtml = '<div class="approval-decision"><b>' + esc(approvalValueLabel(approval, decision.value)) + '</b> · ' +
+        esc(by) + ' @' + esc(decision.by?.handle || '') + ' · ' + esc(fmtFull(decision.at)) +
+        (decision.message ? '<div>备注：' + esc(decision.message) + '</div>' : '') +
+        (decision.commandId ? '<div class="command">命令 ' + esc(decision.commandId) + ' · 决定 ' + esc(decision.decisionId) + '</div>' : '') +
+        '</div>';
+    }
+    let formHtml = '';
+    if (pending) {
+      const note = '<label class="approval-field">备注（可选）<textarea id="approval-note" maxlength="2000" placeholder="给发起者的说明">' +
+        esc(state.approvalNote) + '</textarea></label>';
+      if (approval.kind === 'approval') {
+        formHtml = note + '<div class="approval-actions">' +
+          '<button class="primary" type="button" data-approval-value="approve"' + (busy ? ' disabled' : '') + '>批准</button>' +
+          '<button class="secondary" type="button" data-approval-value="deny"' + (busy ? ' disabled' : '') + '>驳回</button>' +
+          '</div>';
+      } else {
+        const options = (approval.options || []).map((option) =>
+          '<button class="approval-option' + (state.approvalChoice === option.value ? ' selected' : '') + '" type="button"' +
+          ' data-approval-option="' + esc(option.value) + '"' + (busy ? ' disabled' : '') + '>' + esc(option.label) + '</button>'
+        ).join('');
+        const freeLabel = (approval.options || []).length ? '其他回答（可选）' : '回答';
+        formHtml = (options ? '<div class="approval-options">' + options + '</div>' : '') +
+          '<label class="approval-field">' + freeLabel + '<input id="approval-free-answer" maxlength="2000" placeholder="输入回答" value="' + esc(state.approvalFreeAnswer) + '"></label>' +
+          note +
+          '<div class="approval-actions"><button class="primary" id="approval-submit-answer" type="button"' + (busy ? ' disabled' : '') + '>提交回答</button></div>';
+      }
+    }
+    panel.innerHTML = '<button class="secondary approval-back" id="approval-back" type="button">← 返回列表</button>' +
+      '<div class="approval-top"><span class="status-chip ' + esc(approval.status) + '">' + esc(approvalStatusLabel(approval.status)) + '</span>' +
+      '<span class="deadline' + (deadline.soon ? ' soon' : '') + '">' + esc(deadline.text) + '</span></div>' +
+      '<h1>' + esc(approval.title) + '</h1>' +
+      '<div class="approval-detail-meta"><span>' + esc(approval.nodeName) + ' · ' + esc(approval.roomName) + '</span>' +
+      '<span>发起 @' + esc(approval.requestedBy?.handle || '') + '</span><span>版本 v' + approval.version + '</span>' +
+      '<span>截止 ' + esc(fmtFull(approval.expiresAt)) + '</span></div>' +
+      (approval.body ? '<div class="approval-body">' + renderText(approval.body) + '</div>' : '') +
+      formHtml +
+      noticeHtml +
+      decisionHtml;
+    $('#approval-back')?.addEventListener('click', () => {
+      $('#approvals').classList.remove('detail-open');
+      if (window.innerWidth <= 820) {
+        state.approvalsSelected = null;
+        state.approvalNotice = null;
+        renderApprovalDetail();
+        renderApprovalList();
+      }
+    });
+    panel.querySelectorAll('[data-approval-option]').forEach((button) => {
+      button.addEventListener('click', () => {
+        state.approvalChoice = button.dataset.approvalOption || '';
+        panel.querySelectorAll('[data-approval-option]').forEach((entry) => {
+          entry.classList.toggle('selected', entry === button);
+        });
+        const free = $('#approval-free-answer');
+        if (free) free.value = '';
+      });
+    });
+    panel.querySelectorAll('[data-approval-value]').forEach((button) => {
+      button.addEventListener('click', () => { void submitApprovalDecision(button.dataset.approvalValue); });
+    });
+    $('#approval-submit-answer')?.addEventListener('click', () => {
+      const free = $('#approval-free-answer');
+      const value = state.approvalChoice || (free ? free.value.trim() : '');
+      if (!value) { toast('请选择一个选项或输入回答。', 'error'); return; }
+      void submitApprovalDecision(value);
+    });
+  };
+
+  const openApprovals = async (scope = null, updateHash = true) => {
+    if (!state.approvalsOpen && state.nodeId && state.roomId) {
+      state.approvalsReturn = { nodeId: state.nodeId, roomId: state.roomId };
+    }
+    state.approvalsOpen = true;
+    state.approvalsScope = scope && scope.nodeId && scope.roomId
+      ? { nodeId: scope.nodeId, roomId: scope.roomId }
+      : null;
+    state.approvalsSelected = null;
+    state.approvalNotice = null;
+    state.approvalChoice = '';
+    $('#approvals').classList.remove('hidden', 'detail-open');
+    $('#room').classList.add('hidden');
+    $('#empty').classList.add('hidden');
+    $('#app').classList.add('approvals-open');
+    $('#app').classList.remove('in-room');
+    document.body.classList.remove('in-room');
+    $('.top')?.classList.remove('in-room');
+    $('#approvals-close').textContent = state.approvalsReturn ? '返回房间' : '返回';
+    if (updateHash) setApprovalsHash(state.approvalsScope);
+    await refreshApprovals(true);
+    renderApprovalBadges();
+  };
+
+  const closeApprovals = async () => {
+    const back = state.approvalsReturn;
+    state.approvalsOpen = false;
+    state.approvalsScope = null;
+    state.approvalsSelected = null;
+    state.approvalNotice = null;
+    state.approvalChoice = '';
+    state.approvalsReturn = null;
+    $('#approvals').classList.add('hidden');
+    $('#approvals').classList.remove('detail-open');
+    $('#app').classList.remove('approvals-open');
+    const canReturn = back && state.rooms.some((room) => room.nodeId === back.nodeId && room.roomId === back.roomId);
+    if (canReturn) {
+      state.nodeId = back.nodeId;
+      state.roomId = back.roomId;
+      $('#empty').classList.add('hidden');
+      $('#room').classList.remove('hidden');
+      $('#app').classList.add('in-room');
+      document.body.classList.add('in-room');
+      $('.top')?.classList.add('in-room');
+      setHash();
+      renderSidebar();
+      await loadDetail(false);
+    } else {
+      state.nodeId = '';
+      state.roomId = '';
+      state.detail = null;
+      $('#empty').classList.remove('hidden');
+      setHash();
+      renderSidebar();
+    }
+    renderApprovalBadges();
+  };
+
+  const refreshApprovals = async (showErrors) => {
+    const scope = state.approvalsScope;
+    try {
+      const base = scope
+        ? '/v1/admin/rooms/' + enc(scope.nodeId) + '/' + enc(scope.roomId) + '/approvals'
+        : '/v1/admin/approvals';
+      const [list, pending] = await Promise.all([
+        api(base + '?limit=100'),
+        api('/v1/admin/approvals?status=pending&limit=100'),
+      ]);
+      state.approvals = Array.isArray(list?.approvals) ? list.approvals : [];
+      state.pendingApprovals = Array.isArray(pending?.approvals) ? pending.approvals : [];
+      if (state.approvalsSelected) {
+        const previous = state.approvalsSelected;
+        const fresh = state.approvals.find((item) => item.id === previous.id
+          && item.nodeId === previous.nodeId && item.roomId === previous.roomId);
+        if (fresh) {
+          const changed = previous.status !== fresh.status
+            || previous.version !== fresh.version
+            || previous.updatedAt !== fresh.updatedAt
+            || previous.decision?.at !== fresh.decision?.at;
+          state.approvalsSelected = fresh;
+          if (changed) renderApprovalDetail();
+          if (fresh.status !== 'pending') state.approvalDecisionIds.delete(fresh.id);
+        }
+      }
+      renderApprovalsHead(list?.pendingCount ?? state.pendingApprovals.length);
+      renderApprovalList();
+      if (!state.approvalsSelected) renderApprovalDetail();
+      renderApprovalBadges();
+    } catch (error) {
+      if (showErrors) toast(error.message, 'error');
+      if (scope && /not found/i.test(error.message)) {
+        state.approvalsScope = null;
+        setApprovalsHash(null);
+        await refreshApprovals(showErrors);
+      }
+    }
+  };
+
+  const openApprovalDetail = async (nodeId, roomId, approvalId) => {
+    try {
+      const answer = await api('/v1/admin/rooms/' + enc(nodeId) + '/' + enc(roomId) + '/approvals/' + enc(approvalId));
+      state.approvalsSelected = answer.approval;
+      state.approvalNotice = null;
+      state.approvalChoice = '';
+      $('#approvals').classList.add('detail-open');
+      renderApprovalList();
+      renderApprovalDetail();
+      if (window.innerWidth <= 820) {
+        setTimeout(() => {
+          document.querySelector('.main')?.scrollTo({ top: 0, behavior: 'auto' });
+          window.scrollTo({ top: 0, behavior: 'auto' });
+        }, 30);
+      }
+    } catch (error) {
+      toast(error.message, 'error');
+      renderApprovalDetail();
+    }
+  };
+
+  const waitForApprovalCommand = async (command) => {
+    let current = command;
+    for (let attempt = 0; attempt < 55; attempt += 1) {
+      if (['succeeded', 'failed', 'rejected', 'expired'].includes(current.status)) return current;
+      await sleep(700);
+      current = await api('/v1/admin/commands/' + enc(current.id));
+      if (attempt % 8 === 0) {
+        state.approvalNotice = {
+          text: current.status === 'running' ? '机器正在写入决定…' : '等待机器回执…（最长 30 秒）',
+          kind: '',
+        };
+        renderApprovalDetail();
+      }
+    }
+    return current;
+  };
+
+  const submitApprovalDecision = async (value) => {
+    if (state.approvalBusy) return;
+    const approval = state.approvalsSelected;
+    if (!approval || approval.status !== 'pending') return;
+    const cleaned = String(value || '').trim();
+    if (!cleaned) { toast('请选择一个回答。', 'error'); return; }
+    const note = ($('#approval-note')?.value || '').trim();
+    let decisionId = state.approvalDecisionIds.get(approval.id);
+    if (!decisionId) {
+      decisionId = crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + '-' + Math.random();
+      state.approvalDecisionIds.set(approval.id, decisionId);
+    }
+    state.approvalBusy = true;
+    state.approvalNotice = {
+      text: nodeById(approval.nodeId)?.status === 'offline'
+        ? '机器当前离线，决定已排队；30 秒内未取走会显示未送达。'
+        : '提交中，等待机器回执…',
+      kind: '',
+    };
+    renderApprovalDetail();
+    try {
+      const answer = await api(approvalDetailPath(approval) + '/decide', {
+        method: 'POST',
+        body: {
+          value: cleaned,
+          ...(note ? { message: note } : {}),
+          decisionId,
+          expectedVersion: approval.version,
+        },
+      });
+      const command = answer.command;
+      state.approvalNotice = { text: '已提交，等待机器回执…', kind: '', commandId: command?.id };
+      renderApprovalDetail();
+      const final = await waitForApprovalCommand(command);
+      if (final.status === 'succeeded') {
+        state.approvalNotice = { text: '已送达，机器已记录决定。', kind: 'ok', commandId: final.id };
+        await refreshApprovals(false);
+        renderApprovalDetail();
+        toast('决定已送达。', 'ok');
+      } else {
+        state.approvalDecisionIds.delete(approval.id);
+        const reason = final.error || (final.status === 'expired'
+          ? '节点离线或 30 秒内未取走命令，决定未送达。'
+          : '命令状态：' + final.status);
+        state.approvalNotice = {
+          text: reason + ' 命令 ' + final.id + '；可稍后刷新查看。',
+          kind: 'error',
+          commandId: final.id,
+        };
+        renderApprovalDetail();
+        toast('决定未送达；请检查节点后重试。', 'error');
+      }
+    } catch (error) {
+      if (/changed|already/i.test(error.message)) {
+        try {
+          const fresh = await api(approvalDetailPath(approval));
+          state.approvalsSelected = fresh.approval;
+        } catch { /* keep the current entity */ }
+      }
+      state.approvalNotice = { text: error.message, kind: 'error' };
+      renderApprovalDetail();
+      toast(error.message, 'error');
+    } finally {
+      state.approvalBusy = false;
+      renderApprovalDetail();
+    }
+  };
+
+  const base64UrlBytes = (value) => {
+    const padded = String(value || '').replace(/-/g, '+').replace(/_/g, '/');
+    const raw = atob(padded + '='.repeat((4 - padded.length % 4) % 4));
+    return Uint8Array.from(raw, (char) => char.charCodeAt(0));
+  };
+
+  const hidePushUi = () => {
+    $('#push-enable').classList.add('hidden');
+    $('#push-test').classList.add('hidden');
+  };
+
+  const renderPushUi = () => {
+    if (!state.pushSupported) {
+      hidePushUi();
+      return;
+    }
+    $('#push-hint').classList.add('hidden');
+    const enable = $('#push-enable');
+    enable.textContent = state.pushEnabled ? '关闭推送' : '开启推送';
+    enable.classList.remove('hidden');
+    $('#push-test').classList.toggle('hidden', !state.pushEnabled);
+  };
+
+  const initPushUi = async () => {
+    const isiOS = /iPad|iPhone|iPod/.test(navigator.userAgent)
+      || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    const standalone = window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+    if (isiOS && !standalone) {
+      state.pushSupported = false;
+      hidePushUi();
+      const hint = $('#push-hint');
+      hint.textContent = 'iOS 需先把 Hub 添加到主屏幕（分享 → 添加到主屏幕），再从主屏幕图标打开，才能开启推送。未开启时仍按 6 秒轮询。';
+      hint.classList.remove('hidden');
+      return;
+    }
+    if (!('serviceWorker' in navigator) || !('PushManager' in window) || typeof Notification === 'undefined') {
+      state.pushSupported = false;
+      hidePushUi();
+      const hint = $('#push-hint');
+      hint.textContent = '此浏览器不支持 Web Push，待批仍会每 6 秒自动刷新。';
+      hint.classList.remove('hidden');
+      return;
+    }
+    try {
+      const registration = await navigator.serviceWorker.register('/sw.js');
+      state.swRegistration = registration;
+      const subscription = await registration.pushManager.getSubscription();
+      state.pushEnabled = Boolean(subscription);
+      state.pushSupported = true;
+      renderPushUi();
+    } catch {
+      state.pushSupported = false;
+      hidePushUi();
+      const hint = $('#push-hint');
+      hint.textContent = 'Service Worker 注册失败；待批仍会每 6 秒自动刷新。';
+      hint.classList.remove('hidden');
+    }
+  };
+
+  const disablePush = async () => {
+    try {
+      const registration = state.swRegistration || await navigator.serviceWorker.ready;
+      const subscription = await registration.pushManager.getSubscription();
+      if (subscription) {
+        await api('/v1/push/unsubscribe', { method: 'POST', body: { endpoint: subscription.endpoint } }).catch(() => {});
+        await subscription.unsubscribe();
+      }
+      state.pushEnabled = false;
+      renderPushUi();
+      toast('推送已关闭。', 'ok');
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+  };
+
+  const enablePush = async () => {
+    if (state.pushEnabled) { await disablePush(); return; }
+    try {
+      const permission = await Notification.requestPermission();
+      if (permission !== 'granted') {
+        toast('通知权限未开启；待批仍会每 6 秒自动刷新。', 'error');
+        return;
+      }
+      const registration = state.swRegistration || await navigator.serviceWorker.ready;
+      const key = await api('/v1/push/public-key');
+      const subscription = await registration.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: base64UrlBytes(key.publicKey),
+      });
+      const json = subscription.toJSON();
+      await api('/v1/push/subscribe', {
+        method: 'POST',
+        body: {
+          endpoint: json.endpoint,
+          keys: json.keys,
+          expirationTime: json.expirationTime ?? null,
+        },
+      });
+      state.pushEnabled = true;
+      state.pushSupported = true;
+      renderPushUi();
+      toast('推送已开启。新待批会收到通知。', 'ok');
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+  };
+
+  const sendTestPushUi = async () => {
+    try {
+      const answer = await api('/v1/push/test', { method: 'POST', body: {} });
+      if (answer.sent > 0) toast('测试推送已发送（' + answer.sent + ' 台设备）。', 'ok');
+      else toast('还没有已登记的推送设备。', '');
+    } catch (error) {
+      toast(error.message, 'error');
+    }
+  };
+
   const setTab = (tab) => {
     state.tab = tab;
     document.querySelectorAll('.tab').forEach((button) => {
@@ -1636,6 +2448,25 @@
   $('#cancel-ticket').addEventListener('click', () => $('#ticket-form').classList.add('hidden'));
   $('#create-ticket').addEventListener('click', createTicket);
   $('#new-msg-pill')?.addEventListener('click', () => { scrollToBottom(true); });
+  $('#approvals-open').addEventListener('click', () => { void openApprovals(state.approvalsScope, true); });
+  $('#room-approvals-badge').addEventListener('click', () => {
+    if (state.nodeId && state.roomId) void openApprovals({ nodeId: state.nodeId, roomId: state.roomId }, true);
+  });
+  $('#approvals-close').addEventListener('click', () => { void closeApprovals(); });
+  $('#approvals-refresh').addEventListener('click', () => {
+    void refreshApprovals(true).then(() => toast('待批已刷新。', 'ok')).catch((error) => toast(error.message, 'error'));
+  });
+  $('#approvals-all').addEventListener('click', () => {
+    state.approvalsScope = null;
+    state.approvalsSelected = null;
+    state.approvalNotice = null;
+    state.approvalChoice = '';
+    $('#approvals').classList.remove('detail-open');
+    setApprovalsHash(null);
+    void refreshApprovals(true);
+  });
+  $('#push-enable').addEventListener('click', () => { void enablePush(); });
+  $('#push-test').addEventListener('click', () => { void sendTestPushUi(); });
 
   const onScroll = () => {
     if (state.tab !== 'messages') return;
@@ -1697,14 +2528,30 @@
 
   state.pollTimer = setInterval(() => {
     if (!state.authenticated || document.hidden) return;
+    if (state.approvalsOpen) { void refreshApprovals(false); return; }
     if (state.roomId) void refreshDetailQuietly();
     else void loadAll().catch(() => {});
   }, 6000);
   window.__refreshQuietly = refreshDetailQuietly;
   window.__loadAll = loadAll;
   window.addEventListener('hashchange', () => {
-    const isNarrow = window.innerWidth <= 820;
     const wanted = parseHash();
+    if (wanted.tab === 'approvals') {
+      const scope = wanted.nodeId && wanted.roomId ? { nodeId: wanted.nodeId, roomId: wanted.roomId } : null;
+      void openApprovals(scope, false);
+      return;
+    }
+    if (state.approvalsOpen) {
+      state.approvalsOpen = false;
+      state.approvalsScope = null;
+      state.approvalsSelected = null;
+      state.approvalNotice = null;
+      state.approvalsReturn = null;
+      $('#approvals').classList.add('hidden');
+      $('#approvals').classList.remove('detail-open');
+      $('#app').classList.remove('approvals-open');
+    }
+    const isNarrow = window.innerWidth <= 820;
     if (wanted.nodeId && wanted.roomId && (wanted.nodeId !== state.nodeId || wanted.roomId !== state.roomId)) {
       if (!isNarrow) {
         void selectRoom(wanted.nodeId, wanted.roomId, false);
@@ -1720,7 +2567,9 @@
     state.authenticated = true;
     $('#login').classList.add('hidden');
     $('#app').classList.remove('hidden');
+    $('#approvals-open').classList.remove('hidden');
     await loadAll();
+    await initPushUi();
   }).catch(() => signOut());
 })();
 </script>
