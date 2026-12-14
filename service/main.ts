@@ -13,6 +13,26 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServiceHost, type JsonValue } from '@openchamber/sdk';
 
 import { startRemote } from './remote.ts';
+import {
+  HubAdminError,
+  hubAdminApprovalDetail,
+  hubAdminApprovals,
+  hubAdminCommand,
+  hubAdminConnect,
+  hubAdminCreateCommand,
+  hubAdminDecide,
+  hubAdminDisconnect,
+  hubAdminDocDetail,
+  hubAdminNodes,
+  hubAdminPurge,
+  hubAdminRevoke,
+  hubAdminRoomApprovals,
+  hubAdminRoomDetail,
+  hubAdminRooms,
+  hubAdminStatus,
+  hubAdminTest,
+  type HubAdminInput,
+} from './hub-admin.ts';
 
 const VERSION = 1;
 const SERVICE_VERSION = '0.2.3';
@@ -2789,9 +2809,164 @@ class HttpError extends Error {
   }
 }
 
+// Any Hub failure is surfaced with its status and a stable code so the panel
+// can explain 401/403/TLS/timeout without parsing English text.
+async function hubRoute<T>(task: Promise<T>): Promise<T> {
+  try {
+    return await task;
+  } catch (error) {
+    if (error instanceof HubAdminError) {
+      throw new HttpError(error.status, error.message, { code: error.code });
+    }
+    throw error;
+  }
+}
+
+function hubPathPart(value: string, label: string): string {
+  let text: string;
+  try {
+    text = decodeURIComponent(value);
+  } catch {
+    throw new HttpError(400, `The ${label} is not valid URL encoding.`);
+  }
+  if (!text || text.length > 200) throw new HttpError(400, `The ${label} is invalid.`);
+  return text;
+}
+
+function hubApprovalQuery(params: URLSearchParams): string {
+  const statuses = new Set(['pending', 'approved', 'denied', 'answered', 'expired', 'cancelled']);
+  const query = new URLSearchParams();
+  const status = (params.get('status') ?? '').trim();
+  if (status) {
+    if (!statuses.has(status)) throw new HttpError(400, 'The approval status filter is invalid.');
+    query.set('status', status);
+  }
+  const limit = Math.min(200, Math.max(1, Number(params.get('limit')) || 0));
+  if (limit) query.set('limit', String(limit));
+  return query.toString();
+}
+
+function hubRoomIds(match: RegExpMatchArray): { nodeId: string; roomId: string } {
+  return {
+    nodeId: hubPathPart(match[1]!, 'node id'),
+    roomId: hubPathPart(match[2]!, 'room id'),
+  };
+}
+
 async function route(method: string, url: URL, body: string): Promise<JsonValue> {
   const pathname = url.pathname;
   if (pathname === '/state' && method === 'GET') return stateAnswer();
+
+  // Remote Hub administration. The panel only ever sees these loopback routes;
+  // the admin token stays in hub-admin.json and is added by this service.
+  if (pathname === '/hub/admin/status' && method === 'GET') return hubRoute(hubAdminStatus(DATA_DIR));
+  if (pathname === '/hub/admin/test' && method === 'POST') {
+    const input = parseJson<HubAdminInput>(body);
+    return hubRoute(hubAdminTest(DATA_DIR, input));
+  }
+  if (pathname === '/hub/admin/connect' && method === 'POST') {
+    const input = parseJson<HubAdminInput & { replace?: unknown }>(body);
+    return hubRoute(hubAdminConnect(DATA_DIR, input, input.replace === true));
+  }
+  if (pathname === '/hub/admin/disconnect' && method === 'POST') {
+    return hubRoute(hubAdminDisconnect(DATA_DIR));
+  }
+  if (pathname === '/hub/admin/nodes' && method === 'GET') {
+    return hubRoute(hubAdminNodes(DATA_DIR));
+  }
+  const hubRevoke = pathname.match(/^\/hub\/admin\/nodes\/([^/]+)\/revoke$/);
+  if (hubRevoke && method === 'POST') {
+    return hubRoute(hubAdminRevoke(DATA_DIR, hubPathPart(hubRevoke[1]!, 'node id')));
+  }
+  if (pathname === '/hub/admin/rooms' && method === 'GET') {
+    const nodeId = url.searchParams.get('nodeId') ?? '';
+    if (nodeId.length > 200) throw new HttpError(400, 'The node id is invalid.');
+    return hubRoute(hubAdminRooms(DATA_DIR, nodeId));
+  }
+  if (pathname === '/hub/admin/approvals' && method === 'GET') {
+    return hubRoute(hubAdminApprovals(DATA_DIR, hubApprovalQuery(url.searchParams)));
+  }
+  if (pathname === '/hub/admin/commands' && method === 'POST') {
+    const input = parseJson<{
+      nodeId?: unknown;
+      roomId?: unknown;
+      type?: unknown;
+      payload?: unknown;
+      idempotencyKey?: unknown;
+    }>(body);
+    const nodeId = typeof input.nodeId === 'string' ? input.nodeId.trim() : '';
+    const roomId = typeof input.roomId === 'string' ? input.roomId.trim() : '';
+    const type = typeof input.type === 'string' ? input.type : '';
+    if (!nodeId || !roomId || !['message.post', 'ticket.create', 'ticket.update'].includes(type)) {
+      throw new HttpError(400, 'A message or ticket command needs a node, room and supported type.');
+    }
+    if (!input.payload || typeof input.payload !== 'object') {
+      throw new HttpError(400, 'The command payload is invalid.');
+    }
+    return hubRoute(hubAdminCreateCommand(DATA_DIR, nodeId, roomId, {
+      type,
+      payload: input.payload,
+      ...(typeof input.idempotencyKey === 'string' && input.idempotencyKey.trim()
+        ? { idempotencyKey: input.idempotencyKey.trim().slice(0, 120) }
+        : {}),
+    }));
+  }
+  const hubCommand = pathname.match(/^\/hub\/admin\/commands\/([^/]+)$/);
+  if (hubCommand && method === 'GET') {
+    return hubRoute(hubAdminCommand(DATA_DIR, hubPathPart(hubCommand[1]!, 'command id')));
+  }
+  const hubApprovalDecide = pathname.match(/^\/hub\/admin\/rooms\/([^/]+)\/([^/]+)\/approvals\/([^/]+)\/decide$/);
+  if (hubApprovalDecide && method === 'POST') {
+    const { nodeId, roomId } = hubRoomIds(hubApprovalDecide);
+    const approvalId = hubPathPart(hubApprovalDecide[3]!, 'approval id');
+    const input = parseJson<{
+      value?: unknown;
+      message?: unknown;
+      decisionId?: unknown;
+      expectedVersion?: unknown;
+    }>(body);
+    if (typeof input.value !== 'string' || !input.value.trim()
+      || typeof input.decisionId !== 'string' || !input.decisionId.trim()) {
+      throw new HttpError(400, 'A decision needs a value and a client decision id.');
+    }
+    return hubRoute(hubAdminDecide(DATA_DIR, nodeId, roomId, approvalId, {
+      value: input.value,
+      ...(typeof input.message === 'string' ? { message: input.message } : {}),
+      decisionId: input.decisionId,
+      ...(typeof input.expectedVersion === 'number' ? { expectedVersion: input.expectedVersion } : {}),
+    }));
+  }
+  const hubApprovalDetail = pathname.match(/^\/hub\/admin\/rooms\/([^/]+)\/([^/]+)\/approvals\/([^/]+)$/);
+  if (hubApprovalDetail && method === 'GET') {
+    const { nodeId, roomId } = hubRoomIds(hubApprovalDetail);
+    return hubRoute(hubAdminApprovalDetail(DATA_DIR, nodeId, roomId, hubPathPart(hubApprovalDetail[3]!, 'approval id')));
+  }
+  const hubRoomApprovals = pathname.match(/^\/hub\/admin\/rooms\/([^/]+)\/([^/]+)\/approvals$/);
+  if (hubRoomApprovals && method === 'GET') {
+    const { nodeId, roomId } = hubRoomIds(hubRoomApprovals);
+    return hubRoute(hubAdminRoomApprovals(DATA_DIR, nodeId, roomId, hubApprovalQuery(url.searchParams)));
+  }
+  const hubDocDetail = pathname.match(/^\/hub\/admin\/rooms\/([^/]+)\/([^/]+)\/docs\/([^/]+)$/);
+  if (hubDocDetail && method === 'GET') {
+    const { nodeId, roomId } = hubRoomIds(hubDocDetail);
+    return hubRoute(hubAdminDocDetail(DATA_DIR, nodeId, roomId, hubPathPart(hubDocDetail[3]!, 'document id')));
+  }
+  const hubPurge = pathname.match(/^\/hub\/admin\/rooms\/([^/]+)\/([^/]+)\/purge$/);
+  if (hubPurge && method === 'POST') {
+    const { nodeId, roomId } = hubRoomIds(hubPurge);
+    const input = parseJson<{ confirm?: unknown }>(body);
+    if (typeof input.confirm !== 'string' || !input.confirm) {
+      throw new HttpError(400, 'Type the room id to confirm a purge.');
+    }
+    return hubRoute(hubAdminPurge(DATA_DIR, nodeId, roomId, { confirm: input.confirm }));
+  }
+  const hubRoom = pathname.match(/^\/hub\/admin\/rooms\/([^/]+)\/([^/]+)$/);
+  if (hubRoom && method === 'GET') {
+    const { nodeId, roomId } = hubRoomIds(hubRoom);
+    const limit = Math.min(500, Math.max(1, Number(url.searchParams.get('limit')) || 200));
+    return hubRoute(hubAdminRoomDetail(DATA_DIR, nodeId, roomId, limit));
+  }
+
 
   const remoteMessage = pathname.match(/^\/sync\/rooms\/([^/]+)\/message$/);
   if (remoteMessage && method === 'POST') {

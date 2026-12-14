@@ -1,9 +1,9 @@
 // service/main.ts
 import http2 from "node:http";
-import { promises as fs2 } from "node:fs";
+import { promises as fs3 } from "node:fs";
 import os from "node:os";
-import path2 from "node:path";
-import { randomBytes as randomBytes2, timingSafeEqual } from "node:crypto";
+import path3 from "node:path";
+import { randomBytes as randomBytes3, timingSafeEqual } from "node:crypto";
 
 // node_modules/@openchamber/sdk/dist/scrollbar-style.js
 var GUEST_SCROLLING_ATTRIBUTE = "data-oc-scrolling";
@@ -101,7 +101,7 @@ var ServiceHostError = class extends Error {
   }
 };
 var createServiceHost = ({ env }) => {
-  const call = async (method, input) => {
+  const call2 = async (method, input) => {
     const base = env[OPENCHAMBER_HOST_CALLBACK_URL_ENV];
     const token2 = env.OPENCHAMBER_SERVICE_TOKEN;
     if (!base || !token2)
@@ -124,23 +124,23 @@ var createServiceHost = ({ env }) => {
   };
   return {
     sessions: {
-      start: (input) => call("sessions.start", input),
-      send: (sessionId, prompt) => call("sessions.send", { sessionId, prompt }),
-      retry: (sessionId) => call("sessions.retry", { sessionId }),
-      status: (sessionId) => call("sessions.status", { sessionId }),
-      lastReply: (sessionId) => call("sessions.lastReply", { sessionId }),
-      stop: (sessionId) => call("sessions.stop", { sessionId }),
-      answerPermission: (sessionId, requestId, answer) => call("sessions.answerPermission", { sessionId, requestId, ...answer }),
-      answerForm: (sessionId, formId, values, message) => call("sessions.answerForm", { sessionId, formId, values, ...message === void 0 ? {} : { message } })
+      start: (input) => call2("sessions.start", input),
+      send: (sessionId, prompt) => call2("sessions.send", { sessionId, prompt }),
+      retry: (sessionId) => call2("sessions.retry", { sessionId }),
+      status: (sessionId) => call2("sessions.status", { sessionId }),
+      lastReply: (sessionId) => call2("sessions.lastReply", { sessionId }),
+      stop: (sessionId) => call2("sessions.stop", { sessionId }),
+      answerPermission: (sessionId, requestId, answer) => call2("sessions.answerPermission", { sessionId, requestId, ...answer }),
+      answerForm: (sessionId, formId, values, message) => call2("sessions.answerForm", { sessionId, formId, values, ...message === void 0 ? {} : { message } })
     },
-    setInstructions: (directory, text) => call("instructions.set", { directory, text }),
-    emit: (topic, data) => call("panels.emit", { topic, data }),
-    readSettings: () => call("settings.read", {}).then(({ settings }) => settings),
-    needsConfiguration: (message) => call("status.set", { needsConfiguration: message }),
-    setMark: (target, mark) => call("marks.set", { target, mark }),
+    setInstructions: (directory, text) => call2("instructions.set", { directory, text }),
+    emit: (topic, data) => call2("panels.emit", { topic, data }),
+    readSettings: () => call2("settings.read", {}).then(({ settings }) => settings),
+    needsConfiguration: (message) => call2("status.set", { needsConfiguration: message }),
+    setMark: (target, mark) => call2("marks.set", { target, mark }),
     providerAccounts: {
-      list: () => call("providerAccounts.list", {}).then(({ providers }) => providers),
-      activate: (input) => call("providerAccounts.activate", input)
+      list: () => call2("providerAccounts.list", {}).then(({ providers }) => providers),
+      activate: (input) => call2("providerAccounts.activate", input)
     }
   };
 };
@@ -245,6 +245,17 @@ function addressBytes(value) {
   } catch {
     return null;
   }
+}
+function isPrivateAddress(address) {
+  const parsed = addressBytes(address);
+  if (!parsed) return false;
+  if (parsed.family === 4) {
+    const [a, b] = parsed.bytes;
+    return a === 127 || a === 10 || a === 172 && b >= 16 && b <= 31 || a === 192 && b === 168 || a === 100 && b >= 64 && b <= 127;
+  }
+  const first = parsed.bytes[0];
+  const loopback = parsed.bytes.slice(0, 15).every((byte) => byte === 0) && parsed.bytes[15] === 1;
+  return loopback || first === 252 || first === 253;
 }
 function isLoopbackAddress(address) {
   const parsed = addressBytes(address);
@@ -626,7 +637,7 @@ async function atomicWrite(file, value) {
 var RemoteStop = class extends Error {
 };
 async function startRemote(options) {
-  const configFile = path.join(options.dataDir, CONFIG_FILE);
+  const configFile2 = path.join(options.dataDir, CONFIG_FILE);
   const stateFile = path.join(options.dataDir, STATE_FILE);
   let stopped = false;
   let state = null;
@@ -643,7 +654,7 @@ async function startRemote(options) {
     console.log(message);
   };
   const loadConfig = async () => {
-    const raw = await readJson(configFile);
+    const raw = await readJson(configFile2);
     if (!raw) return null;
     const url = normalizeUrl(raw.url);
     try {
@@ -1371,7 +1382,7 @@ async function startRemote(options) {
   };
   const firstConfig = await loadConfig().catch(() => null);
   if (!firstConfig) {
-    console.log(`Agent Rooms Hub: remote sync is off. Add ${configFile} to connect this machine.`);
+    console.log(`Agent Rooms Hub: remote sync is off. Add ${configFile2} to connect this machine.`);
   }
   void syncLoop();
   void heartbeatLoop();
@@ -1383,15 +1394,363 @@ async function startRemote(options) {
   };
 }
 
+// service/hub-admin.ts
+import { execFile } from "node:child_process";
+import { randomBytes as randomBytes2 } from "node:crypto";
+import { promises as fs2 } from "node:fs";
+import path2 from "node:path";
+var ADMIN_CONFIG_FILE = "hub-admin.json";
+var ADMIN_TIMEOUT_MS = 1e4;
+var MAX_TOKEN = 1024;
+var MAX_NAME = 80;
+var HubAdminError = class extends Error {
+  status;
+  code;
+  constructor(status, message, code = "hub") {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+};
+var lastCheckedAt = 0;
+var lastHealthy;
+var lastError = "";
+function resetProbe() {
+  lastCheckedAt = 0;
+  lastHealthy = void 0;
+  lastError = "";
+}
+function configFile(dataDir) {
+  return path2.join(dataDir, ADMIN_CONFIG_FILE);
+}
+function cleanName(value, url) {
+  const text = typeof value === "string" ? value.trim() : "";
+  if (text) return text.slice(0, MAX_NAME);
+  try {
+    return new URL(url).host.slice(0, MAX_NAME);
+  } catch {
+    return "Remote Hub";
+  }
+}
+function originOf(value, allowPrivateHttp) {
+  const text = String(value ?? "").trim();
+  if (!text) throw new HubAdminError(400, "Enter the Hub URL.", "input");
+  let url;
+  try {
+    url = new URL(text);
+  } catch {
+    throw new HubAdminError(400, "The Hub URL is not valid.", "input");
+  }
+  if (!["http:", "https:"].includes(url.protocol)) {
+    throw new HubAdminError(400, "The Hub URL must start with https:// (http:// is only allowed for a private development Hub).", "input");
+  }
+  if (url.username || url.password || url.search || url.hash) {
+    throw new HubAdminError(400, "The Hub URL must be an origin without credentials, query or fragment.", "input");
+  }
+  if (url.pathname !== "/" && url.pathname !== "") {
+    throw new HubAdminError(400, "The Hub URL must be an origin without a path.", "input");
+  }
+  if (url.protocol === "http:") {
+    const host2 = url.hostname.replace(/^\[|\]$/g, "");
+    const privateHost = isLoopbackAddress(host2) || isPrivateAddress(host2);
+    if (!allowPrivateHttp) {
+      throw new HubAdminError(400, 'HTTP needs "Allow private HTTP" and a private-network Hub address.', "input");
+    }
+    if (!privateHost) {
+      throw new HubAdminError(400, "HTTP is only allowed for a private-network Hub address. Use HTTPS for a public Hub.", "input");
+    }
+  }
+  return url.origin;
+}
+function cleanInput(input) {
+  const allowPrivateHttp = input.allowPrivateHttp === true;
+  const url = originOf(input.url, allowPrivateHttp);
+  const token2 = String(input.token ?? "").trim();
+  if (!token2 || token2.length > MAX_TOKEN) {
+    throw new HubAdminError(400, "Enter the Hub admin token.", "input");
+  }
+  return { url, name: cleanName(input.name, url), token: token2, allowPrivateHttp };
+}
+function isTlsCode(code) {
+  return code.startsWith("CERT_") || code.startsWith("ERR_TLS_") || code.startsWith("UNABLE_") || code.startsWith("DEPTH_") || code === "SELF_SIGNED_CERT_IN_CHAIN" || code === "HOSTNAME_MISMATCH";
+}
+function transportError(error) {
+  const source = error;
+  const code = String(source?.cause?.code ?? source?.code ?? "");
+  const name = String(source?.name ?? "");
+  const detail = String(source?.cause?.message ?? source?.message ?? "");
+  if (detail.includes("unexpected redirect")) {
+    return new HubAdminError(502, "The Hub tried to redirect the request; redirects are not followed.", "redirect");
+  }
+  if (name === "TimeoutError" || name === "AbortError" || code === "ABORT_ERR" || code === "UND_ERR_CONNECT_TIMEOUT") {
+    return new HubAdminError(504, "The Hub did not answer within 10 seconds.", "timeout");
+  }
+  if (isTlsCode(code)) {
+    return new HubAdminError(502, "The Hub address or certificate is invalid.", "tls");
+  }
+  if (code === "ENOTFOUND" || code === "EAI_AGAIN") {
+    return new HubAdminError(502, "The Hub host name could not be resolved.", "dns");
+  }
+  if (code === "ECONNREFUSED" || code === "ECONNRESET" || code === "EHOSTUNREACH" || code === "ENETUNREACH" || code === "EPIPE") {
+    return new HubAdminError(502, "Cannot reach the Hub. Check the address and network.", "network");
+  }
+  return new HubAdminError(502, "Cannot reach the Hub. Check the address and network.", "network");
+}
+async function proxyFromNodeConfig(dataDir) {
+  let raw = null;
+  try {
+    raw = JSON.parse(await fs2.readFile(path2.join(dataDir, "hub.json"), "utf8"));
+  } catch {
+    return void 0;
+  }
+  try {
+    return parseHubProxy(raw?.proxy);
+  } catch (error) {
+    throw new HubAdminError(500, `The Hub proxy in hub.json is invalid: ${error instanceof Error ? error.message : String(error)}`, "config");
+  }
+}
+async function requestHub(config, method, pathname, body, timeoutMs = ADMIN_TIMEOUT_MS) {
+  const headers = {
+    accept: "application/json",
+    authorization: `Bearer ${config.token}`
+  };
+  let payload;
+  if (body !== void 0) {
+    headers["content-type"] = "application/json; charset=utf-8";
+    payload = JSON.stringify(body);
+  }
+  const target = `${config.url}${pathname}`;
+  const signal = AbortSignal.timeout(timeoutMs);
+  let status;
+  let text;
+  try {
+    if (config.proxy) {
+      const answer = await proxyRequest(new URL(target), {
+        method,
+        headers,
+        body: payload,
+        signal,
+        timeoutMs
+      }, config.proxy);
+      status = answer.status;
+      text = answer.body;
+    } else {
+      const response = await fetch(target, {
+        method,
+        headers,
+        body: payload,
+        redirect: "error",
+        signal
+      });
+      status = response.status;
+      text = await response.text();
+    }
+  } catch (error) {
+    throw transportError(error);
+  }
+  if (status >= 300 && status < 400) {
+    throw new HubAdminError(502, "The Hub tried to redirect the request; redirects are not followed.", "redirect");
+  }
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = null;
+  }
+  const hubMessage = data && typeof data === "object" && typeof data.error === "string" ? data.error : "";
+  if (status === 401) throw new HubAdminError(401, "The Hub rejected the admin token. It may have been rotated.", "auth");
+  if (status === 403) {
+    throw new HubAdminError(403, hubMessage || "The Hub refused this request (Origin or source address).", "forbidden");
+  }
+  if (status === 409) {
+    throw new HubAdminError(409, hubMessage || "The Hub reported a conflicting change. Refresh and try again.", "conflict");
+  }
+  if (status === 404) {
+    throw new HubAdminError(404, hubMessage || "The Hub did not find that item.", "missing");
+  }
+  if (status === 400 || status === 413 || status === 415 || status === 422 || status === 429) {
+    throw new HubAdminError(status, hubMessage || `The Hub rejected the request (${status}).`, "request");
+  }
+  if (status < 200 || status >= 300) {
+    throw new HubAdminError(502, `The Hub failed the request (${status}).`, "hub");
+  }
+  if (text && data === null) {
+    throw new HubAdminError(502, "The Hub answered with a non-JSON response.", "hub");
+  }
+  lastCheckedAt = Date.now();
+  lastHealthy = true;
+  lastError = "";
+  return { status, text, data };
+}
+function markFailure(error) {
+  if (error instanceof HubAdminError) {
+    lastCheckedAt = Date.now();
+    lastHealthy = false;
+    lastError = error.message;
+    throw error;
+  }
+  throw error;
+}
+async function readConfig(dataDir) {
+  try {
+    const raw = JSON.parse(await fs2.readFile(configFile(dataDir), "utf8"));
+    if (!raw || typeof raw.url !== "string" || typeof raw.token !== "string" || !raw.token) return null;
+    return {
+      v: 1,
+      url: raw.url,
+      name: typeof raw.name === "string" ? raw.name : "",
+      token: raw.token,
+      allowPrivateHttp: raw.allowPrivateHttp === true,
+      createdAt: Number(raw.createdAt) || 0
+    };
+  } catch {
+    return null;
+  }
+}
+function winAcl(file) {
+  if (process.platform !== "win32") return;
+  const user = process.env.USERNAME;
+  if (!user) return;
+  execFile("icacls", [file, "/inheritance:r", "/grant:r", `${user}:F`], { windowsHide: true }, () => void 0);
+}
+async function writeConfig(dataDir, config) {
+  const file = configFile(dataDir);
+  const tmp = `${file}.${process.pid}.${randomBytes2(4).toString("hex")}.tmp`;
+  await fs2.mkdir(path2.dirname(file), { recursive: true });
+  await fs2.writeFile(tmp, JSON.stringify(config), { encoding: "utf8", mode: 384 });
+  await fs2.rename(tmp, file);
+  if (process.platform !== "win32") await fs2.chmod(file, 384);
+  else winAcl(file);
+}
+async function requireConfig(dataDir) {
+  const config = await readConfig(dataDir);
+  if (!config) throw new HubAdminError(409, "No remote Hub is connected. Add its URL and admin token first.", "not-configured");
+  return config;
+}
+async function call(dataDir, method, pathname, body) {
+  const config = await requireConfig(dataDir);
+  try {
+    const proxy = await proxyFromNodeConfig(dataDir);
+    const answer = await requestHub({ url: config.url, token: config.token, proxy }, method, pathname, body);
+    return answer.data;
+  } catch (error) {
+    markFailure(error);
+  }
+}
+async function hubAdminStatus(dataDir) {
+  const config = await readConfig(dataDir);
+  if (!config) return { configured: false };
+  return {
+    configured: true,
+    url: config.url,
+    name: config.name,
+    allowPrivateHttp: config.allowPrivateHttp,
+    ...lastHealthy === void 0 ? {} : { healthy: lastHealthy },
+    ...lastCheckedAt ? { lastCheckedAt } : {},
+    ...lastError ? { error: lastError } : {}
+  };
+}
+async function hubAdminTest(dataDir, input) {
+  const clean = cleanInput(input);
+  try {
+    const proxy = await proxyFromNodeConfig(dataDir);
+    const answer = await requestHub({ url: clean.url, token: clean.token, proxy }, "GET", "/v1/admin/nodes");
+    return { ok: true, nodeCount: Array.isArray(answer.data?.nodes) ? answer.data.nodes.length : 0 };
+  } catch (error) {
+    markFailure(error);
+  }
+}
+async function hubAdminConnect(dataDir, input, replace = false) {
+  const clean = cleanInput(input);
+  const current = await readConfig(dataDir);
+  if (current && current.url !== clean.url && !replace) {
+    throw new HubAdminError(409, "Another Hub is connected. Disconnect it before switching.", "switch-required");
+  }
+  let nodeCount = 0;
+  try {
+    const proxy = await proxyFromNodeConfig(dataDir);
+    const answer = await requestHub({ url: clean.url, token: clean.token, proxy }, "GET", "/v1/admin/nodes");
+    nodeCount = Array.isArray(answer.data?.nodes) ? answer.data.nodes.length : 0;
+  } catch (error) {
+    if (error instanceof HubAdminError) {
+      lastCheckedAt = Date.now();
+      lastHealthy = false;
+      lastError = error.message;
+    }
+    throw error;
+  }
+  await writeConfig(dataDir, {
+    v: 1,
+    url: clean.url,
+    name: clean.name,
+    token: clean.token,
+    allowPrivateHttp: clean.allowPrivateHttp,
+    createdAt: Date.now()
+  });
+  lastCheckedAt = Date.now();
+  lastHealthy = true;
+  lastError = "";
+  return { ...await hubAdminStatus(dataDir), nodeCount };
+}
+async function hubAdminDisconnect(dataDir) {
+  await fs2.rm(configFile(dataDir), { force: true });
+  resetProbe();
+  return { ok: true };
+}
+function hubAdminNodes(dataDir) {
+  return call(dataDir, "GET", "/v1/admin/nodes");
+}
+function hubAdminRooms(dataDir, nodeId) {
+  const query = nodeId ? `?nodeId=${encodeURIComponent(nodeId)}` : "";
+  return call(dataDir, "GET", `/v1/admin/rooms${query}`);
+}
+function hubAdminRoomDetail(dataDir, nodeId, roomId, limit) {
+  return call(dataDir, "GET", `/v1/admin/rooms/${encodeURIComponent(nodeId)}/${encodeURIComponent(roomId)}?limit=${limit}`);
+}
+function hubAdminDocDetail(dataDir, nodeId, roomId, docId) {
+  return call(dataDir, "GET", `/v1/admin/rooms/${encodeURIComponent(nodeId)}/${encodeURIComponent(roomId)}/docs/${encodeURIComponent(docId)}`);
+}
+function hubAdminApprovals(dataDir, query) {
+  const suffix = query ? `?${query}` : "";
+  return call(dataDir, "GET", `/v1/admin/approvals${suffix}`);
+}
+function hubAdminRoomApprovals(dataDir, nodeId, roomId, query) {
+  const suffix = query ? `?${query}` : "";
+  return call(dataDir, "GET", `/v1/admin/rooms/${encodeURIComponent(nodeId)}/${encodeURIComponent(roomId)}/approvals${suffix}`);
+}
+function hubAdminApprovalDetail(dataDir, nodeId, roomId, approvalId) {
+  return call(dataDir, "GET", `/v1/admin/rooms/${encodeURIComponent(nodeId)}/${encodeURIComponent(roomId)}/approvals/${encodeURIComponent(approvalId)}`);
+}
+function hubAdminDecide(dataDir, nodeId, roomId, approvalId, body) {
+  return call(
+    dataDir,
+    "POST",
+    `/v1/admin/rooms/${encodeURIComponent(nodeId)}/${encodeURIComponent(roomId)}/approvals/${encodeURIComponent(approvalId)}/decide`,
+    body
+  );
+}
+function hubAdminCreateCommand(dataDir, nodeId, roomId, body) {
+  return call(dataDir, "POST", `/v1/admin/rooms/${encodeURIComponent(nodeId)}/${encodeURIComponent(roomId)}/commands`, body);
+}
+function hubAdminCommand(dataDir, commandId) {
+  return call(dataDir, "GET", `/v1/admin/commands/${encodeURIComponent(commandId)}`);
+}
+function hubAdminPurge(dataDir, nodeId, roomId, body) {
+  return call(dataDir, "POST", `/v1/admin/rooms/${encodeURIComponent(nodeId)}/${encodeURIComponent(roomId)}/purge`, body);
+}
+function hubAdminRevoke(dataDir, nodeId) {
+  return call(dataDir, "POST", `/v1/admin/nodes/${encodeURIComponent(nodeId)}/revoke`, {});
+}
+
 // service/main.ts
 var VERSION = 1;
 var SERVICE_VERSION = "0.2.3";
-var DATA_DIR = process.env.OPENCHAMBER_AGENT_ROOMS_DIR?.trim() || path2.join(os.homedir(), ".openchamber-agent-rooms");
-var ROOMS_FILE = path2.join(DATA_DIR, "rooms.json");
-var MESSAGES_DIR = path2.join(DATA_DIR, "messages");
-var WORKSPACE_DIR = path2.join(DATA_DIR, "workspace");
-var WAKE_FILE = path2.join(DATA_DIR, "wake-state.json");
-var LOCK_DIR = path2.join(DATA_DIR, "rooms.lock");
+var DATA_DIR = process.env.OPENCHAMBER_AGENT_ROOMS_DIR?.trim() || path3.join(os.homedir(), ".openchamber-agent-rooms");
+var ROOMS_FILE = path3.join(DATA_DIR, "rooms.json");
+var MESSAGES_DIR = path3.join(DATA_DIR, "messages");
+var WORKSPACE_DIR = path3.join(DATA_DIR, "workspace");
+var WAKE_FILE = path3.join(DATA_DIR, "wake-state.json");
+var LOCK_DIR = path3.join(DATA_DIR, "rooms.lock");
 var SERVICE_DATA_DIR = process.env.OPENCHAMBER_SERVICE_DATA_DIR?.trim();
 var LEADS_DIR_OVERRIDE = process.env.OPENCHAMBER_AGENT_ROOMS_LEADS_DIR?.trim();
 var LEAD_ID_RE = /^ses_[A-Za-z0-9]+$/;
@@ -1416,7 +1775,7 @@ var MAX_DOC_TITLE = 120;
 var MAX_DOC_SUMMARY = 240;
 var MAX_DOC_REFS = 8;
 var DOC_ID_RE = /^d_[a-z0-9_]+$/;
-var TICKETS_DIR = path2.join(DATA_DIR, "tickets");
+var TICKETS_DIR = path3.join(DATA_DIR, "tickets");
 var MAX_TICKETS_PER_ROOM = 500;
 var MAX_TICKET_TITLE2 = 160;
 var MAX_TICKET_DESCRIPTION2 = 2e4;
@@ -1425,7 +1784,7 @@ var MAX_TICKET_EVENTS = 500;
 var TICKET_ID_RE = /^t_[a-z0-9_]+$/;
 var TICKET_STATUSES = ["open", "doing", "blocked", "done", "cancelled"];
 var TICKET_PRIORITIES = ["low", "normal", "high", "urgent"];
-var APPROVALS_DIR = path2.join(DATA_DIR, "approvals");
+var APPROVALS_DIR = path3.join(DATA_DIR, "approvals");
 var MAX_APPROVALS_PER_ROOM = 500;
 var MAX_APPROVAL_TITLE = 200;
 var MAX_APPROVAL_BODY = 4e3;
@@ -1461,7 +1820,7 @@ var sleep2 = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 var normalize = (value) => String(value ?? "").trim().toLowerCase();
 var budgetCount = (value, max) => Math.min(max, Math.max(0, Math.floor(Number(value) || 0)));
 var slugify = (value) => normalize(value).replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
-var newId2 = (prefix) => `${prefix}_${Date.now().toString(36)}_${randomBytes2(3).toString("hex")}`;
+var newId2 = (prefix) => `${prefix}_${Date.now().toString(36)}_${randomBytes3(3).toString("hex")}`;
 function formatBytes(bytes) {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -1476,11 +1835,11 @@ var defaultWakeState = () => ({
   pending: {}
 });
 async function ensureDirs() {
-  await fs2.mkdir(MESSAGES_DIR, { recursive: true });
+  await fs3.mkdir(MESSAGES_DIR, { recursive: true });
 }
 async function readStore() {
   try {
-    const raw = await fs2.readFile(ROOMS_FILE, "utf8");
+    const raw = await fs3.readFile(ROOMS_FILE, "utf8");
     const parsed = JSON.parse(raw);
     if (!parsed || parsed.v !== VERSION || !Array.isArray(parsed.rooms)) return emptyStore();
     return parsed;
@@ -1491,23 +1850,23 @@ async function readStore() {
 }
 async function writeStore(store) {
   await ensureDirs();
-  const tmp = `${ROOMS_FILE}.${process.pid}.${randomBytes2(4).toString("hex")}.tmp`;
-  await fs2.writeFile(tmp, JSON.stringify(store, null, 2), "utf8");
-  await fs2.rename(tmp, ROOMS_FILE);
+  const tmp = `${ROOMS_FILE}.${process.pid}.${randomBytes3(4).toString("hex")}.tmp`;
+  await fs3.writeFile(tmp, JSON.stringify(store, null, 2), "utf8");
+  await fs3.rename(tmp, ROOMS_FILE);
 }
 async function acquireLock() {
   await ensureDirs();
   const started = Date.now();
   for (; ; ) {
     try {
-      await fs2.mkdir(LOCK_DIR);
+      await fs3.mkdir(LOCK_DIR);
       return;
     } catch (error) {
       if (error?.code !== "EEXIST") throw error;
       try {
-        const stat = await fs2.stat(LOCK_DIR);
+        const stat = await fs3.stat(LOCK_DIR);
         if (Date.now() - stat.mtimeMs > 5e3) {
-          await fs2.rm(LOCK_DIR, { recursive: true, force: true });
+          await fs3.rm(LOCK_DIR, { recursive: true, force: true });
           continue;
         }
       } catch {
@@ -1518,7 +1877,7 @@ async function acquireLock() {
   }
 }
 async function releaseLock() {
-  await fs2.rm(LOCK_DIR, { recursive: true, force: true }).catch(() => void 0);
+  await fs3.rm(LOCK_DIR, { recursive: true, force: true }).catch(() => void 0);
 }
 async function withStore(mutate) {
   await acquireLock();
@@ -1537,17 +1896,17 @@ function findRoom(store, ref) {
   return store.rooms.find((room) => room.id === ref || normalize(room.name) === needle || slugify(room.name) === needle) ?? null;
 }
 function workspaceDir(roomId) {
-  return path2.join(WORKSPACE_DIR, roomId);
+  return path3.join(WORKSPACE_DIR, roomId);
 }
 function docIndexFile(roomId) {
-  return path2.join(workspaceDir(roomId), "index.json");
+  return path3.join(workspaceDir(roomId), "index.json");
 }
 function emptyDocIndex() {
   return { v: 1, docs: [] };
 }
 async function readDocIndex(roomId) {
   try {
-    const raw = await fs2.readFile(docIndexFile(roomId), "utf8");
+    const raw = await fs3.readFile(docIndexFile(roomId), "utf8");
     const parsed = JSON.parse(raw);
     if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.docs)) return emptyDocIndex();
     return {
@@ -1561,19 +1920,19 @@ async function readDocIndex(roomId) {
 }
 async function writeDocIndex(roomId, index) {
   const dir = workspaceDir(roomId);
-  await fs2.mkdir(dir, { recursive: true });
+  await fs3.mkdir(dir, { recursive: true });
   const target = docIndexFile(roomId);
-  const tmp = `${target}.${process.pid}.${randomBytes2(4).toString("hex")}.tmp`;
-  await fs2.writeFile(tmp, JSON.stringify(index, null, 2), "utf8");
-  await fs2.rename(tmp, target);
+  const tmp = `${target}.${process.pid}.${randomBytes3(4).toString("hex")}.tmp`;
+  await fs3.writeFile(tmp, JSON.stringify(index, null, 2), "utf8");
+  await fs3.rename(tmp, target);
 }
 function docContentFile(roomId, doc) {
   if (!DOC_ID_RE.test(doc.id)) throw new HttpError(400, "The document id is not valid.");
-  return path2.join(workspaceDir(roomId), `${doc.id}.${doc.format === "text" ? "txt" : "md"}`);
+  return path3.join(workspaceDir(roomId), `${doc.id}.${doc.format === "text" ? "txt" : "md"}`);
 }
 async function readDocContent(roomId, doc) {
   try {
-    return await fs2.readFile(docContentFile(roomId, doc), "utf8");
+    return await fs3.readFile(docContentFile(roomId, doc), "utf8");
   } catch (error) {
     if (error?.code === "ENOENT") return "";
     throw error;
@@ -1581,14 +1940,14 @@ async function readDocContent(roomId, doc) {
 }
 async function writeDocContent(roomId, doc, content) {
   const dir = workspaceDir(roomId);
-  await fs2.mkdir(dir, { recursive: true });
+  await fs3.mkdir(dir, { recursive: true });
   const target = docContentFile(roomId, doc);
-  const tmp = `${target}.${process.pid}.${randomBytes2(4).toString("hex")}.tmp`;
-  await fs2.writeFile(tmp, content, "utf8");
-  await fs2.rename(tmp, target);
+  const tmp = `${target}.${process.pid}.${randomBytes3(4).toString("hex")}.tmp`;
+  await fs3.writeFile(tmp, content, "utf8");
+  await fs3.rename(tmp, target);
 }
 async function removeDocContent(roomId, doc) {
-  await fs2.rm(docContentFile(roomId, doc), { force: true }).catch(() => void 0);
+  await fs3.rm(docContentFile(roomId, doc), { force: true }).catch(() => void 0);
 }
 function findDoc(index, ref) {
   const needle = normalize(ref);
@@ -1688,12 +2047,12 @@ function leadsCandidates() {
   if (LEADS_DIR_OVERRIDE) return [LEADS_DIR_OVERRIDE];
   const candidates = [];
   if (SERVICE_DATA_DIR) {
-    candidates.push(path2.join(path2.resolve(SERVICE_DATA_DIR, "..", ".."), "leads"));
+    candidates.push(path3.join(path3.resolve(SERVICE_DATA_DIR, "..", ".."), "leads"));
   }
-  const configHome = process.env.XDG_CONFIG_HOME?.trim() || path2.join(os.homedir(), ".config");
-  candidates.push(path2.join(configHome, "openchamber", "leads"));
-  if (process.env.APPDATA) candidates.push(path2.join(process.env.APPDATA, "OpenChamber", "leads"));
-  candidates.push(path2.join(os.homedir(), "Library", "Application Support", "openchamber", "leads"));
+  const configHome = process.env.XDG_CONFIG_HOME?.trim() || path3.join(os.homedir(), ".config");
+  candidates.push(path3.join(configHome, "openchamber", "leads"));
+  if (process.env.APPDATA) candidates.push(path3.join(process.env.APPDATA, "OpenChamber", "leads"));
+  candidates.push(path3.join(os.homedir(), "Library", "Application Support", "openchamber", "leads"));
   return [...new Set(candidates)];
 }
 var leadCache = { at: 0, dir: null, ids: [] };
@@ -1702,7 +2061,7 @@ async function leadSnapshot() {
   let dir = null;
   for (const candidate of leadsCandidates()) {
     try {
-      const stat = await fs2.stat(candidate);
+      const stat = await fs3.stat(candidate);
       if (stat.isDirectory()) {
         dir = candidate;
         break;
@@ -1713,7 +2072,7 @@ async function leadSnapshot() {
   let ids = [];
   if (dir) {
     try {
-      ids = (await fs2.readdir(dir)).filter((name) => name.endsWith(".md")).map((name) => name.endsWith(".entry.md") ? name.slice(0, -".entry.md".length) : name.slice(0, -".md".length)).filter((id) => LEAD_ID_RE.test(id)).sort();
+      ids = (await fs3.readdir(dir)).filter((name) => name.endsWith(".md")).map((name) => name.endsWith(".entry.md") ? name.slice(0, -".entry.md".length) : name.slice(0, -".md".length)).filter((id) => LEAD_ID_RE.test(id)).sort();
     } catch {
       ids = [];
     }
@@ -1733,16 +2092,16 @@ function uniqueHandle(room, desired, sessionId) {
   return candidate;
 }
 function roomFile(roomId) {
-  return path2.join(MESSAGES_DIR, `${roomId}.jsonl`);
+  return path3.join(MESSAGES_DIR, `${roomId}.jsonl`);
 }
 async function appendMessage(roomId, message) {
   await ensureDirs();
-  await fs2.appendFile(roomFile(roomId), `${JSON.stringify(message)}
+  await fs3.appendFile(roomFile(roomId), `${JSON.stringify(message)}
 `, "utf8");
 }
 async function readMessages(roomId) {
   try {
-    const raw = await fs2.readFile(roomFile(roomId), "utf8");
+    const raw = await fs3.readFile(roomFile(roomId), "utf8");
     const messages = [];
     for (const line of raw.split("\n")) {
       if (!line.trim()) continue;
@@ -1818,7 +2177,7 @@ function visibleMessages(room, member, messages) {
 var wakeState = defaultWakeState();
 async function loadWakeState() {
   try {
-    const raw = await fs2.readFile(WAKE_FILE, "utf8");
+    const raw = await fs3.readFile(WAKE_FILE, "utf8");
     const parsed = JSON.parse(raw);
     if (!parsed || parsed.v !== VERSION) return;
     const saved = parsed.budget ?? { windowStart: Date.now(), agent: 0, human: 0 };
@@ -1879,9 +2238,9 @@ function flushWakeState() {
   const payload = JSON.stringify(wakeState, null, 2);
   saveChain = saveChain.then(async () => {
     await ensureDirs();
-    const tmp = `${WAKE_FILE}.${process.pid}.${randomBytes2(4).toString("hex")}.tmp`;
-    await fs2.writeFile(tmp, payload, "utf8");
-    await fs2.rename(tmp, WAKE_FILE);
+    const tmp = `${WAKE_FILE}.${process.pid}.${randomBytes3(4).toString("hex")}.tmp`;
+    await fs3.writeFile(tmp, payload, "utf8");
+    await fs3.rename(tmp, WAKE_FILE);
   }).catch((error) => {
     console.warn("Agent Rooms: could not save wake state:", error);
   });
@@ -2246,7 +2605,7 @@ async function scan() {
   try {
     let roomsChanged = false;
     try {
-      const stat = await fs2.stat(ROOMS_FILE);
+      const stat = await fs3.stat(ROOMS_FILE);
       if (stat.mtimeMs !== storeMtime) {
         storeMtime = stat.mtimeMs;
         roomsChanged = true;
@@ -2545,14 +2904,14 @@ var TICKET_PRIORITY_WEIGHT = {
 };
 function ticketFile(roomId) {
   if (!/^r_[a-z0-9_]+$/.test(roomId)) throw new HttpError(400, "The room id is not valid.");
-  return path2.join(TICKETS_DIR, `${roomId}.json`);
+  return path3.join(TICKETS_DIR, `${roomId}.json`);
 }
 function emptyTicketStore() {
   return { v: 1, next: 1, tickets: [] };
 }
 async function readTicketStore(roomId) {
   try {
-    const raw = await fs2.readFile(ticketFile(roomId), "utf8");
+    const raw = await fs3.readFile(ticketFile(roomId), "utf8");
     const parsed = JSON.parse(raw);
     if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.tickets)) return emptyTicketStore();
     return {
@@ -2566,11 +2925,11 @@ async function readTicketStore(roomId) {
   }
 }
 async function writeTicketStore(roomId, store) {
-  await fs2.mkdir(TICKETS_DIR, { recursive: true });
+  await fs3.mkdir(TICKETS_DIR, { recursive: true });
   const target = ticketFile(roomId);
-  const tmp = `${target}.${process.pid}.${randomBytes2(4).toString("hex")}.tmp`;
-  await fs2.writeFile(tmp, JSON.stringify(store, null, 2), "utf8");
-  await fs2.rename(tmp, target);
+  const tmp = `${target}.${process.pid}.${randomBytes3(4).toString("hex")}.tmp`;
+  await fs3.writeFile(tmp, JSON.stringify(store, null, 2), "utf8");
+  await fs3.rename(tmp, target);
 }
 function findTicket(store, ref) {
   const raw = String(ref ?? "").trim();
@@ -2851,7 +3210,7 @@ async function updateTicket(roomId, ticketRef, input, actor = PANEL_AUTHOR) {
 }
 function approvalFile(roomId) {
   if (!/^r_[a-z0-9_]+$/.test(roomId)) throw new HttpError(400, "The room id is not valid.");
-  return path2.join(APPROVALS_DIR, `${roomId}.json`);
+  return path3.join(APPROVALS_DIR, `${roomId}.json`);
 }
 function emptyApprovalStore() {
   return { v: 1, approvals: [] };
@@ -2861,7 +3220,7 @@ function validApprovalOption(value) {
 }
 async function readApprovalStore(roomId) {
   try {
-    const raw = await fs2.readFile(approvalFile(roomId), "utf8");
+    const raw = await fs3.readFile(approvalFile(roomId), "utf8");
     const parsed = JSON.parse(raw);
     if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.approvals)) return emptyApprovalStore();
     return {
@@ -2874,11 +3233,11 @@ async function readApprovalStore(roomId) {
   }
 }
 async function writeApprovalStore(roomId, store) {
-  await fs2.mkdir(APPROVALS_DIR, { recursive: true });
+  await fs3.mkdir(APPROVALS_DIR, { recursive: true });
   const target = approvalFile(roomId);
-  const tmp = `${target}.${process.pid}.${randomBytes2(4).toString("hex")}.tmp`;
-  await fs2.writeFile(tmp, JSON.stringify(store, null, 2), "utf8");
-  await fs2.rename(tmp, target);
+  const tmp = `${target}.${process.pid}.${randomBytes3(4).toString("hex")}.tmp`;
+  await fs3.writeFile(tmp, JSON.stringify(store, null, 2), "utf8");
+  await fs3.rename(tmp, target);
 }
 function findApproval(store, ref) {
   const raw = String(ref ?? "").trim();
@@ -3043,7 +3402,7 @@ async function createApproval(roomId, input, actor) {
     const now = Date.now();
     const expiresAt = approvalExpiry(kind, input.expiresInMinutes);
     const approval = {
-      id: `a_${randomBytes2(6).toString("hex")}`,
+      id: `a_${randomBytes3(6).toString("hex")}`,
       roomId: room.id,
       kind,
       status: "pending",
@@ -3245,7 +3604,7 @@ async function readApproval(roomId, approvalRef) {
 async function expireApprovals() {
   let files;
   try {
-    files = await fs2.readdir(APPROVALS_DIR);
+    files = await fs3.readdir(APPROVALS_DIR);
   } catch (error) {
     if (error?.code === "ENOENT") return 0;
     throw error;
@@ -3569,9 +3928,140 @@ var HttpError = class extends Error {
     if (details) this.details = details;
   }
 };
+async function hubRoute(task) {
+  try {
+    return await task;
+  } catch (error) {
+    if (error instanceof HubAdminError) {
+      throw new HttpError(error.status, error.message, { code: error.code });
+    }
+    throw error;
+  }
+}
+function hubPathPart(value, label) {
+  let text;
+  try {
+    text = decodeURIComponent(value);
+  } catch {
+    throw new HttpError(400, `The ${label} is not valid URL encoding.`);
+  }
+  if (!text || text.length > 200) throw new HttpError(400, `The ${label} is invalid.`);
+  return text;
+}
+function hubApprovalQuery(params) {
+  const statuses = /* @__PURE__ */ new Set(["pending", "approved", "denied", "answered", "expired", "cancelled"]);
+  const query = new URLSearchParams();
+  const status = (params.get("status") ?? "").trim();
+  if (status) {
+    if (!statuses.has(status)) throw new HttpError(400, "The approval status filter is invalid.");
+    query.set("status", status);
+  }
+  const limit = Math.min(200, Math.max(1, Number(params.get("limit")) || 0));
+  if (limit) query.set("limit", String(limit));
+  return query.toString();
+}
+function hubRoomIds(match) {
+  return {
+    nodeId: hubPathPart(match[1], "node id"),
+    roomId: hubPathPart(match[2], "room id")
+  };
+}
 async function route(method, url, body) {
   const pathname = url.pathname;
   if (pathname === "/state" && method === "GET") return stateAnswer();
+  if (pathname === "/hub/admin/status" && method === "GET") return hubRoute(hubAdminStatus(DATA_DIR));
+  if (pathname === "/hub/admin/test" && method === "POST") {
+    const input = parseJson(body);
+    return hubRoute(hubAdminTest(DATA_DIR, input));
+  }
+  if (pathname === "/hub/admin/connect" && method === "POST") {
+    const input = parseJson(body);
+    return hubRoute(hubAdminConnect(DATA_DIR, input, input.replace === true));
+  }
+  if (pathname === "/hub/admin/disconnect" && method === "POST") {
+    return hubRoute(hubAdminDisconnect(DATA_DIR));
+  }
+  if (pathname === "/hub/admin/nodes" && method === "GET") {
+    return hubRoute(hubAdminNodes(DATA_DIR));
+  }
+  const hubRevoke = pathname.match(/^\/hub\/admin\/nodes\/([^/]+)\/revoke$/);
+  if (hubRevoke && method === "POST") {
+    return hubRoute(hubAdminRevoke(DATA_DIR, hubPathPart(hubRevoke[1], "node id")));
+  }
+  if (pathname === "/hub/admin/rooms" && method === "GET") {
+    const nodeId = url.searchParams.get("nodeId") ?? "";
+    if (nodeId.length > 200) throw new HttpError(400, "The node id is invalid.");
+    return hubRoute(hubAdminRooms(DATA_DIR, nodeId));
+  }
+  if (pathname === "/hub/admin/approvals" && method === "GET") {
+    return hubRoute(hubAdminApprovals(DATA_DIR, hubApprovalQuery(url.searchParams)));
+  }
+  if (pathname === "/hub/admin/commands" && method === "POST") {
+    const input = parseJson(body);
+    const nodeId = typeof input.nodeId === "string" ? input.nodeId.trim() : "";
+    const roomId2 = typeof input.roomId === "string" ? input.roomId.trim() : "";
+    const type = typeof input.type === "string" ? input.type : "";
+    if (!nodeId || !roomId2 || !["message.post", "ticket.create", "ticket.update"].includes(type)) {
+      throw new HttpError(400, "A message or ticket command needs a node, room and supported type.");
+    }
+    if (!input.payload || typeof input.payload !== "object") {
+      throw new HttpError(400, "The command payload is invalid.");
+    }
+    return hubRoute(hubAdminCreateCommand(DATA_DIR, nodeId, roomId2, {
+      type,
+      payload: input.payload,
+      ...typeof input.idempotencyKey === "string" && input.idempotencyKey.trim() ? { idempotencyKey: input.idempotencyKey.trim().slice(0, 120) } : {}
+    }));
+  }
+  const hubCommand = pathname.match(/^\/hub\/admin\/commands\/([^/]+)$/);
+  if (hubCommand && method === "GET") {
+    return hubRoute(hubAdminCommand(DATA_DIR, hubPathPart(hubCommand[1], "command id")));
+  }
+  const hubApprovalDecide = pathname.match(/^\/hub\/admin\/rooms\/([^/]+)\/([^/]+)\/approvals\/([^/]+)\/decide$/);
+  if (hubApprovalDecide && method === "POST") {
+    const { nodeId, roomId: roomId2 } = hubRoomIds(hubApprovalDecide);
+    const approvalId = hubPathPart(hubApprovalDecide[3], "approval id");
+    const input = parseJson(body);
+    if (typeof input.value !== "string" || !input.value.trim() || typeof input.decisionId !== "string" || !input.decisionId.trim()) {
+      throw new HttpError(400, "A decision needs a value and a client decision id.");
+    }
+    return hubRoute(hubAdminDecide(DATA_DIR, nodeId, roomId2, approvalId, {
+      value: input.value,
+      ...typeof input.message === "string" ? { message: input.message } : {},
+      decisionId: input.decisionId,
+      ...typeof input.expectedVersion === "number" ? { expectedVersion: input.expectedVersion } : {}
+    }));
+  }
+  const hubApprovalDetail = pathname.match(/^\/hub\/admin\/rooms\/([^/]+)\/([^/]+)\/approvals\/([^/]+)$/);
+  if (hubApprovalDetail && method === "GET") {
+    const { nodeId, roomId: roomId2 } = hubRoomIds(hubApprovalDetail);
+    return hubRoute(hubAdminApprovalDetail(DATA_DIR, nodeId, roomId2, hubPathPart(hubApprovalDetail[3], "approval id")));
+  }
+  const hubRoomApprovals = pathname.match(/^\/hub\/admin\/rooms\/([^/]+)\/([^/]+)\/approvals$/);
+  if (hubRoomApprovals && method === "GET") {
+    const { nodeId, roomId: roomId2 } = hubRoomIds(hubRoomApprovals);
+    return hubRoute(hubAdminRoomApprovals(DATA_DIR, nodeId, roomId2, hubApprovalQuery(url.searchParams)));
+  }
+  const hubDocDetail = pathname.match(/^\/hub\/admin\/rooms\/([^/]+)\/([^/]+)\/docs\/([^/]+)$/);
+  if (hubDocDetail && method === "GET") {
+    const { nodeId, roomId: roomId2 } = hubRoomIds(hubDocDetail);
+    return hubRoute(hubAdminDocDetail(DATA_DIR, nodeId, roomId2, hubPathPart(hubDocDetail[3], "document id")));
+  }
+  const hubPurge = pathname.match(/^\/hub\/admin\/rooms\/([^/]+)\/([^/]+)\/purge$/);
+  if (hubPurge && method === "POST") {
+    const { nodeId, roomId: roomId2 } = hubRoomIds(hubPurge);
+    const input = parseJson(body);
+    if (typeof input.confirm !== "string" || !input.confirm) {
+      throw new HttpError(400, "Type the room id to confirm a purge.");
+    }
+    return hubRoute(hubAdminPurge(DATA_DIR, nodeId, roomId2, { confirm: input.confirm }));
+  }
+  const hubRoom = pathname.match(/^\/hub\/admin\/rooms\/([^/]+)\/([^/]+)$/);
+  if (hubRoom && method === "GET") {
+    const { nodeId, roomId: roomId2 } = hubRoomIds(hubRoom);
+    const limit = Math.min(500, Math.max(1, Number(url.searchParams.get("limit")) || 200));
+    return hubRoute(hubAdminRoomDetail(DATA_DIR, nodeId, roomId2, limit));
+  }
   const remoteMessage = pathname.match(/^\/sync\/rooms\/([^/]+)\/message$/);
   if (remoteMessage && method === "POST") {
     const input = parseJson(body);
