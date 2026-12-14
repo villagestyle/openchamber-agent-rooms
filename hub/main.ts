@@ -15,6 +15,21 @@ import { createHash, createPrivateKey, createPublicKey, randomBytes, timingSafeE
 import { DatabaseSync } from 'node:sqlite';
 import { addressAllowed, allowsEntireAddressFamily, hubUrl, isLoopbackAddress, parseAddressRanges } from '../shared/vpn.ts';
 import { createBrowserAuth } from './security.ts';
+import {
+  isApprovalDecidePayload,
+  isApprovalStatus,
+  isApprovalView,
+  type ApprovalDecidePayload,
+  type ApprovalUpsertEvent,
+  type ApprovalView,
+} from '../shared/approval-protocol.ts';
+import {
+  loadOrCreateVapidKeys,
+  normalizePushSubscription,
+  sendWebPush,
+  type PushSubscription,
+  type VapidKeys,
+} from './web-push.ts';
 
 import {
   COMMAND_TTL_MS,
@@ -113,6 +128,8 @@ if (adminToken.length < 32) {
 const browserAuth = createBrowserAuth(adminToken, origin);
 
 await fs.mkdir(dataDir, { recursive: true });
+const vapidSubject = process.env.HUB_VAPID_SUBJECT?.trim() || `mailto:admin@${new URL(origin).hostname}`;
+const vapid: VapidKeys = await loadOrCreateVapidKeys(dataDir, vapidSubject);
 const db = new DatabaseSync(path.join(dataDir, 'hub.sqlite'));
 db.exec('PRAGMA journal_mode = WAL;');
 db.exec('PRAGMA foreign_keys = ON;');
@@ -236,6 +253,30 @@ db.exec(`
     node_id TEXT PRIMARY KEY,
     last_seq INTEGER NOT NULL DEFAULT 0
   );
+
+  CREATE TABLE IF NOT EXISTS approvals (
+    node_id TEXT NOT NULL,
+    room_id TEXT NOT NULL,
+    approval_id TEXT NOT NULL,
+    status TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    payload_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    pushed_at INTEGER,
+    PRIMARY KEY (node_id, room_id, approval_id)
+  );
+  CREATE INDEX IF NOT EXISTS approvals_status ON approvals(status, updated_at);
+  CREATE INDEX IF NOT EXISTS approvals_room ON approvals(node_id, room_id, status);
+
+  CREATE TABLE IF NOT EXISTS push_subscriptions (
+    endpoint TEXT PRIMARY KEY,
+    p256dh TEXT NOT NULL,
+    auth TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    expiration_time INTEGER,
+    user_agent TEXT
+  );
 `);
 if (!(db.prepare('PRAGMA table_info(rooms)').all() as Array<{ name: string }>).some((column) => column.name === 'sync_enabled')) {
   db.exec('ALTER TABLE rooms ADD COLUMN sync_enabled INTEGER NOT NULL DEFAULT 1');
@@ -332,6 +373,38 @@ type CommandRow = {
   error: string | null;
   idempotency_key: string | null;
 };
+
+type ApprovalRow = {
+  node_id: string;
+  room_id: string;
+  approval_id: string;
+  status: string;
+  version: number;
+  payload_json: string;
+  updated_at: number;
+  pushed_at: number | null;
+  room_name?: string | null;
+  node_name?: string | null;
+};
+
+type PushSubscriptionRow = {
+  endpoint: string;
+  p256dh: string;
+  auth: string;
+  created_at: number;
+  updated_at: number;
+  expiration_time: number | null;
+  user_agent: string | null;
+};
+
+type ApprovalPushJob = {
+  nodeId: string;
+  roomId: string;
+  roomName: string;
+  count: number;
+};
+
+type HubSyncEvent = SyncEvent | ApprovalUpsertEvent;
 
 class HttpError extends Error {
   status: number;
@@ -502,6 +575,28 @@ function publicCommand(row: CommandRow): CommandView {
   };
 }
 
+function publicApproval(row: ApprovalRow): ApprovalView & { nodeId: string; nodeName: string; roomName: string } {
+  const approval = JSON.parse(row.payload_json) as ApprovalView;
+  return {
+    ...approval,
+    nodeId: row.node_id,
+    nodeName: row.node_name || row.node_id,
+    roomName: row.room_name || approval.roomId,
+  };
+}
+
+function approvalRow(nodeId: string, roomId: string, approvalId: string): ApprovalRow {
+  const row = db.prepare(`
+    SELECT a.*, r.name AS room_name, n.name AS node_name
+    FROM approvals a
+    LEFT JOIN rooms r ON r.node_id = a.node_id AND r.room_id = a.room_id
+    LEFT JOIN nodes n ON n.id = a.node_id
+    WHERE a.node_id = ? AND a.room_id = ? AND a.approval_id = ?
+  `).get(nodeId, roomId, approvalId) as ApprovalRow | undefined;
+  if (!row) throw new HttpError(404, 'Approval not found.');
+  return row;
+}
+
 function getRoom(nodeId: string, roomId: string): RoomRow {
   const row = db.prepare('SELECT * FROM rooms WHERE node_id = ? AND room_id = ?').get(nodeId, roomId) as RoomRow | undefined;
   if (!row) throw new HttpError(404, 'Room not found.');
@@ -653,8 +748,14 @@ function validateTicket(value: unknown): TicketView {
   };
 }
 
-function validateSyncEvent(value: unknown): SyncEvent {
+function validateSyncEvent(value: unknown): HubSyncEvent {
   if (!isRecord(value) || typeof value.type !== 'string') throw new HttpError(400, 'A sync event is invalid.');
+  if (value.type === 'approval.upsert') {
+    if (!isApprovalView(value.approval)) throw new HttpError(400, 'An approval snapshot is invalid.');
+    const roomId = asString(value.roomId, 'roomId', 64);
+    if (value.approval.roomId !== roomId) throw new HttpError(400, 'An approval roomId does not match its envelope.');
+    return { type: 'approval.upsert', roomId, approval: value.approval };
+  }
   switch (value.type) {
     case 'room.upsert':
       return { type: 'room.upsert', room: validateRoom(value.room) };
@@ -695,7 +796,7 @@ function validateSyncEvent(value: unknown): SyncEvent {
   }
 }
 
-function applyEvent(nodeId: string, event: SyncEvent): void {
+function applyEvent(nodeId: string, event: HubSyncEvent, pushJobs: ApprovalPushJob[] = []): void {
   if (event.type === 'room.pause') {
     db.prepare('UPDATE rooms SET sync_enabled = 0 WHERE node_id = ? AND room_id = ?').run(nodeId, event.roomId);
     db.prepare("UPDATE commands SET status = 'rejected', completed_at = ?, error = 'Room sync was disabled.' WHERE node_id = ? AND room_id = ? AND status IN ('queued', 'running')")
@@ -741,6 +842,7 @@ function applyEvent(nodeId: string, event: SyncEvent): void {
       db.prepare('DELETE FROM messages WHERE node_id = ? AND room_id = ?').run(nodeId, event.roomId);
       db.prepare('DELETE FROM docs WHERE node_id = ? AND room_id = ?').run(nodeId, event.roomId);
       db.prepare('DELETE FROM tickets WHERE node_id = ? AND room_id = ?').run(nodeId, event.roomId);
+      db.prepare('DELETE FROM approvals WHERE node_id = ? AND room_id = ?').run(nodeId, event.roomId);
       db.prepare('DELETE FROM members WHERE node_id = ? AND room_id = ?').run(nodeId, event.roomId);
       db.prepare('DELETE FROM rooms WHERE node_id = ? AND room_id = ?').run(nodeId, event.roomId);
       return;
@@ -836,6 +938,52 @@ function applyEvent(nodeId: string, event: SyncEvent): void {
       refreshTicketCount(nodeId, event.roomId);
       return;
     }
+    case 'approval.upsert': {
+      ensureRoom(nodeId, event.roomId);
+      const approval = event.approval;
+      const existing = db.prepare(`
+        SELECT * FROM approvals WHERE node_id = ? AND room_id = ? AND approval_id = ?
+      `).get(nodeId, event.roomId, approval.id) as ApprovalRow | undefined;
+      // The node is authoritative. A duplicate or an older snapshot never
+      // rolls a decision back.
+      if (existing && existing.version >= approval.version) return;
+      const pushedAt = existing?.pushed_at ?? null;
+      db.prepare(`
+        INSERT INTO approvals (node_id, room_id, approval_id, status, version, payload_json, updated_at, pushed_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(node_id, room_id, approval_id) DO UPDATE SET
+          status = excluded.status,
+          version = excluded.version,
+          payload_json = excluded.payload_json,
+          updated_at = excluded.updated_at
+      `).run(
+        nodeId,
+        event.roomId,
+        approval.id,
+        approval.status,
+        approval.version,
+        JSON.stringify(approval),
+        Date.now(),
+        pushedAt,
+      );
+      if (approval.status === 'pending' && approval.expiresAt > Date.now() && pushedAt === null) {
+        db.prepare('UPDATE approvals SET pushed_at = ? WHERE node_id = ? AND room_id = ? AND approval_id = ?')
+          .run(Date.now(), nodeId, event.roomId, approval.id);
+        const room = db.prepare('SELECT name FROM rooms WHERE node_id = ? AND room_id = ?')
+          .get(nodeId, event.roomId) as { name: string } | undefined;
+        const count = db.prepare(`
+          SELECT count(*) AS n FROM approvals
+          WHERE node_id = ? AND room_id = ? AND status = 'pending'
+        `).get(nodeId, event.roomId) as { n: number };
+        pushJobs.push({
+          nodeId,
+          roomId: event.roomId,
+          roomName: room?.name || event.roomId,
+          count: count.n,
+        });
+      }
+      return;
+    }
     case 'runtime.update': {
       ensureRoom(nodeId, event.roomId);
       const update = db.prepare(`
@@ -852,6 +1000,72 @@ function applyEvent(nodeId: string, event: SyncEvent): void {
   }
 }
 
+const pushQueue: ApprovalPushJob[] = [];
+let pushDraining = false;
+
+function enqueueApprovalPush(job: ApprovalPushJob): void {
+  pushQueue.push(job);
+  void drainPushQueue();
+}
+
+function pushSubscriptions(): PushSubscription[] {
+  const rows = db.prepare('SELECT * FROM push_subscriptions ORDER BY created_at ASC LIMIT 200').all() as PushSubscriptionRow[];
+  return rows.map((row) => ({
+    endpoint: row.endpoint,
+    p256dh: row.p256dh,
+    auth: row.auth,
+    expirationTime: row.expiration_time,
+  }));
+}
+
+async function deliverPush(payload: unknown): Promise<{ sent: number; failed: number }> {
+  // Log the plaintext just before encryption so the payload whitelist can be
+  // checked without decrypting a push service request.
+  console.log(`Agent Rooms Hub: push payload ${JSON.stringify(payload)}`);
+  const subscriptions = pushSubscriptions();
+  let sent = 0;
+  let failed = 0;
+  for (const subscription of subscriptions) {
+    const result = await sendWebPush(subscription, payload, vapid);
+    if (result.ok) {
+      sent += 1;
+    } else {
+      failed += 1;
+      let host = 'unknown';
+      try { host = new URL(subscription.endpoint).host; } catch { /* keep placeholder */ }
+      console.warn(`Agent Rooms Hub: push failed for ${host}: ${result.error || result.status || 'unknown error'}`);
+    }
+  }
+  return { sent, failed };
+}
+
+async function drainPushQueue(): Promise<void> {
+  if (pushDraining) return;
+  pushDraining = true;
+  try {
+    while (pushQueue.length) {
+      const job = pushQueue.shift()!;
+      await deliverPush({
+        v: 1,
+        type: 'approval.pending',
+        nodeId: job.nodeId,
+        roomId: job.roomId,
+        roomName: job.roomName,
+        count: job.count,
+      });
+    }
+  } finally {
+    pushDraining = false;
+    if (pushQueue.length) void drainPushQueue();
+  }
+}
+
+async function sendTestPush(): Promise<{ ok: true; sent: number; failed: number; subscriptions: number }> {
+  const subscriptions = pushSubscriptions();
+  const result = await deliverPush({ v: 1, type: 'push.test' });
+  return { ok: true, ...result, subscriptions: subscriptions.length };
+}
+
 async function syncBatch(node: NodeRow, body: string) {
   const input = parseJson<SyncBatchRequest>(body);
   if (!Array.isArray(input.events) || input.events.length > MAX_SYNC_EVENTS_PER_BATCH) {
@@ -860,6 +1074,7 @@ async function syncBatch(node: NodeRow, body: string) {
   let accepted = 0;
   let duplicates = 0;
   let lastSeq = 0;
+  const pushJobs: ApprovalPushJob[] = [];
   db.exec('BEGIN');
   try {
     for (const envelope of input.events) {
@@ -875,7 +1090,7 @@ async function syncBatch(node: NodeRow, body: string) {
         continue;
       }
       const event = validateSyncEvent(envelope.event);
-      applyEvent(node.id, event);
+      applyEvent(node.id, event, pushJobs);
       db.prepare('INSERT INTO sync_events (event_id, node_id, seq, received_at) VALUES (?, ?, ?, ?)')
         .run(storedId, node.id, envelope.seq, Date.now());
       accepted += 1;
@@ -888,6 +1103,7 @@ async function syncBatch(node: NodeRow, body: string) {
       ON CONFLICT(node_id) DO UPDATE SET last_seq = excluded.last_seq
     `).run(node.id, nextSeq);
     db.exec('COMMIT');
+    for (const job of pushJobs) enqueueApprovalPush(job);
     return { accepted, duplicates, lastSeq: nextSeq };
   } catch (error) {
     db.exec('ROLLBACK');
@@ -1037,6 +1253,42 @@ function registerNode(body: string) {
   };
 }
 
+function queueCommand(
+  nodeId: string,
+  roomId: string,
+  type: string,
+  payload: unknown,
+  idempotencyKey: string | null,
+  allowOffline: boolean,
+): CommandRow {
+  const node = db.prepare('SELECT * FROM nodes WHERE id = ?').get(nodeId) as NodeRow | undefined;
+  if (!node) throw new HttpError(404, 'Node not found.');
+  if (!allowOffline && Date.now() - node.last_seen_at > NODE_OFFLINE_AFTER_MS) {
+    throw new HttpError(409, 'The machine is offline. No command was queued.');
+  }
+  const command = {
+    id: newId('cmd'),
+    nodeId,
+    roomId,
+    createdAt: Date.now(),
+    expiresAt: Date.now() + COMMAND_TTL_MS,
+  };
+  db.prepare(`
+    INSERT INTO commands (id, node_id, room_id, type, payload_json, status, created_at, expires_at, idempotency_key)
+    VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?)
+  `).run(
+    command.id,
+    nodeId,
+    roomId,
+    type,
+    JSON.stringify(payload),
+    command.createdAt,
+    command.expiresAt,
+    idempotencyKey,
+  );
+  return db.prepare('SELECT * FROM commands WHERE id = ?').get(command.id) as CommandRow;
+}
+
 function createCommand(nodeId: string, roomId: string, body: string) {
   if (getRoom(nodeId, roomId).sync_enabled !== 1) throw new HttpError(403, 'Room sync was disabled. The stored copy is read-only.');
   const input = parseJson<CommandInput & { idempotencyKey?: unknown }>(body);
@@ -1055,32 +1307,102 @@ function createCommand(nodeId: string, roomId: string, body: string) {
       return publicCommand(existing);
     }
   }
-  const node = db.prepare('SELECT * FROM nodes WHERE id = ?').get(nodeId) as NodeRow | undefined;
-  if (!node || Date.now() - node.last_seen_at > NODE_OFFLINE_AFTER_MS) {
-    throw new HttpError(409, 'The machine is offline. No command was queued.');
+  return publicCommand(queueCommand(nodeId, roomId, input.type, input.payload, idempotencyKey, false));
+}
+
+function listApprovals(url: URL, scope?: { nodeId: string; roomId: string }) {
+  const rawStatus = (url.searchParams.get('status') || '').trim();
+  if (rawStatus && !isApprovalStatus(rawStatus)) throw new HttpError(400, 'status is invalid.');
+  const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit')) || 100));
+  const scopeWhere = scope ? 'a.node_id = ? AND a.room_id = ?' : '';
+  const scopeParams = scope ? [scope.nodeId, scope.roomId] : [];
+  const select = `
+    SELECT a.*, r.name AS room_name, n.name AS node_name
+    FROM approvals a
+    LEFT JOIN rooms r ON r.node_id = a.node_id AND r.room_id = a.room_id
+    LEFT JOIN nodes n ON n.id = a.node_id
+  `;
+  let rows: ApprovalRow[];
+  if (rawStatus) {
+    const where = [scopeWhere, 'a.status = ?'].filter(Boolean).join(' AND ');
+    rows = db.prepare(`${select} WHERE ${where} ORDER BY a.updated_at DESC LIMIT ?`)
+      .all(...scopeParams, rawStatus, limit) as ApprovalRow[];
+  } else {
+    // Inbox order: every pending item first (soonest deadline first), then the
+    // most recent decided items (at most 20, as the panel inbox does).
+    const pendingWhere = [scopeWhere, "a.status = 'pending'"].filter(Boolean).join(' AND ');
+    const pending = db.prepare(`${select} WHERE ${pendingWhere} ORDER BY a.updated_at DESC LIMIT ?`)
+      .all(...scopeParams, Math.min(limit, 100)) as ApprovalRow[];
+    const decidedWhere = [scopeWhere, "a.status <> 'pending'"].filter(Boolean).join(' AND ');
+    const decided = db.prepare(`${select} WHERE ${decidedWhere} ORDER BY a.updated_at DESC LIMIT ?`)
+      .all(...scopeParams, Math.min(limit, 20)) as ApprovalRow[];
+    rows = [...pending, ...decided];
   }
-  const command = {
-    id: newId('cmd'),
-    nodeId,
-    roomId,
-    createdAt: Date.now(),
-    expiresAt: Date.now() + COMMAND_TTL_MS,
+  const countWhere = [scopeWhere, "status = 'pending'"].filter(Boolean).join(' AND ');
+  const pendingCount = db.prepare(`SELECT count(*) AS n FROM approvals a WHERE ${countWhere}`)
+    .get(...scopeParams) as { n: number };
+  return { approvals: rows.map(publicApproval), pendingCount: pendingCount.n };
+}
+
+function decideApproval(nodeId: string, roomId: string, approvalId: string, req: http.IncomingMessage, body: string) {
+  const room = getRoom(nodeId, roomId);
+  if (room.sync_enabled !== 1) throw new HttpError(403, 'Room sync was disabled. The stored copy is read-only.');
+  const row = approvalRow(nodeId, roomId, approvalId);
+  const approval = JSON.parse(row.payload_json) as ApprovalView;
+  const input = parseJson<Record<string, unknown>>(body);
+  if (!isApprovalDecidePayload({
+    approvalId,
+    value: input.value,
+    message: input.message,
+    decisionId: input.decisionId,
+    expectedVersion: input.expectedVersion,
+    sourceIp: input.sourceIp,
+  })) {
+    throw new HttpError(400, 'The decision payload is invalid.');
+  }
+  const decisionId = input.decisionId as string;
+  const value = input.value as string;
+  const message = typeof input.message === 'string' ? input.message.trim() : '';
+  const expectedVersion = typeof input.expectedVersion === 'number' ? input.expectedVersion : undefined;
+  const idempotencyKey = `approval.decide:${decisionId}`;
+  const existing = db.prepare('SELECT * FROM commands WHERE node_id = ? AND idempotency_key = ?')
+    .get(nodeId, idempotencyKey) as CommandRow | undefined;
+  if (existing) {
+    let previous: Record<string, unknown> = {};
+    try { previous = JSON.parse(existing.payload_json) as Record<string, unknown>; } catch { /* keep empty */ }
+    if (previous.approvalId !== approvalId || previous.value !== value) {
+      throw new HttpError(409, 'This decision id was already used for another approval or value.');
+    }
+    return { command: publicCommand(existing), approval: publicApproval(row) };
+  }
+  if (approval.status !== 'pending') {
+    throw new HttpError(409, `The approval is already ${approval.status}.`);
+  }
+  if (expectedVersion !== undefined && expectedVersion !== approval.version) {
+    throw new HttpError(409, 'The approval changed. Refresh before deciding.');
+  }
+  if (approval.kind === 'approval' && value !== 'approve' && value !== 'deny') {
+    throw new HttpError(400, 'An approval value must be approve or deny.');
+  }
+  if (approval.kind === 'inquiry' && !value.trim()) {
+    throw new HttpError(400, 'An inquiry needs an answer.');
+  }
+  const sourceIp = typeof req.socket.remoteAddress === 'string'
+    ? req.socket.remoteAddress.replace(/^::ffff:/, '')
+    : undefined;
+  const payload: ApprovalDecidePayload = {
+    approvalId,
+    value,
+    decisionId,
+    ...(message ? { message } : {}),
+    ...(expectedVersion !== undefined ? { expectedVersion } : {}),
+    ...(sourceIp ? { sourceIp } : {}),
   };
-  db.prepare(`
-    INSERT INTO commands (id, node_id, room_id, type, payload_json, status, created_at, expires_at, idempotency_key)
-    VALUES (?, ?, ?, ?, ?, 'queued', ?, ?, ?)
-  `).run(
-    command.id,
-    nodeId,
-    roomId,
-    input.type,
-    JSON.stringify(input.payload),
-    command.createdAt,
-    command.expiresAt,
-    idempotencyKey,
-  );
-  const row = db.prepare('SELECT * FROM commands WHERE id = ?').get(command.id) as CommandRow;
-  return publicCommand(row);
+  // A decision may be queued while a node is briefly offline: it still gets
+  // the normal 30 second TTL, and the UI shows the command id if it expires.
+  const command = queueCommand(nodeId, roomId, 'approval.decide', payload, idempotencyKey, true);
+  console.log(`Agent Rooms Hub: approval decision queued ${command.id} ${approvalId} (${decisionId})`);
+  return { command: publicCommand(command), approval: publicApproval(row) };
 }
 
 function expireCommands(): void {
@@ -1180,7 +1502,7 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse): Promi
         'x-content-type-options': 'nosniff',
         'x-frame-options': 'DENY',
         'referrer-policy': 'no-referrer',
-        'content-security-policy': `default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'nonce-${nonce}'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`,
+        'content-security-policy': `default-src 'none'; style-src 'self' 'unsafe-inline'; script-src 'nonce-${nonce}'; img-src 'self' data:; connect-src 'self'; worker-src 'self'; manifest-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`,
       });
       res.end(page);
     } catch {
@@ -1192,6 +1514,82 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse): Promi
   if (url.pathname === '/favicon.ico' && method === 'GET') {
     res.writeHead(204);
     res.end();
+    return;
+  }
+
+  if (method === 'GET' && ['/manifest.webmanifest', '/sw.js', '/icon-192.png', '/icon-512.png', '/apple-touch-icon.png'].includes(url.pathname)) {
+    const name = url.pathname.slice(1);
+    const types: Record<string, string> = {
+      'manifest.webmanifest': 'application/manifest+json',
+      'sw.js': 'text/javascript; charset=utf-8',
+      'icon-192.png': 'image/png',
+      'icon-512.png': 'image/png',
+      'apple-touch-icon.png': 'image/png',
+    };
+    try {
+      const body = await fs.readFile(path.join(publicDir, name));
+      res.writeHead(200, {
+        'content-type': types[name]!,
+        'content-length': body.length,
+        'cache-control': name === 'sw.js' ? 'no-cache' : 'no-store',
+        'x-content-type-options': 'nosniff',
+        ...(name === 'sw.js' ? { 'service-worker-allowed': '/' } : {}),
+      });
+      res.end(body);
+    } catch {
+      json(res, 404, { error: `${name} is not installed.` });
+    }
+    return;
+  }
+
+  if (url.pathname === '/v1/push/public-key' && method === 'GET') {
+    json(res, 200, { publicKey: vapid.publicKey });
+    return;
+  }
+
+  if (url.pathname === '/v1/push/subscribe' && method === 'POST') {
+    if (!isAdmin(req)) throw new HttpError(401, 'Admin credentials are required.');
+    let subscription: PushSubscription;
+    try {
+      subscription = normalizePushSubscription(parseJson<unknown>(await readBody(req)));
+    } catch (error) {
+      throw new HttpError(400, error instanceof Error ? error.message : 'A push subscription is invalid.');
+    }
+    const now = Date.now();
+    db.prepare(`
+      INSERT INTO push_subscriptions (endpoint, p256dh, auth, created_at, updated_at, expiration_time, user_agent)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(endpoint) DO UPDATE SET
+        p256dh = excluded.p256dh,
+        auth = excluded.auth,
+        updated_at = excluded.updated_at,
+        expiration_time = excluded.expiration_time,
+        user_agent = excluded.user_agent
+    `).run(
+      subscription.endpoint,
+      subscription.p256dh,
+      subscription.auth,
+      now,
+      now,
+      subscription.expirationTime,
+      String(req.headers['user-agent'] || '').slice(0, 300),
+    );
+    json(res, 201, { ok: true });
+    return;
+  }
+
+  if (url.pathname === '/v1/push/unsubscribe' && method === 'POST') {
+    if (!isAdmin(req)) throw new HttpError(401, 'Admin credentials are required.');
+    const input = parseJson<{ endpoint?: unknown }>(await readBody(req));
+    if (typeof input.endpoint !== 'string' || !input.endpoint) throw new HttpError(400, 'endpoint is required.');
+    db.prepare('DELETE FROM push_subscriptions WHERE endpoint = ?').run(input.endpoint);
+    json(res, 200, { ok: true });
+    return;
+  }
+
+  if (url.pathname === '/v1/push/test' && method === 'POST') {
+    if (!isAdmin(req)) throw new HttpError(401, 'Admin credentials are required.');
+    json(res, 201, await sendTestPush());
     return;
   }
 
@@ -1219,6 +1617,40 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse): Promi
 
   if (url.pathname.startsWith('/v1/admin/')) {
     if (!isAdmin(req)) throw new HttpError(401, 'Admin credentials are required.');
+    if (url.pathname === '/v1/admin/approvals' && method === 'GET') {
+      json(res, 200, listApprovals(url));
+      return;
+    }
+    const approvalDecide = url.pathname.match(/^\/v1\/admin\/rooms\/([^/]+)\/([^/]+)\/approvals\/([^/]+)\/decide$/);
+    if (approvalDecide && method === 'POST') {
+      json(res, 200, decideApproval(
+        decodeURIComponent(approvalDecide[1]!),
+        decodeURIComponent(approvalDecide[2]!),
+        decodeURIComponent(approvalDecide[3]!),
+        req,
+        await readBody(req),
+      ));
+      return;
+    }
+    const approvalDetail = url.pathname.match(/^\/v1\/admin\/rooms\/([^/]+)\/([^/]+)\/approvals\/([^/]+)$/);
+    if (approvalDetail && method === 'GET') {
+      json(res, 200, {
+        approval: publicApproval(approvalRow(
+          decodeURIComponent(approvalDetail[1]!),
+          decodeURIComponent(approvalDetail[2]!),
+          decodeURIComponent(approvalDetail[3]!),
+        )),
+      });
+      return;
+    }
+    const approvalList = url.pathname.match(/^\/v1\/admin\/rooms\/([^/]+)\/([^/]+)\/approvals$/);
+    if (approvalList && method === 'GET') {
+      json(res, 200, listApprovals(url, {
+        nodeId: decodeURIComponent(approvalList[1]!),
+        roomId: decodeURIComponent(approvalList[2]!),
+      }));
+      return;
+    }
     if (url.pathname === '/v1/admin/nodes' && method === 'GET') {
       json(res, 200, { nodes: listNodes() });
       return;
