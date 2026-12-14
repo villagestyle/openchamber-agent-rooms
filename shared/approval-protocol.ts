@@ -9,7 +9,9 @@ export const MAX_APPROVAL_TITLE = 200;
 export const MAX_APPROVAL_BODY = 4_000;
 export const MAX_APPROVAL_MESSAGE = 2_000;
 export const MAX_APPROVAL_OPTIONS = 6;
-export const MAX_APPROVAL_EVENTS = 50;
+export const MAX_APPROVAL_OPTION_VALUE = 80;
+export const MAX_APPROVAL_OPTION_LABEL = 120;
+export const MAX_APPROVAL_EVENTS = 200;
 
 export type ApprovalKind = 'approval' | 'inquiry';
 export type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'answered' | 'expired' | 'cancelled';
@@ -32,7 +34,7 @@ export type ApprovalAssignee = {
 };
 
 export type ApprovalDecision = {
-  by: { kind: 'user' | 'remote-admin'; handle: string };
+  by: { kind: 'user' | 'remote-admin'; handle: 'you' };
   at: number;
   value: string;
   message?: string;
@@ -114,7 +116,8 @@ function isApprovalEventKind(value: unknown): value is ApprovalEventKind {
 function isApprovalOption(value: unknown): value is ApprovalOption {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const option = value as Record<string, unknown>;
-  return isBoundedString(option.value, 1, 64) && isBoundedString(option.label, 1, 80);
+  return isBoundedString(option.value, 1, MAX_APPROVAL_OPTION_VALUE)
+    && isBoundedString(option.label, 1, MAX_APPROVAL_OPTION_LABEL);
 }
 
 function isApprovalDecision(value: unknown): value is ApprovalDecision {
@@ -124,7 +127,7 @@ function isApprovalDecision(value: unknown): value is ApprovalDecision {
   if (!by || typeof by !== 'object' || Array.isArray(by)) return false;
   const author = by as Record<string, unknown>;
   if (author.kind !== 'user' && author.kind !== 'remote-admin') return false;
-  if (!isBoundedString(author.handle, 1, 32)) return false;
+  if (author.handle !== 'you') return false;
   if (!isFiniteNumber(decision.at)) return false;
   if (!isBoundedString(decision.value, 1, MAX_APPROVAL_MESSAGE)) return false;
   if (decision.message !== undefined && !isBoundedString(decision.message, 0, MAX_APPROVAL_MESSAGE)) return false;

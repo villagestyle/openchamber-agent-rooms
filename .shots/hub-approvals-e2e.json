@@ -1,0 +1,271 @@
+{
+  "generatedAt": "2026-12-14T03:34:46.099Z",
+  "nodeId": "node_mxmpxfqg_c8295a65",
+  "roomId": "r_e2eapprovals",
+  "approvalId": "a_11067a497b0e",
+  "checks": [
+    "the Hub accepts a one-time node registration",
+    "the real node syncs the shared room to the Hub",
+    "agent room_approval_request creates a pending approval on the Hub",
+    "a Hub decision queues one approval.decide command",
+    "the node applies the Hub decision and records its source and audit fields",
+    "the requester wakes exactly once with the decision text",
+    "the decided entity upserts back to the Hub at version 2",
+    "repeating the same decisionId is idempotent and never wakes again",
+    "an offline decision expires after the 30 second TTL without reaching the node",
+    "a restarted node does not apply the expired decision or wake the requester"
+  ],
+  "failures": 0,
+  "receipts": {
+    "pendingOnHub": {
+      "id": "a_11067a497b0e",
+      "roomId": "r_e2eapprovals",
+      "kind": "approval",
+      "status": "pending",
+      "title": "Deploy 0.3.0 to the test Hub?",
+      "body": "The P1 integration is ready for the final decision.",
+      "options": [
+        {
+          "value": "approve",
+          "label": "Approve"
+        },
+        {
+          "value": "deny",
+          "label": "Deny"
+        }
+      ],
+      "requestedBy": {
+        "handle": "worker"
+      },
+      "assignee": {
+        "sessionId": null,
+        "handle": "you"
+      },
+      "expiresAt": 1797305633592,
+      "version": 1,
+      "events": [
+        {
+          "ts": 1797219233592,
+          "kind": "created",
+          "by": "@worker",
+          "text": "Requested an approval."
+        }
+      ],
+      "createdAt": 1797219233592,
+      "updatedAt": 1797219233592,
+      "nodeId": "node_mxmpxfqg_c8295a65",
+      "nodeName": "e2e-approval-node",
+      "roomName": "e2e-approval-room"
+    },
+    "command": {
+      "id": "cmd_mxmpxivd_fcc9117c",
+      "nodeId": "node_mxmpxfqg_c8295a65",
+      "roomId": "r_e2eapprovals",
+      "type": "approval.decide",
+      "payload": {
+        "approvalId": "a_11067a497b0e",
+        "value": "approve",
+        "decisionId": "dec-e2e-1",
+        "message": "Ship it after the checks.",
+        "expectedVersion": 1,
+        "sourceIp": "127.0.0.1"
+      },
+      "status": "queued",
+      "createdAt": 1797219237577,
+      "expiresAt": 1797219267577,
+      "idempotencyKey": "approval.decide:dec-e2e-1"
+    },
+    "localDecision": {
+      "id": "a_11067a497b0e",
+      "roomId": "r_e2eapprovals",
+      "kind": "approval",
+      "status": "approved",
+      "title": "Deploy 0.3.0 to the test Hub?",
+      "options": [
+        {
+          "value": "approve",
+          "label": "Approve"
+        },
+        {
+          "value": "deny",
+          "label": "Deny"
+        }
+      ],
+      "requestedBy": {
+        "sessionId": "ses_e2eworker1111",
+        "handle": "worker"
+      },
+      "assignee": {
+        "sessionId": null,
+        "handle": "you"
+      },
+      "decision": {
+        "by": {
+          "kind": "remote-admin",
+          "handle": "you"
+        },
+        "at": 1797219238544,
+        "value": "approve",
+        "message": "Ship it after the checks.",
+        "source": "hub",
+        "ip": "127.0.0.1",
+        "commandId": "cmd_mxmpxivd_fcc9117c",
+        "decisionId": "dec-e2e-1"
+      },
+      "expiresAt": 1797305633592,
+      "version": 2,
+      "createdAt": 1797219233592,
+      "updatedAt": 1797219238544,
+      "eventCount": 2,
+      "body": "The P1 integration is ready for the final decision.",
+      "events": [
+        {
+          "ts": 1797219233592,
+          "kind": "created",
+          "by": "@worker",
+          "text": "Requested an approval."
+        },
+        {
+          "ts": 1797219238544,
+          "kind": "decided",
+          "by": "remote-admin",
+          "text": "approved: Ship it after the checks."
+        }
+      ]
+    },
+    "wake": {
+      "count": 1,
+      "text": "[Agent Rooms] You have new messages in a shared room.\n\nRoom \"e2e-approval-room\" (r_e2eapprovals) — you are @worker. Members: @worker, @other.\n[11:33] rooms: 审批结果：Deploy 0.3.0 to the test Hub? → 批准（备注：Ship it after the checks.）\nRead the room with room_read { \"room\": \"r_e2eapprovals\" } and reply with room_post. Check assigned tickets with room_ticket_list; put long reports, specs and notes in room_doc_write, not in chat.\n\nAnswer in the room, not in this chat; this is only the notification."
+    },
+    "hubDecision": {
+      "id": "a_11067a497b0e",
+      "roomId": "r_e2eapprovals",
+      "kind": "approval",
+      "status": "approved",
+      "title": "Deploy 0.3.0 to the test Hub?",
+      "body": "The P1 integration is ready for the final decision.",
+      "options": [
+        {
+          "value": "approve",
+          "label": "Approve"
+        },
+        {
+          "value": "deny",
+          "label": "Deny"
+        }
+      ],
+      "requestedBy": {
+        "handle": "worker"
+      },
+      "assignee": {
+        "sessionId": null,
+        "handle": "you"
+      },
+      "decision": {
+        "by": {
+          "kind": "remote-admin",
+          "handle": "you"
+        },
+        "at": 1797219238544,
+        "value": "approve",
+        "message": "Ship it after the checks.",
+        "source": "hub",
+        "ip": "127.0.0.1",
+        "commandId": "cmd_mxmpxivd_fcc9117c",
+        "decisionId": "dec-e2e-1"
+      },
+      "expiresAt": 1797305633592,
+      "version": 2,
+      "events": [
+        {
+          "ts": 1797219233592,
+          "kind": "created",
+          "by": "@worker",
+          "text": "Requested an approval."
+        },
+        {
+          "ts": 1797219238544,
+          "kind": "decided",
+          "by": "remote-admin",
+          "text": "approved: Ship it after the checks."
+        }
+      ],
+      "createdAt": 1797219233592,
+      "updatedAt": 1797219238544,
+      "nodeId": "node_mxmpxfqg_c8295a65",
+      "nodeName": "e2e-approval-node",
+      "roomName": "e2e-approval-room"
+    },
+    "duplicate": {
+      "commandId": "cmd_mxmpxivd_fcc9117c",
+      "commandCount": 1,
+      "wakeCount": 1,
+      "version": 2
+    },
+    "offline": {
+      "approvalId": "a_600b8361145e",
+      "command": {
+        "id": "cmd_mxmpxs8n_90b775aa",
+        "nodeId": "node_mxmpxfqg_c8295a65",
+        "roomId": "r_e2eapprovals",
+        "type": "approval.decide",
+        "payload": {
+          "approvalId": "a_600b8361145e",
+          "value": "approve",
+          "decisionId": "dec-e2e-offline",
+          "expectedVersion": 1,
+          "sourceIp": "127.0.0.1"
+        },
+        "status": "expired",
+        "createdAt": 1797219249719,
+        "expiresAt": 1797219279719,
+        "completedAt": 1797219279801,
+        "error": "The command expired before the node ran it.",
+        "idempotencyKey": "approval.decide:dec-e2e-offline"
+      },
+      "local": {
+        "id": "a_600b8361145e",
+        "roomId": "r_e2eapprovals",
+        "kind": "approval",
+        "status": "pending",
+        "title": "This one is decided while the node is offline",
+        "body": "",
+        "options": [
+          {
+            "value": "approve",
+            "label": "Approve"
+          },
+          {
+            "value": "deny",
+            "label": "Deny"
+          }
+        ],
+        "requestedBy": {
+          "sessionId": "ses_e2eworker1111",
+          "handle": "worker"
+        },
+        "assignee": {
+          "sessionId": null,
+          "handle": "you"
+        },
+        "expiresAt": 1797305646645,
+        "version": 1,
+        "events": [
+          {
+            "ts": 1797219246645,
+            "kind": "created",
+            "by": "@worker",
+            "text": "Requested an approval."
+          }
+        ],
+        "createdAt": 1797219246645,
+        "updatedAt": 1797219246645
+      }
+    },
+    "afterRestart": {
+      "localStatus": "pending",
+      "localVersion": 1,
+      "wakeCount": 1
+    }
+  }
+}

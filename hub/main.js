@@ -187,7 +187,9 @@ var MAX_APPROVAL_TITLE = 200;
 var MAX_APPROVAL_BODY = 4e3;
 var MAX_APPROVAL_MESSAGE = 2e3;
 var MAX_APPROVAL_OPTIONS = 6;
-var MAX_APPROVAL_EVENTS = 50;
+var MAX_APPROVAL_OPTION_VALUE = 80;
+var MAX_APPROVAL_OPTION_LABEL = 120;
+var MAX_APPROVAL_EVENTS = 200;
 var isFiniteNumber = (value) => typeof value === "number" && Number.isFinite(value);
 var isBoundedString = (value, min, max) => typeof value === "string" && value.length >= min && value.length <= max;
 function isApprovalKind(value) {
@@ -202,7 +204,7 @@ function isApprovalEventKind(value) {
 function isApprovalOption(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const option = value;
-  return isBoundedString(option.value, 1, 64) && isBoundedString(option.label, 1, 80);
+  return isBoundedString(option.value, 1, MAX_APPROVAL_OPTION_VALUE) && isBoundedString(option.label, 1, MAX_APPROVAL_OPTION_LABEL);
 }
 function isApprovalDecision(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -211,7 +213,7 @@ function isApprovalDecision(value) {
   if (!by || typeof by !== "object" || Array.isArray(by)) return false;
   const author = by;
   if (author.kind !== "user" && author.kind !== "remote-admin") return false;
-  if (!isBoundedString(author.handle, 1, 32)) return false;
+  if (author.handle !== "you") return false;
   if (!isFiniteNumber(decision.at)) return false;
   if (!isBoundedString(decision.value, 1, MAX_APPROVAL_MESSAGE)) return false;
   if (decision.message !== void 0 && !isBoundedString(decision.message, 0, MAX_APPROVAL_MESSAGE)) return false;
@@ -547,15 +549,6 @@ function isTicketUpdatePayload(value) {
   if (value.comment !== void 0 && (typeof value.comment !== "string" || value.comment.length > MAX_TICKET_COMMENT)) return false;
   if (value.expectedUpdatedAt !== void 0 && (typeof value.expectedUpdatedAt !== "number" || !Number.isFinite(value.expectedUpdatedAt))) return false;
   return value.status !== void 0 || value.priority !== void 0 || value.assignee !== void 0 || value.comment !== void 0;
-}
-function isApprovalDecidePayload(value) {
-  if (!isRecord(value)) return false;
-  if (typeof value.approvalId !== "string" || !value.approvalId) return false;
-  if (typeof value.value !== "string" || !value.value.trim() || value.value.length > 500) return false;
-  if (value.message !== void 0 && (typeof value.message !== "string" || value.message.length > 2e3)) return false;
-  if (typeof value.decisionId !== "string" || !value.decisionId.trim() || value.decisionId.length > 120) return false;
-  if (value.expectedVersion !== void 0 && (typeof value.expectedVersion !== "number" || !Number.isFinite(value.expectedVersion))) return false;
-  return true;
 }
 function isCommandInput(value) {
   if (!isRecord(value) || typeof value.type !== "string") return false;
