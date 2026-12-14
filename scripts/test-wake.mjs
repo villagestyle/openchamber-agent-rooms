@@ -10,7 +10,10 @@
 //   - force wakes still send at agent 50/50 + human 10/10 (total 61/70)
 //   - the 11th force and 11th human wake are refused, pending is kept
 //   - POST /rooms/:id/wake force-sends a queued mention and clears pending
-//   - a failed send refunds the pool, retries five times with backoff, then
+//   - a prompt the host accepts without starting the target is held after one
+//     send (no duplicate retries) and refunds the pool; a later mention sends
+//     only its own messages, and Wake now is what resends the held prompt
+//   - a hard send error refunds the pool, retries five times with backoff, then
 //     leaves a send-failed notice and keeps pending for Wake now
 //   - notice dedupe per room and pool, and [唤醒已清] when the queue empties
 //   - legacy state without force, and an old undifferentiated count
@@ -679,7 +682,94 @@ const main = async () => {
     });
   });
 
-  await check('a failed send refunds the pool, retries five times, leaves a notice and stays recoverable', async () => {
+  await check('a prompt the host accepts but never starts is held after one send, with force refunded', async () => {
+    const dataDir = await makeDataDir('unconfirmed');
+    const roomId = await seedRoom(dataDir, 'unconfirmed');
+    const message = await appendAgentMessage(dataDir, roomId, {
+      id: 'm_u1',
+      text: 'the host accepts but never starts this wake',
+      wake: 'now',
+    });
+    await writeWakeState(dataDir, baseWakeState({
+      budget: { agent: 50, human: 10, force: 4 },
+      pending: { ses_bbbb: [{ roomId, id: message.id, attempts: 0 }] },
+    }));
+
+    await withPhase(dataDir, async (phase) => {
+      phase.host.state.stallSends = 99;
+      const receipt = await waitFor(() => phase.host.calls.find((call) => (
+        call.method === 'panels.emit'
+        && call.input?.topic === 'wake-unconfirmed'
+      )), 10_000, 'the unconfirmed receipt');
+      assert.equal(receipt.input.data.queued, 1);
+      await sleep(600);
+      assert.equal(sends(phase).length, 1, `an accepted but idle send must not be repeated; got ${sends(phase).length}`);
+      const state = await phase.api('GET', '/state');
+      assert.deepEqual(state.json.wake.force, { used: 4, limit: 10 }, 'an unconfirmed wake must refund force');
+      assert.equal(state.json.wake.pending.length, 1, 'the mention stays owed for Wake now');
+      assert.equal(state.json.wake.pending[0].held, true, 'the unconfirmed mention must be held');
+      assert.equal(state.json.wake.pending[0].failed, false, 'an unconfirmed send is not an exhausted retry');
+      const notices = noticesIn(await readRoomMessages(dataDir, roomId));
+      assert.equal(
+        notices.filter((entry) => entry.text.startsWith('[唤醒排队]')).length,
+        0,
+        'an unconfirmed send must not post the send-failed notice',
+      );
+
+      phase.host.state.stallSends = 0;
+      const result = await phase.api('POST', `/rooms/${roomId}/wake`, {
+        body: { sessionId: 'ses_bbbb' },
+      });
+      assert.equal(result.status, 200, result.text);
+      assert.equal(result.json?.delivered, 1);
+      assert.equal(result.json?.queued, 0);
+      const after = await phase.api('GET', '/state');
+      assert.deepEqual(after.json.wake.pending, []);
+      assert.deepEqual(after.json.wake.force, { used: 5, limit: 10 });
+    });
+  });
+
+  await check('a new mention sends only itself while a held prompt waits for Wake now', async () => {
+    const dataDir = await makeDataDir('held-mixed');
+    const roomId = await seedRoom(dataDir, 'held-mixed');
+    const held = await appendAgentMessage(dataDir, roomId, {
+      id: 'm_held1',
+      text: 'the held prompt must not ride along',
+    });
+    await writeWakeState(dataDir, baseWakeState({
+      budget: { agent: 0, human: 0, force: 4 },
+      pending: { ses_bbbb: [{ roomId, id: held.id, attempts: 1, hold: true }] },
+    }));
+
+    await withPhase(dataDir, async (phase) => {
+      await appendUserMessage(dataDir, roomId, {
+        id: 'm_fresh1',
+        text: 'a fresh mention goes out alone',
+      });
+      const send = await waitFor(() => sends(phase)[0], 10_000, 'the fresh mention wake');
+      const prompt = String(send.input?.prompt ?? '');
+      assert.ok(prompt.includes('a fresh mention goes out alone'), prompt);
+      assert.ok(!prompt.includes('the held prompt must not ride along'), prompt);
+      await sleep(600);
+      assert.equal(sends(phase).length, 1, 'the held prompt must not ride along');
+      const mid = await phase.api('GET', '/state');
+      assert.equal(mid.json.wake.pending.length, 1);
+      assert.equal(mid.json.wake.pending[0].held, true);
+      assert.deepEqual(mid.json.wake.force, { used: 4, limit: 10 });
+
+      const manual = await phase.api('POST', `/rooms/${roomId}/wake`, {
+        body: { sessionId: 'ses_bbbb' },
+      });
+      assert.equal(manual.status, 200, manual.text);
+      assert.equal(manual.json?.delivered, 1, manual.text);
+      assert.equal(sends(phase).length, 2);
+      const after = await phase.api('GET', '/state');
+      assert.deepEqual(after.json.wake.pending, []);
+      assert.deepEqual(after.json.wake.force, { used: 5, limit: 10 });
+    });
+  });
+
+  await check('a failing send retries five times, leaves a notice and stays recoverable', async () => {
     const dataDir = await makeDataDir('sendfail');
     const roomId = await seedRoom(dataDir, 'sendfail');
     const message = await appendAgentMessage(dataDir, roomId, {
@@ -693,7 +783,7 @@ const main = async () => {
     }));
 
     await withPhase(dataDir, async (phase) => {
-      phase.host.state.stallSends = 6;
+      phase.host.state.failNextSend = 6;
       const finalFailure = await waitFor(() => phase.host.calls.find((call) => (
         call.method === 'panels.emit'
         && call.input?.topic === 'wake-failed'
@@ -710,7 +800,6 @@ const main = async () => {
       assert.ok(notice, 'final failure must leave a send-failed notice');
       assert.ok(notice.text.includes('失败'), notice.text);
 
-      phase.host.state.stallSends = 0;
       const before = sends(phase).length;
       const result = await phase.api('POST', `/rooms/${roomId}/wake`, {
         body: { sessionId: 'ses_bbbb' },
@@ -722,6 +811,47 @@ const main = async () => {
       assert.deepEqual(after.json.wake.pending, []);
       assert.deepEqual(after.json.wake.force, { used: 5, limit: 10 });
     }, { OPENCHAMBER_AGENT_ROOMS_RETRY_MS: '20' });
+  });
+
+  await check('Wake now makes one send, refunds force on a hard error, then succeeds on retry', async () => {
+    const dataDir = await makeDataDir('manualfail');
+    const roomId = await seedRoom(dataDir, 'manualfail');
+    const message = await appendAgentMessage(dataDir, roomId, {
+      id: 'm_mf1',
+      text: 'the manual wake fails exactly once',
+    });
+    await writeWakeState(dataDir, baseWakeState({
+      budget: { agent: 50, human: 10, force: 4 },
+      // Exhausted automatic attempts keep the restore timer quiet; only the
+      // explicit click may send here.
+      pending: { ses_bbbb: [{ roomId, id: message.id, attempts: 6 }] },
+    }));
+
+    await withPhase(dataDir, async (phase) => {
+      phase.host.state.failNextSend = 1;
+      const result = await phase.api('POST', `/rooms/${roomId}/wake`, {
+        body: { sessionId: 'ses_bbbb' },
+      });
+      assert.equal(result.status, 200, result.text);
+      assert.equal(result.json?.delivered, 0);
+      assert.equal(result.json?.queued, 1);
+      assert.equal(result.json?.reason, 'send-failed');
+      assert.equal(typeof result.json?.message, 'string', `missing human message: ${result.text}`);
+      assert.equal(sends(phase).length, 1, 'a click must make exactly one send even when it fails');
+      const state = await phase.api('GET', '/state');
+      assert.deepEqual(state.json.wake.force, { used: 4, limit: 10 }, 'a failed manual wake must refund force');
+      assert.equal(state.json.wake.pending.length, 1);
+
+      const retry = await phase.api('POST', `/rooms/${roomId}/wake`, {
+        body: { sessionId: 'ses_bbbb' },
+      });
+      assert.equal(retry.status, 200, retry.text);
+      assert.equal(retry.json?.delivered, 1);
+      assert.equal(sends(phase).length, 2);
+      const after = await phase.api('GET', '/state');
+      assert.deepEqual(after.json.wake.pending, []);
+      assert.deepEqual(after.json.wake.force, { used: 5, limit: 10 });
+    });
   });
 
   await check('notice dedupe posts one notice per room and pool, then an update after the window', async () => {

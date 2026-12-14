@@ -79,8 +79,10 @@ const WAKE_NOTICE_WINDOW_MS = (() => {
   const raw = Number(process.env.OPENCHAMBER_AGENT_ROOMS_NOTICE_MS);
   return Number.isFinite(raw) && raw >= 250 ? Math.min(raw, 3_600_000) : 600_000;
 })();
-// Retry backoff for a send that did not leave an idle target busy. The base is
-// five seconds in production; the override keeps the failure test quick.
+// Retry backoff for a hard send error (the host refused the call). The base is
+// five seconds in production; the override keeps the failure test quick. A
+// prompt the host accepted but did not start is held instead, never retried
+// into a duplicate.
 const WAKE_RETRY_BASE_MS = (() => {
   const raw = Number(process.env.OPENCHAMBER_AGENT_ROOMS_RETRY_MS);
   return Number.isFinite(raw) && raw >= 20 ? Math.min(raw, 60_000) : 5_000;
@@ -91,8 +93,9 @@ const WAKE_DEBOUNCE_MS = 2_000;
 const WAKE_AGENT_DEBOUNCE_MS = 30_000;
 // `sessions.send` answers `{ sent: true }` as soon as the host accepted the
 // call, even when OpenCode never queued the prompt. An idle target must leave
-// idle after the send; if it does not, the prompt is owed again and the budget
-// is refunded. The override keeps the delivery test quick.
+// idle after the send; if it does not, the prompt stays owed but is not sent
+// again automatically (that used to duplicate prompts five times), and the
+// budget is refunded. The override keeps the delivery test quick.
 const WAKE_RECEIPT_TIMEOUT_MS = (() => {
   const raw = Number(process.env.OPENCHAMBER_AGENT_ROOMS_RECEIPT_MS);
   return Number.isFinite(raw) && raw >= 300 ? Math.min(raw, 60_000) : 12_000;
@@ -264,6 +267,11 @@ type PendingRef = {
   roomId: string;
   id: string;
   attempts: number;
+  // The host accepted a prompt but the target never left idle. Automatic
+  // delivery stops here so a slow session cannot collect one prompt per retry;
+  // a new mention sends only its own messages, and only an explicit Wake now
+  // resends a held prompt. A restart leaves it held.
+  hold?: boolean;
 };
 
 type WakeKind = 'human' | 'agent' | 'force';
@@ -837,10 +845,13 @@ async function restorePendingWakes(): Promise<void> {
       changed = true;
       continue;
     }
-    // An entry that already used every automatic attempt stays visible but is
-    // not retried by a restart; only Wake now sends it again.
+    // An entry that already used every automatic attempt, or whose prompt the
+    // host accepted without starting the target, stays visible but is not
+    // retried by a restart; a new mention sends only its own messages, and only
+    // Wake now resends a held prompt.
     const attempts = refs.reduce((max, ref) => Math.max(max, Number(ref.attempts) || 0), 0);
     if (attempts > MAX_WAKE_ATTEMPTS) continue;
+    if (refs.every((ref) => ref.hold)) continue;
     armWake(sessionId, RESTORE_WAKE_DELAY_MS, 'agent');
   }
   if (changed) await flushWakeState();
@@ -920,6 +931,22 @@ function bumpAttempts(sessionId: string, messages: Message[]): number {
   return attempts;
 }
 
+// A hold is not an attempt: the host took the prompt, so re-sending it could
+// only duplicate it. The messages stay visible and owed until someone acts.
+function setPendingHold(sessionId: string, messages: Message[], hold: boolean): void {
+  const list = wakeState.pending?.[sessionId];
+  if (!list) return;
+  const keys = new Set(messages.map(refKey));
+  let changed = false;
+  for (const ref of list) {
+    if (!keys.has(refKey(ref)) || Boolean(ref.hold) === hold) continue;
+    if (hold) ref.hold = true;
+    else delete ref.hold;
+    changed = true;
+  }
+  if (changed) scheduleSave();
+}
+
 // Resolves everything the session still owes a prompt for. Delivery always
 // re-reads this list, so messages that arrived while an earlier send was in
 // flight — or while the budget was exhausted — go out together instead of as
@@ -930,6 +957,7 @@ async function resolvePending(sessionId: string): Promise<{ messages: Message[];
   const cache = new Map<string, Message[]>();
   const messages: Message[] = [];
   const kept: PendingRef[] = [];
+  const owed: PendingRef[] = [];
   for (const ref of refs) {
     let list = cache.get(ref.roomId);
     if (!list) {
@@ -938,8 +966,13 @@ async function resolvePending(sessionId: string): Promise<{ messages: Message[];
     }
     const message = list.find((entry) => entry.id === ref.id);
     if (!message) continue;
-    messages.push(message);
+    // A held prompt stays owed and visible, but is left out of every automatic
+    // send so a slow session cannot collect a duplicate. Wake now clears the
+    // hold before it calls here.
     kept.push(ref);
+    if (ref.hold) continue;
+    messages.push(message);
+    owed.push(ref);
   }
   if (kept.length !== refs.length) {
     if (kept.length) wakeState.pending![sessionId] = kept;
@@ -947,7 +980,7 @@ async function resolvePending(sessionId: string): Promise<{ messages: Message[];
     scheduleSave();
   }
   messages.sort((a, b) => a.ts - b.ts);
-  return { messages, refs: kept };
+  return { messages, refs: owed };
 }
 
 function refundBudget(windowStart: number, kind: WakeKind): void {
@@ -1267,15 +1300,6 @@ function composeWake(
   return lines.join('\n').slice(0, MAX_PROMPT_CHARS);
 }
 
-class WakeNotDeliveredError extends Error {
-  readonly code = 'WAKE_NOT_DELIVERED';
-
-  constructor() {
-    super('the session stayed idle after the wake prompt');
-    this.name = 'WakeNotDeliveredError';
-  }
-}
-
 // The guest host answers a send before the target has necessarily taken the
 // prompt. For an idle target, leaving idle is the receipt: a queued prompt
 // starts a turn. A host that cannot answer status is treated as delivered, so
@@ -1293,7 +1317,7 @@ async function waitForWakeStart(sessionId: string): Promise<boolean> {
     }
     await new Promise((resolve) => setTimeout(resolve, WAKE_RECEIPT_POLL_MS));
   }
-  console.warn(`Agent Rooms: ${sessionId} stayed ${last} after the wake prompt; re-queueing it`);
+  console.warn(`Agent Rooms: ${sessionId} stayed ${last} after the accepted wake prompt; holding it for Wake now`);
   return false;
 }
 
@@ -1301,16 +1325,17 @@ type WakeDeliveryOutcome = {
   status: 'delivered' | 'queued' | 'nothing' | 'in-flight';
   delivered: number;
   queued: number;
-  reason?: WakeQueueReason | 'nothing-pending' | 'in-flight';
+  reason?: WakeQueueReason | 'nothing-pending' | 'in-flight' | 'unconfirmed';
   resetAt: number;
   noticeId?: string | null;
+  message?: string;
 };
 
 function pendingCountForSession(sessionId: string): number {
   return wakeState.pending?.[sessionId]?.length ?? 0;
 }
 
-async function deliverWake(sessionId: string, options: { force?: boolean; forcedBy?: string } = {}): Promise<WakeDeliveryOutcome> {
+async function deliverWake(sessionId: string, options: { force?: boolean; forcedBy?: string; manual?: boolean } = {}): Promise<WakeDeliveryOutcome> {
   if (delivering.has(sessionId)) {
     // A send is in flight; whatever arrived meanwhile stays pending and goes out
     // after it, merged into one prompt.
@@ -1403,7 +1428,28 @@ async function deliverWake(sessionId: string, options: { force?: boolean; forced
     const prompt = composeWake(groups);
     await host.sessions.send(sessionId, prompt);
     if (before?.status === 'idle' && !(await waitForWakeStart(sessionId))) {
-      throw new WakeNotDeliveredError();
+      // The host accepted the prompt but the target never left idle. Sending it
+      // again would only duplicate the prompt; the refs stay owed and visible,
+      // automatic delivery stops, and only Wake now resends them.
+      if (budgetTaken) refundBudget(budgetWindow, budgetKind);
+      budgetTaken = false;
+      setPendingHold(sessionId, messages, true);
+      if (!options.manual) {
+        await emit('wake-unconfirmed', {
+          sessionId,
+          rooms: groups.map((group) => group.room.id),
+          handles: groups.map((group) => group.member.handle),
+          queued: messages.length,
+        });
+      }
+      return {
+        status: 'queued',
+        delivered: 0,
+        queued: messages.length,
+        reason: 'unconfirmed',
+        resetAt: budgetView().resetAt,
+        message: 'the host accepted the wake prompt, but the session stayed idle',
+      };
     }
     budgetTaken = false;
     if (forgetPending(sessionId, messages)) await flushWakeState();
@@ -1431,8 +1477,22 @@ async function deliverWake(sessionId: string, options: { force?: boolean; forced
     };
   } catch (error) {
     if (budgetTaken) refundBudget(budgetWindow, budgetKind);
-    const attempts = bumpAttempts(sessionId, messages);
     const detail = error instanceof Error ? error.message : String(error);
+    if (options.manual) {
+      // One click gets one answer. Retrying a hard send error here would turn
+      // the click into a multi-minute request and could duplicate the prompt.
+      console.warn(`Agent Rooms: Wake now could not wake ${sessionId}:`, detail);
+      await emit('wake-failed', { sessionId, message: wakeErrorText(error), retrying: false, manual: true });
+      return {
+        status: 'queued',
+        delivered: 0,
+        queued: messages.length,
+        reason: 'send-failed',
+        resetAt: budgetView().resetAt,
+        message: wakeErrorText(error),
+      };
+    }
+    const attempts = bumpAttempts(sessionId, messages);
     console.warn(`Agent Rooms: could not wake ${sessionId} (attempt ${attempts}):`, detail);
     if (attempts <= MAX_WAKE_ATTEMPTS) {
       scheduleSave();
@@ -1495,8 +1555,8 @@ function wakeErrorText(error: unknown): string {
       return 'the session no longer exists';
     case 'HOST_UNAVAILABLE':
       return 'OpenChamber did not answer';
-    case 'WAKE_NOT_DELIVERED':
-      return 'the session stayed idle after the wake prompt';
+    case 'HOST_TIMEOUT':
+      return 'OpenChamber did not answer in time';
     default:
       return typeof code === 'string' && code ? `the host refused the wake (${code})` : 'the host did not accept the wake';
   }
@@ -1514,6 +1574,7 @@ type WakePendingView = {
   nextAt: number;
   attempts: number;
   failed: boolean;
+  held: boolean;
 };
 
 async function pendingView(resetAt: number): Promise<WakePendingView[]> {
@@ -1525,7 +1586,7 @@ async function pendingView(resetAt: number): Promise<WakePendingView[]> {
   for (const [sessionId, refs] of Object.entries(pending)) {
     if (!Array.isArray(refs) || !refs.length) continue;
     if (!store) store = await readStore();
-    const byRoom = new Map<string, { count: number; oldestAt: number; attempts: number }>();
+    const byRoom = new Map<string, { count: number; oldestAt: number; attempts: number; held: boolean }>();
     for (const ref of refs) {
       if (!store.rooms.some((room) => room.id === ref.roomId)) continue;
       let list = cache.get(ref.roomId);
@@ -1534,9 +1595,10 @@ async function pendingView(resetAt: number): Promise<WakePendingView[]> {
         cache.set(ref.roomId, list);
       }
       const message = list.find((entry) => entry.id === ref.id);
-      const entry = byRoom.get(ref.roomId) ?? { count: 0, oldestAt: 0, attempts: 0 };
+      const entry = byRoom.get(ref.roomId) ?? { count: 0, oldestAt: 0, attempts: 0, held: false };
       entry.count += 1;
       entry.attempts = Math.max(entry.attempts, Number(ref.attempts) || 0);
+      entry.held = entry.held || ref.hold === true;
       if (message) entry.oldestAt = entry.oldestAt ? Math.min(entry.oldestAt, message.ts) : message.ts;
       byRoom.set(ref.roomId, entry);
     }
@@ -1550,9 +1612,10 @@ async function pendingView(resetAt: number): Promise<WakePendingView[]> {
         handle: member?.handle ?? 'agent',
         count: entry.count,
         oldestAt: entry.oldestAt,
-        nextAt: wakeTimers.get(sessionId)?.dueAt ?? resetAt,
+        nextAt: wakeTimers.get(sessionId)?.dueAt ?? (entry.held ? 0 : resetAt),
         attempts: entry.attempts,
         failed: entry.attempts > MAX_WAKE_ATTEMPTS,
+        held: entry.held,
       });
     }
   }
@@ -1587,7 +1650,16 @@ async function wakeNow(roomId: string, sessionId: string) {
   }
   // A scheduled retry must not race the explicit request.
   disarmWake(sessionId);
-  const outcome = await deliverWake(sessionId, { force: true, forcedBy: '你' });
+  // Wake now is the only path that may resend a held prompt: release the hold
+  // for this room before the delivery resolves its messages.
+  let released = false;
+  for (const ref of refs) {
+    if (!ref.hold) continue;
+    delete ref.hold;
+    released = true;
+  }
+  if (released) scheduleSave();
+  const outcome = await deliverWake(sessionId, { force: true, forcedBy: '你', manual: true });
   return {
     ok: true,
     delivered: outcome.delivered,
@@ -1595,6 +1667,7 @@ async function wakeNow(roomId: string, sessionId: string) {
     reason: outcome.reason ?? null,
     resetAt: outcome.resetAt,
     noticeId: outcome.noticeId ?? null,
+    message: outcome.message ?? null,
   };
 }
 

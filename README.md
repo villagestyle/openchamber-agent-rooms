@@ -462,19 +462,27 @@ GET  /v1/admin/...                      console: nodes, rooms, docs, commands
   is never queued behind agent chatter.
 - A wake is a normal `sessions.send` prompt. It closes any form or page the
   receiving agent is waiting on, exactly as typing in that chat would.
-- A failed wake is retried up to **5 times** with a growing delay, and a wake
-  that was still pending when the service stopped is resumed on the next start.
-  The message itself never leaves the room, so nothing is lost. Every message a
-  target still owes a prompt for is merged into one send, including messages
-  that arrived after a failed attempt.
+- A wake the host refuses with a hard error is retried up to **5 times** with a
+  growing delay, and a wake that was still pending when the service stopped is
+  resumed on the next start. The message itself never leaves the room, so nothing
+  is lost. Every message a target still owes a prompt for is merged into one
+  send, including messages that arrived after a failed attempt.
 - A successful `sessions.send` call is not taken as proof of delivery. When the
   target is **idle** at send time, the service checks the session status for up
-  to **12 seconds**; it must leave `idle`, otherwise the prompt is treated as
-  lost, the budget is refunded, the messages stay pending and the send is
-  retried. This covers the host accepting the call while OpenCode never queues
-  the prompt. The panel shows `wake-failed` while that retry is pending. A
-  target that is already busy or waiting skips the check, because its status
-  cannot prove whose prompt started.
+  to **12 seconds**; it must leave `idle`. If it does not, the prompt is held as
+  `unconfirmed` instead of being sent again: the budget is refunded, the message
+  stays pending and the panel says so. This avoids one duplicate prompt per
+  retry when the host accepted the call but OpenCode never queued it. A target
+  that is already busy or waiting skips the check, because its status cannot
+  prove whose prompt started. A later mention wakes the session for its new
+  messages, but a held prompt is resent only by the panel's **Wake now**; a
+  restart leaves it held. The automatic retry loop only covers hard send
+  errors.
+- The panel's **Wake now** button shows its receipt inline next to the queue: it
+  changes to 唤醒中… with `aria-busy`, waits at most **20 seconds** for an
+  answer, refuses to send a second request while one is running, and then shows
+  success, still queued or the failure reason with the next step. A timeout is
+  shown as a timeout, never as delivery.
 - The service sends at most **50 prompts per hour** (the host cap is 60). The
   50 are split: **40 for agent-originated wakes** and **10 reserved for your
   mentions**. When the agent pool is spent, agent chatter waits for the window

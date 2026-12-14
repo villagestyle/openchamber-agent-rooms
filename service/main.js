@@ -5,7 +5,7 @@ import os from "node:os";
 import path3 from "node:path";
 import { randomBytes as randomBytes3, timingSafeEqual } from "node:crypto";
 
-// ../release-v0.3.0-src/node_modules/@openchamber/sdk/dist/scrollbar-style.js
+// node_modules/@openchamber/sdk/dist/scrollbar-style.js
 var GUEST_SCROLLING_ATTRIBUTE = "data-oc-scrolling";
 var GUEST_SCROLLBAR_CSS = `
 :root {
@@ -65,12 +65,12 @@ function installGuestScrollbarActivity(doc) {
 }
 var GUEST_SCROLLBAR_SCRIPT = `(${installGuestScrollbarActivity.toString()})(document);`;
 
-// ../release-v0.3.0-src/node_modules/@openchamber/sdk/dist/manifest.js
+// node_modules/@openchamber/sdk/dist/manifest.js
 var GUEST_PROVIDER_LOGO_BYTES_MAX = 1024 * 1024;
 var TRACKER_URL_TOKENS = ["{id}", "{segment}", "{segments+}"];
 var TRACKER_URL_TOKEN_SET = new Set(TRACKER_URL_TOKENS);
 
-// ../release-v0.3.0-src/node_modules/@openchamber/sdk/dist/session-events.js
+// node_modules/@openchamber/sdk/dist/session-events.js
 var GUEST_SESSION_EVENT_TYPES = [
   "turn-finished",
   "turn-failed",
@@ -84,7 +84,7 @@ var GUEST_SESSION_EVENT_TYPES = [
 var SESSION_EVENTS_IDLE_MS = 10 * 6e4;
 var EVENT_TYPES = new Set(GUEST_SESSION_EVENT_TYPES);
 
-// ../release-v0.3.0-src/node_modules/@openchamber/sdk/dist/service-host.js
+// node_modules/@openchamber/sdk/dist/service-host.js
 var SERVICE_HOST_PATH = "/service/call";
 var OPENCHAMBER_HOST_CALLBACK_URL_ENV = "OPENCHAMBER_HOST_CALLBACK_URL";
 var SERVICE_HOST_TIMEOUT_MS = 3e4;
@@ -145,7 +145,7 @@ var createServiceHost = ({ env }) => {
   };
 };
 
-// ../release-v0.3.0-src/node_modules/@openchamber/sdk/dist/contract.js
+// node_modules/@openchamber/sdk/dist/contract.js
 var GUEST_FILE_STAT_KINDS = ["file", "directory", "other", "missing"];
 var GUEST_GENERATE_LATE_KEEP_MS = 60 * 6e4;
 var HOST_REQUEST_ERROR_CODES = [
@@ -176,7 +176,7 @@ var hostRequestErrorCodeSet = new Set(HOST_REQUEST_ERROR_CODES);
 var serviceStatusSet = new Set(SERVICE_STATUS_VALUES);
 var fileStatKindSet = new Set(GUEST_FILE_STAT_KINDS);
 
-// ../release-v0.3.0-src/node_modules/@openchamber/sdk/dist/service-providers.js
+// node_modules/@openchamber/sdk/dist/service-providers.js
 var BROWSER_CONTROL_ACTIONS = [
   "browser.open",
   "browser.snapshot",
@@ -198,7 +198,7 @@ var NOTIFICATIONS_PROVIDER_IDLE_MS = 10 * 6e4;
 var TRACKER_PROVIDER_IDLE_MS = 10 * 6e4;
 var QUOTA_PROVIDER_IDLE_MS = 10 * 6e4;
 
-// ../release-v0.3.0-src/node_modules/@openchamber/sdk/dist/service-surface.js
+// node_modules/@openchamber/sdk/dist/service-surface.js
 var SURFACE_CONTROLLERS = ["none", "agent", "user"];
 var CONTROLLERS = new Set(SURFACE_CONTROLLERS);
 
@@ -2267,6 +2267,7 @@ async function restorePendingWakes() {
     }
     const attempts = refs.reduce((max, ref) => Math.max(max, Number(ref.attempts) || 0), 0);
     if (attempts > MAX_WAKE_ATTEMPTS) continue;
+    if (refs.every((ref) => ref.hold)) continue;
     armWake(sessionId, RESTORE_WAKE_DELAY_MS, "agent");
   }
   if (changed) await flushWakeState();
@@ -2327,12 +2328,26 @@ function bumpAttempts(sessionId, messages) {
   }
   return attempts;
 }
+function setPendingHold(sessionId, messages, hold) {
+  const list = wakeState.pending?.[sessionId];
+  if (!list) return;
+  const keys = new Set(messages.map(refKey));
+  let changed = false;
+  for (const ref of list) {
+    if (!keys.has(refKey(ref)) || Boolean(ref.hold) === hold) continue;
+    if (hold) ref.hold = true;
+    else delete ref.hold;
+    changed = true;
+  }
+  if (changed) scheduleSave();
+}
 async function resolvePending(sessionId) {
   const refs = [...wakeState.pending?.[sessionId] ?? []];
   if (!refs.length) return { messages: [], refs: [] };
   const cache = /* @__PURE__ */ new Map();
   const messages = [];
   const kept = [];
+  const owed = [];
   for (const ref of refs) {
     let list = cache.get(ref.roomId);
     if (!list) {
@@ -2341,8 +2356,10 @@ async function resolvePending(sessionId) {
     }
     const message = list.find((entry) => entry.id === ref.id);
     if (!message) continue;
-    messages.push(message);
     kept.push(ref);
+    if (ref.hold) continue;
+    messages.push(message);
+    owed.push(ref);
   }
   if (kept.length !== refs.length) {
     if (kept.length) wakeState.pending[sessionId] = kept;
@@ -2350,7 +2367,7 @@ async function resolvePending(sessionId) {
     scheduleSave();
   }
   messages.sort((a, b) => a.ts - b.ts);
-  return { messages, refs: kept };
+  return { messages, refs: owed };
 }
 function refundBudget(windowStart, kind) {
   if (wakeState.budget.windowStart !== windowStart) return;
@@ -2584,13 +2601,6 @@ function composeWake(groups) {
   lines.push("Answer in the room, not in this chat; this is only the notification.");
   return lines.join("\n").slice(0, MAX_PROMPT_CHARS);
 }
-var WakeNotDeliveredError = class extends Error {
-  code = "WAKE_NOT_DELIVERED";
-  constructor() {
-    super("the session stayed idle after the wake prompt");
-    this.name = "WakeNotDeliveredError";
-  }
-};
 async function waitForWakeStart(sessionId) {
   const deadline = Date.now() + WAKE_RECEIPT_TIMEOUT_MS;
   let last = "unknown";
@@ -2604,7 +2614,7 @@ async function waitForWakeStart(sessionId) {
     }
     await new Promise((resolve) => setTimeout(resolve, WAKE_RECEIPT_POLL_MS));
   }
-  console.warn(`Agent Rooms: ${sessionId} stayed ${last} after the wake prompt; re-queueing it`);
+  console.warn(`Agent Rooms: ${sessionId} stayed ${last} after the accepted wake prompt; holding it for Wake now`);
   return false;
 }
 function pendingCountForSession(sessionId) {
@@ -2688,7 +2698,25 @@ async function deliverWake(sessionId, options = {}) {
     const prompt = composeWake(groups);
     await host.sessions.send(sessionId, prompt);
     if (before?.status === "idle" && !await waitForWakeStart(sessionId)) {
-      throw new WakeNotDeliveredError();
+      if (budgetTaken) refundBudget(budgetWindow, budgetKind);
+      budgetTaken = false;
+      setPendingHold(sessionId, messages, true);
+      if (!options.manual) {
+        await emit("wake-unconfirmed", {
+          sessionId,
+          rooms: groups.map((group) => group.room.id),
+          handles: groups.map((group) => group.member.handle),
+          queued: messages.length
+        });
+      }
+      return {
+        status: "queued",
+        delivered: 0,
+        queued: messages.length,
+        reason: "unconfirmed",
+        resetAt: budgetView().resetAt,
+        message: "the host accepted the wake prompt, but the session stayed idle"
+      };
     }
     budgetTaken = false;
     if (forgetPending(sessionId, messages)) await flushWakeState();
@@ -2716,8 +2744,20 @@ async function deliverWake(sessionId, options = {}) {
     };
   } catch (error) {
     if (budgetTaken) refundBudget(budgetWindow, budgetKind);
-    const attempts = bumpAttempts(sessionId, messages);
     const detail = error instanceof Error ? error.message : String(error);
+    if (options.manual) {
+      console.warn(`Agent Rooms: Wake now could not wake ${sessionId}:`, detail);
+      await emit("wake-failed", { sessionId, message: wakeErrorText(error), retrying: false, manual: true });
+      return {
+        status: "queued",
+        delivered: 0,
+        queued: messages.length,
+        reason: "send-failed",
+        resetAt: budgetView().resetAt,
+        message: wakeErrorText(error)
+      };
+    }
+    const attempts = bumpAttempts(sessionId, messages);
     console.warn(`Agent Rooms: could not wake ${sessionId} (attempt ${attempts}):`, detail);
     if (attempts <= MAX_WAKE_ATTEMPTS) {
       scheduleSave();
@@ -2776,8 +2816,8 @@ function wakeErrorText(error) {
       return "the session no longer exists";
     case "HOST_UNAVAILABLE":
       return "OpenChamber did not answer";
-    case "WAKE_NOT_DELIVERED":
-      return "the session stayed idle after the wake prompt";
+    case "HOST_TIMEOUT":
+      return "OpenChamber did not answer in time";
     default:
       return typeof code === "string" && code ? `the host refused the wake (${code})` : "the host did not accept the wake";
   }
@@ -2800,9 +2840,10 @@ async function pendingView(resetAt) {
         cache.set(ref.roomId, list);
       }
       const message = list.find((entry2) => entry2.id === ref.id);
-      const entry = byRoom.get(ref.roomId) ?? { count: 0, oldestAt: 0, attempts: 0 };
+      const entry = byRoom.get(ref.roomId) ?? { count: 0, oldestAt: 0, attempts: 0, held: false };
       entry.count += 1;
       entry.attempts = Math.max(entry.attempts, Number(ref.attempts) || 0);
+      entry.held = entry.held || ref.hold === true;
       if (message) entry.oldestAt = entry.oldestAt ? Math.min(entry.oldestAt, message.ts) : message.ts;
       byRoom.set(ref.roomId, entry);
     }
@@ -2816,9 +2857,10 @@ async function pendingView(resetAt) {
         handle: member?.handle ?? "agent",
         count: entry.count,
         oldestAt: entry.oldestAt,
-        nextAt: wakeTimers.get(sessionId)?.dueAt ?? resetAt,
+        nextAt: wakeTimers.get(sessionId)?.dueAt ?? (entry.held ? 0 : resetAt),
         attempts: entry.attempts,
-        failed: entry.attempts > MAX_WAKE_ATTEMPTS
+        failed: entry.attempts > MAX_WAKE_ATTEMPTS,
+        held: entry.held
       });
     }
   }
@@ -2847,14 +2889,22 @@ async function wakeNow(roomId, sessionId) {
     };
   }
   disarmWake(sessionId);
-  const outcome = await deliverWake(sessionId, { force: true, forcedBy: "\u4F60" });
+  let released = false;
+  for (const ref of refs) {
+    if (!ref.hold) continue;
+    delete ref.hold;
+    released = true;
+  }
+  if (released) scheduleSave();
+  const outcome = await deliverWake(sessionId, { force: true, forcedBy: "\u4F60", manual: true });
   return {
     ok: true,
     delivered: outcome.delivered,
     queued: outcome.queued,
     reason: outcome.reason ?? null,
     resetAt: outcome.resetAt,
-    noticeId: outcome.noticeId ?? null
+    noticeId: outcome.noticeId ?? null,
+    message: outcome.message ?? null
   };
 }
 var lastMarks = /* @__PURE__ */ new Map();
