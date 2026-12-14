@@ -303,7 +303,7 @@ const main = async () => {
       assert.equal(answer.data.name, 'agent-rooms-hub');
       assert.equal(answer.data.protocolVersion, 1);
       // The Hub is deployed separately and stays on 0.3.0 while the extension
-      // moves to 0.3.1; PACKAGE_VERSION is the extension manifest version.
+      // moves to 0.3.3; PACKAGE_VERSION is the extension manifest version.
       assert.equal(answer.data.version, '0.3.0');
     });
 
