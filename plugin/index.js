@@ -44,6 +44,21 @@ const MAX_TICKET_READ = 8_000;
 const TICKET_ID_RE = /^t_[a-z0-9_]+$/;
 const TICKET_STATUSES = ['open', 'doing', 'blocked', 'done', 'cancelled'];
 const TICKET_PRIORITIES = ['low', 'normal', 'high', 'urgent'];
+const APPROVALS_DIR = path.join(DATA_DIR, 'approvals');
+const MAX_APPROVALS_PER_ROOM = 500;
+const MAX_APPROVAL_TITLE = 200;
+const MAX_APPROVAL_BODY = 4_000;
+const MAX_APPROVAL_OPTIONS = 6;
+const MAX_APPROVAL_OPTION_VALUE = 80;
+const MAX_APPROVAL_OPTION_LABEL = 120;
+const MAX_APPROVAL_MESSAGE = 2_000;
+const MAX_APPROVAL_EVENTS = 200;
+const APPROVAL_ID_RE = /^a_[a-f0-9]{12}$/;
+const APPROVAL_KINDS = ['approval', 'inquiry'];
+const APPROVAL_STATUSES = ['pending', 'approved', 'denied', 'answered', 'expired', 'cancelled'];
+const APPROVAL_DEFAULT_TTL_MS = { approval: 24 * 60 * 60 * 1_000, inquiry: 72 * 60 * 60 * 1_000 };
+const APPROVAL_MIN_TTL_MINUTES = 10;
+const APPROVAL_MAX_TTL_MINUTES = 7 * 24 * 60;
 const MAX_READ = 100;
 const MAX_TRANSCRIPT = 20_000;
 
@@ -817,6 +832,244 @@ async function updateTicketFor(room, member, ticketRef, input) {
 }
 
 
+// ---------------------------------------------------------------------------
+// Approvals and inquiries
+//
+// The plugin writes the same approvals/<roomId>.json file as the service, under
+// the shared rooms lock. A room message with topic="approval" and approvalId is
+// the visible request; only a human can decide it (the panel or the Hub).
+
+function approvalFile(roomId) {
+  if (!/^r_[a-z0-9_]+$/.test(roomId)) throw new Error('invalid room id');
+  return path.join(APPROVALS_DIR, `${roomId}.json`);
+}
+
+function newApprovalId() {
+  return `a_${randomBytes(6).toString('hex')}`;
+}
+
+async function readApprovalStore(roomId) {
+  try {
+    const raw = await fs.readFile(approvalFile(roomId), 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.approvals)) return { v: 1, approvals: [] };
+    return {
+      v: 1,
+      approvals: parsed.approvals.filter((approval) => (
+        approval
+        && typeof approval.id === 'string'
+        && APPROVAL_ID_RE.test(approval.id)
+        && APPROVAL_KINDS.includes(approval.kind)
+        && APPROVAL_STATUSES.includes(approval.status)
+        && typeof approval.title === 'string'
+        && Array.isArray(approval.options)
+        && Array.isArray(approval.events)
+      )),
+    };
+  } catch (error) {
+    if (error?.code === 'ENOENT') return { v: 1, approvals: [] };
+    throw error;
+  }
+}
+
+async function writeApprovalStore(roomId, store) {
+  await fs.mkdir(APPROVALS_DIR, { recursive: true });
+  const target = approvalFile(roomId);
+  const tmp = `${target}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify(store, null, 2), 'utf8');
+  await fs.rename(tmp, target);
+}
+
+function findApproval(store, ref) {
+  const raw = String(ref ?? '').trim();
+  if (!raw) return null;
+  return store.approvals.find((approval) => approval.id === raw) ?? null;
+}
+
+function cleanApprovalKind(value) {
+  if (typeof value !== 'string' || !APPROVAL_KINDS.includes(value)) {
+    throw new Error(`kind must be one of: ${APPROVAL_KINDS.join(', ')}.`);
+  }
+  return value;
+}
+
+function cleanApprovalTitle(value) {
+  const title = String(value ?? '').trim().replace(/\s+/g, ' ');
+  if (!title) throw new Error('title is required.');
+  if (title.length > MAX_APPROVAL_TITLE) throw new Error(`title is longer than ${MAX_APPROVAL_TITLE} characters.`);
+  return title;
+}
+
+function cleanApprovalBody(value) {
+  const body = String(value ?? '');
+  if (body.length > MAX_APPROVAL_BODY) throw new Error(`body is longer than ${MAX_APPROVAL_BODY} characters.`);
+  return body;
+}
+
+function cleanApprovalOptions(value, kind) {
+  if (kind === 'approval') {
+    return [
+      { value: 'approve', label: 'Approve' },
+      { value: 'deny', label: 'Deny' },
+    ];
+  }
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) throw new Error('options must be an array.');
+  if (value.length > MAX_APPROVAL_OPTIONS) throw new Error(`options is limited to ${MAX_APPROVAL_OPTIONS} entries.`);
+  const seen = new Set();
+  return value.map((entry) => {
+    if (!entry || typeof entry !== 'object' || typeof entry.value !== 'string' || typeof entry.label !== 'string') {
+      throw new Error('each option needs a string value and label.');
+    }
+    const optionValue = entry.value.trim();
+    const label = entry.label.trim();
+    if (!optionValue || optionValue.length > MAX_APPROVAL_OPTION_VALUE) {
+      throw new Error(`an option value must be 1-${MAX_APPROVAL_OPTION_VALUE} characters.`);
+    }
+    if (!label || label.length > MAX_APPROVAL_OPTION_LABEL) {
+      throw new Error(`an option label must be 1-${MAX_APPROVAL_OPTION_LABEL} characters.`);
+    }
+    if (seen.has(optionValue)) throw new Error(`duplicate option value "${optionValue}".`);
+    seen.add(optionValue);
+    return { value: optionValue, label };
+  });
+}
+
+function cleanApprovalReason(value) {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string') throw new Error('reason must be a string.');
+  const reason = value.trim();
+  if (!reason) return undefined;
+  if (reason.length > MAX_APPROVAL_MESSAGE) throw new Error(`reason is longer than ${MAX_APPROVAL_MESSAGE} characters.`);
+  return reason;
+}
+
+function approvalExpiry(kind, value) {
+  if (value === undefined || value === null) return Date.now() + APPROVAL_DEFAULT_TTL_MS[kind];
+  const minutes = Number(value);
+  if (!Number.isFinite(minutes) || minutes < APPROVAL_MIN_TTL_MINUTES || minutes > APPROVAL_MAX_TTL_MINUTES) {
+    throw new Error(`expiresInMinutes must be between ${APPROVAL_MIN_TTL_MINUTES} and ${APPROVAL_MAX_TTL_MINUTES}.`);
+  }
+  return Date.now() + Math.round(minutes * 60_000);
+}
+
+function pushApprovalEvent(approval, event) {
+  approval.events.push(event);
+  if (approval.events.length > MAX_APPROVAL_EVENTS) {
+    approval.events.splice(0, approval.events.length - MAX_APPROVAL_EVENTS);
+  }
+}
+
+function approvalSummary(approval) {
+  return {
+    id: approval.id,
+    roomId: approval.roomId,
+    kind: approval.kind,
+    status: approval.status,
+    title: approval.title,
+    options: approval.options,
+    requestedBy: approval.requestedBy,
+    assignee: approval.assignee,
+    ...(approval.decision ? { decision: approval.decision } : {}),
+    expiresAt: approval.expiresAt,
+    version: approval.version,
+    createdAt: approval.createdAt,
+    updatedAt: approval.updatedAt,
+    eventCount: approval.events.length,
+  };
+}
+
+function approvalDetail(approval) {
+  return { ...approvalSummary(approval), body: approval.body, events: approval.events };
+}
+
+function compareApprovals(a, b) {
+  const active = Number(b.status === 'pending') - Number(a.status === 'pending');
+  if (active) return active;
+  if (a.status === 'pending' && b.status === 'pending') return a.expiresAt - b.expiresAt;
+  return b.updatedAt - a.updatedAt;
+}
+
+async function appendApprovalMessage(room, approval, text) {
+  const message = messageFor(room, { kind: 'system', handle: 'rooms' }, text, [], true, 'approval');
+  message.approvalId = approval.id;
+  await appendMessage(room.id, message);
+}
+
+async function createApprovalFor(room, member, input) {
+  const store = await readApprovalStore(room.id);
+  if (store.approvals.length >= MAX_APPROVALS_PER_ROOM) {
+    throw new Error(`#${room.name} already has ${MAX_APPROVALS_PER_ROOM} approval requests.`);
+  }
+  const kind = cleanApprovalKind(input?.kind);
+  const title = cleanApprovalTitle(input?.title);
+  const body = cleanApprovalBody(input?.body);
+  const options = cleanApprovalOptions(input?.options, kind);
+  const now = Date.now();
+  const approval = {
+    id: newApprovalId(),
+    roomId: room.id,
+    kind,
+    status: 'pending',
+    title,
+    body,
+    options,
+    requestedBy: { sessionId: member.sessionId, handle: member.handle },
+    assignee: { sessionId: null, handle: 'you' },
+    expiresAt: approvalExpiry(kind, input?.expiresInMinutes),
+    version: 1,
+    events: [{
+      ts: now,
+      kind: 'created',
+      by: `@${member.handle}`,
+      text: `Requested ${kind === 'approval' ? 'an approval' : 'an answer'}.`,
+    }],
+    createdAt: now,
+    updatedAt: now,
+  };
+  store.approvals.push(approval);
+  await writeApprovalStore(room.id, store);
+  await appendApprovalMessage(room, approval, `审批请求：${title}（待批）`);
+  return approval;
+}
+
+async function cancelApprovalFor(room, member, approvalRef, reasonValue) {
+  const store = await readApprovalStore(room.id);
+  const approval = findApproval(store, approvalRef);
+  if (!approval) return { missing: true };
+  if (approval.requestedBy?.sessionId !== member.sessionId) return { denied: true, approval };
+  if (approval.status === 'cancelled') return { approval, duplicate: true };
+  if (approval.status !== 'pending') return { settled: true, approval };
+  const now = Date.now();
+  if (approval.expiresAt <= now) {
+    approval.status = 'expired';
+    approval.version += 1;
+    approval.updatedAt = now;
+    pushApprovalEvent(approval, { ts: now, kind: 'expired', by: 'rooms', text: 'Expired without a decision.' });
+    await writeApprovalStore(room.id, store);
+    await appendApprovalMessage(room, approval, `审批请求：${approval.title}（已过期）`);
+    return { expired: true, approval };
+  }
+  const reason = cleanApprovalReason(reasonValue);
+  approval.status = 'cancelled';
+  approval.version += 1;
+  approval.updatedAt = now;
+  pushApprovalEvent(approval, {
+    ts: now,
+    kind: 'cancelled',
+    by: `@${member.handle}`,
+    ...(reason ? { text: reason } : {}),
+  });
+  await writeApprovalStore(room.id, store);
+  await appendApprovalMessage(
+    room,
+    approval,
+    `审批请求：${approval.title}（已取消）${reason ? `（原因：${reason}）` : ''}`,
+  );
+  return { approval, duplicate: false };
+}
+
+
 const tools = [
   {
     name: 'room_list',
@@ -1587,6 +1840,149 @@ const tools = [
         ? ` @${ticket.assignee.handle} was woken.`
         : '';
       return ok(`Updated ${ticketLine(ticket)} in #${result.room.name}.${wake}\nRead the full history with room_ticket_read { "room": ${JSON.stringify(result.room.id)}, "ticket": ${JSON.stringify(ticket.id)} }.`);
+    },
+  },
+  {
+    name: 'room_approval_request',
+    description: 'Ask the user to approve a decision or answer a question. The request appears in the user\'s approval inbox in the panel and, when the room is shared, on the Hub. Only the human can approve, deny or answer it; this tool cannot decide. The user is woken once when they decide. Do not put secrets, passwords or tokens in the title or body. Use expiresInMinutes (10-10080) to override the default 24h approval / 72h inquiry expiry.',
+    input: {
+      type: 'object',
+      properties: {
+        room: { type: 'string', description: 'Room name or id.' },
+        kind: { type: 'string', enum: ['approval', 'inquiry'], description: 'approval: approve or deny; inquiry: choose an option or answer in free text.' },
+        title: { type: 'string', description: 'Short request title, 1-200 characters. Do not include secrets.' },
+        body: { type: 'string', description: 'Optional Markdown body, up to 4,000 characters. Explain what is being decided. Never include secrets, passwords or tokens.' },
+        options: { type: 'array', description: 'For an inquiry: up to 6 answer choices, each { "value": "...", "label": "..." }. Ignored for an approval.', items: { type: 'object' } },
+        expiresInMinutes: { type: 'number', description: 'Optional expiry, 10-10080 minutes. Defaults to 24h for an approval and 72h for an inquiry.' },
+      },
+      required: ['room', 'kind', 'title'],
+      additionalProperties: false,
+    },
+    async execute(input, context) {
+      const sessionId = context?.sessionID;
+      if (!sessionId) return fail('no session context was provided.');
+      const result = await withStore(async (store) => {
+        const room = findRoom(store, input?.room);
+        if (!room) return { missing: true };
+        const member = memberOf(room, sessionId);
+        if (!member) return { notMember: true, room };
+        const approval = await createApprovalFor(room, member, input);
+        return { room, member, approval };
+      });
+      if (result.missing) return fail(`no room matches "${input?.room}". Use room_list to see your rooms.`);
+      if (result.notMember) return fail(`this session is not a member of #${result.room.name}. Ask the room's lead to add it with room_add.`);
+      const { room, approval } = result;
+      return ok(`Requested ${approval.kind} "${approval.title}" in #${room.name}.\nResult: ${JSON.stringify({ id: approval.id, status: approval.status, expiresAt: approval.expiresAt, version: approval.version })}\nThe user sees it in the approval inbox and will be woken when they decide. Read it with room_approval_read { "room": ${JSON.stringify(room.id)}, "approval": ${JSON.stringify(approval.id)} }; cancel it with room_approval_cancel if it is no longer needed.`);
+    },
+  },
+  {
+    name: 'room_approval_list',
+    description: 'List approval requests in a room with kind, status, title and expiry. Use it to check whether the user decided, or what is still pending.',
+    input: {
+      type: 'object',
+      properties: {
+        room: { type: 'string', description: 'Room name or id.' },
+        status: { type: 'string', enum: ['pending', 'all', 'approved', 'denied', 'answered', 'expired', 'cancelled'], description: 'Filter by status. Default pending.' },
+      },
+      required: ['room'],
+      additionalProperties: false,
+    },
+    async execute(input, context) {
+      const sessionId = context?.sessionID;
+      if (!sessionId) return fail('no session context was provided.');
+      const store = await readStore();
+      const room = findRoom(store, input?.room);
+      if (!room) return fail(`no room matches "${input?.room}". Use room_list to see your rooms.`);
+      const member = memberOf(room, sessionId);
+      if (!member) return fail(`this session is not a member of #${room.name}. Ask the room's lead to add it with room_add.`);
+      const status = String(input?.status ?? 'pending').trim().toLowerCase();
+      if (status !== 'all' && !APPROVAL_STATUSES.includes(status)) {
+        return fail(`status must be one of: pending, all, ${APPROVAL_STATUSES.join(', ')}.`);
+      }
+      const approvalStore = await readApprovalStore(room.id);
+      const approvals = approvalStore.approvals
+        .filter((approval) => status === 'all' || approval.status === status)
+        .sort(compareApprovals);
+      if (!approvals.length) {
+        return ok(`${roomLine(room, member)}\nNo matching approval requests. Create one with room_approval_request { "room": ${JSON.stringify(room.id)}, "kind": "approval", "title": "..." }.`);
+      }
+      const lines = approvals.map((approval) => {
+        const requester = approval.requestedBy?.kind === 'user' ? 'the user' : `@${approval.requestedBy?.handle ?? 'agent'}`;
+        return `- ${approval.id} — ${approval.kind}, ${approval.status}, "${approval.title}", requested by ${requester}, expires ${new Date(approval.expiresAt).toLocaleString()}${approval.decision ? `, decided ${new Date(approval.decision.at).toLocaleString()}` : ''}`;
+      });
+      return ok(`${roomLine(room, member)}\n${approvals.length} request${approvals.length === 1 ? '' : 's'}:\n${lines.join('\n')}\n\nRead one with room_approval_read { "room": ${JSON.stringify(room.id)}, "approval": "<id>" }.`);
+    },
+  },
+  {
+    name: 'room_approval_read',
+    description: 'Read one approval or inquiry with its body, options, decision and audit events.',
+    input: {
+      type: 'object',
+      properties: {
+        room: { type: 'string', description: 'Room name or id.' },
+        approval: { type: 'string', description: 'Approval id (a_...).' },
+      },
+      required: ['room', 'approval'],
+      additionalProperties: false,
+    },
+    async execute(input, context) {
+      const sessionId = context?.sessionID;
+      if (!sessionId) return fail('no session context was provided.');
+      const store = await readStore();
+      const room = findRoom(store, input?.room);
+      if (!room) return fail(`no room matches "${input?.room}". Use room_list to see your rooms.`);
+      const member = memberOf(room, sessionId);
+      if (!member) return fail(`this session is not a member of #${room.name}. Ask the room's lead to add it with room_add.`);
+      const approvalStore = await readApprovalStore(room.id);
+      const approval = findApproval(approvalStore, String(input?.approval ?? '').trim());
+      if (!approval) return fail(`no approval matches "${input?.approval}" in #${room.name}. Use room_approval_list to list them.`);
+      const requester = `@${approval.requestedBy?.handle ?? 'agent'}`;
+      const options = approval.options.length
+        ? approval.options.map((option) => `${option.value} (${option.label})`).join(', ')
+        : '(free text)';
+      const decision = approval.decision
+        ? `\nDecision: ${approval.decision.value}${approval.decision.message ? ` — ${approval.decision.message}` : ''} by ${approval.decision.by.kind === 'remote-admin' ? 'remote admin' : 'the user'} via ${approval.decision.source} at ${new Date(approval.decision.at).toLocaleString()} (decisionId ${approval.decision.decisionId}).`
+        : '';
+      const history = approval.events.slice(-50).map((event) => (
+        `- ${new Date(event.ts).toLocaleString()} ${event.by}${event.kind ? ` (${event.kind})` : ''}: ${event.text ?? ''}`
+      )).join('\n');
+      const text = `${roomLine(room, member)}\n${approval.id} — ${approval.kind}, ${approval.status}, "${approval.title}"\nRequested by ${requester} ${new Date(approval.createdAt).toLocaleString()}; expires ${new Date(approval.expiresAt).toLocaleString()}; version ${approval.version}.\n\nBody:\n${approval.body || '(no body)'}\n\nOptions: ${options}${decision}\n\nHistory:\n${history}`;
+      return ok(text.length > 8_000 ? `${text.slice(0, 8_000)}\n… clipped at 8,000 characters.` : text);
+    },
+  },
+  {
+    name: 'room_approval_cancel',
+    description: 'Cancel a pending approval or inquiry that this session requested. You cannot cancel a request somebody else made, and you cannot decide it.',
+    input: {
+      type: 'object',
+      properties: {
+        room: { type: 'string', description: 'Room name or id.' },
+        approval: { type: 'string', description: 'Approval id (a_...).' },
+        reason: { type: 'string', description: 'Optional reason, up to 2,000 characters.' },
+      },
+      required: ['room', 'approval'],
+      additionalProperties: false,
+    },
+    async execute(input, context) {
+      const sessionId = context?.sessionID;
+      if (!sessionId) return fail('no session context was provided.');
+      const result = await withStore(async (store) => {
+        const room = findRoom(store, input?.room);
+        if (!room) return { missing: true };
+        const member = memberOf(room, sessionId);
+        if (!member) return { notMember: true, room };
+        const cancel = await cancelApprovalFor(room, member, String(input?.approval ?? '').trim(), input?.reason);
+        return { room, member, cancel };
+      });
+      if (result.missing) return fail(`no room matches "${input?.room}". Use room_list to see your rooms.`);
+      if (result.notMember) return fail(`this session is not a member of #${result.room.name}. Ask the room's lead to add it with room_add.`);
+      const { room, cancel } = result;
+      if (cancel.missing) return fail(`no approval matches "${input?.approval}" in #${room.name}. Use room_approval_list to list them.`);
+      if (cancel.denied) return fail(`only the requester can cancel ${cancel.approval.id}.`);
+      if (cancel.settled) return fail(`${cancel.approval.id} is already ${cancel.approval.status}; it cannot be cancelled.`);
+      if (cancel.expired) return ok(`${cancel.approval.id} expired before it was decided. The room has an expiry event; nobody was woken.`);
+      if (cancel.duplicate) return ok(`${cancel.approval.id} was already cancelled (version ${cancel.approval.version}).`);
+      return ok(`Cancelled ${cancel.approval.id} "${cancel.approval.title}" in #${room.name}. Result: ${JSON.stringify({ id: cancel.approval.id, status: cancel.approval.status, version: cancel.approval.version })} The user is not woken.`);
     },
   },
 ];

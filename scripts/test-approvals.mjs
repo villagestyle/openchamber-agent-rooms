@@ -1,0 +1,711 @@
+#!/usr/bin/env node
+// Approval/inquiry harness for the local service and the OpenCode plugin.
+//
+//   node scripts/test-approvals.mjs
+//
+// Covers the P1 core: entity shape, state machine, idempotent decisions,
+// expectedVersion 409, 401/403, option and free-text answers, cancellation,
+// expiry without a wake, one wake per decision, the plugin tools, and the
+// node -> Hub approval.upsert / approval.decide round trip against a mock Hub.
+//
+// No external dependencies. Exits 1 when any check fails; the temp dir is kept
+// on failure for inspection.
+
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { promises as fs } from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { randomUUID } from 'node:crypto';
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const TOKEN = 'approval-test-token';
+const ROOM_ID = 'r_testapprovals';
+const ROOM_NAME = 'approval-room';
+const SESSION = {
+  worker: 'ses_worker1111',
+  other: 'ses_other2222',
+};
+const HEALTH_TIMEOUT_MS = 10_000;
+const WAKE_WAIT_MS = 8_000;
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const listen = (server, port = 0) => new Promise((resolve, reject) => {
+  server.once('error', reject);
+  server.listen(port, '127.0.0.1', () => resolve(server.address().port));
+});
+
+const freePort = async () => {
+  const server = net.createServer();
+  const port = await listen(server);
+  await new Promise((resolve) => server.close(resolve));
+  return port;
+};
+
+const closeServer = async (server) => {
+  if (!server) return;
+  server.closeAllConnections?.();
+  await new Promise((resolve) => server.close(resolve));
+};
+
+const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), `agent-rooms-approvals-${randomUUID().slice(0, 8)}-`));
+process.env.OPENCHAMBER_AGENT_ROOMS_DIR = tempDir;
+process.env.OPENCHAMBER_AGENT_ROOMS_LEADS_DIR = path.join(tempDir, 'leads');
+await fs.mkdir(path.join(tempDir, 'leads'), { recursive: true });
+
+// ---------------------------------------------------------------------------
+// Fixture: one shared room with two agent members, no lead-session gate.
+
+const now = Date.now();
+const room = {
+  id: ROOM_ID,
+  name: ROOM_NAME,
+  createdAt: now,
+  createdBy: 'user',
+  owner: 'you',
+  leadSessionId: null,
+  notify: 'mentions',
+  remote: true,
+  members: [
+    { sessionId: SESSION.worker, handle: 'worker', joinedAt: now, lastReadAt: now },
+    { sessionId: SESSION.other, handle: 'other', joinedAt: now, lastReadAt: now },
+  ],
+};
+await fs.writeFile(path.join(tempDir, 'rooms.json'), JSON.stringify({ v: 1, rooms: [room] }, null, 2), 'utf8');
+await fs.mkdir(path.join(tempDir, 'messages'), { recursive: true });
+
+const messageFile = path.join(tempDir, 'messages', `${ROOM_ID}.jsonl`);
+const approvalFile = path.join(tempDir, 'approvals', `${ROOM_ID}.json`);
+
+async function readMessages() {
+  try {
+    const raw = await fs.readFile(messageFile, 'utf8');
+    return raw.split('\n').filter((line) => line.trim()).map((line) => JSON.parse(line));
+  } catch {
+    return [];
+  }
+}
+
+async function readApprovalFile() {
+  return JSON.parse(await fs.readFile(approvalFile, 'utf8'));
+}
+
+async function rewriteApproval(approvalId, patch) {
+  const store = await readApprovalFile();
+  const approval = store.approvals.find((entry) => entry.id === approvalId);
+  assert.ok(approval, `approval ${approvalId} should exist on disk`);
+  Object.assign(approval, patch);
+  await fs.writeFile(approvalFile, JSON.stringify(store, null, 2), 'utf8');
+}
+
+// ---------------------------------------------------------------------------
+// Mock Hub: accepts sync batches, serves queued commands and records results.
+
+const startMockHub = () => {
+  const state = { events: [], results: [], commands: [], syncs: 0 };
+  const server = http.createServer((req, res) => {
+    let raw = '';
+    req.setEncoding('utf8');
+    req.on('data', (chunk) => { raw += chunk; });
+    req.on('end', () => {
+      let body = null;
+      try { body = raw ? JSON.parse(raw) : null; } catch { body = null; }
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const send = (status, value) => {
+        res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify(value));
+      };
+      if (url.pathname === '/v1/node/sync' && req.method === 'POST') {
+        state.syncs += 1;
+        for (const envelope of body?.events ?? []) state.events.push(envelope.event);
+        send(200, { accepted: body?.events?.length ?? 0, duplicates: 0, lastSeq: state.syncs });
+        return;
+      }
+      if (url.pathname === '/v1/node/heartbeat' && req.method === 'POST') {
+        send(200, { ok: true, now: Date.now(), protocolVersion: 1 });
+        return;
+      }
+      if (url.pathname === '/v1/node/commands' && req.method === 'GET') {
+        const next = state.commands.shift();
+        if (next) {
+          send(200, { commands: [next] });
+          return;
+        }
+        // Long-poll like the real Hub, but short enough for a fast test.
+        setTimeout(() => send(200, { commands: [] }), 400);
+        return;
+      }
+      const ack = url.pathname.match(/^\/v1\/node\/commands\/([^/]+)\/ack$/);
+      if (ack && req.method === 'POST') {
+        send(200, { id: decodeURIComponent(ack[1]), status: 'running' });
+        return;
+      }
+      const result = url.pathname.match(/^\/v1\/node\/commands\/([^/]+)\/result$/);
+      if (result && req.method === 'POST') {
+        state.results.push({ id: decodeURIComponent(result[1]), body });
+        send(200, { id: decodeURIComponent(result[1]), status: body?.status ?? 'succeeded' });
+        return;
+      }
+      send(404, { error: 'not found' });
+    });
+  });
+  return { server, state };
+};
+
+const hub = startMockHub();
+const hubPort = await listen(hub.server);
+await fs.writeFile(path.join(tempDir, 'hub.json'), JSON.stringify({
+  url: `http://127.0.0.1:${hubPort}`,
+  name: 'approval-test-hub',
+  nodeId: 'node_approvaltest',
+  nodeSecret: 'node-secret-for-approval-test',
+  allowPrivateHttp: true,
+  shareRuntime: false,
+  enableTicketWrites: false,
+}, null, 2), 'utf8');
+
+// ---------------------------------------------------------------------------
+// Host callback: accepts sends and records them; a target turns busy at once.
+
+const startHost = () => {
+  const calls = [];
+  const status = new Map();
+  const server = http.createServer((req, res) => {
+    let raw = '';
+    req.setEncoding('utf8');
+    req.on('data', (chunk) => { raw += chunk; });
+    req.on('end', () => {
+      let payload = null;
+      try { payload = JSON.parse(raw); } catch { /* keep null */ }
+      const method = payload?.method ?? null;
+      const input = payload?.input ?? null;
+      calls.push({ at: Date.now(), method, input });
+      const respond = (body) => {
+        res.writeHead(200, { 'Content-Type': 'application/json; charset=utf-8' });
+        res.end(JSON.stringify(body));
+      };
+      if (method === 'sessions.status') {
+        respond({ result: { status: status.get(input?.sessionId) ?? 'idle' } });
+        return;
+      }
+      if (method === 'sessions.send') {
+        // The target becomes busy after a send, so the wake scan settles.
+        status.set(input?.sessionId, 'busy');
+        respond({ result: { sent: true } });
+        return;
+      }
+      respond({ result: method === 'panels.emit' ? { delivered: true } : { sent: true } });
+    });
+  });
+  return { server, calls };
+};
+
+const host = startHost();
+const hostPort = await listen(host.server);
+
+const servicePort = await freePort();
+const baseUrl = `http://127.0.0.1:${servicePort}`;
+
+const service = spawn(process.execPath, ['service/main.js'], {
+  cwd: ROOT,
+  env: {
+    ...process.env,
+    OPENCHAMBER_SERVICE_PORT: String(servicePort),
+    OPENCHAMBER_SERVICE_TOKEN: TOKEN,
+    OPENCHAMBER_HOST_CALLBACK_URL: `http://127.0.0.1:${hostPort}`,
+    OPENCHAMBER_AGENT_ROOMS_DIR: tempDir,
+    OPENCHAMBER_AGENT_ROOMS_LEADS_DIR: path.join(tempDir, 'leads'),
+    OPENCHAMBER_AGENT_ROOMS_APPROVAL_SWEEP_MS: '500',
+    OPENCHAMBER_AGENT_ROOMS_AGENT_DEBOUNCE_MS: '80',
+    OPENCHAMBER_AGENT_ROOMS_RECEIPT_MS: '1200',
+  },
+  stdio: ['ignore', 'pipe', 'pipe'],
+  windowsHide: true,
+});
+const logs = { stdout: '', stderr: '' };
+service.stdout.setEncoding('utf8');
+service.stderr.setEncoding('utf8');
+service.stdout.on('data', (chunk) => { logs.stdout += chunk; });
+service.stderr.on('data', (chunk) => { logs.stderr += chunk; });
+const serviceState = { exited: false, code: null };
+service.once('exit', (code) => { serviceState.exited = true; serviceState.code = code; });
+
+const api = async (method, pathname, body, options = {}) => {
+  const { auth = true, timeout = 10_000 } = options;
+  const headers = {};
+  if (auth) headers.Authorization = `Bearer ${TOKEN}`;
+  let payload;
+  if (body !== undefined) {
+    headers['Content-Type'] = 'application/json; charset=utf-8';
+    payload = JSON.stringify(body);
+  }
+  const response = await fetch(`${baseUrl}${pathname}`, {
+    method,
+    headers,
+    body: payload,
+    signal: AbortSignal.timeout(timeout),
+  });
+  const text = await response.text();
+  let json;
+  try { json = JSON.parse(text); } catch { json = undefined; }
+  return { status: response.status, text, json };
+};
+
+async function waitFor(fn, timeout, label) {
+  const deadline = Date.now() + timeout;
+  let lastError = null;
+  while (Date.now() < deadline) {
+    try {
+      const value = await fn();
+      if (value) return value;
+    } catch (error) {
+      lastError = error;
+    }
+    await sleep(100);
+  }
+  throw new Error(`${label} did not happen within ${timeout}ms${lastError ? ` (last: ${lastError.message})` : ''}`);
+}
+
+const waitForHealth = async () => {
+  const deadline = Date.now() + HEALTH_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    if (serviceState.exited) {
+      throw new Error(`service exited before becoming healthy (code=${serviceState.code})\n${logs.stdout}\n${logs.stderr}`);
+    }
+    try {
+      const answer = await api('GET', '/health', undefined, { timeout: 1_500 });
+      if (answer.status === 200) return;
+    } catch {
+      // Not listening yet.
+    }
+    await sleep(100);
+  }
+  throw new Error(`service did not become healthy\n${logs.stdout}\n${logs.stderr}`);
+};
+
+const checks = [];
+async function check(name, fn) {
+  try {
+    await fn();
+    checks.push({ name, ok: true });
+    console.log(`PASS  ${name}`);
+  } catch (error) {
+    checks.push({ name, ok: false, error });
+    console.log(`FAIL  ${name}`);
+    const message = error instanceof Error ? error.message : String(error);
+    for (const line of message.split('\n').slice(0, 14)) console.log(`      ${line}`);
+  }
+}
+
+const sends = () => host.calls.filter((call) => call.method === 'sessions.send');
+
+await waitForHealth();
+
+// ---------------------------------------------------------------------------
+// Plugin tools, loaded against the same store.
+
+const tools = [];
+const pluginCtx = {
+  tool: { transform: async (fn) => fn({ add: (tool) => tools.push(tool) }) },
+};
+const plugin = (await import('../plugin/index.js')).default;
+await plugin.setup(pluginCtx);
+const toolByName = new Map(tools.map((tool) => [tool.name, tool]));
+
+async function callTool(name, input, sessionId) {
+  const tool = toolByName.get(name);
+  assert.ok(tool, `${name} is not registered by the plugin`);
+  const result = await tool.execute(input, { sessionID: sessionId });
+  assert.equal(typeof result?.content, 'string', `${name} must return { content: string }`);
+  return result.content;
+}
+
+let approvalSeq = 0;
+const decisionId = () => `dec_${Date.now().toString(36)}_${++approvalSeq}`;
+
+let createdApprovalId = '';
+
+await check('the plugin registers exactly the four approval tools and no decide tool', async () => {
+  const names = tools.map((tool) => tool.name).filter((name) => name.includes('approval'));
+  assert.deepEqual(names.sort(), ['room_approval_cancel', 'room_approval_list', 'room_approval_read', 'room_approval_request']);
+  assert.ok(!names.some((name) => /decide/.test(name)), 'agents must not get a decide tool');
+});
+
+await check('room_approval_request writes the entity, the approval message and returns id/status/expiry/version', async () => {
+  const content = await callTool('room_approval_request', {
+    room: ROOM_ID,
+    kind: 'approval',
+    title: 'Deploy 0.3.0 to the test Hub?',
+    body: 'A pending change needs the user\'s decision.',
+    expiresInMinutes: 90,
+  }, SESSION.worker);
+  const line = content.match(/Result: (\{.*\})/);
+  assert.ok(line, content);
+  const result = JSON.parse(line[1]);
+  createdApprovalId = result.id;
+  assert.match(result.id, /^a_[a-f0-9]{12}$/);
+  assert.equal(result.status, 'pending');
+  assert.equal(result.version, 1);
+  assert.ok(result.expiresAt > Date.now(), 'expiresAt should be in the future');
+
+  const store = await readApprovalFile();
+  const approval = store.approvals.find((entry) => entry.id === result.id);
+  assert.ok(approval, 'the approval should be on disk');
+  assert.equal(approval.kind, 'approval');
+  assert.deepEqual(approval.options.map((option) => option.value), ['approve', 'deny']);
+  assert.equal(approval.requestedBy.sessionId, SESSION.worker);
+  assert.deepEqual(approval.assignee, { sessionId: null, handle: 'you' });
+  assert.equal(approval.events[0].kind, 'created');
+
+  const messages = await readMessages();
+  const requestMessage = messages.find((message) => message.approvalId === result.id);
+  assert.ok(requestMessage, 'a room message should carry the approval id');
+  assert.equal(requestMessage.topic, 'approval');
+  assert.equal(requestMessage.author.kind, 'system');
+  assert.ok(requestMessage.text.includes('审批请求：Deploy 0.3.0'), requestMessage.text);
+  assert.ok(!requestMessage.mentions.includes('worker'), 'creating a request must not wake its requester');
+});
+
+await check('/state reports pendingApprovals globally and per room', async () => {
+  const answer = await api('GET', '/state');
+  assert.equal(answer.status, 200, answer.text);
+  assert.equal(answer.json.pendingApprovals, 1);
+  const row = answer.json.rooms.find((entry) => entry.id === ROOM_ID);
+  assert.ok(row, 'the room should be in /state');
+  assert.equal(row.pendingApprovals, 1);
+  assert.equal(row.approvalCount, 1);
+});
+
+await check('cross-room pending list and room list include the request', async () => {
+  const all = await api('GET', '/approvals?status=pending');
+  assert.equal(all.status, 200, all.text);
+  assert.equal(all.json.counts.pending, 1);
+  assert.equal(all.json.approvals[0].id, createdApprovalId);
+  assert.equal(all.json.approvals[0].roomName, ROOM_NAME);
+
+  const roomList = await api('GET', `/rooms/${ROOM_ID}/approvals?status=all`);
+  assert.equal(roomList.status, 200, roomList.text);
+  assert.equal(roomList.json.approvals.length, 1);
+  assert.equal(roomList.json.approvals[0].status, 'pending');
+  assert.equal(roomList.json.approvals[0].body, undefined, 'the list should be a summary without the body');
+
+  const detail = await api('GET', `/rooms/${ROOM_ID}/approvals/${createdApprovalId}`);
+  assert.equal(detail.status, 200, detail.text);
+  assert.equal(detail.json.approval.body, 'A pending change needs the user\'s decision.');
+  assert.ok(Array.isArray(detail.json.approval.events));
+});
+
+await check('unauthenticated service requests are refused with 401', async () => {
+  const answer = await api('GET', '/state', undefined, { auth: false });
+  assert.equal(answer.status, 401, answer.text);
+  assert.equal(answer.json.error, 'unauthorized');
+});
+
+await check('panel approval decides once, writes an audited decision, and wakes the requester once', async () => {
+  const answer = await api('POST', `/rooms/${ROOM_ID}/approvals/${createdApprovalId}/decide`, {
+    value: 'approve',
+    message: 'Ship it after the checks.',
+    decisionId: decisionId(),
+    expectedVersion: 1,
+  });
+  assert.equal(answer.status, 200, answer.text);
+  assert.equal(answer.json.approval.status, 'approved');
+  assert.equal(answer.json.approval.version, 2);
+  assert.equal(answer.json.approval.decision.value, 'approve');
+  assert.equal(answer.json.approval.decision.message, 'Ship it after the checks.');
+  assert.equal(answer.json.approval.decision.by.kind, 'user');
+  assert.equal(answer.json.approval.decision.source, 'panel');
+  assert.ok(answer.json.approval.decision.decisionId);
+  assert.equal(answer.json.duplicate, false);
+
+  const messages = await readMessages();
+  const outcome = messages.find((message) => message.approvalId === createdApprovalId && message.text.includes('审批结果'));
+  assert.ok(outcome, 'a decision message should be in the room log');
+  assert.equal(outcome.topic, 'approval');
+  assert.ok(outcome.mentions.includes('worker'), 'the requester should be mentioned');
+
+  const send = await waitFor(() => sends().find((entry) => entry.input?.sessionId === SESSION.worker), WAKE_WAIT_MS, 'the requester wake');
+  assert.ok(String(send.input?.prompt).includes('Deploy 0.3.0'), send.input?.prompt);
+  assert.ok(String(send.input?.prompt).includes('批准'), send.input?.prompt);
+  await sleep(300);
+  assert.equal(sends().length, 1, 'one decision must cause exactly one wake');
+});
+
+await check('repeating a decision is idempotent and does not wake again or overwrite the result', async () => {
+  const same = await api('POST', `/rooms/${ROOM_ID}/approvals/${createdApprovalId}/decide`, {
+    value: 'approve',
+    message: 'Ship it after the checks.',
+    decisionId: decisionId(),
+    expectedVersion: 2,
+  });
+  assert.equal(same.status, 200, same.text);
+  assert.equal(same.json.duplicate, true);
+  assert.equal(same.json.approval.status, 'approved');
+  assert.equal(same.json.approval.version, 2);
+
+  const conflicting = await api('POST', `/rooms/${ROOM_ID}/approvals/${createdApprovalId}/decide`, {
+    value: 'deny',
+    decisionId: 'dec_conflicting',
+  });
+  assert.equal(conflicting.status, 200, conflicting.text);
+  assert.equal(conflicting.json.duplicate, true);
+  assert.equal(conflicting.json.approval.decision.value, 'approve', 'a repeated click must not overwrite the decision');
+  await sleep(600);
+  assert.equal(sends().length, 1, 'duplicate decisions must not wake the requester again');
+});
+
+await check('invalid decision values, stale versions and unknown ids are rejected', async () => {
+  const create = await api('POST', `/rooms/${ROOM_ID}/approvals`, {
+    kind: 'approval',
+    title: 'Delete the preview database?',
+  });
+  assert.equal(create.status, 200, create.text);
+  const id = create.json.approval.id;
+
+  const badValue = await api('POST', `/rooms/${ROOM_ID}/approvals/${id}/decide`, {
+    value: 'maybe',
+    decisionId: decisionId(),
+  });
+  assert.equal(badValue.status, 400, badValue.text);
+
+  const stale = await api('POST', `/rooms/${ROOM_ID}/approvals/${id}/decide`, {
+    value: 'deny',
+    decisionId: decisionId(),
+    expectedVersion: 99,
+  });
+  assert.equal(stale.status, 409, stale.text);
+  assert.equal(stale.json.approval.version, 1, 'a 409 should include the current entity');
+  assert.equal(stale.json.approval.status, 'pending');
+
+  const unknown = await api('POST', `/rooms/${ROOM_ID}/approvals/a_000000000000/decide`, {
+    value: 'approve',
+    decisionId: decisionId(),
+  });
+  assert.equal(unknown.status, 404, unknown.text);
+
+  const badExpiry = await api('POST', `/rooms/${ROOM_ID}/approvals`, {
+    kind: 'approval',
+    title: 'Too short',
+    expiresInMinutes: 5,
+  });
+  assert.equal(badExpiry.status, 400, badExpiry.text);
+
+  const longBody = await api('POST', `/rooms/${ROOM_ID}/approvals`, {
+    kind: 'approval',
+    title: 'Too long',
+    body: 'x'.repeat(4_001),
+  });
+  assert.equal(longBody.status, 400, longBody.text);
+
+  const denied = await api('POST', `/rooms/${ROOM_ID}/approvals/${id}/decide`, {
+    value: 'deny',
+    message: 'Not this week.',
+    decisionId: decisionId(),
+  });
+  assert.equal(denied.status, 200, denied.text);
+  assert.equal(denied.json.approval.status, 'denied');
+});
+
+let inquiryId = '';
+await check('an inquiry accepts an option value or free text and records it', async () => {
+  const created = await api('POST', `/rooms/${ROOM_ID}/approvals`, {
+    kind: 'inquiry',
+    title: 'Which window works?',
+    options: [
+      { value: 'tue', label: 'Tuesday 10:00' },
+      { value: 'wed', label: 'Wednesday 10:00' },
+    ],
+  });
+  assert.equal(created.status, 200, created.text);
+  inquiryId = created.json.approval.id;
+  assert.deepEqual(created.json.approval.options.map((option) => option.value), ['tue', 'wed']);
+
+  const answered = await api('POST', `/rooms/${ROOM_ID}/approvals/${inquiryId}/decide`, {
+    value: 'wed',
+    message: 'Wednesday is calmer.',
+    decisionId: decisionId(),
+  });
+  assert.equal(answered.status, 200, answered.text);
+  assert.equal(answered.json.approval.status, 'answered');
+  assert.equal(answered.json.approval.decision.value, 'wed');
+});
+
+await check('a free-text inquiry answer is accepted', async () => {
+  const created = await api('POST', `/rooms/${ROOM_ID}/approvals`, {
+    kind: 'inquiry',
+    title: 'Any other blocker?',
+  });
+  const answered = await api('POST', `/rooms/${ROOM_ID}/approvals/${created.json.approval.id}/decide`, {
+    value: 'No blockers; the certificate renews tonight.',
+    decisionId: decisionId(),
+  });
+  assert.equal(answered.status, 200, answered.text);
+  assert.equal(answered.json.approval.status, 'answered');
+  assert.ok(answered.json.approval.decision.value.startsWith('No blockers'));
+});
+
+await check('the plugin list/read tools see a decision and the audit event', async () => {
+  const list = await callTool('room_approval_list', { room: ROOM_ID, status: 'approved' }, SESSION.worker);
+  assert.ok(list.includes(createdApprovalId), list);
+  assert.ok(list.includes('approved'), list);
+  const read = await callTool('room_approval_read', { room: ROOM_ID, approval: createdApprovalId }, SESSION.worker);
+  assert.ok(read.includes('Ship it after the checks.'), read);
+  assert.ok(read.includes('decisionId'), read);
+  const pending = await callTool('room_approval_list', { room: ROOM_ID }, SESSION.worker);
+  assert.ok(!pending.includes(createdApprovalId), 'the approved request must leave the default pending list');
+});
+
+await check('room_approval_cancel refuses another member and cancels the requester\'s own pending request', async () => {
+  const created = await callTool('room_approval_request', {
+    room: ROOM_ID,
+    kind: 'inquiry',
+    title: 'Should I rename the preview room?',
+  }, SESSION.worker);
+  const id = JSON.parse(created.match(/Result: (\{.*\})/)[1]).id;
+
+  const denied = await callTool('room_approval_cancel', { room: ROOM_ID, approval: id }, SESSION.other);
+  assert.ok(denied.startsWith('Agent Rooms: only the requester can cancel'), denied);
+
+  const cancelled = await callTool('room_approval_cancel', { room: ROOM_ID, approval: id, reason: 'No longer needed.' }, SESSION.worker);
+  assert.ok(cancelled.includes('Cancelled'), cancelled);
+  assert.ok(cancelled.includes('"status":"cancelled"'), cancelled);
+
+  const store = await readApprovalFile();
+  const approval = store.approvals.find((entry) => entry.id === id);
+  assert.equal(approval.status, 'cancelled');
+  assert.equal(approval.version, 2);
+  assert.equal(approval.events.at(-1).kind, 'cancelled');
+  assert.ok(approval.events.at(-1).text.includes('No longer needed.'));
+});
+
+await check('expiry writes an expired status and a room event without waking anyone', async () => {
+  const created = await api('POST', `/rooms/${ROOM_ID}/approvals`, {
+    kind: 'approval',
+    title: 'This one waits until it expires',
+    expiresInMinutes: 10,
+  });
+  const id = created.json.approval.id;
+  const beforeSends = sends().length;
+  await rewriteApproval(id, { expiresAt: Date.now() - 1_000 });
+
+  const expired = await waitFor(async () => {
+    const answer = await api('GET', `/rooms/${ROOM_ID}/approvals/${id}`);
+    return answer.json?.approval?.status === 'expired' ? answer.json.approval : null;
+  }, 5_000, 'the expiry sweep');
+  assert.equal(expired.version, 1 + 1);
+  assert.ok(expired.events.some((event) => event.kind === 'expired'));
+  assert.equal(expired.decision, undefined);
+
+  const messages = await readMessages();
+  const expiryMessage = messages.find((message) => message.approvalId === id && message.text.includes('已过期'));
+  assert.ok(expiryMessage, 'an expiry event message should exist');
+  assert.deepEqual(expiryMessage.mentions, [], 'expiry must not mention or wake the requester');
+  await sleep(600);
+  assert.equal(sends().length, beforeSends, 'expiry must not send a wake');
+});
+
+await check('a decision on an expired request returns 409 with the current entity', async () => {
+  const created = await api('POST', `/rooms/${ROOM_ID}/approvals`, {
+    kind: 'approval',
+    title: 'Expired before the click',
+    expiresInMinutes: 10,
+  });
+  const id = created.json.approval.id;
+  await rewriteApproval(id, { expiresAt: Date.now() - 1_000 });
+  const answer = await api('POST', `/rooms/${ROOM_ID}/approvals/${id}/decide`, {
+    value: 'approve',
+    decisionId: decisionId(),
+  });
+  assert.equal(answer.status, 409, answer.text);
+  assert.equal(answer.json.approval.status, 'expired');
+});
+
+await check('the node syncs approval.upsert and applies an approval.decide command from the mock Hub', async () => {
+  const created = await callTool('room_approval_request', {
+    room: ROOM_ID,
+    kind: 'approval',
+    title: 'Decide this from the phone',
+    body: 'Hub command path.',
+  }, SESSION.worker);
+  const id = JSON.parse(created.match(/Result: (\{.*\})/)[1]).id;
+
+  const syncEvent = await waitFor(
+    () => hub.state.events.find((event) => event.type === 'approval.upsert' && event.approval?.id === id),
+    12_000,
+    'approval.upsert at the mock Hub',
+  );
+  assert.equal(syncEvent.roomId, ROOM_ID);
+  assert.equal(syncEvent.approval.status, 'pending');
+  assert.equal(syncEvent.approval.requestedBy.handle, 'worker');
+  assert.equal(syncEvent.approval.requestedBy.sessionId, undefined, 'session ids must not leave the node');
+  assert.ok(!JSON.stringify(syncEvent).includes(SESSION.worker), 'the sync payload must not contain a session id');
+
+  const commandId = `cmd_${Date.now().toString(36)}`;
+  hub.state.commands.push({
+    id: commandId,
+    nodeId: 'node_approvaltest',
+    roomId: ROOM_ID,
+    type: 'approval.decide',
+    payload: {
+      approvalId: id,
+      value: 'approve',
+      message: 'Approved from the Hub.',
+      decisionId: 'dec_hub_1',
+      expectedVersion: 1,
+    },
+    status: 'queued',
+    createdAt: Date.now(),
+    expiresAt: Date.now() + 30_000,
+  });
+
+  const result = await waitFor(
+    () => hub.state.results.find((entry) => entry.id === commandId),
+    15_000,
+    'the approval.decide command result',
+  );
+  assert.equal(result.body.status, 'succeeded', JSON.stringify(result.body));
+  assert.equal(result.body.result.approvalId, id);
+  assert.equal(result.body.result.status, 'approved');
+
+  const decided = await api('GET', `/rooms/${ROOM_ID}/approvals/${id}`);
+  assert.equal(decided.status, 200, decided.text);
+  assert.equal(decided.json.approval.status, 'approved');
+  assert.equal(decided.json.approval.decision.source, 'hub');
+  assert.equal(decided.json.approval.decision.by.kind, 'remote-admin');
+  assert.equal(decided.json.approval.decision.commandId, commandId);
+
+  const uploaded = await waitFor(
+    () => hub.state.events.find((event) => event.type === 'approval.upsert'
+      && event.approval?.id === id && event.approval.status === 'approved'),
+    12_000,
+    'the decided approval.upsert at the mock Hub',
+  );
+  assert.equal(uploaded.approval.decision.source, 'hub');
+});
+
+// ---------------------------------------------------------------------------
+// Shutdown and report.
+
+await closeServer(host.server);
+await closeServer(hub.server);
+service.kill();
+await Promise.race([
+  new Promise((resolve) => service.once('exit', resolve)),
+  sleep(3_000),
+]);
+
+const failed = checks.filter((entry) => !entry.ok);
+console.log(`\n${checks.length - failed.length}/${checks.length} checks passed.`);
+if (failed.length) {
+  console.log(`Temp store kept for inspection: ${tempDir}`);
+  console.log('Service log:');
+  console.log(logs.stdout);
+  console.log(logs.stderr);
+  process.exit(1);
+}
+await fs.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+console.log('Approvals harness passed.');
