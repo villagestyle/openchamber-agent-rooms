@@ -284,6 +284,42 @@ const seedRoom = async (dataDir, name, extraHandles = []) => {
   return room.id;
 };
 
+// Adds a second room to a store seeded by seedRoom. Both rooms share the same
+// two members, so one held session can owe a notice in each of them.
+const addRoom = async (dataDir, roomId, name) => {
+  const base = Date.now() - 60_000;
+  const store = JSON.parse(await fs.readFile(path.join(dataDir, 'rooms.json'), 'utf8'));
+  store.rooms.push({
+    id: roomId,
+    name,
+    createdAt: base,
+    createdBy: 'user',
+    owner: 'you',
+    leadSessionId: null,
+    notify: 'mentions',
+    members: [
+      { sessionId: 'ses_aaaa', handle: 'frontend', joinedAt: base + 1, lastReadAt: base + 1 },
+      { sessionId: 'ses_bbbb', handle: 'backend', joinedAt: base + 2, lastReadAt: base + 2 },
+    ],
+  });
+  await fs.writeFile(path.join(dataDir, 'rooms.json'), JSON.stringify(store, null, 2), 'utf8');
+  await fs.writeFile(
+    messageFile(dataDir, roomId),
+    `${JSON.stringify({
+      v: 1,
+      id: `m_seed_${roomId}`,
+      roomId,
+      ts: base,
+      author: { kind: 'system', handle: 'rooms' },
+      text: 'Room created.',
+      mentions: [],
+      silent: true,
+    })}\n`,
+    'utf8',
+  );
+  return roomId;
+};
+
 const appendMessage = async (dataDir, roomId, message) => {
   const full = {
     v: 1,
@@ -715,6 +751,25 @@ const main = async () => {
         0,
         'an unconfirmed send must not post the send-failed notice',
       );
+      const unconfirmed = notices.find((entry) => entry.text.startsWith('[唤醒未确认]'));
+      assert.ok(unconfirmed, 'an unconfirmed send must post a visible room notice');
+      assert.ok(unconfirmed.text.includes('1 条提及已由宿主接受'), unconfirmed.text);
+      assert.ok(unconfirmed.text.includes('12 秒内未启动'), unconfirmed.text);
+      assert.ok(unconfirmed.text.includes('自动重发已暂停，避免重复'), unconfirmed.text);
+      assert.ok(unconfirmed.text.includes('Wake now'), unconfirmed.text);
+      assert.ok(!unconfirmed.text.includes('@'), `notice must not mention anyone: ${unconfirmed.text}`);
+      assert.ok(!/ses_[A-Za-z0-9]/.test(unconfirmed.text), 'notice must not contain a session id');
+      const unread = await waitFor(() => phase.host.calls.find((call) => (
+        call.method === 'marks.set'
+        && call.input?.target?.sessionId === 'ses_aaaa'
+        && String(call.input?.mark?.text ?? '').startsWith('1 unread')
+      )), 12_000, 'the unread mark for the unconfirmed notice');
+      assert.ok(unread, 'the unconfirmed notice must count as one unread');
+      const saved = JSON.parse(await fs.readFile(wakeFile(dataDir), 'utf8'));
+      assert.ok(
+        Object.keys(saved.notices ?? {}).some((key) => key.includes('|unconfirmed|')),
+        'the held-wake notice must be recorded for dedupe',
+      );
 
       phase.host.state.stallSends = 0;
       const result = await phase.api('POST', `/rooms/${roomId}/wake`, {
@@ -726,6 +781,12 @@ const main = async () => {
       const after = await phase.api('GET', '/state');
       assert.deepEqual(after.json.wake.pending, []);
       assert.deepEqual(after.json.wake.force, { used: 5, limit: 10 });
+      const cleared = JSON.parse(await fs.readFile(wakeFile(dataDir), 'utf8'));
+      assert.equal(
+        Object.keys(cleared.notices ?? {}).filter((key) => key.includes('|unconfirmed|')).length,
+        0,
+        'Wake now must clear the held-wake notice record',
+      );
     });
   });
 
@@ -766,6 +827,162 @@ const main = async () => {
       const after = await phase.api('GET', '/state');
       assert.deepEqual(after.json.wake.pending, []);
       assert.deepEqual(after.json.wake.force, { used: 5, limit: 10 });
+    });
+  });
+
+  await check('an unconfirmed notice is per room and session, counts unread, and clears after Wake now', async () => {
+    const dataDir = await makeDataDir('unconfirmed-rooms');
+    const roomOne = await seedRoom(dataDir, 'unconfirmed-rooms');
+    const roomTwo = await addRoom(dataDir, 'r_waketest2', 'unconfirmed-rooms-b');
+    const first = await appendAgentMessage(dataDir, roomOne, {
+      id: 'm_u_room1',
+      text: 'room one waits for a held wake',
+      wake: 'now',
+    });
+    const second = await appendAgentMessage(dataDir, roomTwo, {
+      id: 'm_u_room2',
+      text: 'room two waits for a held wake',
+      wake: 'now',
+    });
+    await writeWakeState(dataDir, baseWakeState({
+      budget: { agent: 50, human: 0, force: 0 },
+      pending: {
+        ses_bbbb: [
+          { roomId: roomOne, id: first.id, attempts: 0 },
+          { roomId: roomTwo, id: second.id, attempts: 0 },
+        ],
+      },
+    }));
+
+    await withPhase(dataDir, async (phase) => {
+      phase.host.state.stallSends = 99;
+      const receipt = await waitFor(() => phase.host.calls.find((call) => (
+        call.method === 'panels.emit'
+        && call.input?.topic === 'wake-unconfirmed'
+      )), 12_000, 'the cross-room unconfirmed receipt');
+      assert.equal(receipt.input.data.queued, 2, 'one unsent prompt carries both rooms');
+      assert.equal(receipt.input.data.rooms.length, 2);
+      assert.ok(receipt.input.data.rooms.includes(roomOne));
+      assert.ok(receipt.input.data.rooms.includes(roomTwo));
+      assert.ok(String(receipt.input.data.noticeId).startsWith('m_'), 'the receipt carries a notice id');
+      await sleep(400);
+      assert.equal(sends(phase).length, 1, 'an accepted but idle send must not be repeated');
+
+      const noticesOne = noticesIn(await readRoomMessages(dataDir, roomOne));
+      const noticesTwo = noticesIn(await readRoomMessages(dataDir, roomTwo));
+      for (const [roomId, notices] of [[roomOne, noticesOne], [roomTwo, noticesTwo]]) {
+        const held = notices.filter((entry) => entry.text.startsWith('[唤醒未确认]'));
+        assert.equal(held.length, 1, `room ${roomId} must get exactly one held-wake notice`);
+        assert.ok(held[0].text.includes('1 条提及已由宿主接受'), held[0].text);
+        assert.ok(held[0].text.includes('12 秒内未启动'), held[0].text);
+        assert.ok(held[0].text.includes('自动重发已暂停，避免重复'), held[0].text);
+        assert.ok(held[0].text.includes('Wake now'), held[0].text);
+        assert.ok(!held[0].text.includes('@'), `notice must not mention anyone: ${held[0].text}`);
+        const state = await phase.api('GET', '/state');
+        const room = state.json.rooms.find((entry) => entry.id === roomId);
+        assert.equal(room.lastMessage.id, held[0].id, 'the notice must be the room preview');
+        assert.equal(room.messageCount, (await readRoomMessages(dataDir, roomId)).length);
+      }
+
+      const unread = await waitFor(() => phase.host.calls.find((call) => (
+        call.method === 'marks.set'
+        && call.input?.target?.sessionId === 'ses_aaaa'
+        && String(call.input?.mark?.text ?? '').startsWith('2 unread')
+      )), 12_000, 'the unread mark for both notices');
+      assert.ok(unread.input.mark.text.includes('2 rooms'), unread.input.mark.text);
+
+      const firstEventCount = phase.host.calls.filter((call) => (
+        call.method === 'panels.emit' && call.input?.topic === 'wake-unconfirmed'
+      )).length;
+      await appendAgentMessage(dataDir, roomOne, {
+        id: 'm_u_room1_again',
+        text: 'a second hold in the same room and session',
+        wake: 'now',
+      });
+      const secondReceipt = await waitFor(async () => {
+        const calls = phase.host.calls.filter((call) => (
+          call.method === 'panels.emit' && call.input?.topic === 'wake-unconfirmed'
+        ));
+        return calls.length > firstEventCount ? calls[calls.length - 1] : null;
+      }, 12_000, 'the second unconfirmed receipt');
+      assert.equal(secondReceipt.input.data.queued, 1);
+      await sleep(400);
+      assert.equal(sends(phase).length, 2, 'the new mention goes out alone');
+      assert.equal(
+        noticesIn(await readRoomMessages(dataDir, roomOne))
+          .filter((entry) => entry.text.startsWith('[唤醒未确认]')).length,
+        1,
+        'a second hold in the same room and session must not post another notice',
+      );
+      assert.equal(
+        noticesIn(await readRoomMessages(dataDir, roomTwo))
+          .filter((entry) => entry.text.startsWith('[唤醒未确认]')).length,
+        1,
+        'the other room keeps its own single notice',
+      );
+      const saved = JSON.parse(await fs.readFile(wakeFile(dataDir), 'utf8'));
+      assert.equal(
+        saved.notices[`${roomOne}|unconfirmed|ses_bbbb`].count,
+        2,
+        'the dedupe record follows the held count without posting again',
+      );
+      const mid = await phase.api('GET', '/state');
+      assert.deepEqual(
+        mid.json.wake.pending.map((entry) => [entry.roomId, entry.count, entry.held]),
+        [[roomOne, 2, true], [roomTwo, 1, true]],
+      );
+
+      // Wake now releases only this room's hold; the other room stays paused.
+      phase.host.state.stallSends = 0;
+      const manualOne = await phase.api('POST', `/rooms/${roomOne}/wake`, {
+        body: { sessionId: 'ses_bbbb' },
+      });
+      assert.equal(manualOne.status, 200, manualOne.text);
+      assert.equal(manualOne.json?.delivered, 2, manualOne.text);
+      // The other room's held mention is still owed, so the route reports it.
+      assert.equal(manualOne.json?.queued, 1, manualOne.text);
+      const afterOne = await phase.api('GET', '/state');
+      assert.deepEqual(
+        afterOne.json.wake.pending.map((entry) => [entry.roomId, entry.count, entry.held]),
+        [[roomTwo, 1, true]],
+      );
+      const clearedOne = JSON.parse(await fs.readFile(wakeFile(dataDir), 'utf8'));
+      assert.ok(
+        !Object.keys(clearedOne.notices ?? {}).some((key) => key.startsWith(`${roomOne}|unconfirmed|`)),
+        'Wake now must clear the held notice record for its room',
+      );
+      assert.ok(
+        Object.keys(clearedOne.notices ?? {}).some((key) => key.startsWith(`${roomTwo}|unconfirmed|`)),
+        'the other room keeps its held record until its own Wake now',
+      );
+      const noticesOneAfter = noticesIn(await readRoomMessages(dataDir, roomOne));
+      assert.equal(noticesOneAfter.filter((entry) => entry.text.startsWith('[唤醒未确认]')).length, 1);
+      assert.equal(noticesOneAfter.filter((entry) => entry.text.startsWith('[唤醒已清]')).length, 1);
+      assert.equal(
+        noticesIn(await readRoomMessages(dataDir, roomTwo))
+          .filter((entry) => entry.text.startsWith('[唤醒已清]')).length,
+        0,
+        'the other room must not claim its queue was cleared',
+      );
+
+      const manualTwo = await phase.api('POST', `/rooms/${roomTwo}/wake`, {
+        body: { sessionId: 'ses_bbbb' },
+      });
+      assert.equal(manualTwo.status, 200, manualTwo.text);
+      assert.equal(manualTwo.json?.delivered, 1, manualTwo.text);
+      const afterTwo = await phase.api('GET', '/state');
+      assert.deepEqual(afterTwo.json.wake.pending, []);
+      const clearedTwo = JSON.parse(await fs.readFile(wakeFile(dataDir), 'utf8'));
+      assert.equal(
+        Object.keys(clearedTwo.notices ?? {}).filter((key) => key.includes('|unconfirmed|')).length,
+        0,
+        'both held records are gone after their own Wake now',
+      );
+      assert.equal(
+        noticesIn(await readRoomMessages(dataDir, roomTwo))
+          .filter((entry) => entry.text.startsWith('[唤醒已清]')).length,
+        1,
+      );
     });
   });
 

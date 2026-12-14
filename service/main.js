@@ -2497,6 +2497,34 @@ async function queueNotice(input) {
   await flushWakeState();
   return { noticeId: message.id, queued };
 }
+var WAKE_RECEIPT_COPY_S = 12;
+function heldMessageCount(roomId, sessionId) {
+  const refs = wakeState.pending?.[sessionId] ?? [];
+  return refs.filter((ref) => ref.roomId === roomId).length;
+}
+async function unconfirmedNotice(input) {
+  const key = `${input.room.id}|unconfirmed|${input.sessionId}`;
+  if (!wakeState.notices) wakeState.notices = {};
+  const existing = wakeState.notices[key];
+  if (existing) {
+    existing.count = Math.max(existing.count, input.count);
+    scheduleSave();
+    return null;
+  }
+  const text = `[\u5524\u9192\u672A\u786E\u8BA4] ${input.count} \u6761\u63D0\u53CA\u5DF2\u7531\u5BBF\u4E3B\u63A5\u53D7\uFF0C\u4F46\u76EE\u6807 ${WAKE_RECEIPT_COPY_S} \u79D2\u5185\u672A\u542F\u52A8\u3002\u81EA\u52A8\u91CD\u53D1\u5DF2\u6682\u505C\uFF0C\u907F\u514D\u91CD\u590D\uFF1B\u8BF7\u70B9\u623F\u95F4\u5934\u90E8 Wake now \u91CD\u8BD5\u3002`;
+  const message = messageFor(
+    input.room,
+    { kind: "system", handle: "rooms" },
+    text,
+    [],
+    true
+  );
+  message.notice = true;
+  await appendMessage(input.room.id, message);
+  wakeState.notices[key] = { at: Date.now(), pool: input.pool, count: input.count };
+  await flushWakeState();
+  return message.id;
+}
 async function notifyQueueCleared(roomId) {
   const notices = wakeState.notices ?? {};
   const keys = Object.keys(notices).filter((key) => key.startsWith(`${roomId}|`));
@@ -2702,11 +2730,26 @@ async function deliverWake(sessionId, options = {}) {
       budgetTaken = false;
       setPendingHold(sessionId, messages, true);
       if (!options.manual) {
+        let noticeId = null;
+        try {
+          for (const group of groups) {
+            const id = await unconfirmedNotice({
+              room: group.room,
+              sessionId,
+              pool: kind,
+              count: heldMessageCount(group.room.id, sessionId)
+            });
+            if (id) noticeId = id;
+          }
+        } catch (error) {
+          console.warn("Agent Rooms: could not write the unconfirmed-wake notice:", error);
+        }
         await emit("wake-unconfirmed", {
           sessionId,
           rooms: groups.map((group) => group.room.id),
           handles: groups.map((group) => group.member.handle),
-          queued: messages.length
+          queued: messages.length,
+          noticeId
         });
       }
       return {

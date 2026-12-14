@@ -637,7 +637,38 @@ wakeStyleEl.textContent = `
   background: color-mix(in oklab, var(--oc-error, #e5484d) 12%, transparent);
 }
 .wake-status-text { flex: 1 1 auto; min-width: 0; }
+.wake-status-counter { flex: 0 0 auto; font-variant-numeric: tabular-nums; opacity: 0.9; }
+.wake-status-extra { display: contents; }
 .wake-status-next { flex: 1 1 100%; font-size: 0.75rem; opacity: 0.9; }
+.wake-busy {
+  flex: 0 0 auto;
+  margin: 0;
+  padding: 5px 10px;
+  border-left: 3px solid var(--oc-warning, #d69e2e);
+  background: color-mix(in oklab, var(--oc-warning, #d69e2e) 10%, transparent);
+  font-size: 0.75rem;
+  color: var(--oc-fg, inherit);
+}
+.wake-status-detail { flex: 1 1 100%; font-size: 0.75rem; }
+.wake-status-detail summary { cursor: pointer; opacity: 0.9; }
+.wake-status-detail pre {
+  margin: 4px 0 0;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--oc-muted-surface, rgba(127, 127, 127, 0.1));
+  font: inherit;
+  font-family: var(--oc-mono, ui-monospace, monospace);
+  font-size: 0.6875rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.wake-chip[data-running="true"],
+.wake-now[data-running="true"] {
+  border-color: var(--oc-border, #d0d7de);
+  background: var(--oc-hover, #f6f8fa);
+  color: var(--oc-fg, inherit);
+  cursor: progress;
+}
 .msg.system.notice { align-items: stretch; }
 .msg.system.notice .text {
   padding: 7px 10px;
@@ -673,21 +704,45 @@ chatHeadEl?.append(wakePanelEl);
 
 const wakeBannerEl = document.createElement('div');
 wakeBannerEl.className = 'wake-banner hidden';
-wakeBannerEl.setAttribute('role', 'status');
+// No live role here: the banner holds the per-second button clock. The static
+// receipt sentence below is the only live region for a Wake now run.
 viewChatEl.prepend(wakeBannerEl);
 
 // Result of the last Wake now click, kept next to the queue banner. It is a
 // stable node on purpose: refreshState rebuilds the banner and the wake panel,
 // and the receipt must survive that rebuild instead of vanishing with them.
+// Only the static sentence lives in the live region. The visible elapsed
+// counter is a sibling with aria-hidden, so a 1 s tick never re-announces the
+// whole receipt to a screen reader.
 const wakeStatusEl = document.createElement('div');
 wakeStatusEl.className = 'wake-status hidden';
-wakeStatusEl.setAttribute('role', 'status');
-wakeStatusEl.setAttribute('aria-live', 'polite');
+const wakeStatusLiveEl = document.createElement('span');
+wakeStatusLiveEl.className = 'wake-status-text';
+wakeStatusLiveEl.setAttribute('role', 'status');
+wakeStatusLiveEl.setAttribute('aria-live', 'polite');
+const wakeStatusCounterEl = document.createElement('span');
+wakeStatusCounterEl.className = 'wake-status-counter';
+wakeStatusCounterEl.setAttribute('aria-hidden', 'true');
+const wakeStatusExtraEl = document.createElement('span');
+wakeStatusExtraEl.className = 'wake-status-extra';
+wakeStatusEl.append(wakeStatusLiveEl, wakeStatusCounterEl, wakeStatusExtraEl);
 wakeBannerEl.after(wakeStatusEl);
+
+// The duplicate-click hint stays beside the receipt, not in a top banner.
+const wakeBusyEl = document.createElement('div');
+wakeBusyEl.className = 'wake-busy hidden';
+wakeBusyEl.setAttribute('aria-hidden', 'true');
+wakeStatusEl.after(wakeBusyEl);
 
 // Remember the last queue size per room so the panel can say "队列已清" once,
 // when a room goes from queued to empty.
 const lastWakeCounts = new Map<string, number>();
+
+// A manual click already gets an inline receipt and the audit message, so the
+// top banner is suppressed for the room whose queue that click cleared. The
+// flag is room-level and survives refreshState; a later background clear in
+// the same room still announces itself.
+const suppressWakeClearBanner = new Set<string>();
 
 // A click must always answer in the panel, even when the service is slow or
 // the host channel never answers. 20 s is above the service's 12 s receipt
@@ -695,7 +750,9 @@ const lastWakeCounts = new Map<string, number>();
 // of spinning forever.
 const WAKE_NOW_TIMEOUT_MS = 20_000;
 const WAKE_RECEIPT_TIMEOUT_S = 12;
+const WAKE_SUCCESS_TTL_MS = 10_000;
 const WAKE_FEEDBACK_TTL_MS = 45_000;
+const WAKE_FAILURE_NEXT = '点右上「Wake now」重试；连续失败请联系服务管理员检查 rooms 服务日志。';
 
 class WakeNowTimeoutError extends Error {
   readonly code = 'WAKE_UI_TIMEOUT';
@@ -715,6 +772,11 @@ type WakeFeedback = {
   phase: WakeFeedbackPhase;
   text: string;
   next?: string;
+  // The number of mentions this click covers. The running banner says
+  // "正在唤醒 N 条提及…", and the chip and every room button follow it.
+  count: number;
+  // Raw code/message for the collapsed 技术详情 block. Never session content.
+  detail?: string;
   startedAt: number;
   at: number;
 };
@@ -727,6 +789,9 @@ const wakeFeedback = new Map<string, WakeFeedback>();
 let wakeAction: WakeAction | null = null;
 let wakeFeedbackTimer: number | null = null;
 let wakeTicker: number | null = null;
+let wakeLiveKey = '';
+let wakeBusyTimer: number | null = null;
+let wakeBusyTicker: number | null = null;
 
 function formatWakeClock(ts: number): string {
   return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
@@ -795,13 +860,101 @@ function wakeFeedbackElapsed(feedback: WakeFeedback): number {
   return Math.max(0, Math.round((Date.now() - feedback.startedAt) / 1000));
 }
 
+function wakeFailureCategory(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code;
+  const status = Number((error as { status?: unknown } | null)?.status);
+  if (Number.isFinite(status) && status >= 400) return String(status);
+  if (code === 'WAKE_UI_TIMEOUT' || code === 'HOST_TIMEOUT') return '超时';
+  if (typeof code === 'string' && code) return '宿主拒绝';
+  return '';
+}
+
+function sanitizeWakeDetail(value: string): string {
+  return value
+    .replace(/\bses_[A-Za-z0-9_-]+/g, 'session')
+    .replace(/\br_[A-Za-z0-9_-]+/g, 'room')
+    .replace(/\bm_[A-Za-z0-9_-]+/g, 'message');
+}
+
+function wakeErrorDetail(error: unknown): string | undefined {
+  const code = (error as { code?: unknown } | null)?.code;
+  const status = (error as { status?: unknown } | null)?.status;
+  const message = errorMessage(error);
+  const parts: string[] = [];
+  if (typeof code === 'string' && code) parts.push(code);
+  if (status !== undefined && status !== null) parts.push(`HTTP ${String(status)}`);
+  if (message) parts.push(message);
+  const raw = parts.join(' · ').trim();
+  return raw ? sanitizeWakeDetail(raw) : undefined;
+}
+
+function wakeFailureText(count: number, category: string): string {
+  return category
+    ? `${count} 条提及未送达：服务端未确认（${category}）。`
+    : `${count} 条提及未送达：服务端未确认送达（未提供原因）。`;
+}
+
+// The room-level running override. renderWake owns the idle/queued/failed
+// banner, chip and buttons; this function repaints the three of them while a
+// manual click is in flight, and renderWake repaints them again once the
+// receipt settles.
+function paintWakeRuntime(feedback: WakeFeedback | null, roomId: string | null): void {
+  const running = Boolean(feedback && roomId && feedback.roomId === roomId && feedback.phase === 'running');
+  if (!running) {
+    wakeChipEl.removeAttribute('data-running');
+    wakeChipEl.removeAttribute('aria-busy');
+    wakeBannerEl.removeAttribute('data-running');
+    for (const button of document.querySelectorAll<HTMLButtonElement>('.wake-now[data-running="true"]')) {
+      button.removeAttribute('data-running');
+      button.removeAttribute('aria-busy');
+      button.textContent = 'Wake now';
+      if (button.dataset.wakeAria) button.setAttribute('aria-label', button.dataset.wakeAria);
+    }
+    return;
+  }
+  const elapsed = wakeFeedbackElapsed(feedback!);
+  wakeChipEl.classList.remove('hidden');
+  wakeChipEl.textContent = '唤醒中';
+  wakeChipEl.title = `正在唤醒 ${feedback!.count} 条提及…`;
+  wakeChipEl.dataset.running = 'true';
+  wakeChipEl.setAttribute('aria-busy', 'true');
+  const bannerText = wakeBannerEl.querySelector<HTMLElement>('.wake-banner-text');
+  if (bannerText) bannerText.textContent = `正在唤醒 ${feedback!.count} 条提及…`;
+  wakeBannerEl.classList.remove('hidden');
+  wakeBannerEl.dataset.running = 'true';
+  // Every Wake now in the room follows the same clock: the banner's Wake all,
+  // the entry buttons and the queue chip must never say "retry" while the
+  // click is already running.
+  for (const button of document.querySelectorAll<HTMLButtonElement>('.wake-now')) {
+    if (button.dataset.wakeRoom !== feedback!.roomId) continue;
+    button.textContent = `唤醒中… ${elapsed}s`;
+    button.setAttribute('aria-busy', 'true');
+    button.dataset.running = 'true';
+    // The visible label counts every second; the accessible name stays static
+    // so a screen reader does not follow that clock.
+    button.setAttribute('aria-label', '唤醒中');
+  }
+}
+
 function paintWakeFeedback(): void {
   const room = selectedRoom();
   const feedback = room ? wakeFeedback.get(room.id) : null;
+  const failed = feedback?.phase === 'failed';
+  // E3: failure is assertive (role=alert), every other receipt is polite. The
+  // live region only holds the static sentence; the counter is aria-hidden.
+  const liveMode = failed ? 'alert' : 'status';
+  const liveLabel = failed ? 'assertive' : 'polite';
+  if (wakeStatusLiveEl.getAttribute('role') !== liveMode) wakeStatusLiveEl.setAttribute('role', liveMode);
+  if (wakeStatusLiveEl.getAttribute('aria-live') !== liveLabel) wakeStatusLiveEl.setAttribute('aria-live', liveLabel);
   if (!feedback) {
+    wakeLiveKey = '';
     wakeStatusEl.classList.add('hidden');
     wakeStatusEl.removeAttribute('aria-busy');
-    wakeStatusEl.replaceChildren();
+    delete wakeStatusEl.dataset.phase;
+    wakeStatusLiveEl.textContent = '';
+    wakeStatusCounterEl.textContent = '';
+    wakeStatusExtraEl.replaceChildren();
+    paintWakeRuntime(null, room?.id ?? null);
     return;
   }
   const running = feedback.phase === 'running';
@@ -809,29 +962,37 @@ function paintWakeFeedback(): void {
   wakeStatusEl.dataset.phase = feedback.phase;
   if (running) wakeStatusEl.setAttribute('aria-busy', 'true');
   else wakeStatusEl.removeAttribute('aria-busy');
-  const text = document.createElement('span');
-  text.className = 'wake-status-text';
-  text.textContent = running
-    ? `${feedback.text}（已等待 ${elapsed} 秒，最长 ${WAKE_NOW_TIMEOUT_MS / 1000} 秒）`
-    : feedback.text;
-  wakeStatusEl.replaceChildren(text);
+  // Write the static sentence only when it changes. A per-second tick then
+  // updates only the aria-hidden counter, so the live region is not re-read.
+  const liveKey = `${feedback.roomId}|${feedback.phase}|${feedback.text}`;
+  if (liveKey !== wakeLiveKey) {
+    wakeLiveKey = liveKey;
+    wakeStatusLiveEl.textContent = feedback.text;
+  }
+  wakeStatusCounterEl.textContent = running
+    ? `（已等待 ${elapsed} 秒，最长 ${WAKE_NOW_TIMEOUT_MS / 1000} 秒）`
+    : '';
+  wakeStatusExtraEl.replaceChildren();
   if (!running && feedback.next) {
     const next = document.createElement('span');
     next.className = 'wake-status-next';
     next.textContent = feedback.next;
-    wakeStatusEl.append(next);
+    wakeStatusExtraEl.append(next);
+  }
+  if (!running && feedback.detail) {
+    // Collapsed by default, textContent only, and already stripped of session
+    // and room IDs by wakeErrorDetail.
+    const details = document.createElement('details');
+    details.className = 'wake-status-detail';
+    const summary = document.createElement('summary');
+    summary.textContent = '技术详情';
+    const pre = document.createElement('pre');
+    pre.textContent = feedback.detail;
+    details.append(summary, pre);
+    wakeStatusExtraEl.append(details);
   }
   wakeStatusEl.classList.remove('hidden');
-  // Keep the button that started the run in sync without rebuilding the DOM:
-  // a rebuild every second would drop keyboard focus from the button.
-  if (running) {
-    for (const button of document.querySelectorAll<HTMLButtonElement>('.wake-now')) {
-      if (button.dataset.wakeRoom !== feedback.roomId) continue;
-      if (feedback.sessionId !== '*' && button.dataset.wakeSession !== feedback.sessionId) continue;
-      button.textContent = `唤醒中… ${elapsed}s`;
-      button.setAttribute('aria-busy', 'true');
-    }
-  }
+  paintWakeRuntime(feedback, room?.id ?? null);
 }
 
 function setWakeFeedback(feedback: Omit<WakeFeedback, 'at'>): void {
@@ -846,7 +1007,7 @@ function setWakeFeedback(feedback: Omit<WakeFeedback, 'at'>): void {
       wakeFeedbackTimer = null;
       wakeFeedback.delete(feedback.roomId);
       paintWakeFeedback();
-    }, WAKE_FEEDBACK_TTL_MS);
+    }, feedback.phase === 'success' ? WAKE_SUCCESS_TTL_MS : WAKE_FEEDBACK_TTL_MS);
   }
 }
 
@@ -864,12 +1025,38 @@ function stopWakeTicker(): void {
   wakeTicker = null;
 }
 
+function clearWakeBusyHint(): void {
+  if (wakeBusyTimer) {
+    window.clearTimeout(wakeBusyTimer);
+    wakeBusyTimer = null;
+  }
+  if (wakeBusyTicker) {
+    window.clearInterval(wakeBusyTicker);
+    wakeBusyTicker = null;
+  }
+  wakeBusyEl.classList.add('hidden');
+  wakeBusyEl.textContent = '';
+}
+
 function wakeBusyHint(): void {
-  const seconds = wakeAction ? Math.max(0, Math.round((Date.now() - wakeAction.startedAt) / 1000)) : 0;
-  showBanner(
-    `上一次「Wake now」还在处理中（已等待 ${seconds} 秒，最长 ${WAKE_NOW_TIMEOUT_MS / 1000} 秒）。请稍候；重复点击不会再发一次。`,
-    'warning',
-  );
+  // A duplicate click answers next to the receipt, not in the top banner. One
+  // element, one timer: repeated clicks replace the text instead of stacking.
+  clearWakeBusyHint();
+  const update = (): void => {
+    if (!wakeAction) {
+      clearWakeBusyHint();
+      return;
+    }
+    const remaining = Math.max(
+      0,
+      Math.ceil((WAKE_NOW_TIMEOUT_MS - (Date.now() - wakeAction.startedAt)) / 1000),
+    );
+    wakeBusyEl.textContent = `正在唤醒，请稍候（剩余 ${remaining}s）`;
+    wakeBusyEl.classList.remove('hidden');
+  };
+  update();
+  wakeBusyTicker = window.setInterval(update, 1_000);
+  wakeBusyTimer = window.setTimeout(() => clearWakeBusyHint(), 5_000);
 }
 
 type WakeNowAnswer = {
@@ -897,6 +1084,7 @@ function settleWakeAnswer(
       sessionId,
       label,
       phase: 'success',
+      count: fallbackCount,
       startedAt: Date.now(),
       text: `已唤醒 ${label}：${delivered} 条提及已送达目标会话。`,
       next: '无需再点 Wake now；目标会话会在房间里回复。',
@@ -906,14 +1094,18 @@ function settleWakeAnswer(
   if (queued > 0) {
     const reason = answer.reason ?? null;
     if (reason === 'send-failed') {
+      suppressWakeClearBanner.delete(roomId);
+      const raw = [answer.reason, answer.message].filter((part) => part).join(' · ');
       setWakeFeedback({
         roomId,
         sessionId,
         label,
         phase: 'failed',
+        count: queued,
         startedAt: Date.now(),
-        text: `唤醒 ${label} 失败：${wakeReasonText(reason)}。${queued} 条提及仍在队列。`,
-        next: '下一步：检查 rooms 服务日志和目标会话状态，稍后再点 Wake now。',
+        text: wakeFailureText(queued, '宿主拒绝'),
+        detail: raw ? sanitizeWakeDetail(raw) : undefined,
+        next: WAKE_FAILURE_NEXT,
       });
       return;
     }
@@ -923,9 +1115,10 @@ function settleWakeAnswer(
         sessionId,
         label,
         phase: 'queued',
+        count: queued,
         startedAt: Date.now(),
-        text: `${label} 仍未启动：宿主已接受唤醒提示，但 ${WAKE_RECEIPT_TIMEOUT_S} 秒内目标会话没有离开 idle；${queued} 条提及仍在队列，自动重发已暂停。`,
-        next: '下一步：确认目标会话空闲且未卡住，再点一次 Wake now；本次没有重复发送。',
+        text: `${queued} 条提及尚未确认（宿主已接受，目标 ${WAKE_RECEIPT_TIMEOUT_S} 秒内未启动）；队列仍有 ${queued} 条。`,
+        next: '可能仍在处理，先别重复发。',
       });
     } else {
       setWakeFeedback({
@@ -933,6 +1126,7 @@ function settleWakeAnswer(
         sessionId,
         label,
         phase: 'queued',
+        count: queued,
         startedAt: Date.now(),
         text: `${label} 的 ${queued} 条提及仍在队列：${wakeReasonText(reason)}${reset ? `，${reset} 自动重试` : ''}。`,
         next: '这不是已送达；稍后刷新再看，或再点一次 Wake now。',
@@ -945,6 +1139,7 @@ function settleWakeAnswer(
     sessionId,
     label,
     phase: 'success',
+    count: fallbackCount,
     startedAt: Date.now(),
     text: `${label} 已没有待唤醒的提及（${answer.reason ?? 'nothing-pending'}）。`,
     next: '无需操作。',
@@ -958,21 +1153,18 @@ function settleWakeFailure(
   error: unknown,
   count: number,
 ): void {
-  const code = (error as { code?: unknown } | null)?.code;
-  const timedOut = code === 'WAKE_UI_TIMEOUT' || code === 'HOST_TIMEOUT';
-  const reason = wakeErrorText(error);
+  suppressWakeClearBanner.delete(roomId);
+  const category = wakeFailureCategory(error);
   setWakeFeedback({
     roomId,
     sessionId,
     label,
     phase: 'failed',
+    count,
     startedAt: Date.now(),
-    text: timedOut
-      ? `${label} 的唤醒请求超时：${reason}。服务端可能仍在处理，${count} 条提及尚未确认送达。`
-      : `唤醒 ${label} 失败：${reason}。${count} 条提及仍在队列。`,
-    next: timedOut
-      ? '下一步：等 10 秒刷新队列；若仍显示排队，再点一次 Wake now，不要连续点击。'
-      : '下一步：检查 rooms 服务日志和目标会话状态，稍后再点 Wake now。',
+    text: wakeFailureText(count, category),
+    detail: wakeErrorDetail(error),
+    next: WAKE_FAILURE_NEXT,
   });
 }
 
@@ -984,6 +1176,8 @@ async function wakeNowFor(entry: WakePending, button: HTMLButtonElement): Promis
     return;
   }
   const startedAt = Date.now();
+  clearWakeBusyHint();
+  suppressWakeClearBanner.add(roomId);
   wakeAction = { roomId, sessionId: entry.sessionId, startedAt };
   startWakeTicker();
   // Stay clickable on purpose: a second click must show the busy hint above
@@ -995,6 +1189,7 @@ async function wakeNowFor(entry: WakePending, button: HTMLButtonElement): Promis
     sessionId: entry.sessionId,
     label,
     phase: 'running',
+    count: entry.count,
     startedAt,
     text: `正在唤醒 ${label}（${entry.count} 条提及），等待服务端回执…`,
   });
@@ -1011,8 +1206,11 @@ async function wakeNowFor(entry: WakePending, button: HTMLButtonElement): Promis
   } finally {
     wakeAction = null;
     stopWakeTicker();
+    clearWakeBusyHint();
     button.removeAttribute('aria-busy');
+    button.removeAttribute('data-running');
     button.textContent = 'Wake now';
+    if (button.dataset.wakeAria) button.setAttribute('aria-label', button.dataset.wakeAria);
   }
   // Store the receipt before refreshing: renderWake rebuilds the queue UI and
   // must not replace the inline result.
@@ -1021,7 +1219,9 @@ async function wakeNowFor(entry: WakePending, button: HTMLButtonElement): Promis
     if (selectedId === roomId) await refreshMessages();
   } catch (error) {
     toastError(error);
+    renderWake();
   }
+  if (wakeFeedback.get(roomId)?.phase !== 'success') suppressWakeClearBanner.delete(roomId);
   paintWakeFeedback();
 }
 
@@ -1035,6 +1235,8 @@ async function wakeRoomNow(entries: WakePending[], button: HTMLButtonElement): P
   const total = entries.reduce((sum, entry) => sum + entry.count, 0);
   const label = `${entries.length} 个会话（${total} 条提及）`;
   const startedAt = Date.now();
+  clearWakeBusyHint();
+  suppressWakeClearBanner.add(roomId);
   wakeAction = { roomId, sessionId: '*', startedAt };
   startWakeTicker();
   button.setAttribute('aria-busy', 'true');
@@ -1044,11 +1246,13 @@ async function wakeRoomNow(entries: WakePending[], button: HTMLButtonElement): P
     sessionId: '*',
     label,
     phase: 'running',
+    count: total,
     startedAt,
     text: `正在唤醒 ${label}，等待服务端回执…`,
   });
   let delivered = 0;
   let queued = 0;
+  let unconfirmed = false;
   const failures: unknown[] = [];
   try {
     for (const entry of entries) {
@@ -1061,10 +1265,15 @@ async function wakeRoomNow(entries: WakePending[], button: HTMLButtonElement): P
         );
         delivered += Math.max(0, answer.delivered ?? 0);
         queued += Math.max(0, answer.queued ?? 0);
+        // A held-but-accepted prompt is not a failure. Keep it in its own
+        // branch so the screen never mixes "失败" with "尚未确认".
+        if (answer.reason === 'unconfirmed') unconfirmed = true;
         // The route answers 200 with a reason when the host refused the send;
         // that is a failure, not a normal queue wait.
         if (answer.reason === 'send-failed') {
-          failures.push(new Error(wakeReasonText(answer.reason)));
+          const failure = new Error([answer.reason, answer.message].filter((part) => part).join(' · '));
+          Object.assign(failure, { code: answer.reason });
+          failures.push(failure);
         }
       } catch (error) {
         failures.push(error);
@@ -1077,9 +1286,22 @@ async function wakeRoomNow(entries: WakePending[], button: HTMLButtonElement): P
         sessionId: '*',
         label,
         phase: 'failed',
+        count: total,
         startedAt: Date.now(),
-        text: `唤醒 ${entries.length} 个会话：${delivered} 条提及已送达，${queued} 条仍未送达；${failures.length} 个请求失败（${wakeErrorText(failures[0])}）。`,
-        next: '下一步：按「唤醒状态」逐条重试，或检查 rooms 服务日志。',
+        text: wakeFailureText(queued, wakeFailureCategory(failures[0]) || '宿主拒绝'),
+        detail: wakeErrorDetail(failures[0]),
+        next: WAKE_FAILURE_NEXT,
+      });
+    } else if (unconfirmed && queued > 0) {
+      setWakeFeedback({
+        roomId,
+        sessionId: '*',
+        label,
+        phase: 'queued',
+        count: total,
+        startedAt: Date.now(),
+        text: `${queued} 条提及尚未确认（宿主已接受，目标 ${WAKE_RECEIPT_TIMEOUT_S} 秒内未启动）；队列仍有 ${queued} 条。`,
+        next: '可能仍在处理，先别重复发。',
       });
     } else if (delivered > 0 && queued === 0) {
       setWakeFeedback({
@@ -1087,6 +1309,7 @@ async function wakeRoomNow(entries: WakePending[], button: HTMLButtonElement): P
         sessionId: '*',
         label,
         phase: 'success',
+        count: total,
         startedAt: Date.now(),
         text: `已唤醒 ${delivered} 条提及（${entries.length} 个会话）。`,
         next: '无需再点 Wake now。',
@@ -1097,6 +1320,7 @@ async function wakeRoomNow(entries: WakePending[], button: HTMLButtonElement): P
         sessionId: '*',
         label,
         phase: 'queued',
+        count: total,
         startedAt: Date.now(),
         text: `唤醒结束：${delivered} 条提及已送达，${queued} 条仍在队列（不是已送达）。`,
         next: '稍后刷新队列，或再点一次 Wake now。',
@@ -1107,6 +1331,7 @@ async function wakeRoomNow(entries: WakePending[], button: HTMLButtonElement): P
         sessionId: '*',
         label,
         phase: 'success',
+        count: total,
         startedAt: Date.now(),
         text: `${entries.length} 个会话已没有待唤醒的提及。`,
         next: '无需操作。',
@@ -1115,15 +1340,20 @@ async function wakeRoomNow(entries: WakePending[], button: HTMLButtonElement): P
   } finally {
     wakeAction = null;
     stopWakeTicker();
+    clearWakeBusyHint();
     button.removeAttribute('aria-busy');
+    button.removeAttribute('data-running');
     button.textContent = 'Wake now';
+    if (button.dataset.wakeAria) button.setAttribute('aria-label', button.dataset.wakeAria);
   }
   try {
     await refreshState();
     if (selectedId) await refreshMessages();
   } catch (error) {
     toastError(error);
+    renderWake();
   }
+  if (wakeFeedback.get(roomId)?.phase !== 'success') suppressWakeClearBanner.delete(roomId);
   paintWakeFeedback();
 }
 
@@ -1145,10 +1375,20 @@ function renderWake(): void {
     wakeChipEl.setAttribute('aria-expanded', 'false');
     wakePanelEl.classList.add('hidden');
     wakeBannerEl.classList.add('hidden');
-    if (previous > 0 && view === 'chat') showBanner('队列已清：所有提及已送达。', 'success');
+    if (previous > 0 && view === 'chat') {
+      // A click already got its inline receipt and the [唤醒已清] audit
+      // message. Consume its room flag; a background clear still announces.
+      if (suppressWakeClearBanner.has(room.id)) suppressWakeClearBanner.delete(room.id);
+      else showBanner('队列已清：所有提及已送达。', 'success');
+    }
     paintWakeFeedback();
     return;
   }
+  // The queue is still there; a click cannot have produced the empty
+  // transition this flag protects. Keep it while that click is in flight.
+  const runningHere = wakeAction?.roomId === room.id
+    || wakeFeedback.get(room.id)?.phase === 'running';
+  if (!runningHere) suppressWakeClearBanner.delete(room.id);
   const nextAt = Math.min(...entries.map((entry) => (
     entry.nextAt > 0 ? entry.nextAt : state?.wake.resetAt ?? Date.now()
   )));
@@ -1173,7 +1413,7 @@ function renderWake(): void {
     failed
       ? '（自动重试已用尽，点 Wake now）'
       : held
-        ? '（宿主已接受上一次提示但目标未启动，自动重发已暂停；点 Wake now 手动重试）'
+        ? '（宿主已接受上一次提示但目标未启动，自动重发已暂停；点再试（Wake now）重试）'
         : ''
   }`;
 
@@ -1183,14 +1423,14 @@ function renderWake(): void {
   bannerText.textContent = failed
     ? `${total} 条提及唤醒失败，仍在队列，点 Wake now 重试。`
     : held
-      ? `${total} 条提及未被确认送达：宿主已接受上一次提示但目标会话没有启动，自动重发已暂停。点 Wake now 重试。`
+      ? `${total} 条提及尚未确认（宿主已接受，目标 ${WAKE_RECEIPT_TIMEOUT_S} 秒内未启动）；队列仍有 ${total} 条。`
       : pool
         ? `${pool} 池已满，${total} 条提及排队到 ${formatWakeClock(nextAt)}。${forceFullNote}`
         : `${total} 条提及在唤醒队列，${formatWakeClock(nextAt)} 重试。${forceFullNote}`;
   const bannerButton = document.createElement('button');
   bannerButton.type = 'button';
   bannerButton.className = 'wake-now';
-  bannerButton.textContent = 'Wake now';
+  bannerButton.textContent = held ? '再试' : 'Wake now';
   bannerButton.dataset.wakeRoom = room.id;
   bannerButton.disabled = forceFull;
   if (forceFull) {
@@ -1200,8 +1440,11 @@ function renderWake(): void {
     'aria-label',
     forceFull
       ? `Wake now unavailable: force pool full until ${forceReset}`
-      : `Wake now: ${total} queued mentions`,
+      : held
+        ? `再试（Wake now）: ${total} queued mentions`
+        : `Wake now: ${total} queued mentions`,
   );
+  bannerButton.dataset.wakeAria = bannerButton.getAttribute('aria-label') ?? 'Wake now';
   bannerButton.addEventListener('click', () => { void wakeRoomNow(entries, bannerButton); });
   wakeBannerEl.append(bannerText, bannerButton);
   wakeBannerEl.classList.remove('hidden');
@@ -1224,7 +1467,7 @@ function renderWake(): void {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'wake-now';
-    button.textContent = 'Wake now';
+    button.textContent = entry.held ? '再试' : 'Wake now';
     button.dataset.wakeRoom = room.id;
     button.dataset.wakeSession = entry.sessionId;
     button.disabled = forceFull;
@@ -1235,8 +1478,11 @@ function renderWake(): void {
       'aria-label',
       forceFull
         ? `Wake now for ${entry.handle} unavailable: force pool full until ${forceReset}`
-        : `Wake now for ${entry.handle}`,
+        : entry.held
+          ? `再试（Wake now） for ${entry.handle}`
+          : `Wake now for ${entry.handle}`,
     );
+    button.dataset.wakeAria = button.getAttribute('aria-label') ?? 'Wake now';
     button.addEventListener('click', () => { void wakeNowFor(entry, button); });
     row.append(info, button);
     wakePanelEl.append(row);
@@ -5882,7 +6128,7 @@ host.onServiceEvent(({ topic, data }) => {
     const payload = data as { queued?: unknown } | null;
     const queued = Number(payload?.queued) || 0;
     showBanner(
-      `宿主已接受唤醒提示，但目标会话 ${WAKE_RECEIPT_TIMEOUT_S} 秒内没有启动；${queued} 条提及仍在队列，自动重发已暂停。打开唤醒 chip 点 Wake now 重试。`,
+      `宿主已接受唤醒提示，但目标会话 ${WAKE_RECEIPT_TIMEOUT_S} 秒内没有启动；${queued} 条提及仍在队列，自动重发已暂停。房间 notice 已记录，点房间头部 Wake now 重试。`,
       'warning',
     );
     scheduleSync();

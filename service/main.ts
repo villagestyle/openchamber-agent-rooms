@@ -286,8 +286,9 @@ type WakeState = {
   cursors: Record<string, { lastId: string; lastTs: number }>;
   skipped: number;
   pending?: Record<string, PendingRef[]>;
-  // `"<roomId>|<pool>"` → the last queue notice. Persisted so a restart neither
-  // repeats the notice nor forgets that an episode is still open.
+  // `"<roomId>|<pool>"` → the last queue notice, and
+  // `"<roomId>|unconfirmed|<sessionId>"` → a held-wake notice. Persisted so a
+  // restart neither repeats the notice nor forgets that an episode is open.
   notices?: Record<string, WakeNotice>;
 };
 
@@ -1167,6 +1168,48 @@ async function queueNotice(input: {
   return { noticeId: message.id, queued };
 }
 
+// An automatic wake whose prompt the host accepted but the target never
+// started is held, not failed. The panel gets a banner, but the room itself
+// must also say why its queue stopped, because the Hub and phones only see
+// room messages. One notice per room and session: a later hold updates the
+// record instead of posting again. Wake now (or any path that clears the
+// room's queue) removes the record through notifyQueueCleared.
+const WAKE_RECEIPT_COPY_S = 12;
+
+function heldMessageCount(roomId: string, sessionId: string): number {
+  const refs = wakeState.pending?.[sessionId] ?? [];
+  return refs.filter((ref) => ref.roomId === roomId).length;
+}
+
+async function unconfirmedNotice(input: {
+  room: Room;
+  sessionId: string;
+  pool: WakeKind;
+  count: number;
+}): Promise<string | null> {
+  const key = `${input.room.id}|unconfirmed|${input.sessionId}`;
+  if (!wakeState.notices) wakeState.notices = {};
+  const existing = wakeState.notices[key];
+  if (existing) {
+    existing.count = Math.max(existing.count, input.count);
+    scheduleSave();
+    return null;
+  }
+  const text = `[唤醒未确认] ${input.count} 条提及已由宿主接受，但目标 ${WAKE_RECEIPT_COPY_S} 秒内未启动。自动重发已暂停，避免重复；请点房间头部 Wake now 重试。`;
+  const message = messageFor(
+    input.room,
+    { kind: 'system', handle: 'rooms' },
+    text,
+    [],
+    true,
+  );
+  message.notice = true;
+  await appendMessage(input.room.id, message);
+  wakeState.notices[key] = { at: Date.now(), pool: input.pool, count: input.count };
+  await flushWakeState();
+  return message.id;
+}
+
 // The episode is over only when the room has no pending refs at all. A notice
 // about one pool must not disappear while another pool still owes a wake.
 async function notifyQueueCleared(roomId: string): Promise<string | null> {
@@ -1435,11 +1478,29 @@ async function deliverWake(sessionId: string, options: { force?: boolean; forced
       budgetTaken = false;
       setPendingHold(sessionId, messages, true);
       if (!options.manual) {
+        // The automatic path is the one the Hub and phones cannot see from the
+        // panel banner. Write the room notice before emitting, so a reader that
+        // reacts to the event already finds it in the message flow.
+        let noticeId: string | null = null;
+        try {
+          for (const group of groups) {
+            const id = await unconfirmedNotice({
+              room: group.room,
+              sessionId,
+              pool: kind,
+              count: heldMessageCount(group.room.id, sessionId),
+            });
+            if (id) noticeId = id;
+          }
+        } catch (error) {
+          console.warn('Agent Rooms: could not write the unconfirmed-wake notice:', error);
+        }
         await emit('wake-unconfirmed', {
           sessionId,
           rooms: groups.map((group) => group.room.id),
           handles: groups.map((group) => group.member.handle),
           queued: messages.length,
+          noticeId,
         });
       }
       return {

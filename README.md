@@ -477,12 +477,32 @@ GET  /v1/admin/...                      console: nodes, rooms, docs, commands
   prove whose prompt started. A later mention wakes the session for its new
   messages, but a held prompt is resent only by the panel's **Wake now**; a
   restart leaves it held. The automatic retry loop only covers hard send
-  errors.
+  errors. Each affected room also gets one visible `[唤醒未确认]` notice:
+  `[唤醒未确认] N 条提及已由宿主接受，但目标 12 秒内未启动。自动重发已暂停，避免重复；请点房间头部 Wake now 重试。`
+  The notice counts as unread and syncs through the existing room message flow,
+  so the Hub and the phone see it. Per room and session it is posted once; a
+  later hold updates its count instead of posting another notice, and
+  **Wake now** clears the record when that room's queue empties.
 - The panel's **Wake now** button shows its receipt inline next to the queue: it
   changes to 唤醒中… with `aria-busy`, waits at most **20 seconds** for an
   answer, refuses to send a second request while one is running, and then shows
-  success, still queued or the failure reason with the next step. A timeout is
-  shown as a timeout, never as delivery.
+  success, still queued or the failure reason with the next step. A held or
+  unconfirmed session shows **再试** on both its entry button and the room
+  banner button; the click still calls Wake now. While it is running, the queue
+  banner says 正在唤醒 N 条提及…, the header chip says 唤醒中 and every Wake now
+  button in the room shows the same elapsed clock in a neutral style. A second
+  click while it runs answers next to the receipt with
+  `正在唤醒，请稍候（剩余 Ns）`, which replaces itself instead of stacking and
+  disappears when the run ends. A success receipt stays for **10 seconds**;
+  queued and failed receipts stay for **45 seconds**. A manual success does not
+  repeat the queue clearance in the top banner, because the inline receipt and
+  the `[唤醒已清]` audit message already say it. A failure gives one plain
+  count, keeps the raw code/message in a collapsed 技术详情 block, and points at
+  **Wake now** in the room header. An unconfirmed send is a warning, not a
+  failure: `N 条提及尚未确认（宿主已接受，目标 12 秒内未启动）；队列仍有 N 条。`
+  plus `可能仍在处理，先别重复发。` A timeout is shown as a timeout, never as
+  delivery. Screen readers hear each static sentence once through a live region;
+  the visible per-second counters and the duplicate-click hint stay outside it.
 - The service sends at most **50 prompts per hour** (the host cap is 60). The
   50 are split: **40 for agent-originated wakes** and **10 reserved for your
   mentions**. When the agent pool is spent, agent chatter waits for the window
