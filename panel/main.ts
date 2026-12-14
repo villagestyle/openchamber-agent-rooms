@@ -12,6 +12,7 @@ type RoomMessage = {
   mentions: string[];
   docRefs?: DocRef[];
   topic?: string;
+  approvalId?: string;
 };
 type Member = { sessionId: string; handle: string; joinedAt: number };
 type Room = {
@@ -27,6 +28,9 @@ type Room = {
   docCount?: number;
   ticketCount?: number;
   ticketUpdatedAt?: number;
+  approvalCount?: number;
+  pendingApprovals?: number;
+  approvalUpdatedAt?: number;
   lastMentionAt?: number;
   lastMessage: null | { id: string; ts: number; author: Author; text: string; mentions: string[] };
 };
@@ -62,6 +66,39 @@ type TicketSummary = {
   lastEvent: TicketEvent | null;
 };
 type Ticket = TicketSummary & { description: string; events: TicketEvent[] };
+type ApprovalKind = 'approval' | 'inquiry';
+type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'answered' | 'expired' | 'cancelled';
+type ApprovalOption = { value: string; label: string };
+type ApprovalRequester = { sessionId?: string; handle: string };
+type ApprovalDecision = {
+  by: { kind: 'user' | 'remote-admin'; handle: 'you' };
+  at: number;
+  value: string;
+  message?: string;
+  source: 'panel' | 'hub';
+  ip?: string;
+  commandId?: string;
+  decisionId: string;
+};
+type ApprovalEvent = { ts: number; kind: 'created' | 'decided' | 'expired' | 'cancelled'; by: string; text?: string };
+type ApprovalSummary = {
+  id: string;
+  roomId: string;
+  kind: ApprovalKind;
+  status: ApprovalStatus;
+  title: string;
+  options: ApprovalOption[];
+  requestedBy: ApprovalRequester;
+  assignee: { sessionId: null; handle: 'you' };
+  decision?: ApprovalDecision;
+  expiresAt: number;
+  version: number;
+  createdAt: number;
+  updatedAt: number;
+  eventCount: number;
+  roomName?: string;
+};
+type Approval = ApprovalSummary & { body: string; events: ApprovalEvent[] };
 type WakeView = {
   limit: number;
   used: number;
@@ -70,7 +107,14 @@ type WakeView = {
   agent: { used: number; limit: number };
   human: { used: number; limit: number };
 };
-type StateAnswer = { rooms: Room[]; wake: WakeView; storage: string; leads: string[]; leadsDir: string | null };
+type StateAnswer = {
+  rooms: Room[];
+  wake: WakeView;
+  storage: string;
+  leads: string[];
+  leadsDir: string | null;
+  pendingApprovals: number;
+};
 type SessionRow = GuestSessionRecord & { projectName: string };
 
 type Method = 'GET' | 'POST' | 'PATCH' | 'DELETE';
@@ -161,6 +205,26 @@ const docEditorContentEl = $<HTMLTextAreaElement>('#doc-editor-content');
 const docEditorStatusEl = $<HTMLSpanElement>('#doc-editor-status');
 const docEditorSaveBtn = $<HTMLButtonElement>('#doc-editor-save');
 const docEditorCloseBtn = $<HTMLButtonElement>('#doc-editor-close');
+const approvalsOpenBtn = $<HTMLButtonElement>('#approvals-open');
+const approvalsBadgeEl = $<HTMLSpanElement>('#approvals-badge');
+const approvalsOverlayEl = $<HTMLDivElement>('#approvals-overlay');
+const approvalsCloseBtn = $<HTMLButtonElement>('#approvals-close');
+const approvalsSummaryEl = $<HTMLSpanElement>('#approvals-summary');
+const approvalsRefreshBtn = $<HTMLButtonElement>('#approvals-refresh');
+const approvalsInboxEl = $<HTMLDivElement>('#approvals-inbox');
+const approvalListEl = $<HTMLDivElement>('#approval-list');
+const approvalDetailEl = $<HTMLDivElement>('#approval-detail');
+const approvalBackBtn = $<HTMLButtonElement>('#approval-back');
+const approvalDetailTitleEl = $<HTMLElement>('#approval-detail-title');
+const approvalDetailChipEl = $<HTMLSpanElement>('#approval-detail-chip');
+const approvalDetailMetaEl = $<HTMLDivElement>('#approval-detail-meta');
+const approvalDetailBodyEl = $<HTMLDivElement>('#approval-detail-body');
+const approvalDetailOptionsEl = $<HTMLDivElement>('#approval-detail-options');
+const approvalNoteFieldEl = $<HTMLLabelElement>('#approval-note-field');
+const approvalNoteEl = $<HTMLTextAreaElement>('#approval-note');
+const approvalDetailStatusEl = $<HTMLSpanElement>('#approval-detail-status');
+const approvalDetailActionsEl = $<HTMLDivElement>('#approval-detail-actions');
+const approvalDetailHistoryEl = $<HTMLDivElement>('#approval-detail-history');
 
 const ROOM_KEY = 'selected-room';
 const SEEN_KEY = 'seen';
@@ -172,6 +236,20 @@ const ACTIVITY_LABEL: Record<string, string> = {
   'waiting-permission': 'needs approval',
   'waiting-question': 'asks a question',
   unknown: 'unknown',
+};
+
+const APPROVAL_STATUS_LABEL: Record<ApprovalStatus, string> = {
+  pending: '待批',
+  approved: '已批准',
+  denied: '已驳回',
+  answered: '已回答',
+  expired: '已过期',
+  cancelled: '已取消',
+};
+
+const APPROVAL_KIND_LABEL: Record<ApprovalKind, string> = {
+  approval: '审批',
+  inquiry: '质询',
 };
 
 let state: StateAnswer | null = null;
@@ -217,6 +295,15 @@ let ticketAssigneeFilter = '';
 let ticketToken = 0;
 let ticketSaving = false;
 let creatingTicket = false;
+let roomApprovals: ApprovalSummary[] = [];
+let roomApprovalsFor: string | null = null;
+let roomApprovalsUpdatedAt = 0;
+let approvalInbox: ApprovalSummary[] = [];
+let approvalDetail: Approval | null = null;
+let approvalDetailToken = 0;
+let approvalSaving = false;
+let approvalTrigger: HTMLElement | null = null;
+let approvalClockTimer: number | null = null;
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -980,7 +1067,97 @@ function ticketEventNode(message: RoomMessage): HTMLElement | null {
   return card;
 }
 
+function approvalEventNode(message: RoomMessage): HTMLElement | null {
+  if (!message.approvalId) return null;
+  // One card per approval: only the request message becomes the card. Later
+  // decision/expiry messages are folded into it, so the card refreshes in place
+  // instead of adding a second card at the bottom of the room.
+  if (!message.text.startsWith('审批请求：') || !message.text.includes('（待批）')) return null;
+  const roomId = selectedId;
+  const approval = roomId ? approvalSummaryFor(roomId, message.approvalId) : null;
+  const status = approval?.status ?? approvalStatusFromMessage(message.text);
+  const kind: ApprovalKind = approval?.kind ?? 'approval';
+  const title = approvalCardTitle(message, approval);
+
+  const card = document.createElement('article');
+  card.className = 'feed-event-card';
+  card.dataset.topic = 'approval';
+  card.dataset.approvalId = message.approvalId;
+
+  const head = document.createElement('div');
+  head.className = 'event-head';
+  const kindEl = document.createElement('span');
+  kindEl.className = 'event-kind';
+  kindEl.textContent = APPROVAL_KIND_LABEL[kind];
+  const object = document.createElement('span');
+  object.className = 'event-object';
+  const titleEl = document.createElement('span');
+  titleEl.className = 'event-title';
+  titleEl.textContent = title;
+  object.append(titleEl);
+  const badge = approvalCardChip(status);
+  const time = document.createElement('time');
+  time.className = 'event-time';
+  time.dateTime = new Date(message.ts).toISOString();
+  time.textContent = formatTime(message.ts);
+  head.append(kindEl, object, badge, time);
+  card.append(head);
+
+  if (approval && status !== 'pending') {
+    const meta = document.createElement('div');
+    meta.className = 'approval-card-meta';
+    const at = approval.decision?.at ?? approval.updatedAt;
+    meta.textContent = approval.decision
+      ? `${formatWhen(at)} · ${approval.decision.source === 'hub' ? '来自 Hub' : '来自面板'}`
+      : formatWhen(at);
+    card.append(meta);
+  }
+
+  const noteText = approval?.decision?.message ?? approvalCardNote(message);
+  if (noteText) {
+    const note = document.createElement('div');
+    note.className = 'event-note';
+    renderEventNote(note, noteText);
+    card.append(note);
+  }
+
+  const actions = document.createElement('div');
+  actions.className = 'approval-card-actions';
+  const open = document.createElement('button');
+  open.type = 'button';
+  open.className = 'link-btn';
+  open.textContent = '查看';
+  open.addEventListener('click', () => {
+    if (roomId && message.approvalId) void openApprovalDetail(roomId, message.approvalId, 'card', open);
+  });
+  actions.append(open);
+  if (status === 'pending') {
+    const decide = document.createElement('button');
+    decide.type = 'button';
+    decide.className = 'primary';
+    decide.textContent = '决定';
+    decide.addEventListener('click', () => {
+      if (roomId && message.approvalId) void openApprovalDetail(roomId, message.approvalId, 'card', decide);
+    });
+    actions.append(decide);
+  }
+  card.append(actions);
+  return card;
+}
+
 function messageNode(message: RoomMessage, grouped: boolean): HTMLElement {
+  if (message.topic === 'approval') {
+    const card = approvalEventNode(message);
+    if (card) return card;
+    if (message.approvalId) {
+      // The decision, expiry and cancel events stay in the log and the detail
+      // history; the card above already shows their result.
+      const folded = document.createElement('div');
+      folded.className = 'approval-folded hidden';
+      folded.dataset.approvalId = message.approvalId;
+      return folded;
+    }
+  }
   if (message.topic === 'ticket') {
     const card = ticketEventNode(message);
     if (card) return card;
@@ -1127,6 +1304,7 @@ async function refreshState(): Promise<boolean> {
   const next = await service<StateAnswer>('GET', '/state');
   if (token !== stateToken) return false;
   state = next;
+  updateApprovalBadge();
   hideBanner();
   if (!selectedId || !next.rooms.some((room) => room.id === selectedId)) {
     selectedId = next.rooms[0]?.id ?? '';
@@ -1178,6 +1356,7 @@ async function loadMessages(roomId: string): Promise<void> {
     lastId = answer.lastId;
     renderMessages(true);
     void ensureDocIndex(roomId).catch((error) => toastError(error));
+    void loadRoomApprovals(roomId).catch((error) => toastError(error));
     markSeen(roomId);
     setComposerEnabled(true);
   } catch (error) {
@@ -1222,6 +1401,610 @@ async function refreshMessages(): Promise<void> {
   }
   markSeen(roomId);
   renderHeader();
+}
+
+// ---------------------------------------------------------------------------
+// Approvals and inquiries
+//
+// approvals/<roomId>.json is the entity store; the room message log is the
+// visible event stream. A message with topic="approval" and approvalId becomes
+// a feed card, and the panel is where the human decides. Decisions are idempotent
+// on decisionId and expectedVersion, so a double click never changes a result.
+
+function newApprovalDecisionId(): string {
+  const random = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID().replace(/-/g, '')
+    : `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`;
+  return `dec_${random}`.slice(0, 120);
+}
+
+function approvalRequesterLabel(approval: ApprovalSummary): string {
+  if (approval.requestedBy.handle === 'you') return '你';
+  const title = sessionTitle(approval.requestedBy.sessionId);
+  return title ? `${title} (@${approval.requestedBy.handle})` : `@${approval.requestedBy.handle}`;
+}
+
+function remainingLabel(expiresAt: number): string {
+  const ms = expiresAt - Date.now();
+  if (ms <= 0) return '已到期，等待扫描';
+  const minutes = Math.ceil(ms / 60_000);
+  if (minutes < 60) return `剩余 ${minutes} 分钟`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `剩余 ${hours} 小时${minutes % 60 ? ` ${minutes % 60} 分` : ''}`;
+  const days = Math.floor(hours / 24);
+  return `剩余 ${days} 天${hours % 24 ? ` ${hours % 24} 小时` : ''}`;
+}
+
+function approvalClockNode(expiresAt: number): HTMLSpanElement {
+  const clock = document.createElement('span');
+  clock.className = 'approval-clock';
+  clock.dataset.approvalClock = String(expiresAt);
+  clock.textContent = remainingLabel(expiresAt);
+  return clock;
+}
+
+function updateApprovalClocks(root: ParentNode): void {
+  root.querySelectorAll<HTMLElement>('[data-approval-clock]').forEach((node) => {
+    const expiresAt = Number(node.dataset.approvalClock);
+    if (Number.isFinite(expiresAt)) node.textContent = remainingLabel(expiresAt);
+  });
+}
+
+function startApprovalClock(): void {
+  if (approvalClockTimer) return;
+  approvalClockTimer = window.setInterval(() => {
+    updateApprovalClocks(approvalsOverlayEl);
+    if (!messagesEl.classList.contains('hidden')) updateApprovalClocks(messagesEl);
+  }, 1_000);
+}
+
+function stopApprovalClock(): void {
+  if (!approvalClockTimer) return;
+  window.clearInterval(approvalClockTimer);
+  approvalClockTimer = null;
+}
+
+function approvalSummaryFor(roomId: string, approvalId: string): ApprovalSummary | null {
+  return roomApprovals.find((approval) => approval.id === approvalId && approval.roomId === roomId)
+    ?? approvalInbox.find((approval) => approval.id === approvalId && approval.roomId === roomId)
+    ?? null;
+}
+
+function approvalValueLabel(
+  approval: Pick<ApprovalSummary, 'kind' | 'options'>,
+  value: string,
+): string {
+  if (approval.kind !== 'approval') {
+    const option = approval.options.find((entry) => entry.value === value);
+    return option?.label ?? value;
+  }
+  if (value === 'approve') return '批准';
+  if (value === 'deny') return '驳回';
+  return value;
+}
+
+function approvalCardTitle(message: RoomMessage, approval: ApprovalSummary | null): string {
+  if (approval) return approval.title;
+  const request = message.text.match(/^审批请求：([\s\S]*?)（[^）]*）$/);
+  const result = message.text.match(/^审批结果：([\s\S]*?) → /);
+  return request?.[1] ?? result?.[1] ?? message.text;
+}
+
+function approvalStatusFromMessage(text: string): ApprovalStatus {
+  if (text.includes('（已过期）')) return 'expired';
+  if (text.includes('（已取消）')) return 'cancelled';
+  if (text.includes('（待批）')) return 'pending';
+  const outcome = text.match(/^审批结果：[\s\S]*? → (批准|驳回|回答：)/);
+  if (outcome?.[1] === '批准') return 'approved';
+  if (outcome?.[1] === '驳回') return 'denied';
+  if (outcome?.[1] === '回答：') return 'answered';
+  return 'pending';
+}
+
+function approvalCardNote(message: RoomMessage): string {
+  const match = message.text.match(/^审批结果：[\s\S]*?（备注：([\s\S]*)）$/);
+  return match?.[1] ?? '';
+}
+
+function approvalCardChip(status: ApprovalStatus): HTMLSpanElement {
+  const badge = document.createElement('span');
+  badge.className = 'event-change';
+  badge.dataset.kind = status === 'pending'
+    ? 'status'
+    : status === 'approved' || status === 'answered'
+      ? 'created'
+      : 'update';
+  badge.textContent = APPROVAL_STATUS_LABEL[status];
+  return badge;
+}
+
+async function loadRoomApprovals(roomId: string, force = false): Promise<void> {
+  if (!force && roomApprovalsFor === roomId) return;
+  const answer = await service<{ roomId: string; approvals: ApprovalSummary[] }>(
+    'GET',
+    `/rooms/${encodeURIComponent(roomId)}/approvals?status=all`,
+  );
+  if (selectedId !== roomId) return;
+  roomApprovals = answer.approvals;
+  roomApprovalsFor = roomId;
+  roomApprovalsUpdatedAt = selectedRoom()?.approvalUpdatedAt ?? 0;
+  if (view === 'chat') renderMessages(false);
+}
+
+function updateApprovalBadge(): void {
+  const count = state?.pendingApprovals
+    ?? (state?.rooms.reduce((total, room) => total + (room.pendingApprovals ?? 0), 0) ?? 0);
+  approvalsBadgeEl.textContent = count ? String(count) : '';
+  approvalsOpenBtn.classList.toggle('has-pending', count > 0);
+  approvalsOpenBtn.setAttribute('aria-label', count
+    ? `Approvals: ${count} pending`
+    : 'Approvals: none pending');
+  if (approvalsBadgeEl.dataset.count !== String(count)) {
+    approvalsBadgeEl.dataset.count = String(count);
+    void host.setBadge(count).catch(() => undefined);
+  }
+}
+
+function approvalRow(approval: ApprovalSummary): HTMLButtonElement {
+  const row = document.createElement('button');
+  row.type = 'button';
+  row.className = 'approval-row';
+  row.dataset.status = approval.status;
+
+  const top = document.createElement('div');
+  top.className = 'approval-row-top';
+  const chip = document.createElement('span');
+  chip.className = 'status-chip';
+  chip.dataset.status = approval.status;
+  chip.textContent = APPROVAL_STATUS_LABEL[approval.status];
+  const title = document.createElement('span');
+  title.className = 'approval-row-title';
+  title.textContent = approval.title;
+  top.append(chip, title);
+
+  const sub = document.createElement('div');
+  sub.className = 'approval-row-sub';
+  const room = approval.roomName
+    ?? state?.rooms.find((entry) => entry.id === approval.roomId)?.name
+    ?? approval.roomId;
+  sub.append(document.createTextNode(
+    `${APPROVAL_KIND_LABEL[approval.kind]} · #${room} · ${approvalRequesterLabel(approval)} · `,
+  ));
+  if (approval.status === 'pending') {
+    sub.append(approvalClockNode(approval.expiresAt));
+  } else {
+    sub.append(document.createTextNode(
+      `${APPROVAL_STATUS_LABEL[approval.status]} · ${formatWhen(approval.updatedAt)}`,
+    ));
+  }
+  if (approval.decision?.message) {
+    const note = document.createElement('div');
+    note.className = 'approval-row-note';
+    note.textContent = `备注：${approval.decision.message}`;
+    row.append(top, sub, note);
+  } else {
+    row.append(top, sub);
+  }
+  row.addEventListener('click', () => {
+    void openApprovalDetail(approval.roomId, approval.id, 'inbox', row);
+  });
+  return row;
+}
+
+function renderApprovalInbox(): void {
+  const pending = approvalInbox.filter((approval) => approval.status === 'pending');
+  const settled = approvalInbox.filter((approval) => approval.status !== 'pending').slice(0, 20);
+  const nodes: HTMLElement[] = [];
+  if (!pending.length && !settled.length) {
+    const empty = document.createElement('div');
+    empty.className = 'agent-empty';
+    empty.textContent = '没有审批或质询。Agent 需要你拍板时会出现在这里。';
+    nodes.push(empty);
+  }
+  if (pending.length) {
+    const label = document.createElement('div');
+    label.className = 'section-label';
+    label.textContent = `待批 ${pending.length}`;
+    nodes.push(label, ...pending.map(approvalRow));
+  }
+  if (settled.length) {
+    const label = document.createElement('div');
+    label.className = 'section-label';
+    label.textContent = '最近已决';
+    nodes.push(label, ...settled.map(approvalRow));
+  }
+  approvalListEl.replaceChildren(...nodes);
+  updateApprovalClocks(approvalListEl);
+  if (pending.length) startApprovalClock();
+  else stopApprovalClock();
+}
+
+async function loadApprovalInbox(): Promise<void> {
+  const answer = await service<{
+    approvals: ApprovalSummary[];
+    counts: { pending: number; total: number };
+  }>('GET', '/approvals?status=all&limit=500');
+  approvalInbox = answer.approvals;
+  approvalsSummaryEl.textContent = answer.counts.pending
+    ? `${answer.counts.pending} 待批 · ${answer.counts.total} 总计`
+    : `没有待批 · ${answer.counts.total} 总计`;
+  if (approvalsOverlayEl.classList.contains('hidden')) return;
+  if (approvalDetailEl.classList.contains('hidden')) renderApprovalInbox();
+  updateApprovalClocks(approvalsOverlayEl);
+}
+
+function openApprovals(): void {
+  approvalTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : approvalsOpenBtn;
+  approvalsOverlayEl.classList.remove('hidden');
+  approvalsInboxEl.classList.remove('hidden');
+  approvalDetailEl.classList.add('hidden');
+  approvalDetail = null;
+  approvalDetailToken += 1;
+  approvalsSummaryEl.textContent = '加载中…';
+  approvalListEl.replaceChildren();
+  approvalsCloseBtn.focus();
+  void loadApprovalInbox().catch((error) => {
+    approvalsSummaryEl.textContent = errorMessage(error);
+    toastError(error);
+  });
+}
+
+function closeApprovals(): void {
+  approvalDetailToken += 1;
+  approvalSaving = false;
+  approvalDetail = null;
+  approvalCancelArmed = false;
+  approvalsOverlayEl.classList.add('hidden');
+  stopApprovalClock();
+  const trigger = approvalTrigger;
+  approvalTrigger = null;
+  if (trigger?.isConnected) trigger.focus();
+}
+
+function showApprovalInbox(): void {
+  approvalDetailToken += 1;
+  approvalDetail = null;
+  approvalCancelArmed = false;
+  approvalDetailEl.classList.add('hidden');
+  approvalsInboxEl.classList.remove('hidden');
+  void loadApprovalInbox()
+    .then(() => {
+      const first = approvalListEl.querySelector<HTMLButtonElement>('.approval-row');
+      (first ?? approvalsCloseBtn).focus();
+    })
+    .catch((error) => toastError(error));
+}
+
+// The detail body uses the message renderer (mentions and document citations),
+// but the collapse rule stays the one from event notes: >500 chars or >6 lines.
+function renderApprovalBody(container: HTMLElement, text: string): void {
+  container.replaceChildren();
+  if (!text.trim()) {
+    const empty = document.createElement('div');
+    empty.className = 'muted approval-body-empty';
+    empty.textContent = '（无正文）';
+    container.append(empty);
+    return;
+  }
+  const note = document.createElement('div');
+  note.className = 'event-note';
+  note.dataset.noteLength = String(text.length);
+  note.dataset.notePending = 'true';
+  const content = document.createElement('div');
+  content.className = 'event-note-content';
+  const id = `approval-body-${++eventNoteSeq}`;
+  content.id = id;
+  renderRichText(content, text);
+  const toggle = document.createElement('button');
+  toggle.type = 'button';
+  toggle.className = 'event-note-toggle';
+  toggle.hidden = true;
+  toggle.textContent = '展开';
+  toggle.setAttribute('aria-expanded', 'false');
+  toggle.setAttribute('aria-controls', id);
+  toggle.addEventListener('click', () => {
+    const collapsed = content.classList.toggle('is-collapsed');
+    toggle.setAttribute('aria-expanded', String(!collapsed));
+    toggle.textContent = collapsed ? '展开' : '收起';
+  });
+  note.append(content, toggle);
+  container.append(note);
+  applyEventNoteCollapse(container);
+}
+
+function renderApprovalDetail(): void {
+  const approval = approvalDetail;
+  if (!approval) return;
+  const room = state?.rooms.find((entry) => entry.id === approval.roomId);
+  approvalDetailTitleEl.textContent = approval.title;
+  approvalDetailChipEl.dataset.status = approval.status;
+  approvalDetailChipEl.textContent = APPROVAL_STATUS_LABEL[approval.status];
+
+  const meta: HTMLElement[] = [];
+  const line = document.createElement('div');
+  line.textContent = `${APPROVAL_KIND_LABEL[approval.kind]} · #${room?.name ?? approval.roomId} · 发起者 ${approvalRequesterLabel(approval)}`;
+  meta.push(line);
+  const timing = document.createElement('div');
+  timing.className = 'approval-meta-line';
+  timing.append(document.createTextNode(`创建 ${formatWhen(approval.createdAt)} · 截止 ${formatWhen(approval.expiresAt)} · `));
+  if (approval.status === 'pending') {
+    const clock = approvalClockNode(approval.expiresAt);
+    timing.append(clock);
+  } else {
+    timing.append(document.createTextNode(`${APPROVAL_STATUS_LABEL[approval.status]} ${formatWhen(approval.updatedAt)}`));
+  }
+  meta.push(timing);
+  approvalDetailMetaEl.replaceChildren(...meta);
+
+  approvalDetailBodyEl.parentElement?.querySelectorAll('.approval-decision-block')
+    .forEach((node) => node.remove());
+  renderApprovalBody(approvalDetailBodyEl, approval.body);
+  if (approval.decision) {
+    const block = document.createElement('div');
+    block.className = 'approval-decision-block';
+    const decided = document.createElement('div');
+    decided.className = 'approval-meta-line';
+    decided.textContent = `决定：${approvalValueLabel(approval, approval.decision.value)} · ${formatWhen(approval.decision.at)} · 来源 ${approval.decision.source === 'hub' ? 'Hub' : '面板'}${approval.decision.by.kind === 'remote-admin' ? '（远程管理员）' : ''}`;
+    block.append(decided);
+    if (approval.decision.message) {
+      const note = document.createElement('div');
+      note.className = 'approval-decision-note';
+      note.textContent = `备注：${approval.decision.message}`;
+      block.append(note);
+    }
+    approvalDetailBodyEl.after(block);
+  }
+
+  const pending = approval.status === 'pending';
+  const controls: HTMLElement[] = [];
+  if (pending && !approvalSaving) {
+    if (approval.kind === 'approval') {
+      const approve = document.createElement('button');
+      approve.type = 'button';
+      approve.className = 'primary';
+      approve.textContent = '批准';
+      approve.addEventListener('click', () => { void submitApprovalDecision('approve'); });
+      const deny = document.createElement('button');
+      deny.type = 'button';
+      deny.className = 'secondary';
+      deny.textContent = '驳回';
+      deny.addEventListener('click', () => { void submitApprovalDecision('deny'); });
+      controls.push(approve, deny);
+    } else {
+      for (const option of approval.options) {
+        const choice = document.createElement('button');
+        choice.type = 'button';
+        choice.className = 'secondary';
+        choice.textContent = option.label;
+        choice.title = `回答 ${option.value}`;
+        choice.addEventListener('click', () => { void submitApprovalDecision(option.value); });
+        controls.push(choice);
+      }
+      const answerRow = document.createElement('div');
+      answerRow.className = 'approval-answer-row';
+      const answer = document.createElement('input');
+      answer.className = 'search';
+      answer.placeholder = approval.options.length ? '或输入自定义回答' : '输入回答';
+      answer.maxLength = 500;
+      answer.setAttribute('aria-label', 'Answer');
+      const answerBtn = document.createElement('button');
+      answerBtn.type = 'button';
+      answerBtn.className = 'primary';
+      answerBtn.textContent = '回答';
+      const submit = (): void => {
+        const value = answer.value.trim();
+        if (!value) {
+          answer.focus();
+          return;
+        }
+        void submitApprovalDecision(value);
+      };
+      answerBtn.addEventListener('click', submit);
+      answer.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          submit();
+        }
+      });
+      answerRow.append(answer, answerBtn);
+      controls.push(answerRow);
+    }
+  } else if (!pending && approval.decision) {
+    const result = document.createElement('div');
+    result.className = 'approval-result';
+    result.textContent = `结果：${approvalValueLabel(approval, approval.decision.value)}`;
+    controls.push(result);
+  }
+  approvalDetailOptionsEl.replaceChildren(...controls);
+  approvalNoteFieldEl.classList.toggle('hidden', !pending);
+  approvalNoteEl.disabled = !pending || approvalSaving;
+  approvalNoteEl.placeholder = approval.kind === 'inquiry'
+    ? '写下选择理由或补充说明'
+    : '写下批准条件、驳回理由或补充说明';
+
+  const actions: HTMLElement[] = [];
+  if (pending) {
+    const cancel = document.createElement('button');
+    cancel.type = 'button';
+    cancel.className = 'link-btn danger';
+    cancel.textContent = approvalCancelArmed ? '确认取消？' : '取消请求';
+    cancel.disabled = approvalSaving;
+    cancel.addEventListener('click', () => { void cancelApprovalRequest(); });
+    actions.push(cancel);
+  }
+  approvalDetailActionsEl.replaceChildren(...actions);
+
+  approvalDetailStatusEl.textContent = approvalSaving
+    ? '提交中…'
+    : pending
+      ? '只有你能决定；请求者会收到一次唤醒。'
+      : `${APPROVAL_STATUS_LABEL[approval.status]} · ${formatWhen(approval.updatedAt)}`;
+
+  const events = approval.events.map((event) => {
+    const row = document.createElement('div');
+    row.className = 'approval-history-row';
+    const time = document.createElement('span');
+    time.className = 'approval-history-time';
+    time.textContent = formatWhen(event.ts);
+    const text = document.createElement('span');
+    text.textContent = `${event.by} · ${event.kind}${event.text ? ` · ${event.text}` : ''}`;
+    row.append(time, text);
+    return row;
+  });
+  approvalDetailHistoryEl.replaceChildren(...events);
+  startApprovalClock();
+}
+
+async function openApprovalDetail(
+  roomId: string,
+  approvalId: string,
+  origin: 'inbox' | 'card',
+  trigger?: HTMLElement,
+): Promise<void> {
+  if (!roomId || !approvalId) return;
+  if (approvalsOverlayEl.classList.contains('hidden')) {
+    approvalTrigger = trigger
+      ?? (document.activeElement instanceof HTMLElement ? document.activeElement : approvalsOpenBtn);
+    approvalsOverlayEl.classList.remove('hidden');
+    void loadApprovalInbox().catch(() => undefined);
+  } else if (trigger) {
+    approvalTrigger = trigger;
+  }
+  approvalCancelArmed = false;
+  approvalsInboxEl.classList.add('hidden');
+  approvalDetailEl.classList.remove('hidden');
+  approvalDetail = null;
+  approvalSaving = false;
+  approvalNoteEl.value = '';
+  approvalDetailToken += 1;
+  const token = approvalDetailToken;
+  approvalDetailTitleEl.textContent = '加载中…';
+  approvalDetailChipEl.textContent = '';
+  approvalDetailChipEl.dataset.status = '';
+  approvalDetailMetaEl.replaceChildren();
+  approvalDetailBodyEl.replaceChildren();
+  approvalDetailOptionsEl.replaceChildren();
+  approvalDetailActionsEl.replaceChildren();
+  approvalDetailHistoryEl.replaceChildren();
+  approvalDetailStatusEl.textContent = '';
+  approvalDetailTitleEl.focus();
+  try {
+    const answer = await service<{ approval: Approval }>(
+      'GET',
+      `/rooms/${encodeURIComponent(roomId)}/approvals/${encodeURIComponent(approvalId)}`,
+    );
+    if (token !== approvalDetailToken) return;
+    approvalDetail = answer.approval;
+    renderApprovalDetail();
+  } catch (error) {
+    if (token !== approvalDetailToken) return;
+    approvalDetailTitleEl.textContent = '无法加载审批';
+    approvalDetailMetaEl.textContent = errorMessage(error);
+    approvalDetailStatusEl.textContent = errorMessage(error);
+  }
+}
+
+async function refreshApprovalDetail(): Promise<void> {
+  const current = approvalDetail;
+  if (!current || approvalSaving || approvalsOverlayEl.classList.contains('hidden')) return;
+  const token = ++approvalDetailToken;
+  try {
+    const answer = await service<{ approval: Approval }>(
+      'GET',
+      `/rooms/${encodeURIComponent(current.roomId)}/approvals/${encodeURIComponent(current.id)}`,
+    );
+    if (token !== approvalDetailToken) return;
+    approvalDetail = answer.approval;
+    renderApprovalDetail();
+  } catch {
+    // A transient read failure leaves the last known state on screen.
+  }
+}
+
+async function afterApprovalChange(roomId: string, approvalId: string): Promise<void> {
+  try {
+    await loadRoomApprovals(roomId, true);
+    await refreshState();
+  } catch (error) {
+    toastError(error);
+    return;
+  }
+  if (selectedId === roomId) {
+    await refreshMessages().catch((error) => toastError(error));
+    await loadRoomApprovals(roomId, true).catch(() => undefined);
+  }
+  if (!approvalsOverlayEl.classList.contains('hidden')) {
+    await loadApprovalInbox().catch(() => undefined);
+    if (approvalDetail?.id === approvalId && !approvalsOverlayEl.classList.contains('hidden')) {
+      await refreshApprovalDetail();
+    }
+  }
+}
+
+async function submitApprovalDecision(value: string): Promise<void> {
+  const approval = approvalDetail;
+  if (!approval || approval.status !== 'pending' || approvalSaving) return;
+  const message = approvalNoteEl.value.trim();
+  approvalSaving = true;
+  approvalDetailStatusEl.textContent = '提交中…';
+  approvalDetailOptionsEl.querySelectorAll('button').forEach((button) => { button.disabled = true; });
+  approvalDetailOptionsEl.querySelectorAll('input').forEach((input) => { input.disabled = true; });
+  approvalDetailActionsEl.querySelectorAll('button').forEach((button) => { button.disabled = true; });
+  approvalNoteEl.disabled = true;
+  try {
+    const answer = await service<{ approval: Approval; duplicate: boolean }>(
+      'POST',
+      `/rooms/${encodeURIComponent(approval.roomId)}/approvals/${encodeURIComponent(approval.id)}/decide`,
+      {
+        value,
+        ...(message ? { message } : {}),
+        decisionId: newApprovalDecisionId(),
+        expectedVersion: approval.version,
+      },
+    );
+    approvalSaving = false;
+    approvalDetail = answer.approval;
+    approvalNoteEl.value = '';
+    await afterApprovalChange(approval.roomId, approval.id);
+    if (approvalDetail?.id === approval.id) renderApprovalDetail();
+  } catch (error) {
+    approvalSaving = false;
+    showBanner(errorMessage(error), 'warning');
+    approvalDetailStatusEl.textContent = errorMessage(error);
+    await refreshApprovalDetail();
+  }
+}
+
+let approvalCancelArmed = false;
+
+async function cancelApprovalRequest(): Promise<void> {
+  const approval = approvalDetail;
+  if (!approval || approval.status !== 'pending' || approvalSaving) return;
+  if (!approvalCancelArmed) {
+    approvalCancelArmed = true;
+    renderApprovalDetail();
+    return;
+  }
+  approvalCancelArmed = false;
+  const reason = approvalNoteEl.value.trim();
+  approvalSaving = true;
+  approvalDetailStatusEl.textContent = '提交中…';
+  try {
+    const answer = await service<{ approval: Approval; duplicate: boolean }>(
+      'POST',
+      `/rooms/${encodeURIComponent(approval.roomId)}/approvals/${encodeURIComponent(approval.id)}/cancel`,
+      { ...(reason ? { reason } : {}) },
+    );
+    approvalSaving = false;
+    approvalDetail = answer.approval;
+    approvalNoteEl.value = '';
+    await afterApprovalChange(approval.roomId, approval.id);
+    if (approvalDetail?.id === approval.id) renderApprovalDetail();
+  } catch (error) {
+    approvalSaving = false;
+    showBanner(errorMessage(error), 'warning');
+    await refreshApprovalDetail();
+  }
 }
 
 function openRoom(roomId: string): void {
@@ -2463,6 +3246,15 @@ function scheduleSync(): void {
         )) {
           await loadTickets(true);
         }
+        if (room && (
+          roomApprovalsFor !== room.id
+          || (room.approvalUpdatedAt ?? 0) !== roomApprovalsUpdatedAt
+        )) {
+          await loadRoomApprovals(room.id, true);
+        }
+        if (room && !approvalsOverlayEl.classList.contains('hidden')) {
+          await loadApprovalInbox();
+        }
       } catch (error) {
         toastError(error);
       }
@@ -2729,6 +3521,23 @@ docEditorContentEl.addEventListener('keydown', (event) => {
   }
 });
 
+approvalsOpenBtn.addEventListener('click', openApprovals);
+approvalsCloseBtn.addEventListener('click', closeApprovals);
+approvalBackBtn.addEventListener('click', showApprovalInbox);
+approvalsRefreshBtn.addEventListener('click', () => {
+  if (approvalDetail && !approvalDetailEl.classList.contains('hidden')) {
+    void refreshApprovalDetail();
+    return;
+  }
+  void loadApprovalInbox().catch((error) => toastError(error));
+});
+approvalNoteEl.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    closeApprovals();
+  }
+});
+
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
   void (async () => {
@@ -2743,7 +3552,10 @@ document.addEventListener('visibilitychange', () => {
 });
 
 host.onServiceEvent(({ topic, data }) => {
-  if (topic === 'message' || topic === 'rooms-changed' || topic === 'tickets-changed') {
+  if (topic === 'message' || topic === 'rooms-changed' || topic === 'tickets-changed' || topic === 'approvals-changed') {
+    if (topic === 'approvals-changed' && !approvalsOverlayEl.classList.contains('hidden') && approvalDetail) {
+      void refreshApprovalDetail();
+    }
     scheduleSync();
     return;
   }
@@ -2778,6 +3590,10 @@ host.onReady((context) => {
 // The overlay starts hidden; make sure Escape also closes the new-room form.
 document.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape') return;
+  if (!approvalsOverlayEl.classList.contains('hidden')) {
+    closeApprovals();
+    return;
+  }
   if (!ticketEditorEl.classList.contains('hidden')) {
     closeTicketEditor();
     return;

@@ -38,6 +38,9 @@
             <label class="toggle" title="Show only messages that mention you">
               <input id="for-you" type="checkbox"> For you <span id="for-you-count" class="view-count"></span>
             </label>
+            <button id="approvals-open" class="approval-entry" type="button" title="Pending approvals and inquiries">
+              待批 <span id="approvals-badge" class="view-count"></span>
+            </button>
             <label class="toggle" title="Wake every member on every message, not only @mentions">
               <input id="notify-all" type="checkbox"> Wake all
             </label>
@@ -195,6 +198,40 @@
         <div class="send-row">
           <span id="ticket-editor-status" class="hint">Assigning to an agent wakes it once.</span>
           <button id="ticket-editor-save" class="primary" type="button">Create</button>
+        </div>
+      </div>
+
+      <div id="approvals-overlay" class="overlay hidden" role="dialog" aria-modal="true" aria-label="Approvals and inquiries">
+        <div class="overlay-head">
+          <strong>待批与质询</strong>
+          <button id="approvals-close" class="icon-btn" type="button" aria-label="Close">&times;</button>
+        </div>
+        <div id="approvals-inbox" class="approvals-inbox">
+          <div class="approvals-toolbar">
+            <span id="approvals-summary" class="muted"></span>
+            <button id="approvals-refresh" class="icon-btn" type="button" title="Refresh approvals" aria-label="Refresh approvals">&#8635;</button>
+          </div>
+          <div id="approval-list" class="approval-list"></div>
+        </div>
+        <div id="approval-detail" class="approval-detail hidden">
+          <button id="approval-back" class="link-btn approval-back" type="button">← 返回列表</button>
+          <div class="approval-detail-head">
+            <h2 id="approval-detail-title" class="approval-detail-title" tabindex="-1"></h2>
+            <span id="approval-detail-chip" class="status-chip"></span>
+          </div>
+          <div id="approval-detail-meta" class="approval-meta"></div>
+          <div id="approval-detail-body" class="approval-body"></div>
+          <div id="approval-detail-options" class="approval-options"></div>
+          <label id="approval-note-field" class="approval-note-field">
+            <span>备注（可选，随决定一起记录）</span>
+            <textarea id="approval-note" rows="2" maxlength="2000" placeholder="写下批准条件、驳回理由或补充说明"></textarea>
+          </label>
+          <div class="send-row">
+            <span id="approval-detail-status" class="hint"></span>
+            <div id="approval-detail-actions" class="approval-actions"></div>
+          </div>
+          <div class="section-label">历史</div>
+          <div id="approval-detail-history" class="approval-history"></div>
         </div>
       </div>
 
