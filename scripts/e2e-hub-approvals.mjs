@@ -3,6 +3,8 @@
 //
 //   node scripts/e2e-hub-approvals.mjs
 //
+// No arguments are required. The Hub, the node service and the host callback
+// all bind ephemeral ports, so this harness can run beside another environment.
 // Starts hub/main.js and service/main.js as separate processes, registers the
 // node with a one-time token, creates an approval through the OpenCode plugin,
 // waits for the Hub mirror, decides from the Hub admin API, and checks the

@@ -1,8 +1,8 @@
 {
-  "generatedAt": "2026-12-14T03:34:46.099Z",
-  "nodeId": "node_mxmpxfqg_c8295a65",
+  "generatedAt": "2026-12-14T04:00:22.111Z",
+  "nodeId": "node_mxmqud31_77d4e836",
   "roomId": "r_e2eapprovals",
-  "approvalId": "a_11067a497b0e",
+  "approvalId": "a_391222f9bbdb",
   "checks": [
     "the Hub accepts a one-time node registration",
     "the real node syncs the shared room to the Hub",
@@ -18,7 +18,7 @@
   "failures": 0,
   "receipts": {
     "pendingOnHub": {
-      "id": "a_11067a497b0e",
+      "id": "a_391222f9bbdb",
       "roomId": "r_e2eapprovals",
       "kind": "approval",
       "status": "pending",
@@ -41,29 +41,29 @@
         "sessionId": null,
         "handle": "you"
       },
-      "expiresAt": 1797305633592,
+      "expiresAt": 1797307169826,
       "version": 1,
       "events": [
         {
-          "ts": 1797219233592,
+          "ts": 1797220769826,
           "kind": "created",
           "by": "@worker",
           "text": "Requested an approval."
         }
       ],
-      "createdAt": 1797219233592,
-      "updatedAt": 1797219233592,
-      "nodeId": "node_mxmpxfqg_c8295a65",
+      "createdAt": 1797220769826,
+      "updatedAt": 1797220769826,
+      "nodeId": "node_mxmqud31_77d4e836",
       "nodeName": "e2e-approval-node",
       "roomName": "e2e-approval-room"
     },
     "command": {
-      "id": "cmd_mxmpxivd_fcc9117c",
-      "nodeId": "node_mxmpxfqg_c8295a65",
+      "id": "cmd_mxmqug8i_4c33fecf",
+      "nodeId": "node_mxmqud31_77d4e836",
       "roomId": "r_e2eapprovals",
       "type": "approval.decide",
       "payload": {
-        "approvalId": "a_11067a497b0e",
+        "approvalId": "a_391222f9bbdb",
         "value": "approve",
         "decisionId": "dec-e2e-1",
         "message": "Ship it after the checks.",
@@ -71,12 +71,12 @@
         "sourceIp": "127.0.0.1"
       },
       "status": "queued",
-      "createdAt": 1797219237577,
-      "expiresAt": 1797219267577,
+      "createdAt": 1797220773810,
+      "expiresAt": 1797220803810,
       "idempotencyKey": "approval.decide:dec-e2e-1"
     },
     "localDecision": {
-      "id": "a_11067a497b0e",
+      "id": "a_391222f9bbdb",
       "roomId": "r_e2eapprovals",
       "kind": "approval",
       "status": "approved",
@@ -104,29 +104,29 @@
           "kind": "remote-admin",
           "handle": "you"
         },
-        "at": 1797219238544,
+        "at": 1797220774751,
         "value": "approve",
         "message": "Ship it after the checks.",
         "source": "hub",
         "ip": "127.0.0.1",
-        "commandId": "cmd_mxmpxivd_fcc9117c",
+        "commandId": "cmd_mxmqug8i_4c33fecf",
         "decisionId": "dec-e2e-1"
       },
-      "expiresAt": 1797305633592,
+      "expiresAt": 1797307169826,
       "version": 2,
-      "createdAt": 1797219233592,
-      "updatedAt": 1797219238544,
+      "createdAt": 1797220769826,
+      "updatedAt": 1797220774751,
       "eventCount": 2,
       "body": "The P1 integration is ready for the final decision.",
       "events": [
         {
-          "ts": 1797219233592,
+          "ts": 1797220769826,
           "kind": "created",
           "by": "@worker",
           "text": "Requested an approval."
         },
         {
-          "ts": 1797219238544,
+          "ts": 1797220774751,
           "kind": "decided",
           "by": "remote-admin",
           "text": "approved: Ship it after the checks."
@@ -135,10 +135,10 @@
     },
     "wake": {
       "count": 1,
-      "text": "[Agent Rooms] You have new messages in a shared room.\n\nRoom \"e2e-approval-room\" (r_e2eapprovals) — you are @worker. Members: @worker, @other.\n[11:33] rooms: 审批结果：Deploy 0.3.0 to the test Hub? → 批准（备注：Ship it after the checks.）\nRead the room with room_read { \"room\": \"r_e2eapprovals\" } and reply with room_post. Check assigned tickets with room_ticket_list; put long reports, specs and notes in room_doc_write, not in chat.\n\nAnswer in the room, not in this chat; this is only the notification."
+      "text": "[Agent Rooms] You have new messages in a shared room.\n\nRoom \"e2e-approval-room\" (r_e2eapprovals) — you are @worker. Members: @worker, @other.\n[11:59] rooms: 审批结果：Deploy 0.3.0 to the test Hub? → 批准（备注：Ship it after the checks.）\nRead the room with room_read { \"room\": \"r_e2eapprovals\" } and reply with room_post. Check assigned tickets with room_ticket_list; put long reports, specs and notes in room_doc_write, not in chat.\n\nAnswer in the room, not in this chat; this is only the notification."
     },
     "hubDecision": {
-      "id": "a_11067a497b0e",
+      "id": "a_391222f9bbdb",
       "roomId": "r_e2eapprovals",
       "kind": "approval",
       "status": "approved",
@@ -166,65 +166,65 @@
           "kind": "remote-admin",
           "handle": "you"
         },
-        "at": 1797219238544,
+        "at": 1797220774751,
         "value": "approve",
         "message": "Ship it after the checks.",
         "source": "hub",
         "ip": "127.0.0.1",
-        "commandId": "cmd_mxmpxivd_fcc9117c",
+        "commandId": "cmd_mxmqug8i_4c33fecf",
         "decisionId": "dec-e2e-1"
       },
-      "expiresAt": 1797305633592,
+      "expiresAt": 1797307169826,
       "version": 2,
       "events": [
         {
-          "ts": 1797219233592,
+          "ts": 1797220769826,
           "kind": "created",
           "by": "@worker",
           "text": "Requested an approval."
         },
         {
-          "ts": 1797219238544,
+          "ts": 1797220774751,
           "kind": "decided",
           "by": "remote-admin",
           "text": "approved: Ship it after the checks."
         }
       ],
-      "createdAt": 1797219233592,
-      "updatedAt": 1797219238544,
-      "nodeId": "node_mxmpxfqg_c8295a65",
+      "createdAt": 1797220769826,
+      "updatedAt": 1797220774751,
+      "nodeId": "node_mxmqud31_77d4e836",
       "nodeName": "e2e-approval-node",
       "roomName": "e2e-approval-room"
     },
     "duplicate": {
-      "commandId": "cmd_mxmpxivd_fcc9117c",
+      "commandId": "cmd_mxmqug8i_4c33fecf",
       "commandCount": 1,
       "wakeCount": 1,
       "version": 2
     },
     "offline": {
-      "approvalId": "a_600b8361145e",
+      "approvalId": "a_c8ec81adeb5c",
       "command": {
-        "id": "cmd_mxmpxs8n_90b775aa",
-        "nodeId": "node_mxmpxfqg_c8295a65",
+        "id": "cmd_mxmqupj8_83de2ed9",
+        "nodeId": "node_mxmqud31_77d4e836",
         "roomId": "r_e2eapprovals",
         "type": "approval.decide",
         "payload": {
-          "approvalId": "a_600b8361145e",
+          "approvalId": "a_c8ec81adeb5c",
           "value": "approve",
           "decisionId": "dec-e2e-offline",
           "expectedVersion": 1,
           "sourceIp": "127.0.0.1"
         },
         "status": "expired",
-        "createdAt": 1797219249719,
-        "expiresAt": 1797219279719,
-        "completedAt": 1797219279801,
+        "createdAt": 1797220785860,
+        "expiresAt": 1797220815860,
+        "completedAt": 1797220815960,
         "error": "The command expired before the node ran it.",
         "idempotencyKey": "approval.decide:dec-e2e-offline"
       },
       "local": {
-        "id": "a_600b8361145e",
+        "id": "a_c8ec81adeb5c",
         "roomId": "r_e2eapprovals",
         "kind": "approval",
         "status": "pending",
@@ -248,18 +248,18 @@
           "sessionId": null,
           "handle": "you"
         },
-        "expiresAt": 1797305646645,
+        "expiresAt": 1797307182871,
         "version": 1,
         "events": [
           {
-            "ts": 1797219246645,
+            "ts": 1797220782871,
             "kind": "created",
             "by": "@worker",
             "text": "Requested an approval."
           }
         ],
-        "createdAt": 1797219246645,
-        "updatedAt": 1797219246645
+        "createdAt": 1797220782871,
+        "updatedAt": 1797220782871
       }
     },
     "afterRestart": {
