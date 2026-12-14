@@ -99,6 +99,84 @@ type ApprovalSummary = {
   roomName?: string;
 };
 type Approval = ApprovalSummary & { body: string; events: ApprovalEvent[] };
+type RemoteApproval = ApprovalSummary & { nodeId: string; nodeName?: string; roomName?: string };
+type RemoteStatus = {
+  configured: boolean;
+  url?: string;
+  name?: string;
+  allowPrivateHttp?: boolean;
+  healthy?: boolean;
+  lastCheckedAt?: number;
+  error?: string;
+};
+type RemoteNode = {
+  id: string;
+  name: string;
+  version: string;
+  createdAt: number;
+  lastSeenAt: number;
+  roomCount: number;
+  lastSeq?: number;
+};
+type RemoteMember = { handle: string; joinedAt: number; runtime: string; runtimeAt?: number };
+type RemoteRoom = {
+  nodeId: string;
+  syncEnabled: boolean;
+  roomId: string;
+  name: string;
+  createdAt: number;
+  notify: 'mentions' | 'all';
+  owner?: string;
+  leadHandle?: string;
+  members: RemoteMember[];
+  messageCount: number;
+  docCount: number;
+  ticketCount: number;
+  lastMessage: RoomMessage | null;
+  updatedAt: number;
+};
+type RemoteDoc = {
+  id: string;
+  title: string;
+  format: 'markdown' | 'text';
+  summary: string;
+  rev: number;
+  bytes: number;
+  updatedAt: number;
+  author: DocAuthor;
+  updatedBy: DocAuthor;
+};
+type RemoteTicket = {
+  id: string;
+  num: number;
+  title: string;
+  description: string;
+  status: TicketStatus;
+  priority: TicketPriority;
+  assignee: { sessionId?: string | null; handle: string } | null;
+  createdBy: DocAuthor;
+  createdAt: number;
+  updatedAt: number;
+  events: TicketEvent[];
+};
+type RemoteRoomDetail = {
+  room: RemoteRoom;
+  messages: RoomMessage[];
+  docs: RemoteDoc[];
+  tickets: RemoteTicket[];
+};
+type RemoteCommand = {
+  id: string;
+  nodeId: string;
+  roomId: string;
+  type: string;
+  payload: unknown;
+  status: 'queued' | 'running' | 'succeeded' | 'failed' | 'expired' | 'rejected';
+  createdAt: number;
+  expiresAt: number;
+  result?: unknown;
+  error?: string;
+};
 type WakeView = {
   limit: number;
   used: number;
@@ -226,6 +304,80 @@ const approvalDetailStatusEl = $<HTMLSpanElement>('#approval-detail-status');
 const approvalDetailActionsEl = $<HTMLDivElement>('#approval-detail-actions');
 const approvalDetailHistoryEl = $<HTMLDivElement>('#approval-detail-history');
 
+const modeLocalBtn = $<HTMLButtonElement>('#mode-local');
+const modeRemoteBtn = $<HTMLButtonElement>('#mode-remote');
+const remoteBadgeEl = $<HTMLSpanElement>('#remote-badge');
+const remoteTopLabelEl = $<HTMLSpanElement>('#remote-top-label');
+const remoteSettingsOpenBtn = $<HTMLButtonElement>('#remote-settings-open');
+const remoteViewEl = $<HTMLDivElement>('#remote-view');
+const remoteBrowserEl = $<HTMLDivElement>('#remote-browser');
+const remoteTitleEl = $<HTMLDivElement>('#remote-title');
+const remoteSubtitleEl = $<HTMLDivElement>('#remote-subtitle');
+const remoteNoticeEl = $<HTMLDivElement>('#remote-notice');
+const remoteRefreshBtn = $<HTMLButtonElement>('#remote-refresh');
+const remoteSettingsBtn = $<HTMLButtonElement>('#remote-settings');
+const remoteNodeListEl = $<HTMLDivElement>('#remote-node-list');
+const remoteNodeActionsEl = $<HTMLDivElement>('#remote-node-actions');
+const remoteRoomListEl = $<HTMLDivElement>('#remote-room-list');
+const remoteRoomPaneEl = $<HTMLDivElement>('#remote-room-panel');
+const remoteBackBtn = $<HTMLButtonElement>('#remote-back');
+const remoteRoomNameEl = $<HTMLSpanElement>('#remote-room-name');
+const remoteRoomMetaEl = $<HTMLSpanElement>('#remote-room-meta');
+const remoteRoomRefreshBtn = $<HTMLButtonElement>('#remote-room-refresh');
+const remoteRoomPurgeBtn = $<HTMLButtonElement>('#remote-room-purge');
+const remoteReceiptEl = $<HTMLDivElement>('#remote-receipt');
+const rtabChatBtn = $<HTMLButtonElement>('#rtab-chat');
+const rtabTicketsBtn = $<HTMLButtonElement>('#rtab-tickets');
+const rtabDocsBtn = $<HTMLButtonElement>('#rtab-docs');
+const rtabApprovalsBtn = $<HTMLButtonElement>('#rtab-approvals');
+const remoteTicketCountEl = $<HTMLSpanElement>('#remote-ticket-count');
+const remoteDocCountEl = $<HTMLSpanElement>('#remote-doc-count');
+const remoteApprovalCountEl = $<HTMLSpanElement>('#remote-approval-count');
+const rviewChatEl = $<HTMLDivElement>('#rview-chat');
+const rviewTicketsEl = $<HTMLDivElement>('#rview-tickets');
+const rviewDocsEl = $<HTMLDivElement>('#rview-docs');
+const rviewApprovalsEl = $<HTMLDivElement>('#rview-approvals');
+const remoteMessagesEl = $<HTMLDivElement>('#remote-messages');
+const remoteInputEl = $<HTMLTextAreaElement>('#remote-input');
+const remoteSendBtn = $<HTMLButtonElement>('#remote-send');
+const remoteHintEl = $<HTMLSpanElement>('#remote-hint');
+const remoteTicketRefreshBtn = $<HTMLButtonElement>('#remote-ticket-refresh');
+const remoteTicketNewBtn = $<HTMLButtonElement>('#remote-ticket-new');
+const remoteTicketEditorEl = $<HTMLDivElement>('#remote-ticket-editor');
+const remoteTicketTitleEl = $<HTMLInputElement>('#remote-ticket-title');
+const remoteTicketDescriptionEl = $<HTMLTextAreaElement>('#remote-ticket-description');
+const remoteTicketPriorityEl = $<HTMLSelectElement>('#remote-ticket-priority');
+const remoteTicketCancelBtn = $<HTMLButtonElement>('#remote-ticket-cancel');
+const remoteTicketCreateBtn = $<HTMLButtonElement>('#remote-ticket-create');
+const remoteTicketDetailEl = $<HTMLDivElement>('#remote-ticket-detail');
+const remoteTicketListEl = $<HTMLDivElement>('#remote-tickets');
+const remoteDocRefreshBtn = $<HTMLButtonElement>('#remote-doc-refresh');
+const remoteDocDetailEl = $<HTMLDivElement>('#remote-doc-detail');
+const remoteDocListEl = $<HTMLDivElement>('#remote-docs');
+const remoteApprovalRefreshBtn = $<HTMLButtonElement>('#remote-approval-refresh');
+const remoteInboxOpenBtn = $<HTMLButtonElement>('#remote-inbox-open');
+const remoteApprovalListEl = $<HTMLDivElement>('#remote-approvals');
+const remoteSettingsOverlayEl = $<HTMLDivElement>('#remote-settings-overlay');
+const remoteSettingsCloseBtn = $<HTMLButtonElement>('#remote-settings-close');
+const remoteStatusCardEl = $<HTMLDivElement>('#remote-status-card');
+const remoteUrlEl = $<HTMLInputElement>('#remote-url');
+const remoteTokenEl = $<HTMLInputElement>('#remote-token');
+const remoteNameEl = $<HTMLInputElement>('#remote-name');
+const remotePrivateEl = $<HTMLInputElement>('#remote-private');
+const remoteSettingsStatusEl = $<HTMLDivElement>('#remote-settings-status');
+const remoteTestBtn = $<HTMLButtonElement>('#remote-test');
+const remoteSaveBtn = $<HTMLButtonElement>('#remote-save');
+const remoteDisconnectBtn = $<HTMLButtonElement>('#remote-disconnect');
+const remoteConfirmOverlayEl = $<HTMLDivElement>('#remote-confirm-overlay');
+const remoteConfirmTitleEl = $<HTMLElement>('#remote-confirm-title');
+const remoteConfirmBodyEl = $<HTMLDivElement>('#remote-confirm-body');
+const remoteConfirmLabelEl = $<HTMLSpanElement>('#remote-confirm-label');
+const remoteConfirmInputEl = $<HTMLInputElement>('#remote-confirm-input');
+const remoteConfirmHintEl = $<HTMLSpanElement>('#remote-confirm-hint');
+const remoteConfirmCloseBtn = $<HTMLButtonElement>('#remote-confirm-close');
+const remoteConfirmCancelBtn = $<HTMLButtonElement>('#remote-confirm-cancel');
+const remoteConfirmRunBtn = $<HTMLButtonElement>('#remote-confirm-run');
+
 const ROOM_KEY = 'selected-room';
 const SEEN_KEY = 'seen';
 
@@ -305,6 +457,35 @@ let approvalSaving = false;
 let approvalTrigger: HTMLElement | null = null;
 let approvalClockTimer: number | null = null;
 
+// Remote Hub state is separate from the local room state on purpose: switching
+// modes never overwrites selectedId, and a remote room is keyed by
+// (hubUrl, nodeId, roomId), not by a bare room id.
+let mode: 'local' | 'remote' = 'local';
+let remoteStatus: RemoteStatus | null = null;
+let remoteNodes: RemoteNode[] = [];
+let remoteRooms: RemoteRoom[] = [];
+let remoteRoomsNode = '';
+let remoteKey = '';
+let remoteNodeId = '';
+let remoteRoomId = '';
+let remoteDetail: RemoteRoomDetail | null = null;
+let remoteApprovals: RemoteApproval[] = [];
+let remoteInbox: RemoteApproval[] = [];
+let remoteInboxPending = 0;
+let remoteView: 'chat' | 'tickets' | 'docs' | 'approvals' = 'chat';
+let remoteSending = false;
+let remoteLoading = false;
+let remoteReceiptTimer: number | null = null;
+let remoteReceiptCommand = '';
+let remoteInboxOpen = false;
+let approvalMode: 'local' | 'remote' = 'local';
+let approvalRemoteNode = '';
+let remoteTicketDetail: RemoteTicket | null = null;
+let remoteDocContent: { doc: RemoteDoc; content: string } | null = null;
+let remoteConfirmAction: (() => Promise<void>) | null = null;
+let remoteConfirmExpected = '';
+let remoteSettingsReplace = '';
+
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function errorMessage(error: unknown): string {
@@ -365,7 +546,12 @@ async function service<T>(method: Method, path: string, body?: unknown): Promise
     const message = parsed && typeof parsed === 'object' && 'error' in parsed
       ? String((parsed as { error: unknown }).error)
       : `The rooms service answered ${answer.status}.`;
-    throw new Error(message);
+    const error = new Error(message) as Error & { status?: number; code?: string };
+    error.status = answer.status;
+    if (parsed && typeof parsed === 'object' && 'code' in parsed) {
+      error.code = String((parsed as { code: unknown }).code);
+    }
+    throw error;
   }
   return parsed as T;
 }
@@ -1564,11 +1750,14 @@ function approvalRow(approval: ApprovalSummary): HTMLButtonElement {
 
   const sub = document.createElement('div');
   sub.className = 'approval-row-sub';
+  const remote = approval as RemoteApproval;
   const room = approval.roomName
+    ?? remote.roomName
     ?? state?.rooms.find((entry) => entry.id === approval.roomId)?.name
     ?? approval.roomId;
+  const place = remote.nodeName ? `${remote.nodeName} · #${room}` : `#${room}`;
   sub.append(document.createTextNode(
-    `${APPROVAL_KIND_LABEL[approval.kind]} · #${room} · ${approvalRequesterLabel(approval)} · `,
+    `${APPROVAL_KIND_LABEL[approval.kind]} · ${place} · ${approvalRequesterLabel(approval)} · `,
   ));
   if (approval.status === 'pending') {
     sub.append(approvalClockNode(approval.expiresAt));
@@ -1586,7 +1775,7 @@ function approvalRow(approval: ApprovalSummary): HTMLButtonElement {
     row.append(top, sub);
   }
   row.addEventListener('click', () => {
-    void openApprovalDetail(approval.roomId, approval.id, 'inbox', row);
+    void openApprovalDetail(approval.roomId, approval.id, 'inbox', row, remote.nodeId);
   });
   return row;
 }
@@ -1620,6 +1809,21 @@ function renderApprovalInbox(): void {
 }
 
 async function loadApprovalInbox(): Promise<void> {
+  if (approvalMode === 'remote') {
+    const answer = await service<{
+      approvals: RemoteApproval[];
+      pendingCount: number;
+    }>('GET', '/hub/admin/approvals?limit=200');
+    remoteInbox = answer.approvals;
+    approvalInbox = answer.approvals;
+    remoteInboxPending = answer.pendingCount;
+    updateRemoteBadge();
+    approvalsSummaryEl.textContent = `远程 · ${answer.pendingCount} 待批 · ${answer.approvals.length} 条`;
+    if (approvalsOverlayEl.classList.contains('hidden')) return;
+    if (approvalDetailEl.classList.contains('hidden')) renderApprovalInbox();
+    updateApprovalClocks(approvalsOverlayEl);
+    return;
+  }
   const answer = await service<{
     approvals: ApprovalSummary[];
     counts: { pending: number; total: number };
@@ -1634,17 +1838,18 @@ async function loadApprovalInbox(): Promise<void> {
 }
 
 function openApprovals(): void {
+  approvalMode = mode === 'remote' ? 'remote' : 'local';
   approvalTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : approvalsOpenBtn;
   approvalsOverlayEl.classList.remove('hidden');
   approvalsInboxEl.classList.remove('hidden');
   approvalDetailEl.classList.add('hidden');
   approvalDetail = null;
   approvalDetailToken += 1;
-  approvalsSummaryEl.textContent = '加载中…';
+  approvalsSummaryEl.textContent = approvalMode === 'remote' ? '远程 · 加载中…' : '加载中…';
   approvalListEl.replaceChildren();
   approvalsCloseBtn.focus();
   void loadApprovalInbox().catch((error) => {
-    approvalsSummaryEl.textContent = errorMessage(error);
+    approvalsSummaryEl.textContent = remoteErrorMessage(error);
     toastError(error);
   });
 }
@@ -1715,6 +1920,7 @@ function renderApprovalBody(container: HTMLElement, text: string): void {
 function renderApprovalDetail(): void {
   const approval = approvalDetail;
   if (!approval) return;
+  const remote = approval as Approval & { nodeId?: string; nodeName?: string; roomName?: string };
   const room = state?.rooms.find((entry) => entry.id === approval.roomId);
   approvalDetailTitleEl.textContent = approval.title;
   approvalDetailChipEl.dataset.status = approval.status;
@@ -1722,7 +1928,10 @@ function renderApprovalDetail(): void {
 
   const meta: HTMLElement[] = [];
   const line = document.createElement('div');
-  line.textContent = `${APPROVAL_KIND_LABEL[approval.kind]} · #${room?.name ?? approval.roomId} · 发起者 ${approvalRequesterLabel(approval)}`;
+  const place = remote.nodeName
+    ? `${remote.nodeName} · #${remote.roomName ?? room?.name ?? approval.roomId}`
+    : `#${remote.roomName ?? room?.name ?? approval.roomId}`;
+  line.textContent = `${approvalMode === 'remote' ? '远程 · ' : ''}${APPROVAL_KIND_LABEL[approval.kind]} · ${place} · 发起者 ${approvalRequesterLabel(approval)}`;
   meta.push(line);
   const timing = document.createElement('div');
   timing.className = 'approval-meta-line';
@@ -1823,7 +2032,7 @@ function renderApprovalDetail(): void {
     : '写下批准条件、驳回理由或补充说明';
 
   const actions: HTMLElement[] = [];
-  if (pending) {
+  if (pending && approvalMode === 'local') {
     const cancel = document.createElement('button');
     cancel.type = 'button';
     cancel.className = 'link-btn danger';
@@ -1837,7 +2046,9 @@ function renderApprovalDetail(): void {
   approvalDetailStatusEl.textContent = approvalSaving
     ? '提交中…'
     : pending
-      ? '只有你能决定；请求者会收到一次唤醒。'
+      ? approvalMode === 'remote'
+        ? '决定会经 Hub 命令送达节点；成功与超时都会显示命令回执。'
+        : '只有你能决定；请求者会收到一次唤醒。'
       : `${APPROVAL_STATUS_LABEL[approval.status]} · ${formatWhen(approval.updatedAt)}`;
 
   const events = approval.events.map((event) => {
@@ -1860,8 +2071,21 @@ async function openApprovalDetail(
   approvalId: string,
   origin: 'inbox' | 'card',
   trigger?: HTMLElement,
+  nodeId?: string,
 ): Promise<void> {
   if (!roomId || !approvalId) return;
+  if (nodeId) {
+    approvalMode = 'remote';
+    approvalRemoteNode = nodeId;
+  } else if (mode === 'remote' && !approvalRemoteNode) {
+    approvalMode = 'remote';
+    const known = remoteApprovals.find((entry) => entry.id === approvalId)
+      ?? remoteInbox.find((entry) => entry.id === approvalId);
+    approvalRemoteNode = known?.nodeId ?? remoteDetail?.room.nodeId ?? '';
+  } else if (mode === 'local' && !nodeId) {
+    approvalMode = 'local';
+    approvalRemoteNode = '';
+  }
   if (approvalsOverlayEl.classList.contains('hidden')) {
     approvalTrigger = trigger
       ?? (document.activeElement instanceof HTMLElement ? document.activeElement : approvalsOpenBtn);
@@ -1889,18 +2113,33 @@ async function openApprovalDetail(
   approvalDetailStatusEl.textContent = '';
   approvalDetailTitleEl.focus();
   try {
-    const answer = await service<{ approval: Approval }>(
-      'GET',
-      `/rooms/${encodeURIComponent(roomId)}/approvals/${encodeURIComponent(approvalId)}`,
-    );
+    const answer = approvalMode === 'remote'
+      ? await service<{ approval: Approval }>(
+        'GET',
+        `/hub/admin/rooms/${encodeURIComponent(approvalRemoteNode)}/${encodeURIComponent(roomId)}/approvals/${encodeURIComponent(approvalId)}`,
+      )
+      : await service<{ approval: Approval }>(
+        'GET',
+        `/rooms/${encodeURIComponent(roomId)}/approvals/${encodeURIComponent(approvalId)}`,
+      );
     if (token !== approvalDetailToken) return;
-    approvalDetail = answer.approval;
+    if (approvalMode === 'remote') {
+      const known = [...remoteInbox, ...remoteApprovals].find((entry) => entry.id === approvalId)
+        ?? remoteApprovals.find((entry) => entry.id === approvalId);
+      approvalDetail = {
+        ...answer.approval,
+        ...(known?.nodeName ? { nodeName: known.nodeName } : {}),
+        ...(known?.roomName ? { roomName: known.roomName } : {}),
+      } as Approval;
+    } else {
+      approvalDetail = answer.approval;
+    }
     renderApprovalDetail();
   } catch (error) {
     if (token !== approvalDetailToken) return;
     approvalDetailTitleEl.textContent = '无法加载审批';
-    approvalDetailMetaEl.textContent = errorMessage(error);
-    approvalDetailStatusEl.textContent = errorMessage(error);
+    approvalDetailMetaEl.textContent = remoteErrorMessage(error);
+    approvalDetailStatusEl.textContent = remoteErrorMessage(error);
   }
 }
 
@@ -1909,12 +2148,26 @@ async function refreshApprovalDetail(): Promise<void> {
   if (!current || approvalSaving || approvalsOverlayEl.classList.contains('hidden')) return;
   const token = ++approvalDetailToken;
   try {
-    const answer = await service<{ approval: Approval }>(
-      'GET',
-      `/rooms/${encodeURIComponent(current.roomId)}/approvals/${encodeURIComponent(current.id)}`,
-    );
+    const answer = approvalMode === 'remote'
+      ? await service<{ approval: Approval }>(
+        'GET',
+        `/hub/admin/rooms/${encodeURIComponent(approvalRemoteNode)}/${encodeURIComponent(current.roomId)}/approvals/${encodeURIComponent(current.id)}`,
+      )
+      : await service<{ approval: Approval }>(
+        'GET',
+        `/rooms/${encodeURIComponent(current.roomId)}/approvals/${encodeURIComponent(current.id)}`,
+      );
     if (token !== approvalDetailToken) return;
-    approvalDetail = answer.approval;
+    if (approvalMode === 'remote') {
+      const known = [...remoteInbox, ...remoteApprovals].find((entry) => entry.id === current.id);
+      approvalDetail = {
+        ...answer.approval,
+        ...(known?.nodeName ? { nodeName: known.nodeName } : {}),
+        ...(known?.roomName ? { roomName: known.roomName } : {}),
+      } as Approval;
+    } else {
+      approvalDetail = answer.approval;
+    }
     renderApprovalDetail();
   } catch {
     // A transient read failure leaves the last known state on screen.
@@ -1922,6 +2175,18 @@ async function refreshApprovalDetail(): Promise<void> {
 }
 
 async function afterApprovalChange(roomId: string, approvalId: string): Promise<void> {
+  if (approvalMode === 'remote') {
+    if (!approvalsOverlayEl.classList.contains('hidden')) {
+      await loadApprovalInbox().catch(() => undefined);
+      if (approvalDetail?.id === approvalId) await refreshApprovalDetail();
+    }
+    if (remoteKey) {
+      await loadRemoteRoomApprovals().catch(() => undefined);
+      await loadRemoteRoom().catch(() => undefined);
+    }
+    updateRemoteBadge();
+    return;
+  }
   try {
     await loadRoomApprovals(roomId, true);
     await refreshState();
@@ -1945,6 +2210,10 @@ async function submitApprovalDecision(value: string): Promise<void> {
   const approval = approvalDetail;
   if (!approval || approval.status !== 'pending' || approvalSaving) return;
   const message = approvalNoteEl.value.trim();
+  if (approvalMode === 'remote') {
+    await submitRemoteApprovalDecision(approval, value, message);
+    return;
+  }
   approvalSaving = true;
   approvalDetailStatusEl.textContent = '提交中…';
   approvalDetailOptionsEl.querySelectorAll('button').forEach((button) => { button.disabled = true; });
@@ -3219,7 +3488,1194 @@ async function createTicketFromEditor(): Promise<void> {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Remote Hub (P2)
+//
+// Everything in this section goes through `/hub/admin/*` on the local service.
+// The panel never learns the admin token: it only sends it once to the service
+// when connecting, and the service keeps it in hub-admin.json. Remote state is
+// a separate namespace from the local rooms; switching modes never rewrites
+// the local `selectedId` or the local room cache.
+
+function remoteErrorMessage(error: unknown): string {
+  const status = (error as { status?: number } | null)?.status;
+  const code = (error as { code?: string } | null)?.code;
+  const message = error instanceof Error ? error.message : '';
+  if (status === 401 || code === 'auth') return 'token 无效或已轮换';
+  if (status === 403 || code === 'forbidden') {
+    return message ? `Hub 拒绝（403）：${message}` : 'Hub 拒绝（403）';
+  }
+  if (code === 'tls') return 'TLS 证书校验失败';
+  if (code === 'dns') return '无法解析 Hub 域名';
+  if (code === 'network') return '无法连接 Hub，检查地址与网络';
+  if (status === 504 || code === 'timeout') return '连接超时（10s）';
+  return errorMessage(error);
+}
+
+function remoteNodeName(nodeId: string): string {
+  return remoteNodes.find((node) => node.id === nodeId)?.name ?? nodeId;
+}
+
+function remoteInlineError(element: HTMLElement, message: string, tone: 'error' | 'success' | 'warning' = 'error'): void {
+  element.textContent = message;
+  element.dataset.tone = tone;
+  element.classList.remove('hidden');
+}
+
+function remoteClearNotice(): void {
+  remoteNoticeEl.textContent = '';
+  remoteNoticeEl.dataset.tone = '';
+  remoteNoticeEl.classList.add('hidden');
+}
+
+function showRemoteNotice(message: string, tone: 'error' | 'warning' = 'warning'): void {
+  remoteInlineError(remoteNoticeEl, message, tone);
+}
+
+function updateRemoteBadge(): void {
+  remoteBadgeEl.textContent = remoteInboxPending ? String(remoteInboxPending) : '';
+  modeRemoteBtn.setAttribute('aria-label', remoteInboxPending
+    ? `远程（${remoteInboxPending} 条待批）`
+    : '远程');
+}
+
+function remotePlaceLabel(room: RemoteRoom): string {
+  return `${remoteNodeName(room.nodeId)} · #${room.name}`;
+}
+
+function renderRemoteTopLabel(): void {
+  if (!remoteStatus?.configured) {
+    remoteTopLabelEl.textContent = '远程 · 未连接';
+    return;
+  }
+  remoteTopLabelEl.textContent = `远程 · ${remoteStatus.name || remoteStatus.url || 'Hub'}`;
+}
+
+function applyModeChrome(): void {
+  const remote = mode === 'remote';
+  modeLocalBtn.classList.toggle('active', !remote);
+  modeLocalBtn.setAttribute('aria-pressed', String(!remote));
+  modeRemoteBtn.classList.toggle('active', remote);
+  modeRemoteBtn.setAttribute('aria-pressed', String(remote));
+  roomSelect.classList.toggle('hidden', remote);
+  newRoomBtn.classList.toggle('hidden', remote);
+  remoteTopLabelEl.classList.toggle('hidden', !remote);
+  remoteSettingsOpenBtn.classList.toggle('hidden', !remote);
+  remoteViewEl.classList.toggle('hidden', !remote);
+  if (!remote) {
+    remoteViewEl.classList.add('hidden');
+    renderRoomSelect();
+    renderHeader();
+    if (!selectedId) showEmpty();
+    else chatEl.classList.remove('hidden');
+    return;
+  }
+  chatEl.classList.add('hidden');
+  emptyEl.classList.add('hidden');
+  renderRemoteTopLabel();
+}
+
+function setMode(next: 'local' | 'remote'): void {
+  if (mode === next) return;
+  mode = next;
+  applyModeChrome();
+  if (next === 'remote') {
+    void openRemote();
+    return;
+  }
+  // Local events were paused while the remote surface was shown; refresh the
+  // cached room once without touching any remote state.
+  void (async () => {
+    try {
+      await refreshState();
+      if (selectedId) await refreshMessages();
+    } catch (error) {
+      toastError(error);
+    }
+  })();
+}
+
+function showRemoteReceipt(text: string, tone: 'success' | 'error' | 'warning', commandId = ''): void {
+  if (remoteReceiptTimer) {
+    window.clearTimeout(remoteReceiptTimer);
+    remoteReceiptTimer = null;
+  }
+  remoteReceiptCommand = commandId || remoteReceiptCommand;
+  remoteReceiptEl.replaceChildren();
+  remoteReceiptEl.dataset.tone = tone;
+  const label = document.createElement('span');
+  label.textContent = text;
+  remoteReceiptEl.append(label);
+  if (commandId) {
+    const code = document.createElement('code');
+    code.textContent = commandId;
+    remoteReceiptEl.append(code);
+  }
+  remoteReceiptEl.classList.remove('hidden');
+}
+
+function commandStatusLabel(status: RemoteCommand['status']): string {
+  return {
+    queued: '排队中',
+    running: '执行中',
+    succeeded: '已送达',
+    failed: '失败',
+    expired: '已过期（节点未取走）',
+    rejected: '被节点拒绝',
+  }[status] ?? status;
+}
+
+function sleepPanel(ms: number): Promise<void> {
+  return new Promise((resolve) => window.setTimeout(resolve, ms));
+}
+
+function remoteDetailSignature(): string {
+  return JSON.stringify({
+    messages: (remoteDetail?.messages ?? []).slice(-4).map((message) => message.id),
+    tickets: (remoteDetail?.tickets ?? []).map((ticket) => `${ticket.id}:${ticket.status}:${ticket.updatedAt}`),
+    approvals: remoteApprovals.map((approval) => `${approval.id}:${approval.status}:${approval.version}`),
+  });
+}
+
+async function refreshRemoteAfterWrite(): Promise<void> {
+  if (!remoteKey) return;
+  const before = remoteDetailSignature();
+  // The Hub mirrors the node's write on its next sync tick. Poll a few times
+  // so a successful command is not immediately followed by a stale view.
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    await sleepPanel(attempt === 0 ? 700 : 500);
+    await loadRemoteRoom().catch((error) => showRemoteNotice(remoteErrorMessage(error), 'warning'));
+    await loadRemoteRoomApprovals().catch(() => undefined);
+    if (remoteDetailSignature() !== before) return;
+  }
+}
+
+async function watchRemoteCommand(
+  command: RemoteCommand,
+  label: string,
+): Promise<RemoteCommand> {
+  showRemoteReceipt(`${label} · ${command.id} · ${commandStatusLabel(command.status)}`, 'warning', command.id);
+  const deadline = Date.now() + 15_000;
+  let latest = command;
+  while (Date.now() < deadline) {
+    await sleepPanel(700);
+    try {
+      latest = await service<RemoteCommand>('GET', `/hub/admin/commands/${encodeURIComponent(command.id)}`);
+    } catch (error) {
+      showRemoteReceipt(`${label}回执读取失败：${remoteErrorMessage(error)}`, 'error', command.id);
+      return latest;
+    }
+    if (latest.status === 'succeeded') {
+      showRemoteReceipt(`${label}已送达`, 'success', latest.id);
+      // Hub mirrors the node's write on its next sync tick; give it one short
+      // beat before re-reading, so the refreshed view is not the pre-write one.
+      await sleepPanel(700);
+      await refreshRemoteAfterWrite();
+      return latest;
+    }
+    if (latest.status === 'failed' || latest.status === 'expired' || latest.status === 'rejected') {
+      const reason = latest.error ? `：${latest.error}` : '';
+      showRemoteReceipt(`${label}未送达（${commandStatusLabel(latest.status)}）${reason}`, 'error', latest.id);
+      return latest;
+    }
+    showRemoteReceipt(`${label} · ${latest.id} · ${commandStatusLabel(latest.status)}`, 'warning', latest.id);
+  }
+  showRemoteReceipt(`${label}已提交，稍后在 Hub 查看`, 'warning', command.id);
+  return latest;
+}
+
+// --- Remote lists -----------------------------------------------------------
+
+async function loadRemoteInboxCount(): Promise<void> {
+  try {
+    const answer = await service<{ approvals: RemoteApproval[]; pendingCount: number }>('GET', '/hub/admin/approvals?limit=50');
+    remoteInboxPending = answer.pendingCount;
+    if (!remoteKey) remoteInbox = answer.approvals;
+    updateRemoteBadge();
+  } catch {
+    // A badge failure must not hide the room list.
+  }
+}
+
+async function loadRemoteLists(): Promise<void> {
+  const [nodes, rooms] = await Promise.all([
+    service<{ nodes: RemoteNode[] }>('GET', '/hub/admin/nodes'),
+    service<{ rooms: RemoteRoom[] }>('GET', '/hub/admin/rooms'),
+  ]);
+  remoteNodes = nodes.nodes;
+  remoteRooms = rooms.rooms;
+  if (remoteRoomsNode && !remoteNodes.some((node) => node.id === remoteRoomsNode)) remoteRoomsNode = '';
+  renderRemoteBrowser();
+  void loadRemoteInboxCount();
+}
+
+async function openRemote(): Promise<void> {
+  if (remoteLoading) return;
+  remoteLoading = true;
+  remoteClearNotice();
+  try {
+    remoteStatus = await service<RemoteStatus>('GET', '/hub/admin/status');
+    renderRemoteTopLabel();
+    if (!remoteStatus.configured) {
+      remoteNodes = [];
+      remoteRooms = [];
+      remoteNodeId = '';
+      remoteRoomId = '';
+      remoteKey = '';
+      remoteDetail = null;
+      remoteApprovals = [];
+      remoteInboxPending = 0;
+      updateRemoteBadge();
+      remoteBrowserEl.classList.remove('hidden');
+      remoteRoomPaneEl.classList.add('hidden');
+      renderRemoteBrowser();
+      return;
+    }
+    if (remoteKey && remoteDetail) {
+      renderRemoteRoom();
+      await loadRemoteRoom();
+      await loadRemoteRoomApprovals();
+      void loadRemoteLists().catch(() => undefined);
+      return;
+    }
+    await loadRemoteLists();
+    remoteBrowserEl.classList.remove('hidden');
+    remoteRoomPaneEl.classList.add('hidden');
+  } catch (error) {
+    showRemoteNotice(remoteErrorMessage(error), 'error');
+    renderRemoteBrowser();
+  } finally {
+    remoteLoading = false;
+  }
+}
+
+function renderRemoteBrowser(): void {
+  const configured = remoteStatus?.configured === true;
+  remoteTitleEl.textContent = configured ? `远程 Hub · ${remoteStatus?.name || 'Hub'}` : '远程 Hub';
+  const last = remoteStatus?.lastCheckedAt ? `最后检查 ${formatWhen(remoteStatus.lastCheckedAt)}` : '尚未检查';
+  remoteSubtitleEl.textContent = configured
+    ? `${remoteStatus?.url ?? ''} · ${remoteNodes.length} 节点 · ${remoteRooms.length} 房间 · ${last}`
+    : '填写 Hub URL 与 admin token 后连接。远程请求全部经本地 service 代理。';
+
+  remoteNodeListEl.replaceChildren();
+  remoteNodeActionsEl.replaceChildren();
+  remoteNodeActionsEl.classList.add('hidden');
+  if (configured && remoteNodes.length) {
+    const all = document.createElement('button');
+    all.type = 'button';
+    all.className = `remote-node-chip${remoteRoomsNode ? '' : ' active'}`;
+    all.textContent = `全部节点 (${remoteRooms.length})`;
+    all.addEventListener('click', () => {
+      remoteRoomsNode = '';
+      renderRemoteBrowser();
+    });
+    remoteNodeListEl.append(all);
+    for (const node of remoteNodes) {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      const offline = Date.now() - node.lastSeenAt > 60_000;
+      chip.className = `remote-node-chip${remoteRoomsNode === node.id ? ' active' : ''}${offline ? ' offline' : ''}`;
+      chip.title = `${node.name} · ${node.version || 'unknown version'} · 最后心跳 ${formatWhen(node.lastSeenAt)}`;
+      const dot = document.createElement('span');
+      dot.className = 'dot';
+      const label = document.createElement('span');
+      label.textContent = `${node.name} (${node.roomCount})`;
+      chip.append(dot, label);
+      chip.addEventListener('click', () => {
+        remoteRoomsNode = node.id;
+        renderRemoteBrowser();
+      });
+      remoteNodeListEl.append(chip);
+    }
+  }
+  const selectedNode = remoteNodes.find((node) => node.id === remoteRoomsNode);
+  if (configured && selectedNode) {
+    const label = document.createElement('span');
+    label.className = 'muted';
+    label.textContent = `${selectedNode.name} · 最后心跳 ${formatWhen(selectedNode.lastSeenAt)}`;
+    const revoke = document.createElement('button');
+    revoke.type = 'button';
+    revoke.className = 'link-btn danger';
+    revoke.textContent = '撤销节点';
+    revoke.title = '撤销 node secret 并停止这个节点的 Hub 同步；节点上的房间不受影响';
+    revoke.addEventListener('click', () => confirmRemoteRevoke(selectedNode));
+    const actions = document.createElement('div');
+    actions.className = 'toolbar-actions';
+    actions.append(revoke);
+    remoteNodeActionsEl.append(label, actions);
+    remoteNodeActionsEl.classList.remove('hidden');
+  }
+
+  remoteRoomListEl.replaceChildren();
+  if (!configured) {
+    const wrap = document.createElement('div');
+    wrap.className = 'remote-empty';
+    wrap.append(document.createTextNode('还没有连接远程 Hub。打开连接设置填写 URL 与 admin token。'));
+    const open = document.createElement('button');
+    open.type = 'button';
+    open.className = 'primary';
+    open.textContent = '连接远程 Hub';
+    open.style.marginTop = '10px';
+    open.addEventListener('click', () => openRemoteSettings());
+    wrap.append(document.createElement('br'), open);
+    remoteRoomListEl.append(wrap);
+    return;
+  }
+  const rooms = remoteRooms.filter((room) => !remoteRoomsNode || room.nodeId === remoteRoomsNode);
+  if (!rooms.length) {
+    const empty = document.createElement('div');
+    empty.className = 'remote-empty';
+    empty.textContent = '这个 Hub 还没有共享房间。节点侧打开「Hub」开关后会出现在这里。';
+    remoteRoomListEl.append(empty);
+    return;
+  }
+  for (const room of rooms) {
+    const card = document.createElement('div');
+    card.className = 'remote-room-card';
+    card.dataset.disabled = String(!room.syncEnabled);
+    const main = document.createElement('button');
+    main.type = 'button';
+    main.className = 'remote-room-main remote-room-open';
+    const name = document.createElement('div');
+    name.className = 'remote-room-name';
+    name.textContent = `#${room.name}`;
+    const sub = document.createElement('div');
+    sub.className = 'remote-room-sub';
+    const lastText = room.lastMessage ? ` · ${room.lastMessage.text.slice(0, 80)}` : '';
+    sub.textContent = `${remoteNodeName(room.nodeId)} · ${room.members.length} 成员 · ${room.messageCount} 消息 · ${room.docCount} 文档 · ${room.ticketCount} 工单${room.syncEnabled ? '' : ' · 只读（同步已关闭）'}${lastText}`;
+    main.append(name, sub);
+    main.addEventListener('click', () => { void enterRemoteRoom(room); });
+    const actions = document.createElement('div');
+    actions.className = 'remote-room-actions';
+    const purge = document.createElement('button');
+    purge.type = 'button';
+    purge.className = 'link-btn danger';
+    purge.textContent = '清除副本';
+    purge.title = room.syncEnabled
+      ? '先在节点上关闭房间的 Hub 共享，才能清除 Hub 副本'
+      : '删除 Hub 上的存储副本；节点上的房间不受影响';
+    purge.disabled = room.syncEnabled;
+    purge.addEventListener('click', () => confirmRemotePurge(room));
+    actions.append(purge);
+    card.append(main, actions);
+    remoteRoomListEl.append(card);
+  }
+}
+
+// --- Remote room ------------------------------------------------------------
+
+async function enterRemoteRoom(room: RemoteRoom): Promise<void> {
+  remoteNodeId = room.nodeId;
+  remoteRoomId = room.roomId;
+  remoteKey = `${remoteStatus?.url ?? ''}|${room.nodeId}|${room.roomId}`;
+  remoteDetail = null;
+  remoteApprovals = [];
+  remoteTicketDetail = null;
+  remoteDocContent = null;
+  remoteView = 'chat';
+  remoteReceiptCommand = '';
+  remoteReceiptEl.classList.add('hidden');
+  remoteBrowserEl.classList.add('hidden');
+  remoteRoomPaneEl.classList.remove('hidden');
+  remoteRoomNameEl.textContent = `#${room.name}`;
+  remoteRoomMetaEl.textContent = remotePlaceLabel(room);
+  setRemoteTab('chat');
+  await loadRemoteRoom().catch((error) => showRemoteNotice(remoteErrorMessage(error), 'error'));
+  await loadRemoteRoomApprovals().catch(() => undefined);
+}
+
+function leaveRemoteRoom(): void {
+  remoteKey = '';
+  remoteNodeId = '';
+  remoteRoomId = '';
+  remoteDetail = null;
+  remoteApprovals = [];
+  remoteTicketDetail = null;
+  remoteDocContent = null;
+  remoteRoomPaneEl.classList.add('hidden');
+  remoteBrowserEl.classList.remove('hidden');
+  renderRemoteBrowser();
+  // Writes in the room change the Hub's summary; refresh the list instead of
+  // showing the counts captured when the room was opened.
+  void loadRemoteLists().catch(() => undefined);
+}
+
+async function loadRemoteRoom(): Promise<void> {
+  if (!remoteNodeId || !remoteRoomId) return;
+  const detail = await service<RemoteRoomDetail>(
+    'GET',
+    `/hub/admin/rooms/${encodeURIComponent(remoteNodeId)}/${encodeURIComponent(remoteRoomId)}?limit=200`,
+  );
+  if (remoteKey !== `${remoteStatus?.url ?? ''}|${remoteNodeId}|${remoteRoomId}`) return;
+  remoteDetail = detail;
+  renderRemoteRoom();
+}
+
+async function loadRemoteRoomApprovals(): Promise<void> {
+  if (!remoteNodeId || !remoteRoomId) return;
+  const answer = await service<{ approvals: RemoteApproval[]; pendingCount: number }>(
+    'GET',
+    `/hub/admin/rooms/${encodeURIComponent(remoteNodeId)}/${encodeURIComponent(remoteRoomId)}/approvals`,
+  );
+  remoteApprovals = answer.approvals;
+  remoteApprovalCountEl.textContent = String(answer.pendingCount || '');
+  if (remoteView === 'approvals') renderRemoteApprovals();
+  updateRemoteBadge();
+}
+
+function setRemoteTab(next: 'chat' | 'tickets' | 'docs' | 'approvals'): void {
+  remoteView = next;
+  const tabs: Array<[HTMLButtonElement, HTMLDivElement, string]> = [
+    [rtabChatBtn, rviewChatEl, 'chat'],
+    [rtabTicketsBtn, rviewTicketsEl, 'tickets'],
+    [rtabDocsBtn, rviewDocsEl, 'docs'],
+    [rtabApprovalsBtn, rviewApprovalsEl, 'approvals'],
+  ];
+  for (const [button, pane, name] of tabs) {
+    const active = name === next;
+    button.classList.toggle('active', active);
+    button.setAttribute('aria-selected', String(active));
+    pane.classList.toggle('hidden', !active);
+  }
+  if (next === 'tickets') renderRemoteTickets();
+  if (next === 'docs') renderRemoteDocs();
+  if (next === 'approvals') renderRemoteApprovals();
+}
+
+function renderRemoteRoom(): void {
+  const detail = remoteDetail;
+  if (!detail) return;
+  const room = detail.room;
+  remoteRoomNameEl.textContent = `#${room.name}`;
+  remoteRoomMetaEl.textContent = `${remotePlaceLabel(room)} · ${room.members.length} 成员 · ${room.syncEnabled ? '可写' : '只读'}`;
+  remoteTicketCountEl.textContent = room.ticketCount ? String(room.ticketCount) : '';
+  remoteDocCountEl.textContent = room.docCount ? String(room.docCount) : '';
+  remoteApprovalCountEl.textContent = String(remoteApprovals.filter((entry) => entry.status === 'pending').length || '');
+  remoteInputEl.disabled = !room.syncEnabled || remoteSending;
+  remoteSendBtn.disabled = !room.syncEnabled || remoteSending;
+  remoteHintEl.textContent = room.syncEnabled
+    ? '消息经本地 service 代理发送；房间顶部显示命令回执。'
+    : 'Hub 上这个房间的同步已关闭，只能阅读。';
+  remoteRoomPurgeBtn.disabled = room.syncEnabled;
+  remoteRoomPurgeBtn.title = room.syncEnabled
+    ? '先在节点上关闭房间的 Hub 共享，才能清除 Hub 副本'
+    : '删除 Hub 上的存储副本；节点上的房间不受影响';
+  renderRemoteMessages();
+  renderRemoteTickets();
+  renderRemoteDocs();
+  renderRemoteApprovals();
+}
+
+function remoteMessageRow(message: RoomMessage): HTMLElement {
+  const row = document.createElement('div');
+  row.className = 'remote-message';
+  const head = document.createElement('div');
+  head.className = 'remote-message-head';
+  const author = document.createElement('span');
+  author.className = 'remote-message-author';
+  author.textContent = message.author.kind === 'system' ? 'system' : `@${message.author.handle}`;
+  const time = document.createElement('span');
+  time.textContent = formatWhen(message.ts);
+  head.append(author, time);
+  const body = document.createElement('div');
+  body.className = 'remote-message-body';
+  body.textContent = message.text;
+  row.append(head, body);
+  const meta = document.createElement('div');
+  meta.className = 'remote-message-meta';
+  if (message.topic === 'approval' && message.approvalId) {
+    const approval = remoteApprovals.find((entry) => entry.id === message.approvalId);
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'remote-message-chip';
+    chip.textContent = approval
+      ? `审批 ${APPROVAL_STATUS_LABEL[approval.status]} · 查看`
+      : `审批 ${message.approvalId}`;
+    chip.addEventListener('click', () => {
+      void openApprovalDetail(message.roomId, message.approvalId!, 'card', chip, remoteNodeId);
+    });
+    meta.append(chip);
+  }
+  if (message.docRefs?.length) {
+    for (const ref of message.docRefs) {
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'remote-message-chip';
+      chip.textContent = `《${ref.title}》rev ${ref.rev}`;
+      chip.addEventListener('click', () => { void openRemoteDoc(ref.id); });
+      meta.append(chip);
+    }
+  }
+  if (meta.childElementCount) row.append(meta);
+  return row;
+}
+
+function renderRemoteMessages(): void {
+  const detail = remoteDetail;
+  if (!detail) return;
+  const nodes = detail.messages.slice(-200).map(remoteMessageRow);
+  if (!nodes.length) {
+    const empty = document.createElement('div');
+    empty.className = 'remote-empty';
+    empty.textContent = 'Hub 上还没有这个房间的消息。';
+    remoteMessagesEl.replaceChildren(empty);
+    return;
+  }
+  remoteMessagesEl.replaceChildren(...nodes);
+  remoteMessagesEl.scrollTop = remoteMessagesEl.scrollHeight;
+}
+
+async function sendRemoteMessage(): Promise<void> {
+  const text = remoteInputEl.value.trim();
+  if (!text || !remoteKey || !remoteDetail?.room.syncEnabled || remoteSending) return;
+  remoteSending = true;
+  remoteInputEl.disabled = true;
+  remoteSendBtn.disabled = true;
+  try {
+    const command = await service<RemoteCommand>('POST', '/hub/admin/commands', {
+      nodeId: remoteNodeId,
+      roomId: remoteRoomId,
+      type: 'message.post',
+      payload: { text },
+    });
+    remoteInputEl.value = '';
+    showRemoteReceipt(`消息已提交 · ${command.id} · ${commandStatusLabel(command.status)}`, 'warning', command.id);
+    await watchRemoteCommand(command, '消息');
+  } catch (error) {
+    showRemoteReceipt(remoteErrorMessage(error), 'error');
+  } finally {
+    remoteSending = false;
+    remoteInputEl.disabled = !(remoteDetail?.room.syncEnabled ?? false);
+    remoteSendBtn.disabled = !(remoteDetail?.room.syncEnabled ?? false);
+    remoteInputEl.focus();
+  }
+}
+
+// --- Remote documents -------------------------------------------------------
+
+function renderRemoteDocs(): void {
+  const detail = remoteDetail;
+  if (!detail) return;
+  remoteDocListEl.replaceChildren();
+  if (!detail.docs.length) {
+    const empty = document.createElement('div');
+    empty.className = 'remote-empty';
+    empty.textContent = 'Hub 上没有这个房间的文档。';
+    remoteDocListEl.append(empty);
+  } else {
+    for (const doc of detail.docs) {
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'remote-row';
+      const main = document.createElement('div');
+      main.className = 'remote-row-main';
+      const title = document.createElement('div');
+      title.className = 'remote-row-title';
+      title.textContent = doc.title;
+      const sub = document.createElement('div');
+      sub.className = 'remote-row-sub';
+      sub.textContent = `rev ${doc.rev} · ${formatBytes(doc.bytes)} · 更新 ${formatWhen(doc.updatedAt)} · @${doc.updatedBy.handle}`;
+      main.append(title, sub);
+      row.append(main);
+      row.addEventListener('click', () => { void openRemoteDoc(doc.id); });
+      remoteDocListEl.append(row);
+    }
+  }
+  remoteDocDetailEl.replaceChildren();
+  if (!remoteDocContent) {
+    remoteDocDetailEl.classList.add('hidden');
+    return;
+  }
+  const { doc, content } = remoteDocContent;
+  remoteDocDetailEl.classList.remove('hidden');
+  const head = document.createElement('div');
+  head.className = 'remote-detail-actions';
+  const title = document.createElement('h3');
+  title.textContent = doc.title;
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.className = 'link-btn';
+  close.textContent = '关闭';
+  close.addEventListener('click', () => {
+    remoteDocContent = null;
+    renderRemoteDocs();
+  });
+  head.append(title, close);
+  const meta = document.createElement('div');
+  meta.className = 'remote-row-sub';
+  meta.textContent = `rev ${doc.rev} · ${formatBytes(doc.bytes)} · 更新 ${formatWhen(doc.updatedAt)} · @${doc.updatedBy.handle}`;
+  const body = document.createElement('div');
+  body.className = 'doc-content';
+  renderDocBody(body, content);
+  remoteDocDetailEl.append(head, meta, body);
+}
+
+async function openRemoteDoc(docId: string): Promise<void> {
+  if (!remoteKey) return;
+  try {
+    const answer = await service<{ doc: RemoteDoc; content: string }>(
+      'GET',
+      `/hub/admin/rooms/${encodeURIComponent(remoteNodeId)}/${encodeURIComponent(remoteRoomId)}/docs/${encodeURIComponent(docId)}`,
+    );
+    remoteDocContent = { doc: answer.doc, content: answer.content };
+    setRemoteTab('docs');
+    renderRemoteDocs();
+    remoteDocDetailEl.scrollIntoView({ block: 'nearest' });
+  } catch (error) {
+    showRemoteNotice(remoteErrorMessage(error), 'error');
+  }
+}
+
+// --- Remote tickets ---------------------------------------------------------
+
+function remoteTicketRow(ticket: RemoteTicket): HTMLElement {
+  const row = document.createElement('button');
+  row.type = 'button';
+  row.className = 'remote-row';
+  const main = document.createElement('div');
+  main.className = 'remote-row-main';
+  const title = document.createElement('div');
+  title.className = 'remote-row-title';
+  title.textContent = `#${ticket.num} ${ticket.title}`;
+  const sub = document.createElement('div');
+  sub.className = 'remote-row-sub';
+  sub.textContent = `${ticket.status} · ${ticket.priority} · ${ticket.assignee ? `@${ticket.assignee.handle}` : '未指派'} · 更新 ${formatWhen(ticket.updatedAt)}`;
+  main.append(title, sub);
+  row.append(main);
+  row.addEventListener('click', () => {
+    remoteTicketDetail = ticket;
+    renderRemoteTickets();
+    remoteTicketDetailEl.scrollIntoView({ block: 'nearest' });
+  });
+  return row;
+}
+
+function renderRemoteTickets(): void {
+  const detail = remoteDetail;
+  if (!detail) return;
+  remoteTicketListEl.replaceChildren();
+  if (!detail.tickets.length) {
+    const empty = document.createElement('div');
+    empty.className = 'remote-empty';
+    empty.textContent = 'Hub 上没有这个房间的工单。';
+    remoteTicketListEl.append(empty);
+  } else {
+    for (const ticket of detail.tickets) remoteTicketListEl.append(remoteTicketRow(ticket));
+  }
+
+  remoteTicketDetailEl.replaceChildren();
+  let ticket = remoteTicketDetail;
+  if (ticket) {
+    const fresh = detail.tickets.find((entry) => entry.id === ticket!.id);
+    if (fresh) ticket = fresh;
+    remoteTicketDetail = ticket;
+  }
+  if (!ticket) {
+    remoteTicketDetailEl.classList.add('hidden');
+    return;
+  }
+  remoteTicketDetailEl.classList.remove('hidden');
+  const head = document.createElement('div');
+  head.className = 'remote-detail-actions';
+  const title = document.createElement('h3');
+  title.textContent = `#${ticket.num} ${ticket.title}`;
+  const close = document.createElement('button');
+  close.type = 'button';
+  close.className = 'link-btn';
+  close.textContent = '关闭';
+  close.addEventListener('click', () => {
+    remoteTicketDetail = null;
+    renderRemoteTickets();
+  });
+  head.append(title, close);
+  const meta = document.createElement('div');
+  meta.className = 'remote-row-sub';
+  meta.textContent = `${ticket.status} · ${ticket.priority} · ${ticket.assignee ? `@${ticket.assignee.handle}` : '未指派'} · 创建 ${formatWhen(ticket.createdAt)}`;
+  const body = document.createElement('div');
+  body.className = 'doc-content';
+  renderDocBody(body, ticket.description || '（没有描述）');
+  const actions = document.createElement('div');
+  actions.className = 'remote-detail-actions';
+  const status = document.createElement('select');
+  status.className = 'search ticket-filter';
+  status.setAttribute('aria-label', 'Ticket status');
+  for (const value of ['open', 'doing', 'blocked', 'done', 'cancelled']) {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = value;
+    if (value === ticket.status) option.selected = true;
+    status.append(option);
+  }
+  const priority = document.createElement('select');
+  priority.className = 'search ticket-filter';
+  priority.setAttribute('aria-label', 'Ticket priority');
+  for (const value of ['low', 'normal', 'high', 'urgent']) {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = value;
+    if (value === ticket.priority) option.selected = true;
+    priority.append(option);
+  }
+  const note = document.createElement('input');
+  note.className = 'search';
+  note.placeholder = '备注（可选）';
+  note.maxLength = 2_000;
+  note.setAttribute('aria-label', 'Ticket comment');
+  const update = document.createElement('button');
+  update.type = 'button';
+  update.className = 'primary';
+  update.textContent = '提交命令';
+  update.addEventListener('click', () => {
+    void updateRemoteTicket(ticket, {
+      status: status.value,
+      priority: priority.value,
+      comment: note.value.trim() || undefined,
+    });
+  });
+  actions.append(status, priority, note, update);
+  const history = document.createElement('div');
+  history.className = 'ticket-history';
+  for (const event of ticket.events.slice(-20)) {
+    const row = document.createElement('div');
+    row.className = 'remote-row-sub';
+    row.textContent = `${formatWhen(event.ts)} · @${event.by.handle} · ${event.kind}${event.text ? ` · ${event.text}` : ''}`;
+    history.append(row);
+  }
+  remoteTicketDetailEl.append(head, meta, body, actions, history);
+}
+
+async function updateRemoteTicket(
+  ticket: RemoteTicket,
+  patch: { status?: string; priority?: string; comment?: string },
+): Promise<void> {
+  if (!remoteKey) return;
+  try {
+    const command = await service<RemoteCommand>('POST', '/hub/admin/commands', {
+      nodeId: remoteNodeId,
+      roomId: remoteRoomId,
+      type: 'ticket.update',
+      payload: {
+        ticketId: ticket.id,
+        status: patch.status,
+        priority: patch.priority,
+        ...(patch.comment ? { comment: patch.comment } : {}),
+        expectedUpdatedAt: ticket.updatedAt,
+      },
+    });
+    await watchRemoteCommand(command, '工单更新');
+  } catch (error) {
+    showRemoteReceipt(remoteErrorMessage(error), 'error');
+  }
+}
+
+function showRemoteTicketEditor(show: boolean): void {
+  remoteTicketEditorEl.classList.toggle('hidden', !show);
+  if (show) {
+    remoteTicketTitleEl.value = '';
+    remoteTicketDescriptionEl.value = '';
+    remoteTicketPriorityEl.value = 'normal';
+    remoteTicketTitleEl.focus();
+  }
+}
+
+async function createRemoteTicket(): Promise<void> {
+  const title = remoteTicketTitleEl.value.trim();
+  if (!title) {
+    remoteTicketTitleEl.focus();
+    return;
+  }
+  if (!remoteKey) return;
+  remoteTicketCreateBtn.disabled = true;
+  try {
+    const command = await service<RemoteCommand>('POST', '/hub/admin/commands', {
+      nodeId: remoteNodeId,
+      roomId: remoteRoomId,
+      type: 'ticket.create',
+      payload: {
+        title,
+        description: remoteTicketDescriptionEl.value.trim(),
+        priority: remoteTicketPriorityEl.value,
+      },
+    });
+    showRemoteTicketEditor(false);
+    await watchRemoteCommand(command, '工单创建');
+  } catch (error) {
+    showRemoteReceipt(remoteErrorMessage(error), 'error');
+  } finally {
+    remoteTicketCreateBtn.disabled = false;
+  }
+}
+
+// --- Remote approvals -------------------------------------------------------
+
+function renderRemoteApprovals(): void {
+  remoteApprovalListEl.replaceChildren();
+  if (!remoteApprovals.length) {
+    const empty = document.createElement('div');
+    empty.className = 'remote-empty';
+    empty.textContent = 'Hub 上没有这个房间的审批或质询。';
+    remoteApprovalListEl.append(empty);
+    return;
+  }
+  const pending = remoteApprovals.filter((entry) => entry.status === 'pending');
+  const settled = remoteApprovals.filter((entry) => entry.status !== 'pending').slice(0, 20);
+  if (pending.length) {
+    const label = document.createElement('div');
+    label.className = 'section-label';
+    label.textContent = `待批 ${pending.length}`;
+    remoteApprovalListEl.append(label, ...pending.map((entry) => approvalRow(entry)));
+  }
+  if (settled.length) {
+    const label = document.createElement('div');
+    label.className = 'section-label';
+    label.textContent = '最近已决';
+    remoteApprovalListEl.append(label, ...settled.map((entry) => approvalRow(entry)));
+  }
+  updateApprovalClocks(remoteApprovalListEl);
+}
+
+async function submitRemoteApprovalDecision(approval: Approval, value: string, message: string): Promise<void> {
+  if (!approvalRemoteNode) {
+    approvalDetailStatusEl.textContent = '缺少节点信息，无法提交远程决定。';
+    return;
+  }
+  approvalSaving = true;
+  approvalDetailStatusEl.textContent = '提交中…';
+  approvalDetailOptionsEl.querySelectorAll('button').forEach((button) => { button.disabled = true; });
+  approvalDetailOptionsEl.querySelectorAll('input').forEach((input) => { input.disabled = true; });
+  approvalDetailActionsEl.querySelectorAll('button').forEach((button) => { button.disabled = true; });
+  approvalNoteEl.disabled = true;
+  try {
+    const answer = await service<{ command: RemoteCommand; approval: Approval }>(
+      'POST',
+      `/hub/admin/rooms/${encodeURIComponent(approvalRemoteNode)}/${encodeURIComponent(approval.roomId)}/approvals/${encodeURIComponent(approval.id)}/decide`,
+      {
+        value,
+        ...(message ? { message } : {}),
+        decisionId: newApprovalDecisionId(),
+        expectedVersion: approval.version,
+      },
+    );
+    approvalNoteEl.value = '';
+    approvalDetailStatusEl.textContent = `命令 ${answer.command.id} 已提交，等待节点回执…`;
+    const command = await watchRemoteCommand(answer.command, '审批决定');
+    if (command.status === 'succeeded') {
+      approvalDetailStatusEl.textContent = '节点已记录决定；正在刷新 Hub 副本…';
+      await sleepPanel(500);
+      await afterApprovalChange(approval.roomId, approval.id);
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const mirrored = remoteApprovals.find((entry) => entry.id === approval.id);
+        if (mirrored && mirrored.status !== 'pending') break;
+        await sleepPanel(800);
+        await afterApprovalChange(approval.roomId, approval.id);
+      }
+      if (approvalDetail?.id === approval.id && approvalDetail.status === 'pending') {
+        approvalDetailStatusEl.textContent = '节点已执行，Hub 副本仍待同步；稍后刷新。';
+      }
+    } else {
+      approvalDetailStatusEl.textContent = `未送达（${commandStatusLabel(command.status)}）${command.error ? `：${command.error}` : ''}`;
+      await refreshApprovalDetail();
+    }
+  } catch (error) {
+    approvalDetailStatusEl.textContent = remoteErrorMessage(error);
+    showBanner(remoteErrorMessage(error), 'warning');
+  } finally {
+    approvalSaving = false;
+    if (approvalDetail?.id === approval.id) {
+      renderApprovalDetail();
+      void refreshApprovalDetail();
+    }
+  }
+}
+
+// --- Remote connection settings --------------------------------------------
+
+let remoteDisconnectArmed = false;
+
+function renderRemoteStatusCard(nodeError = ''): void {
+  remoteStatusCardEl.replaceChildren();
+  const status = remoteStatus;
+  if (!status?.configured) {
+    remoteStatusCardEl.dataset.state = '';
+    const line = document.createElement('div');
+    line.className = 'remote-status-line';
+    line.textContent = '未连接远程 Hub。';
+    remoteStatusCardEl.append(line);
+    remoteDisconnectBtn.disabled = true;
+    return;
+  }
+  remoteStatusCardEl.dataset.state = status.healthy === false ? 'error' : 'ok';
+  const rows: Array<[string, string]> = [
+    ['状态', status.healthy === false ? '不可用' : '已连接'],
+    ['名称', status.name || '（未命名）'],
+    ['URL', status.url || ''],
+    ['节点', nodeError ? `读取失败：${nodeError}` : String(remoteNodes.length)],
+    ['最后检查', status.lastCheckedAt ? formatWhen(status.lastCheckedAt) : '尚未请求'],
+  ];
+  if (status.error && status.healthy === false) rows.push(['错误', remoteErrorMessage({ message: status.error })]);
+  for (const [label, value] of rows) {
+    const line = document.createElement('div');
+    line.className = 'remote-status-line';
+    const strong = document.createElement('strong');
+    strong.textContent = `${label}:`;
+    const text = document.createElement('span');
+    text.textContent = value;
+    line.append(strong, text);
+    remoteStatusCardEl.append(line);
+  }
+  remoteDisconnectBtn.disabled = false;
+}
+
+async function refreshRemoteSettings(): Promise<void> {
+  remoteSettingsStatusEl.textContent = '正在读取状态…';
+  remoteSettingsStatusEl.dataset.tone = '';
+  try {
+    remoteStatus = await service<RemoteStatus>('GET', '/hub/admin/status');
+    if (remoteStatus.configured) {
+      remoteUrlEl.value = remoteStatus.url ?? '';
+      remoteNameEl.value = remoteStatus.name ?? '';
+      remotePrivateEl.checked = remoteStatus.allowPrivateHttp === true;
+    }
+    let nodeError = '';
+    if (remoteStatus.configured) {
+      try {
+        const answer = await service<{ nodes: RemoteNode[] }>('GET', '/hub/admin/nodes');
+        remoteNodes = answer.nodes;
+      } catch (error) {
+        nodeError = remoteErrorMessage(error);
+      }
+    }
+    renderRemoteStatusCard(nodeError);
+    renderRemoteTopLabel();
+    remoteSettingsStatusEl.textContent = '';
+  } catch (error) {
+    remoteSettingsStatusEl.textContent = remoteErrorMessage(error);
+    remoteSettingsStatusEl.dataset.tone = 'error';
+  }
+}
+
+function openRemoteSettings(): void {
+  remoteDisconnectArmed = false;
+  remoteDisconnectBtn.textContent = '断开';
+  remoteSettingsReplace = '';
+  remoteSaveBtn.textContent = '保存并连接';
+  remoteSettingsStatusEl.textContent = '';
+  remoteSettingsStatusEl.dataset.tone = '';
+  remoteTokenEl.value = '';
+  remoteSettingsOverlayEl.classList.remove('hidden');
+  remoteSettingsCloseBtn.focus();
+  void refreshRemoteSettings();
+}
+
+function closeRemoteSettings(): void {
+  remoteSettingsOverlayEl.classList.add('hidden');
+  remoteTokenEl.value = '';
+}
+
+function remoteSettingsInput(): { url: string; token: string; name: string; allowPrivateHttp: boolean } {
+  return {
+    url: remoteUrlEl.value.trim(),
+    token: remoteTokenEl.value.trim(),
+    name: remoteNameEl.value.trim(),
+    allowPrivateHttp: remotePrivateEl.checked,
+  };
+}
+
+async function testRemoteConnection(): Promise<void> {
+  const input = remoteSettingsInput();
+  if (!input.url || !input.token) {
+    remoteSettingsStatusEl.textContent = '先填写 Hub URL 与 admin token。';
+    remoteSettingsStatusEl.dataset.tone = 'error';
+    return;
+  }
+  remoteTestBtn.disabled = true;
+  remoteSettingsStatusEl.textContent = '正在测试连接…';
+  remoteSettingsStatusEl.dataset.tone = '';
+  try {
+    const answer = await service<{ ok: true; nodeCount: number }>('POST', '/hub/admin/test', input);
+    remoteSettingsStatusEl.textContent = `连接成功 · ${answer.nodeCount} 个节点`;
+    remoteSettingsStatusEl.dataset.tone = 'success';
+    remoteSettingsReplace = '';
+    remoteSaveBtn.textContent = '保存并连接';
+  } catch (error) {
+    remoteSettingsStatusEl.textContent = remoteErrorMessage(error);
+    remoteSettingsStatusEl.dataset.tone = 'error';
+  } finally {
+    remoteTestBtn.disabled = false;
+  }
+}
+
+async function saveRemoteConnection(): Promise<void> {
+  const input = remoteSettingsInput();
+  if (!input.url || !input.token) {
+    remoteSettingsStatusEl.textContent = '先填写 Hub URL 与 admin token。';
+    remoteSettingsStatusEl.dataset.tone = 'error';
+    return;
+  }
+  if (remoteStatus?.configured && remoteStatus.url !== input.url && remoteSettingsReplace !== input.url) {
+    remoteSettingsReplace = input.url;
+    remoteSaveBtn.textContent = '确认替换并连接';
+    remoteSettingsStatusEl.textContent = `当前连接 ${remoteStatus.url}。再次点击「确认替换并连接」会断开当前 Hub 并保存新的 URL。`;
+    remoteSettingsStatusEl.dataset.tone = '';
+    return;
+  }
+  remoteSaveBtn.disabled = true;
+  remoteSettingsStatusEl.textContent = '正在验证并保存…';
+  remoteSettingsStatusEl.dataset.tone = '';
+  try {
+    const answer = await service<RemoteStatus & { nodeCount: number }>('POST', '/hub/admin/connect', {
+      ...input,
+      ...(remoteSettingsReplace === input.url ? { replace: true } : {}),
+    });
+    remoteStatus = answer;
+    remoteTokenEl.value = '';
+    remoteSettingsReplace = '';
+    remoteSaveBtn.textContent = '保存并连接';
+    remoteSettingsStatusEl.textContent = `已连接 · ${answer.nodeCount} 个节点`;
+    remoteSettingsStatusEl.dataset.tone = 'success';
+    remoteKey = '';
+    remoteNodeId = '';
+    remoteRoomId = '';
+    remoteDetail = null;
+    remoteApprovals = [];
+    remoteNodes = [];
+    remoteRooms = [];
+    closeRemoteSettings();
+    setMode('remote');
+    if (mode === 'remote') {
+      mode = 'remote';
+      applyModeChrome();
+      void openRemote();
+    }
+  } catch (error) {
+    remoteSettingsStatusEl.textContent = remoteErrorMessage(error);
+    remoteSettingsStatusEl.dataset.tone = 'error';
+  } finally {
+    remoteSaveBtn.disabled = false;
+  }
+}
+
+async function disconnectRemote(): Promise<void> {
+  if (!remoteDisconnectArmed) {
+    remoteDisconnectArmed = true;
+    remoteDisconnectBtn.textContent = '确认断开？';
+    return;
+  }
+  remoteDisconnectArmed = false;
+  remoteDisconnectBtn.textContent = '断开';
+  remoteDisconnectBtn.disabled = true;
+  try {
+    await service('POST', '/hub/admin/disconnect', {});
+    remoteStatus = { configured: false };
+    remoteNodes = [];
+    remoteRooms = [];
+    remoteNodeId = '';
+    remoteRoomId = '';
+    remoteKey = '';
+    remoteDetail = null;
+    remoteApprovals = [];
+    remoteInbox = [];
+    remoteInboxPending = 0;
+    updateRemoteBadge();
+    remoteTokenEl.value = '';
+    remoteUrlEl.value = '';
+    remoteNameEl.value = '';
+    remotePrivateEl.checked = false;
+    renderRemoteStatusCard();
+    renderRemoteTopLabel();
+    remoteSettingsStatusEl.textContent = '已断开；本地 token 已删除。服务端 token 仍然有效。';
+    remoteSettingsStatusEl.dataset.tone = 'success';
+    remoteBrowserEl.classList.remove('hidden');
+    remoteRoomPaneEl.classList.add('hidden');
+    renderRemoteBrowser();
+  } catch (error) {
+    remoteSettingsStatusEl.textContent = remoteErrorMessage(error);
+    remoteSettingsStatusEl.dataset.tone = 'error';
+  } finally {
+    remoteDisconnectBtn.disabled = !remoteStatus?.configured;
+  }
+}
+
+// --- Dangerous remote operations -------------------------------------------
+
+function closeRemoteConfirm(): void {
+  remoteConfirmOverlayEl.classList.add('hidden');
+  remoteConfirmAction = null;
+  remoteConfirmExpected = '';
+  remoteConfirmInputEl.value = '';
+  remoteConfirmRunBtn.disabled = true;
+  remoteConfirmHintEl.textContent = '';
+}
+
+function openRemoteConfirm(options: {
+  title: string;
+  body: string;
+  expected: string;
+  label: string;
+  hint: string;
+  run: () => Promise<void>;
+}): void {
+  remoteConfirmTitleEl.textContent = options.title;
+  remoteConfirmBodyEl.textContent = options.body;
+  remoteConfirmLabelEl.textContent = options.label;
+  remoteConfirmHintEl.textContent = options.hint;
+  remoteConfirmInputEl.value = '';
+  remoteConfirmRunBtn.disabled = true;
+  remoteConfirmAction = options.run;
+  remoteConfirmExpected = options.expected;
+  remoteConfirmOverlayEl.classList.remove('hidden');
+  remoteConfirmInputEl.focus();
+}
+
+async function runRemoteConfirm(): Promise<void> {
+  if (!remoteConfirmAction || remoteConfirmInputEl.value !== remoteConfirmExpected) return;
+  const action = remoteConfirmAction;
+  remoteConfirmRunBtn.disabled = true;
+  remoteConfirmHintEl.textContent = '执行中…';
+  try {
+    await action();
+    closeRemoteConfirm();
+  } catch (error) {
+    remoteConfirmHintEl.textContent = remoteErrorMessage(error);
+    remoteConfirmRunBtn.disabled = false;
+  }
+}
+
+function confirmRemoteRevoke(node: RemoteNode): void {
+  openRemoteConfirm({
+    title: '撤销节点',
+    body: `撤销 ${node.name} 的 node secret 并停止它的 Hub 同步。节点上的房间和数据不会被删除。`,
+    expected: node.name,
+    label: `输入节点名「${node.name}」确认`,
+    hint: '这是对远程节点的破坏性操作，输入准确名称后才能继续。',
+    run: async () => {
+      await service('POST', `/hub/admin/nodes/${encodeURIComponent(node.id)}/revoke`, {});
+      showRemoteNotice(`节点 ${node.name} 已撤销。`, 'warning');
+      await loadRemoteLists();
+    },
+  });
+}
+
+function confirmRemotePurge(room: RemoteRoom): void {
+  openRemoteConfirm({
+    title: '清除 Hub 副本',
+    body: `删除 Hub 上 #${room.name} 的消息、文档、工单和审批副本。节点上的房间仍是权威，不会被删除。`,
+    expected: room.name,
+    label: `输入房间名「${room.name}」确认`,
+    hint: 'Hub 上这个房间的存储副本会被删除；需要重新共享才能恢复。',
+    run: async () => {
+      await service('POST', `/hub/admin/rooms/${encodeURIComponent(room.nodeId)}/${encodeURIComponent(room.roomId)}/purge`, {
+        confirm: room.roomId,
+      });
+      showRemoteNotice(`Hub 副本 #${room.name} 已删除。`, 'warning');
+      if (remoteKey === `${remoteStatus?.url ?? ''}|${room.nodeId}|${room.roomId}`) leaveRemoteRoom();
+      await loadRemoteLists();
+    },
+  });
+}
+
 function scheduleSync(): void {
+  if (mode === 'remote') return;
   if (!prefsLoaded || syncTimer) return;
   syncTimer = window.setTimeout(() => {
     syncTimer = null;
@@ -3275,6 +4731,14 @@ async function boot(): Promise<void> {
     emptyEl.classList.remove('hidden');
     chatEl.classList.add('hidden');
     showBanner(errorMessage(error), 'error', () => { void boot(); });
+  }
+  // Remote status is best-effort: an unconfigured Hub must not affect local rooms.
+  try {
+    remoteStatus = await service<RemoteStatus>('GET', '/hub/admin/status');
+    renderRemoteTopLabel();
+    if (remoteStatus.configured) void loadRemoteInboxCount();
+  } catch {
+    remoteStatus = { configured: false };
   }
 }
 
@@ -3538,10 +5002,98 @@ approvalNoteEl.addEventListener('keydown', (event) => {
   }
 });
 
+// --- Remote Hub wiring ------------------------------------------------------
+
+modeLocalBtn.addEventListener('click', () => setMode('local'));
+modeRemoteBtn.addEventListener('click', () => setMode('remote'));
+remoteSettingsOpenBtn.addEventListener('click', openRemoteSettings);
+remoteSettingsBtn.addEventListener('click', openRemoteSettings);
+remoteRefreshBtn.addEventListener('click', () => {
+  remoteClearNotice();
+  void openRemote().catch((error) => showRemoteNotice(remoteErrorMessage(error), 'error'));
+});
+remoteBackBtn.addEventListener('click', leaveRemoteRoom);
+remoteRoomRefreshBtn.addEventListener('click', () => {
+  void (async () => {
+    try {
+      await loadRemoteRoom();
+      await loadRemoteRoomApprovals();
+    } catch (error) {
+      showRemoteNotice(remoteErrorMessage(error), 'error');
+    }
+  })();
+});
+remoteRoomPurgeBtn.addEventListener('click', () => {
+  if (remoteDetail) confirmRemotePurge(remoteDetail.room);
+});
+rtabChatBtn.addEventListener('click', () => setRemoteTab('chat'));
+rtabTicketsBtn.addEventListener('click', () => setRemoteTab('tickets'));
+rtabDocsBtn.addEventListener('click', () => setRemoteTab('docs'));
+rtabApprovalsBtn.addEventListener('click', () => setRemoteTab('approvals'));
+remoteSendBtn.addEventListener('click', () => { void sendRemoteMessage(); });
+remoteInputEl.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+    event.preventDefault();
+    void sendRemoteMessage();
+  }
+  if (event.key === 'Escape') remoteInputEl.blur();
+});
+remoteTicketRefreshBtn.addEventListener('click', () => {
+  void loadRemoteRoom().catch((error) => showRemoteNotice(remoteErrorMessage(error), 'error'));
+});
+remoteTicketNewBtn.addEventListener('click', () => showRemoteTicketEditor(true));
+remoteTicketCancelBtn.addEventListener('click', () => showRemoteTicketEditor(false));
+remoteTicketCreateBtn.addEventListener('click', () => { void createRemoteTicket(); });
+remoteDocRefreshBtn.addEventListener('click', () => {
+  void loadRemoteRoom().catch((error) => showRemoteNotice(remoteErrorMessage(error), 'error'));
+});
+remoteApprovalRefreshBtn.addEventListener('click', () => {
+  void loadRemoteRoomApprovals().catch((error) => showRemoteNotice(remoteErrorMessage(error), 'error'));
+});
+remoteInboxOpenBtn.addEventListener('click', openApprovals);
+remoteSettingsCloseBtn.addEventListener('click', closeRemoteSettings);
+remoteSettingsOverlayEl.addEventListener('click', (event) => {
+  if (event.target === remoteSettingsOverlayEl) closeRemoteSettings();
+});
+remoteTestBtn.addEventListener('click', () => { void testRemoteConnection(); });
+remoteSaveBtn.addEventListener('click', () => { void saveRemoteConnection(); });
+remoteDisconnectBtn.addEventListener('click', () => { void disconnectRemote(); });
+remoteTokenEl.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') {
+    event.preventDefault();
+    void saveRemoteConnection();
+  }
+});
+remoteConfirmRunBtn.addEventListener('click', () => { void runRemoteConfirm(); });
+remoteConfirmCancelBtn.addEventListener('click', closeRemoteConfirm);
+remoteConfirmCloseBtn.addEventListener('click', closeRemoteConfirm);
+remoteConfirmOverlayEl.addEventListener('click', (event) => {
+  if (event.target === remoteConfirmOverlayEl) closeRemoteConfirm();
+});
+remoteConfirmInputEl.addEventListener('input', () => {
+  remoteConfirmRunBtn.disabled = remoteConfirmInputEl.value !== remoteConfirmExpected;
+});
+remoteConfirmInputEl.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter' && !remoteConfirmRunBtn.disabled) {
+    event.preventDefault();
+    void runRemoteConfirm();
+  }
+});
+
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
   void (async () => {
     try {
+      if (mode === 'remote') {
+        if (!remoteStatus?.configured) return;
+        if (remoteKey) {
+          await loadRemoteRoom();
+          await loadRemoteRoomApprovals();
+        } else {
+          await loadRemoteLists();
+        }
+        return;
+      }
       const loaded = await refreshState();
       if (!loaded && selectedId && selectedId === loadedRoomId) await refreshMessages();
       void loadSessions(true).catch(() => undefined);
@@ -3590,6 +5142,14 @@ host.onReady((context) => {
 // The overlay starts hidden; make sure Escape also closes the new-room form.
 document.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape') return;
+  if (!remoteConfirmOverlayEl.classList.contains('hidden')) {
+    closeRemoteConfirm();
+    return;
+  }
+  if (!remoteSettingsOverlayEl.classList.contains('hidden')) {
+    closeRemoteSettings();
+    return;
+  }
   if (!approvalsOverlayEl.classList.contains('hidden')) {
     closeApprovals();
     return;

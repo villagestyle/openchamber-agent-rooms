@@ -10,8 +10,14 @@
   <div id="root">
     <div class="app">
       <div class="topbar">
+        <div class="mode-switch" role="group" aria-label="Connection mode">
+          <button id="mode-local" class="mode-btn active" type="button" aria-pressed="true">本地</button>
+          <button id="mode-remote" class="mode-btn" type="button" aria-pressed="false">远程 <span id="remote-badge" class="view-count"></span></button>
+        </div>
         <select id="room-select" class="room-select" aria-label="Room"></select>
         <button id="new-room" class="icon-btn" title="New room" aria-label="New room">+</button>
+        <span id="remote-top-label" class="remote-top-label muted hidden"></span>
+        <button id="remote-settings-open" class="icon-btn hidden" type="button" title="远程 Hub 设置" aria-label="Remote Hub settings">&#9881;</button>
       </div>
 
       <div id="new-room-form" class="new-room-form hidden">
@@ -102,6 +108,107 @@
             </div>
           </div>
           <div id="doc-list" class="doc-list"></div>
+        </div>
+      </div>
+
+      <div id="remote-view" class="remote-view hidden">
+        <div id="remote-browser" class="remote-browser">
+          <div class="remote-browser-head">
+            <div class="remote-browser-title">
+              <div id="remote-title" class="remote-title">远程 Hub</div>
+              <div id="remote-subtitle" class="muted"></div>
+            </div>
+            <div class="toolbar-actions">
+              <button id="remote-refresh" class="icon-btn" type="button" title="刷新远程列表" aria-label="Refresh remote Hub">&#8635;</button>
+              <button id="remote-settings" class="secondary" type="button">连接设置</button>
+            </div>
+          </div>
+          <div id="remote-notice" class="remote-notice hidden"></div>
+          <div id="remote-node-list" class="remote-node-list"></div>
+          <div id="remote-node-actions" class="remote-node-actions hidden"></div>
+          <div id="remote-room-list" class="remote-room-list"></div>
+        </div>
+
+        <div id="remote-room-panel" class="remote-room hidden">
+          <div class="remote-room-head">
+            <button id="remote-back" class="link-btn" type="button">← 返回远程列表</button>
+            <div class="remote-room-title">
+              <span id="remote-room-name" class="room-name"></span>
+              <span id="remote-room-meta" class="muted"></span>
+            </div>
+            <div class="toolbar-actions">
+              <button id="remote-room-refresh" class="icon-btn" type="button" title="刷新远程房间" aria-label="Refresh remote room">&#8635;</button>
+              <button id="remote-room-purge" class="link-btn danger" type="button">清除 Hub 副本</button>
+            </div>
+          </div>
+          <div id="remote-receipt" class="remote-receipt hidden" role="status" aria-live="polite"></div>
+          <div class="view-tabs" role="tablist" aria-label="Remote room views">
+            <button id="rtab-chat" class="view-tab active" type="button" role="tab" aria-selected="true">消息</button>
+            <button id="rtab-tickets" class="view-tab" type="button" role="tab" aria-selected="false">工单 <span id="remote-ticket-count" class="view-count"></span></button>
+            <button id="rtab-docs" class="view-tab" type="button" role="tab" aria-selected="false">文档 <span id="remote-doc-count" class="view-count"></span></button>
+            <button id="rtab-approvals" class="view-tab" type="button" role="tab" aria-selected="false">待批 <span id="remote-approval-count" class="view-count"></span></button>
+          </div>
+
+          <div id="rview-chat" class="view-pane">
+            <div id="remote-messages" class="messages" role="log" aria-live="polite"></div>
+            <div class="composer">
+              <textarea id="remote-input" rows="2" placeholder="以远程管理员身份发送消息…" maxlength="2000"></textarea>
+              <div class="send-row">
+                <span id="remote-hint" class="hint">消息经本地 service 代理发送；房间顶部显示命令回执。</span>
+                <button id="remote-send" class="primary" type="button">发送</button>
+              </div>
+            </div>
+          </div>
+
+          <div id="rview-tickets" class="view-pane hidden">
+            <div class="tickets-toolbar">
+              <span class="muted">远程工单。写入需要 Hub 与节点两处开关都打开。</span>
+              <div class="toolbar-actions">
+                <button id="remote-ticket-refresh" class="icon-btn" type="button" title="刷新工单" aria-label="Refresh remote tickets">&#8635;</button>
+                <button id="remote-ticket-new" class="primary" type="button">新建工单</button>
+              </div>
+            </div>
+            <div id="remote-ticket-editor" class="remote-ticket-editor hidden">
+              <input id="remote-ticket-title" class="search" placeholder="工单标题" maxlength="160" autocomplete="off">
+              <textarea id="remote-ticket-description" class="doc-textarea" placeholder="描述（可选）" maxlength="20000"></textarea>
+              <div class="send-row">
+                <select id="remote-ticket-priority" class="search ticket-filter" aria-label="Priority">
+                  <option value="normal">Normal</option>
+                  <option value="high">High</option>
+                  <option value="urgent">Urgent</option>
+                  <option value="low">Low</option>
+                </select>
+                <div class="toolbar-actions">
+                  <button id="remote-ticket-cancel" class="secondary" type="button">取消</button>
+                  <button id="remote-ticket-create" class="primary" type="button">提交命令</button>
+                </div>
+              </div>
+            </div>
+            <div id="remote-ticket-detail" class="remote-detail hidden"></div>
+            <div id="remote-tickets" class="remote-list"></div>
+          </div>
+
+          <div id="rview-docs" class="view-pane hidden">
+            <div class="docs-toolbar">
+              <span class="muted">远程文档（只读）</span>
+              <div class="toolbar-actions">
+                <button id="remote-doc-refresh" class="icon-btn" type="button" title="刷新文档" aria-label="Refresh remote documents">&#8635;</button>
+              </div>
+            </div>
+            <div id="remote-doc-detail" class="remote-detail hidden"></div>
+            <div id="remote-docs" class="remote-list"></div>
+          </div>
+
+          <div id="rview-approvals" class="view-pane hidden">
+            <div class="approvals-toolbar">
+              <span class="muted">远程待批。决定经 Hub 命令送达节点，回执显示在房间顶部。</span>
+              <div class="toolbar-actions">
+                <button id="remote-approval-refresh" class="icon-btn" type="button" title="刷新待批" aria-label="Refresh remote approvals">&#8635;</button>
+                <button id="remote-inbox-open" class="secondary" type="button">远程收件箱</button>
+              </div>
+            </div>
+            <div id="remote-approvals" class="remote-list"></div>
+          </div>
         </div>
       </div>
 
@@ -246,6 +353,58 @@
         <div class="send-row">
           <button id="hub-cancel" class="secondary" type="button">Cancel</button>
           <button id="hub-share" class="primary" type="button">Share room</button>
+        </div>
+      </div>
+
+      <div id="remote-settings-overlay" class="overlay remote-settings hidden" role="dialog" aria-modal="true" aria-label="Remote Hub settings">
+        <div class="overlay-head">
+          <strong>远程 Hub</strong>
+          <button id="remote-settings-close" class="icon-btn" type="button" aria-label="Close">&times;</button>
+        </div>
+        <div id="remote-status-card" class="remote-status-card"></div>
+        <label class="remote-field">
+          <span>Hub URL</span>
+          <input id="remote-url" class="search" type="url" placeholder="https://hub.example.com" autocomplete="off" spellcheck="false">
+        </label>
+        <label class="remote-field">
+          <span>Admin token</span>
+          <input id="remote-token" class="search" type="password" placeholder="只保存在本机 service 数据目录" autocomplete="off" autocapitalize="off" spellcheck="false">
+        </label>
+        <label class="remote-field">
+          <span>名称（可选）</span>
+          <input id="remote-name" class="search" type="text" maxlength="80" placeholder="例如：家里的 Hub" autocomplete="off">
+        </label>
+        <label class="remote-check">
+          <input id="remote-private" type="checkbox">
+          允许私网 HTTP（仅 loopback、10.x、172.16-31.x、192.168.x、CGNAT、IPv6 ULA）
+        </label>
+        <div id="remote-settings-status" class="hint remote-settings-status"></div>
+        <div class="send-row remote-settings-actions">
+          <button id="remote-disconnect" class="link-btn danger" type="button">断开</button>
+          <div class="toolbar-actions">
+            <button id="remote-test" class="secondary" type="button">测试连接</button>
+            <button id="remote-save" class="primary" type="button">保存并连接</button>
+          </div>
+        </div>
+        <div class="overlay-note">token 只写入本机 <code>hub-admin.json</code>（0600 / Windows ACL），面板不保存，也不会放进 localStorage、URL 或 DOM 属性。断开只删除本地副本，不吊销服务端 token。</div>
+      </div>
+
+      <div id="remote-confirm-overlay" class="overlay hidden" role="dialog" aria-modal="true" aria-label="Confirm remote action">
+        <div class="overlay-head">
+          <strong id="remote-confirm-title">确认</strong>
+          <button id="remote-confirm-close" class="icon-btn" type="button" aria-label="Close">&times;</button>
+        </div>
+        <div id="remote-confirm-body" class="hub-note"></div>
+        <label class="remote-field">
+          <span id="remote-confirm-label">输入名称确认</span>
+          <input id="remote-confirm-input" class="search" autocomplete="off" spellcheck="false">
+        </label>
+        <div class="send-row">
+          <span id="remote-confirm-hint" class="hint"></span>
+          <div class="toolbar-actions">
+            <button id="remote-confirm-cancel" class="secondary" type="button">取消</button>
+            <button id="remote-confirm-run" class="primary" type="button" disabled>确认</button>
+          </div>
         </div>
       </div>
 
