@@ -12,6 +12,16 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 
 import { createServiceHost, type JsonValue } from '@openchamber/sdk';
 
+import {
+  APPROVAL_ID_RE,
+  MAX_APPROVAL_BODY,
+  MAX_APPROVAL_EVENTS,
+  MAX_APPROVAL_MESSAGE,
+  MAX_APPROVAL_OPTION_LABEL,
+  MAX_APPROVAL_OPTION_VALUE,
+  MAX_APPROVAL_OPTIONS,
+  MAX_APPROVAL_TITLE,
+} from '../shared/approval-protocol.ts';
 import { startRemote } from './remote.ts';
 import {
   HubAdminError,
@@ -94,14 +104,6 @@ const TICKET_STATUSES = ['open', 'doing', 'blocked', 'done', 'cancelled'] as con
 const TICKET_PRIORITIES = ['low', 'normal', 'high', 'urgent'] as const;
 const APPROVALS_DIR = path.join(DATA_DIR, 'approvals');
 const MAX_APPROVALS_PER_ROOM = 500;
-const MAX_APPROVAL_TITLE = 200;
-const MAX_APPROVAL_BODY = 4_000;
-const MAX_APPROVAL_OPTIONS = 6;
-const MAX_APPROVAL_OPTION_VALUE = 80;
-const MAX_APPROVAL_OPTION_LABEL = 120;
-const MAX_APPROVAL_MESSAGE = 2_000;
-const MAX_APPROVAL_EVENTS = 200;
-const APPROVAL_ID_RE = /^a_[a-f0-9]{12}$/;
 const APPROVAL_KINDS = ['approval', 'inquiry'] as const;
 const APPROVAL_STATUSES = ['pending', 'approved', 'denied', 'answered', 'expired', 'cancelled'] as const;
 const APPROVAL_DEFAULT_TTL_MS = { approval: 24 * 60 * 60 * 1_000, inquiry: 72 * 60 * 60 * 1_000 };

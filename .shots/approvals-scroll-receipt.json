@@ -1,0 +1,365 @@
+{
+  "generatedAt": "2026-12-14T04:01:20.144Z",
+  "harness": {
+    "url": "http://127.0.0.1:8898",
+    "panel": "panel/index.html",
+    "scrollContainer": "#messages (overflow-y: auto)",
+    "note": "The panel root and body do not scroll; #messages is the feed scroll container. Each case places the card header near 35% of the viewport but at least 140px above the scroll bottom, so the measurement covers the in-place refresh path rather than the chat near-bottom sticky band (< 90px)."
+  },
+  "acceptance": {
+    "maxHeaderDeltaPx": 4,
+    "scrollTopMustNotReset": true,
+    "passed": true
+  },
+  "scrollContainer": {
+    "selector": "#messages",
+    "overflowY": "auto",
+    "documentScrollingElement": "html",
+    "documentScrollTop": 0,
+    "note": "The panel document itself does not scroll; scrollTop is read from #messages."
+  },
+  "cases": [
+    {
+      "viewport": {
+        "width": 480,
+        "height": 800
+      },
+      "action": "approve",
+      "approvalId": "a_eb4d29189a0c",
+      "scrollContainer": "#messages",
+      "approvalTitle": "回执 A：批准（480×800）",
+      "scroll": {
+        "desiredHeaderTop": 280,
+        "maxScrollTop": 1354,
+        "bottomGuardPx": 140,
+        "appliedScrollTop": 523,
+        "distanceToBottom": 831
+      },
+      "beforeFeed": {
+        "scrollTop": 523,
+        "headerTop": 280.3,
+        "distanceToBottom": 831,
+        "documentScrollTop": 0,
+        "status": "待批"
+      },
+      "before": {
+        "scrollContainer": "#messages",
+        "scrollContainerOverflowY": "auto",
+        "scrollTop": 523,
+        "headerTop": 280.3,
+        "headerHeight": 15.5,
+        "scrollHeight": 1856,
+        "clientHeight": 502,
+        "distanceToBottom": 831,
+        "documentScrollingElement": "html",
+        "documentScrollTop": 0,
+        "atTop": false,
+        "atBottom": false,
+        "nearBottom": false,
+        "status": "待批"
+      },
+      "after": {
+        "scrollContainer": "#messages",
+        "scrollContainerOverflowY": "auto",
+        "scrollTop": 523,
+        "headerTop": 280.3,
+        "headerHeight": 15.5,
+        "scrollHeight": 1876,
+        "clientHeight": 502,
+        "distanceToBottom": 851,
+        "documentScrollingElement": "html",
+        "documentScrollTop": 0,
+        "atTop": false,
+        "atBottom": false,
+        "nearBottom": false,
+        "status": "已批准"
+      },
+      "delta": {
+        "scrollTop": 0,
+        "headerTop": 0,
+        "cardTop": 0
+      },
+      "deltaFromFeed": {
+        "scrollTop": 0,
+        "headerTop": 0,
+        "cardTop": 0
+      },
+      "afterClose": {
+        "scrollTop": 523,
+        "headerTop": 280.3,
+        "documentScrollTop": 0,
+        "status": "已批准"
+      },
+      "deltaAfterClose": {
+        "scrollTop": 0,
+        "headerTop": 0,
+        "cardTop": 0
+      },
+      "screenshots": {
+        "beforeFeed": ".shots/approvals-scroll-480x800-approve-before.png",
+        "detailBefore": ".shots/approvals-scroll-480x800-approve-detail-before.png",
+        "detailAfter": ".shots/approvals-scroll-480x800-approve-detail-after.png",
+        "afterFeed": ".shots/approvals-scroll-480x800-approve-after.png"
+      },
+      "passed": true
+    },
+    {
+      "viewport": {
+        "width": 480,
+        "height": 800
+      },
+      "action": "answer",
+      "approvalId": "a_117114fad856",
+      "scrollContainer": "#messages",
+      "approvalTitle": "回执 B：回答（480×800）",
+      "scroll": {
+        "desiredHeaderTop": 280,
+        "maxScrollTop": 1374,
+        "bottomGuardPx": 140,
+        "appliedScrollTop": 783,
+        "distanceToBottom": 591
+      },
+      "beforeFeed": {
+        "scrollTop": 783,
+        "headerTop": 280.1,
+        "distanceToBottom": 591,
+        "documentScrollTop": 0,
+        "status": "待批"
+      },
+      "before": {
+        "scrollContainer": "#messages",
+        "scrollContainerOverflowY": "auto",
+        "scrollTop": 783,
+        "headerTop": 280.1,
+        "headerHeight": 15.5,
+        "scrollHeight": 1876,
+        "clientHeight": 502,
+        "distanceToBottom": 591,
+        "documentScrollingElement": "html",
+        "documentScrollTop": 0,
+        "atTop": false,
+        "atBottom": false,
+        "nearBottom": false,
+        "status": "待批"
+      },
+      "after": {
+        "scrollContainer": "#messages",
+        "scrollContainerOverflowY": "auto",
+        "scrollTop": 783,
+        "headerTop": 280.1,
+        "headerHeight": 15.5,
+        "scrollHeight": 1897,
+        "clientHeight": 502,
+        "distanceToBottom": 612,
+        "documentScrollingElement": "html",
+        "documentScrollTop": 0,
+        "atTop": false,
+        "atBottom": false,
+        "nearBottom": false,
+        "status": "已回答"
+      },
+      "delta": {
+        "scrollTop": 0,
+        "headerTop": 0,
+        "cardTop": 0
+      },
+      "deltaFromFeed": {
+        "scrollTop": 0,
+        "headerTop": 0,
+        "cardTop": 0
+      },
+      "afterClose": {
+        "scrollTop": 783,
+        "headerTop": 280.1,
+        "documentScrollTop": 0,
+        "status": "已回答"
+      },
+      "deltaAfterClose": {
+        "scrollTop": 0,
+        "headerTop": 0,
+        "cardTop": 0
+      },
+      "screenshots": {
+        "beforeFeed": ".shots/approvals-scroll-480x800-answer-before.png",
+        "detailBefore": ".shots/approvals-scroll-480x800-answer-detail-before.png",
+        "detailAfter": ".shots/approvals-scroll-480x800-answer-detail-after.png",
+        "afterFeed": ".shots/approvals-scroll-480x800-answer-after.png"
+      },
+      "passed": true
+    },
+    {
+      "viewport": {
+        "width": 1280,
+        "height": 900
+      },
+      "action": "approve",
+      "approvalId": "a_1c0bcb8dcb6f",
+      "scrollContainer": "#messages",
+      "approvalTitle": "回执 C：批准（1280×900）",
+      "scroll": {
+        "desiredHeaderTop": 315,
+        "maxScrollTop": 1295,
+        "bottomGuardPx": 140,
+        "appliedScrollTop": 1008,
+        "distanceToBottom": 287
+      },
+      "beforeFeed": {
+        "scrollTop": 1008,
+        "headerTop": 314.9,
+        "distanceToBottom": 287,
+        "documentScrollTop": 0,
+        "status": "待批"
+      },
+      "before": {
+        "scrollContainer": "#messages",
+        "scrollContainerOverflowY": "auto",
+        "scrollTop": 1008,
+        "headerTop": 314.9,
+        "headerHeight": 15.5,
+        "scrollHeight": 1897,
+        "clientHeight": 602,
+        "distanceToBottom": 287,
+        "documentScrollingElement": "html",
+        "documentScrollTop": 0,
+        "atTop": false,
+        "atBottom": false,
+        "nearBottom": false,
+        "status": "待批"
+      },
+      "after": {
+        "scrollContainer": "#messages",
+        "scrollContainerOverflowY": "auto",
+        "scrollTop": 1008,
+        "headerTop": 314.9,
+        "headerHeight": 15.5,
+        "scrollHeight": 1917,
+        "clientHeight": 602,
+        "distanceToBottom": 307,
+        "documentScrollingElement": "html",
+        "documentScrollTop": 0,
+        "atTop": false,
+        "atBottom": false,
+        "nearBottom": false,
+        "status": "已批准"
+      },
+      "delta": {
+        "scrollTop": 0,
+        "headerTop": 0,
+        "cardTop": 0
+      },
+      "deltaFromFeed": {
+        "scrollTop": 0,
+        "headerTop": 0,
+        "cardTop": 0
+      },
+      "afterClose": {
+        "scrollTop": 1008,
+        "headerTop": 314.9,
+        "documentScrollTop": 0,
+        "status": "已批准"
+      },
+      "deltaAfterClose": {
+        "scrollTop": 0,
+        "headerTop": 0,
+        "cardTop": 0
+      },
+      "screenshots": {
+        "beforeFeed": ".shots/approvals-scroll-1280x900-approve-before.png",
+        "detailBefore": ".shots/approvals-scroll-1280x900-approve-detail-before.png",
+        "detailAfter": ".shots/approvals-scroll-1280x900-approve-detail-after.png",
+        "afterFeed": ".shots/approvals-scroll-1280x900-approve-after.png"
+      },
+      "passed": true
+    },
+    {
+      "viewport": {
+        "width": 1280,
+        "height": 900
+      },
+      "action": "answer",
+      "approvalId": "a_d2d8c78e6359",
+      "scrollContainer": "#messages",
+      "approvalTitle": "回执 D：回答（1280×900）",
+      "scroll": {
+        "desiredHeaderTop": 315,
+        "maxScrollTop": 1315,
+        "bottomGuardPx": 140,
+        "appliedScrollTop": 1175,
+        "distanceToBottom": 140
+      },
+      "beforeFeed": {
+        "scrollTop": 1175,
+        "headerTop": 407.6,
+        "distanceToBottom": 140,
+        "documentScrollTop": 0,
+        "status": "待批"
+      },
+      "before": {
+        "scrollContainer": "#messages",
+        "scrollContainerOverflowY": "auto",
+        "scrollTop": 1175,
+        "headerTop": 407.6,
+        "headerHeight": 15.5,
+        "scrollHeight": 1917,
+        "clientHeight": 602,
+        "distanceToBottom": 140,
+        "documentScrollingElement": "html",
+        "documentScrollTop": 0,
+        "atTop": false,
+        "atBottom": false,
+        "nearBottom": false,
+        "status": "待批"
+      },
+      "after": {
+        "scrollContainer": "#messages",
+        "scrollContainerOverflowY": "auto",
+        "scrollTop": 1175,
+        "headerTop": 407.6,
+        "headerHeight": 15.5,
+        "scrollHeight": 1938,
+        "clientHeight": 602,
+        "distanceToBottom": 161,
+        "documentScrollingElement": "html",
+        "documentScrollTop": 0,
+        "atTop": false,
+        "atBottom": false,
+        "nearBottom": false,
+        "status": "已回答"
+      },
+      "delta": {
+        "scrollTop": 0,
+        "headerTop": 0,
+        "cardTop": 0
+      },
+      "deltaFromFeed": {
+        "scrollTop": 0,
+        "headerTop": 0,
+        "cardTop": 0
+      },
+      "afterClose": {
+        "scrollTop": 1175,
+        "headerTop": 407.6,
+        "documentScrollTop": 0,
+        "status": "已回答"
+      },
+      "deltaAfterClose": {
+        "scrollTop": 0,
+        "headerTop": 0,
+        "cardTop": 0
+      },
+      "screenshots": {
+        "beforeFeed": ".shots/approvals-scroll-1280x900-answer-before.png",
+        "detailBefore": ".shots/approvals-scroll-1280x900-answer-detail-before.png",
+        "detailAfter": ".shots/approvals-scroll-1280x900-answer-detail-after.png",
+        "afterFeed": ".shots/approvals-scroll-1280x900-answer-after.png"
+      },
+      "passed": true
+    }
+  ],
+  "summary": {
+    "cases": 4,
+    "passed": 4,
+    "maxHeaderDeltaPx": 0,
+    "maxScrollTopDeltaPx": 0
+  }
+}

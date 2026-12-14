@@ -25,7 +25,6 @@ import {
   REMOTE_PROTOCOL_VERSION,
   isCommandInput,
   type AuthorView,
-  type ApprovalView,
   type CommandInput,
   type CommandView,
   type DocSnapshot,
@@ -35,6 +34,7 @@ import {
   type SyncEventEnvelope,
   type TicketView,
 } from '../shared/remote-protocol.ts';
+import type { ApprovalView } from '../shared/approval-protocol.ts';
 
 const CONFIG_FILE = 'hub.json';
 const STATE_FILE = 'hub-state.json';
@@ -885,7 +885,10 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
             message: payload.message,
             decisionId: payload.decisionId,
             expectedVersion: payload.expectedVersion,
-            remote: { commandId: command.id },
+            remote: {
+              commandId: command.id,
+              ...(payload.sourceIp ? { ip: payload.sourceIp } : {}),
+            },
           },
         );
         await markExecuted(current, command.id);

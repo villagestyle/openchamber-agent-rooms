@@ -5,6 +5,30 @@
 // ticket assignees, so a leaked Hub snapshot cannot be used to address a local
 // session directly.
 
+// Approval wire types live in shared/approval-protocol.ts so the node and the
+// Hub cannot drift apart. This file re-exports them and only adds the sync and
+// command envelopes that reference them.
+import {
+  isApprovalDecidePayload,
+  type ApprovalDecidePayload,
+  type ApprovalView,
+} from './approval-protocol.ts';
+
+export type {
+  ApprovalDecidePayload,
+  ApprovalEvent,
+  ApprovalKind,
+  ApprovalOption,
+  ApprovalStatus,
+  ApprovalView,
+} from './approval-protocol.ts';
+export {
+  isApprovalDecidePayload,
+  isApprovalKind,
+  isApprovalStatus,
+  isApprovalView,
+} from './approval-protocol.ts';
+
 export const REMOTE_PROTOCOL_VERSION = 1;
 export const HUB_API_PREFIX = '/v1';
 export const MAX_SYNC_EVENTS_PER_BATCH = 200;
@@ -29,8 +53,6 @@ export type TicketPriority = 'low' | 'normal' | 'high' | 'urgent';
 export type TicketEventKind = 'created' | 'assigned' | 'unassigned' | 'status' | 'priority' | 'comment' | 'edited';
 export type DocFormat = 'markdown' | 'text';
 export type CommandStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'rejected' | 'expired';
-export type ApprovalKind = 'approval' | 'inquiry';
-export type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'answered' | 'expired' | 'cancelled';
 
 export type AuthorView = {
   kind: 'agent' | 'user' | 'system';
@@ -124,47 +146,6 @@ export type TicketView = {
   events: TicketEventView[];
 };
 
-export type ApprovalOptionView = {
-  value: string;
-  label: string;
-};
-
-export type ApprovalDecisionView = {
-  by: { kind: 'user' | 'remote-admin'; handle: 'you' };
-  at: number;
-  value: string;
-  message?: string;
-  source: 'panel' | 'hub';
-  ip?: string;
-  commandId?: string;
-  decisionId: string;
-};
-
-export type ApprovalEventView = {
-  ts: number;
-  kind: 'created' | 'decided' | 'expired' | 'cancelled';
-  by: string;
-  text?: string;
-};
-
-export type ApprovalView = {
-  id: string;
-  roomId: string;
-  kind: ApprovalKind;
-  status: ApprovalStatus;
-  title: string;
-  body: string;
-  options: ApprovalOptionView[];
-  requestedBy: { handle: string };
-  assignee: { handle: string };
-  decision?: ApprovalDecisionView;
-  expiresAt: number;
-  version: number;
-  events: ApprovalEventView[];
-  createdAt: number;
-  updatedAt: number;
-};
-
 export type SessionRuntimeView = {
   handle: string;
   status: RuntimeStatus;
@@ -222,14 +203,6 @@ export type TicketUpdatePayload = {
   assignee?: string | null;
   comment?: string;
   expectedUpdatedAt?: number;
-};
-
-export type ApprovalDecidePayload = {
-  approvalId: string;
-  value: string;
-  message?: string;
-  decisionId: string;
-  expectedVersion?: number;
 };
 
 export type CommandInput =
@@ -322,19 +295,6 @@ export function isDocFormat(value: unknown): value is DocFormat {
   return value === 'markdown' || value === 'text';
 }
 
-export function isApprovalKind(value: unknown): value is ApprovalKind {
-  return value === 'approval' || value === 'inquiry';
-}
-
-export function isApprovalStatus(value: unknown): value is ApprovalStatus {
-  return value === 'pending'
-    || value === 'approved'
-    || value === 'denied'
-    || value === 'answered'
-    || value === 'expired'
-    || value === 'cancelled';
-}
-
 function isStringArray(value: unknown, maxItem = 200): value is string[] {
   return Array.isArray(value)
     && value.length <= 50
@@ -378,51 +338,6 @@ function isTicketUpdatePayload(value: unknown): value is TicketUpdatePayload {
     || value.priority !== undefined
     || value.assignee !== undefined
     || value.comment !== undefined;
-}
-
-function isApprovalDecisionView(value: unknown): value is ApprovalDecisionView {
-  if (!isRecord(value)) return false;
-  if (!isRecord(value.by) || (value.by.kind !== 'user' && value.by.kind !== 'remote-admin')) return false;
-  if (value.by.handle !== 'you') return false;
-  if (typeof value.at !== 'number' || !Number.isFinite(value.at)) return false;
-  if (typeof value.value !== 'string' || !value.value || value.value.length > 500) return false;
-  if (value.message !== undefined && (typeof value.message !== 'string' || value.message.length > 2000)) return false;
-  if (value.source !== 'panel' && value.source !== 'hub') return false;
-  if (value.ip !== undefined && (typeof value.ip !== 'string' || value.ip.length > 80)) return false;
-  if (value.commandId !== undefined && (typeof value.commandId !== 'string' || value.commandId.length > 120)) return false;
-  return typeof value.decisionId === 'string' && value.decisionId.length > 0 && value.decisionId.length <= 120;
-}
-
-export function isApprovalView(value: unknown): value is ApprovalView {
-  if (!isRecord(value)) return false;
-  if (typeof value.id !== 'string' || !value.id) return false;
-  if (typeof value.roomId !== 'string' || !value.roomId) return false;
-  if (!isApprovalKind(value.kind) || !isApprovalStatus(value.status)) return false;
-  if (typeof value.title !== 'string' || !value.title || value.title.length > 200) return false;
-  if (typeof value.body !== 'string' || value.body.length > 4000) return false;
-  if (!Array.isArray(value.options) || value.options.length > 6) return false;
-  for (const option of value.options) {
-    if (!isRecord(option) || typeof option.value !== 'string' || typeof option.label !== 'string') return false;
-  }
-  if (!isRecord(value.requestedBy) || typeof value.requestedBy.handle !== 'string') return false;
-  if (!isRecord(value.assignee) || typeof value.assignee.handle !== 'string') return false;
-  if (value.decision !== undefined && !isApprovalDecisionView(value.decision)) return false;
-  if (typeof value.expiresAt !== 'number' || typeof value.version !== 'number') return false;
-  if (!Array.isArray(value.events) || value.events.length > 200) return false;
-  for (const event of value.events) {
-    if (!isRecord(event) || typeof event.ts !== 'number' || typeof event.kind !== 'string' || typeof event.by !== 'string') return false;
-  }
-  return typeof value.createdAt === 'number' && typeof value.updatedAt === 'number';
-}
-
-function isApprovalDecidePayload(value: unknown): value is ApprovalDecidePayload {
-  if (!isRecord(value)) return false;
-  if (typeof value.approvalId !== 'string' || !value.approvalId) return false;
-  if (typeof value.value !== 'string' || !value.value.trim() || value.value.length > 500) return false;
-  if (value.message !== undefined && (typeof value.message !== 'string' || value.message.length > 2000)) return false;
-  if (typeof value.decisionId !== 'string' || !value.decisionId.trim() || value.decisionId.length > 120) return false;
-  if (value.expectedVersion !== undefined && (typeof value.expectedVersion !== 'number' || !Number.isFinite(value.expectedVersion))) return false;
-  return true;
 }
 
 export function isCommandInput(value: unknown): value is CommandInput {
