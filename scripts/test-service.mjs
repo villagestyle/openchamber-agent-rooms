@@ -232,11 +232,14 @@ const main = async () => {
       assert.deepEqual(response.json?.rooms, []);
       const wake = response.json?.wake;
       assert.ok(wake, 'missing wake view');
-      assert.equal(wake.limit, 50);
+      assert.equal(wake.limit, 70);
       assert.equal(wake.used, 0);
       assert.equal(wake.skipped, 0);
-      assert.deepEqual(wake.agent, { used: 0, limit: 40 });
+      assert.deepEqual(wake.agent, { used: 0, limit: 50 });
       assert.deepEqual(wake.human, { used: 0, limit: 10 });
+      assert.deepEqual(wake.force, { used: 0, limit: 10 });
+      assert.deepEqual(wake.total, { used: 0, limit: 70 });
+      assert.deepEqual(wake.pending, []);
       assert.ok(Number.isFinite(wake.resetAt) && wake.resetAt > Date.now(), `unexpected resetAt: ${wake.resetAt}`);
       assert.ok(Array.isArray(response.json?.leads), 'missing leads in /state');
       assert.ok(response.json.leads.includes('ses_aaaa'), 'the test lead ses_aaaa is missing');
@@ -775,6 +778,19 @@ const main = async () => {
       });
       assertStatus(badPriority, 400);
       assert.match(String(badPriority.json?.error), /Priority must be one of/);
+    });
+
+    await check('POST /rooms/:id/wake validates the room, method, session and membership', async () => {
+      const unknown = await api('POST', '/rooms/r_missing/wake', { body: { sessionId: 'ses_aaaa' } });
+      assertStatus(unknown, 404);
+      const wrongMethod = await api('GET', `/rooms/${roomId()}/wake`);
+      assertStatus(wrongMethod, 404);
+      const blank = await api('POST', `/rooms/${roomId()}/wake`, { body: {} });
+      assertStatus(blank, 400);
+      assert.match(String(blank.json?.error), /sessionId is required/);
+      const foreign = await api('POST', `/rooms/${roomId()}/wake`, { body: { sessionId: 'ses_nothere' } });
+      assertStatus(foreign, 400);
+      assert.match(String(foreign.json?.error), /not a member of this room/);
     });
 
     await check('POST /rooms invalid JSON -> 400 with error field', async () => {

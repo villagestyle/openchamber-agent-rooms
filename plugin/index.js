@@ -20,6 +20,7 @@ const VERSION = 1;
 const DATA_DIR = process.env.OPENCHAMBER_AGENT_ROOMS_DIR?.trim()
   || path.join(os.homedir(), '.openchamber-agent-rooms');
 const ROOMS_FILE = path.join(DATA_DIR, 'rooms.json');
+const WAKE_FILE = path.join(DATA_DIR, 'wake-state.json');
 const MESSAGES_DIR = path.join(DATA_DIR, 'messages');
 const WORKSPACE_DIR = path.join(DATA_DIR, 'workspace');
 const TICKETS_DIR = path.join(DATA_DIR, 'tickets');
@@ -488,6 +489,147 @@ function parseMentions(text, explicit, room) {
     if (handle) found.add(handle);
   }
   return [...found];
+}
+
+// ---------------------------------------------------------------------------
+// Wake receipts for room_post
+//
+// The tool must not say "woken" when the service only queued the mention. The
+// service keeps its queues in wake-state.json: a message is pending until
+// sessions.send succeeded, and a full pool is visible as used >= limit. wake
+// now waits briefly for the force debounce, so a healthy delivery can be
+// reported as delivered; everything else is reported honestly as scheduled or
+// queued.
+
+const MAX_WAKE_TARGETS = 12;
+const WAKE_POOL_LIMITS = { agent: 50, human: 10, force: 10 };
+const WAKE_RECEIPT_WAIT_MS = (() => {
+  const raw = Number(process.env.OPENCHAMBER_AGENT_ROOMS_RECEIPT_MS);
+  return Number.isFinite(raw) && raw >= 250 ? Math.min(raw, 30_000) : 6_000;
+})();
+
+const wakeClock = (ts) => new Date(ts).toLocaleTimeString([], {
+  hour: '2-digit',
+  minute: '2-digit',
+  hour12: false,
+});
+
+async function readWakeState() {
+  try {
+    const raw = await fs.readFile(WAKE_FILE, 'utf8');
+    const parsed = JSON.parse(raw);
+    if (!parsed || parsed.v !== VERSION) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function wakePoolFull(state, pool) {
+  const used = Number(state?.budget?.[pool]);
+  return Number.isFinite(used) && used >= WAKE_POOL_LIMITS[pool];
+}
+
+function pendingRefsFor(state, roomId, sessionIds) {
+  const refs = [];
+  for (const sessionId of sessionIds) {
+    const list = state?.pending?.[sessionId];
+    if (!Array.isArray(list)) continue;
+    for (const ref of list) if (ref?.roomId === roomId) refs.push({ sessionId, ...ref });
+  }
+  return refs;
+}
+
+function retryAtFor(state, attempts) {
+  if (!state) return undefined;
+  const start = Number(state.budget?.windowStart);
+  if (!Number.isFinite(start)) return undefined;
+  if (attempts > 0) return Date.now() + Math.min(60_000, WAKE_RETRY_BASE_MS * 2 ** Math.max(0, attempts - 1));
+  return start + 3_600_000;
+}
+
+const WAKE_RETRY_BASE_MS = 5_000;
+
+async function wakeReceipt({ room, message, targetMembers, wakeNow }) {
+  const pool = wakeNow ? 'force' : 'agent';
+  const sessionIds = targetMembers.map((member) => member.sessionId);
+  const initial = await readWakeState();
+  const initialRefs = pendingRefsFor(initial, room.id, sessionIds);
+  const base = {
+    status: 'scheduled',
+    pool,
+    queuedCount: initialRefs.length,
+    retryAt: wakeNow ? undefined : Date.now() + 30_000,
+  };
+  if (initial && wakePoolFull(initial, pool)) {
+    return {
+      status: 'queued',
+      pool,
+      queuedCount: Math.max(initialRefs.length, targetMembers.length),
+      retryAt: retryAtFor(initial, 0),
+      reason: `${pool}-budget`,
+    };
+  }
+  if (!wakeNow) return base;
+
+  let seen = false;
+  let latest = initial;
+  const deadline = Date.now() + WAKE_RECEIPT_WAIT_MS;
+  while (Date.now() < deadline) {
+    const state = await readWakeState() ?? latest;
+    latest = state;
+    const refs = pendingRefsFor(state, room.id, sessionIds);
+    const mine = refs.some((ref) => ref.id === message.id);
+    if (mine) seen = true;
+    // Pending refs are removed only after the host accepted the prompt and the
+    // target left idle, so gone-after-seen is a real delivery receipt.
+    else if (seen) {
+      return { status: 'delivered', pool, queuedCount: 0 };
+    }
+    const attempts = refs.reduce((max, ref) => Math.max(max, Number(ref.attempts) || 0), 0);
+    if (mine && (wakePoolFull(state, pool) || attempts > 0)) {
+      return {
+        status: 'queued',
+        pool,
+        queuedCount: refs.length,
+        retryAt: retryAtFor(state, attempts),
+        reason: attempts > 0 ? 'send-failed' : `${pool}-budget`,
+      };
+    }
+    await sleep(150);
+  }
+  const refs = pendingRefsFor(latest, room.id, sessionIds);
+  if (seen) {
+    const attempts = refs.reduce((max, ref) => Math.max(max, Number(ref.attempts) || 0), 0);
+    return {
+      status: 'queued',
+      pool,
+      queuedCount: refs.length,
+      retryAt: retryAtFor(latest, attempts),
+      reason: attempts > 0 ? 'send-failed' : `${pool}-budget`,
+    };
+  }
+  // The service has not scanned the message yet. It is not delivered; call it
+  // scheduled until a pending ref or a delivery can be observed.
+  return { ...base, queuedCount: refs.length };
+}
+
+function wakeReceiptText(receipt, targets) {
+  const who = targets.map((handle) => `@${handle}`).join(', ');
+  if (receipt.status === 'delivered') {
+    return `Wake receipt: delivered. 已唤醒 ${who}（${receipt.pool} 池）。`;
+  }
+  if (receipt.status === 'scheduled') {
+    return `Wake receipt: scheduled. 将在 ${receipt.pool === 'force' ? 2 : 30}s 内尝试唤醒 ${who}；尚未送达。`;
+  }
+  const when = receipt.retryAt ? wakeClock(receipt.retryAt) : '';
+  const reason = receipt.reason === 'recipient-limit'
+    ? `超过单条消息 ${MAX_WAKE_TARGETS} 个唤醒目标的上限，${receipt.queuedCount} 个目标未排队；房间 notice 已记录明细`
+    : receipt.reason === 'send-failed'
+      ? '上次投递未成功，服务会按退避重试'
+      : `${receipt.reason ?? `${receipt.pool}-budget`} 池已满`;
+  const retry = when ? `预计 ${when} 重试，` : '';
+  return `Wake receipt: queued. 已排队，${retry}不是已送达。原因：${reason}。打开面板房间头部点「Wake now」可立即唤醒。`;
 }
 
 function memberList(room) {
@@ -1222,7 +1364,7 @@ const tools = [
   },
   {
     name: 'room_post',
-    description: 'Post a short message to a shared agent room. Members mentioned with @handle (or in mentions) are woken with a short prompt telling them to read the room. Mention the human with @user (aliases: @you, @human); their panel highlights the message and no session wake is used. Document ids written in the text are stored as citation snapshots; pass docs for title-only references. Use room_read first to catch up. For documents longer than 2,000 characters, use room_doc_write and post a short note with the document id instead.',
+    description: 'Post a short message to a shared agent room. Members mentioned with @handle (or in mentions) are woken with a short prompt telling them to read the room. Mention the human with @user (aliases: @you, @human); their panel highlights the message and no session wake is used. The reply includes a wake receipt (delivered, scheduled or queued with a retry time); tell the user the truth when it is queued. Document ids written in the text are stored as citation snapshots; pass docs for title-only references. Use room_read first to catch up. For documents longer than 2,000 characters, use room_doc_write and post a short note with the document id instead.',
     input: {
       type: 'object',
       properties: {
@@ -1230,6 +1372,7 @@ const tools = [
         text: { type: 'string', description: 'Message text, 1-2000 characters. Mention members as @handle; mention the human with @user. Document ids in the text are cited automatically. Longer content belongs in room_doc_write.' },
         mentions: { type: 'array', items: { type: 'string' }, description: 'Optional handles to wake, in addition to @handles in the text. Use "everyone" for all members; use "user" to address the human without a wake.' },
         docs: { type: 'array', items: { type: 'string' }, description: 'Optional document ids or exact titles to cite, up to 8. Ids already in the text are extracted automatically.' },
+        wake: { type: 'string', enum: ['now'], description: 'Use "now" only when the user explicitly asks to wake the mentioned sessions immediately or to resend a queued wake. It skips the 30s agent coalescing window and spends the force pool (10/hour); "everyone" is not allowed with it.' },
       },
       required: ['room', 'text'],
       additionalProperties: false,
@@ -1242,6 +1385,10 @@ const tools = [
       if (text.length > MAX_CHAT_TEXT) {
         return fail(`text is longer than ${MAX_CHAT_TEXT} characters. Store it with room_doc_write and post a short note with the document id instead.`);
       }
+      if (input?.wake !== undefined && input.wake !== 'now') {
+        return fail('wake must be "now" when set.');
+      }
+      const wakeNow = input?.wake === 'now';
       const result = await withStore(async (store) => {
         const room = findRoom(store, input?.room);
         if (!room) return { missing: true };
@@ -1258,21 +1405,24 @@ const tools = [
         const mentions = desired.filter((handle) => (
           handle === 'everyone' || handle === humanHandle || known.has(handle)
         ));
+        if (wakeNow && mentions.includes('everyone')) return { wakeEveryone: true, room };
         const unknown = desired.filter((handle) => (
           handle !== 'everyone' && handle !== humanHandle && !known.has(handle)
         ));
+        const targets = mentions.includes('everyone')
+          ? room.members.filter((entry) => entry.sessionId !== sessionId).map((entry) => entry.handle)
+          : mentions.filter((handle) => handle !== member.handle && handle !== humanHandle);
+        if (wakeNow && !targets.length) return { wakeNoTargets: true, room };
         const message = messageFor(
           room,
           { kind: 'agent', sessionId, handle: member.handle },
           text,
           mentions,
         );
+        if (wakeNow) message.wake = 'now';
         if (cited.refs.length) message.docRefs = cited.refs;
         await appendMessage(room.id, message);
         member.lastReadAt = Math.max(member.lastReadAt, message.ts);
-        const targets = mentions.includes('everyone')
-          ? room.members.filter((entry) => entry.sessionId !== sessionId).map((entry) => entry.handle)
-          : mentions.filter((handle) => handle !== member.handle && handle !== humanHandle);
         return {
           room,
           member,
@@ -1288,12 +1438,37 @@ const tools = [
       if (result.notMember) {
         return fail(`this session is not a member of #${result.room.name}. Ask the room's lead to add it with room_add.`);
       }
+      if (result.wakeEveryone) {
+        return fail('wake:"now" cannot be combined with everyone; mention each agent that must be woken now.');
+      }
+      if (result.wakeNoTargets) {
+        return fail('wake:"now" needs at least one agent member mentioned; nobody else can be force-woken.');
+      }
       if (result.tooManyDocs) return fail(`docs is limited to ${MAX_DOC_REFS} documents.`);
       if (result.missingDoc) {
         return fail(`no document matches "${result.missingDoc}" in #${result.room.name}. Use room_docs to list them.`);
       }
+      const targetMembers = result.targets
+        .map((handle) => result.room.members.find((entry) => entry.handle === handle))
+        .filter(Boolean);
+      let receipt = null;
+      if (targetMembers.length > MAX_WAKE_TARGETS) {
+        receipt = {
+          status: 'queued',
+          pool: wakeNow ? 'force' : 'agent',
+          queuedCount: targetMembers.length - MAX_WAKE_TARGETS,
+          reason: 'recipient-limit',
+        };
+      } else if (targetMembers.length) {
+        receipt = await wakeReceipt({
+          room: result.room,
+          message: result.message,
+          targetMembers,
+          wakeNow,
+        });
+      }
       const wake = result.targets.length
-        ? `Mentioned: ${result.targets.map((handle) => `@${handle}`).join(', ')} — the rooms service will wake them shortly.`
+        ? `Mentioned: ${result.targets.map((handle) => `@${handle}`).join(', ')}. ${receipt ? wakeReceiptText(receipt, result.targets) : ''}`
         : result.humanMentioned
           ? 'No agents were mentioned.'
           : 'No members were mentioned; nobody will be woken.';
@@ -1309,7 +1484,8 @@ const tools = [
       const unknown = result.unknown.length
         ? `\nNot in the room: ${result.unknown.map((handle) => `@${handle}`).join(', ')}.`
         : '';
-      return ok(`Posted to #${result.room.name} as @${result.member.handle} (message ${result.message.id}).\n${wake}${human}${cited}${unresolved}${unknown}`);
+      const receiptLine = receipt ? `\nWake receipt: ${JSON.stringify(receipt)}` : '';
+      return ok(`Posted to #${result.room.name} as @${result.member.handle} (message ${result.message.id}).\n${wake}${human}${cited}${unresolved}${unknown}${receiptLine}`);
     },
   },
   {

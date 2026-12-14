@@ -13,6 +13,8 @@ type RoomMessage = {
   docRefs?: DocRef[];
   topic?: string;
   approvalId?: string;
+  notice?: boolean;
+  wake?: 'now';
 };
 type Member = { sessionId: string; handle: string; joinedAt: number };
 type Room = {
@@ -177,6 +179,16 @@ type RemoteCommand = {
   result?: unknown;
   error?: string;
 };
+type WakePending = {
+  roomId: string;
+  sessionId: string;
+  handle: string;
+  count: number;
+  oldestAt: number;
+  nextAt: number;
+  attempts?: number;
+  failed?: boolean;
+};
 type WakeView = {
   limit: number;
   used: number;
@@ -184,6 +196,9 @@ type WakeView = {
   skipped: number;
   agent: { used: number; limit: number };
   human: { used: number; limit: number };
+  force: { used: number; limit: number };
+  total: { used: number; limit: number };
+  pending: WakePending[];
 };
 type StateAnswer = {
   rooms: Room[];
@@ -496,7 +511,7 @@ function toastError(error: unknown): void {
   showBanner(errorMessage(error), 'error', () => { void boot(); });
 }
 
-function showBanner(message: string, tone: 'warning' | 'error' = 'warning', retry?: () => void): void {
+function showBanner(message: string, tone: 'warning' | 'error' | 'success' = 'warning', retry?: () => void): void {
   if (bannerTimer) {
     window.clearTimeout(bannerTimer);
     bannerTimer = null;
@@ -514,8 +529,8 @@ function showBanner(message: string, tone: 'warning' | 'error' = 'warning', retr
   }
   banner.dataset.tone = tone;
   banner.classList.remove('hidden');
-  if (tone === 'warning') {
-    bannerTimer = window.setTimeout(() => hideBanner(), 12_000);
+  if (tone !== 'error') {
+    bannerTimer = window.setTimeout(() => hideBanner(), tone === 'success' ? 4_000 : 12_000);
   }
 }
 
@@ -526,6 +541,314 @@ function hideBanner(): void {
     window.clearTimeout(bannerTimer);
     bannerTimer = null;
   }
+}
+
+// ---------------------------------------------------------------------------
+// Queue chip, room banner and the human "Wake now" button
+//
+// The panel HTML and stylesheet belong to the released package, so this block
+// creates its elements and its small style sheet from the panel script itself.
+// The chip is always in the room header; the banner sits above the message
+// feed (never a toast over it); neither moves the scroll position on its own.
+
+const wakeStyleEl = document.createElement('style');
+wakeStyleEl.textContent = `
+.wake-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid color-mix(in oklab, var(--oc-warning, #d69e2e) 50%, transparent);
+  border-radius: 999px;
+  background: color-mix(in oklab, var(--oc-warning, #d69e2e) 15%, transparent);
+  color: var(--oc-fg, inherit);
+  font: inherit;
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.wake-chip:hover { background: color-mix(in oklab, var(--oc-warning, #d69e2e) 24%, transparent); }
+.wake-chip:focus-visible { outline: 2px solid var(--oc-focus, #0969da); outline-offset: 2px; }
+.wake-panel {
+  margin-top: 6px;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  border: 1px solid color-mix(in oklab, var(--oc-warning, #d69e2e) 40%, transparent);
+  border-radius: var(--oc-radius, 8px);
+  background: color-mix(in oklab, var(--oc-warning, #d69e2e) 8%, transparent);
+}
+.wake-entry { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.wake-entry-info { min-width: 0; font-size: 0.75rem; color: var(--oc-fg, inherit); }
+.wake-entry-info b { font-weight: 600; }
+.wake-now {
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 14px;
+  border: 1px solid color-mix(in oklab, var(--oc-warning, #d69e2e) 65%, transparent);
+  border-radius: 8px;
+  background: color-mix(in oklab, var(--oc-warning, #d69e2e) 22%, transparent);
+  color: var(--oc-fg, inherit);
+  font: inherit;
+  font-size: 0.8125rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.wake-now:disabled { opacity: 0.6; cursor: progress; }
+.wake-now:focus-visible { outline: 2px solid var(--oc-focus, #0969da); outline-offset: 2px; }
+.wake-banner {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  padding: 7px 10px;
+  border-left: 3px solid var(--oc-warning, #d69e2e);
+  background: color-mix(in oklab, var(--oc-warning, #d69e2e) 12%, transparent);
+  font-size: 0.8125rem;
+}
+.wake-banner-text { flex: 1 1 auto; min-width: 0; }
+.msg.system.notice { align-items: stretch; }
+.msg.system.notice .text {
+  padding: 7px 10px;
+  border-left: 3px solid var(--oc-warning, #d69e2e);
+  border-radius: 6px;
+  background: color-mix(in oklab, var(--oc-warning, #d69e2e) 13%, transparent);
+  color: var(--oc-fg, inherit);
+  font-size: 0.75rem;
+  text-align: left;
+}
+`;
+document.head.append(wakeStyleEl);
+
+const chatHeadEl = document.querySelector<HTMLDivElement>('.chat-head');
+const headActionsEl = document.querySelector<HTMLDivElement>('.head-actions');
+const wakeChipEl = document.createElement('button');
+wakeChipEl.type = 'button';
+wakeChipEl.className = 'wake-chip hidden';
+wakeChipEl.setAttribute('aria-expanded', 'false');
+wakeChipEl.setAttribute('aria-label', 'Queued wakes in this room');
+wakeChipEl.addEventListener('click', () => {
+  const open = wakeChipEl.getAttribute('aria-expanded') === 'true';
+  wakeChipEl.setAttribute('aria-expanded', String(!open));
+  wakePanelEl.classList.toggle('hidden', open);
+});
+headActionsEl?.append(wakeChipEl);
+
+const wakePanelEl = document.createElement('div');
+wakePanelEl.className = 'wake-panel hidden';
+wakePanelEl.setAttribute('role', 'group');
+wakePanelEl.setAttribute('aria-label', 'Queued wakes');
+chatHeadEl?.append(wakePanelEl);
+
+const wakeBannerEl = document.createElement('div');
+wakeBannerEl.className = 'wake-banner hidden';
+wakeBannerEl.setAttribute('role', 'status');
+viewChatEl.prepend(wakeBannerEl);
+
+// Remember the last queue size per room so the panel can say "队列已清" once,
+// when a room goes from queued to empty.
+const lastWakeCounts = new Map<string, number>();
+let wakeActionRunning = false;
+
+function formatWakeClock(ts: number): string {
+  return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+}
+
+function roomWakeEntries(roomId: string): WakePending[] {
+  return (state?.wake?.pending ?? []).filter((entry) => entry.roomId === roomId);
+}
+
+function wakePoolSummary(): string {
+  const wake = state?.wake;
+  if (!wake) return '';
+  // Wake now spends the force pool, so surface an exhausted force pool first.
+  if (wake.force.used >= wake.force.limit) return `force ${wake.force.used}/${wake.force.limit}`;
+  if (wake.human.used >= wake.human.limit) return `human ${wake.human.used}/${wake.human.limit}`;
+  if (wake.agent.used >= wake.agent.limit) return `agent ${wake.agent.used}/${wake.agent.limit}`;
+  return '';
+}
+
+function wakeEntryLabel(entry: WakePending): string {
+  const title = sessionTitle(entry.sessionId);
+  return title ? `${title} (@${entry.handle})` : `@${entry.handle}`;
+}
+
+type WakeNowAnswer = {
+  ok?: boolean;
+  delivered?: number;
+  queued?: number;
+  reason?: string | null;
+  resetAt?: number;
+};
+
+async function wakeNowFor(entry: WakePending, button: HTMLButtonElement): Promise<void> {
+  if (wakeActionRunning) return;
+  wakeActionRunning = true;
+  button.disabled = true;
+  button.setAttribute('aria-busy', 'true');
+  let message = '';
+  let tone: 'success' | 'warning' = 'success';
+  try {
+    const answer = await service<WakeNowAnswer>(
+      'POST',
+      `/rooms/${encodeURIComponent(entry.roomId)}/wake`,
+      { sessionId: entry.sessionId },
+    );
+    if ((answer.delivered ?? 0) > 0) {
+      message = `已唤醒 ${wakeEntryLabel(entry)}。`;
+    } else if ((answer.queued ?? 0) > 0) {
+      const reset = answer.resetAt ? formatWakeClock(answer.resetAt) : '';
+      message = `${wakeEntryLabel(entry)} 仍在队列（${answer.reason ?? 'queued'}）${reset ? `，${reset} 重试` : ''}。`;
+      tone = 'warning';
+    } else {
+      message = `${wakeEntryLabel(entry)} 已没有待唤醒的提及。`;
+    }
+    await refreshState();
+    if (selectedId === entry.roomId) await refreshMessages();
+  } catch (error) {
+    toastError(error);
+    message = '';
+  } finally {
+    wakeActionRunning = false;
+    button.disabled = false;
+    button.removeAttribute('aria-busy');
+  }
+  // refreshState hides the app banner, so the receipt is shown afterwards.
+  if (message) showBanner(message, tone);
+}
+
+async function wakeRoomNow(entries: WakePending[], button: HTMLButtonElement): Promise<void> {
+  if (wakeActionRunning || !entries.length) return;
+  wakeActionRunning = true;
+  button.disabled = true;
+  button.setAttribute('aria-busy', 'true');
+  let delivered = 0;
+  let queued = 0;
+  try {
+    for (const entry of entries) {
+      const answer = await service<WakeNowAnswer>(
+        'POST',
+        `/rooms/${encodeURIComponent(entry.roomId)}/wake`,
+        { sessionId: entry.sessionId },
+      );
+      delivered += answer.delivered ?? 0;
+      queued += answer.queued ?? 0;
+    }
+    await refreshState();
+    if (selectedId) await refreshMessages();
+  } catch (error) {
+    toastError(error);
+  } finally {
+    wakeActionRunning = false;
+    button.disabled = false;
+    button.removeAttribute('aria-busy');
+  }
+  if (delivered || queued) {
+    showBanner(
+      delivered && !queued ? `已唤醒 ${delivered} 条提及。` : `已唤醒 ${delivered} 条，${queued} 条仍在队列。`,
+      queued ? 'warning' : 'success',
+    );
+  }
+}
+
+function renderWake(): void {
+  const room = selectedRoom();
+  if (!room) {
+    wakeChipEl.classList.add('hidden');
+    wakePanelEl.classList.add('hidden');
+    wakeBannerEl.classList.add('hidden');
+    return;
+  }
+  const entries = roomWakeEntries(room.id);
+  const total = entries.reduce((sum, entry) => sum + entry.count, 0);
+  const previous = lastWakeCounts.get(room.id) ?? 0;
+  lastWakeCounts.set(room.id, total);
+  if (!entries.length) {
+    wakeChipEl.classList.add('hidden');
+    wakeChipEl.setAttribute('aria-expanded', 'false');
+    wakePanelEl.classList.add('hidden');
+    wakeBannerEl.classList.add('hidden');
+    if (previous > 0 && view === 'chat') showBanner('队列已清：所有提及已送达。', 'success');
+    return;
+  }
+  const nextAt = Math.min(...entries.map((entry) => entry.nextAt));
+  const failed = entries.some((entry) => entry.failed);
+  const pool = wakePoolSummary();
+  const forceUsed = state?.wake.force.used ?? 0;
+  const forceLimit = state?.wake.force.limit ?? 0;
+  const forceFull = Boolean(state && forceUsed >= forceLimit);
+  const forceReset = forceFull && state ? formatWakeClock(state.wake.resetAt) : '';
+  const forcePoolLabel = `force ${forceUsed}/${forceLimit}`;
+  const forceFullNote = forceFull
+    ? `${pool === forcePoolLabel ? '' : `${forcePoolLabel} 池已满，`}${forceReset} 重置后才能 Wake now。`
+    : '';
+  wakeChipEl.classList.remove('hidden');
+  wakeChipEl.textContent = failed
+    ? `${total} queued · retry failed`
+    : `${total} queued · ${formatWakeClock(nextAt)}${pool ? ` · ${pool}` : ''}`;
+  wakeChipEl.title = `${entries.length} 个会话的 ${total} 条提及在队列${failed ? '（自动重试已用尽，点 Wake now）' : ''}`;
+
+  wakeBannerEl.replaceChildren();
+  const bannerText = document.createElement('span');
+  bannerText.className = 'wake-banner-text';
+  bannerText.textContent = failed
+    ? `${total} 条提及唤醒失败，仍在队列，点 Wake now 重试。`
+    : pool
+      ? `${pool} 池已满，${total} 条提及排队到 ${formatWakeClock(nextAt)}。${forceFullNote}`
+      : `${total} 条提及在唤醒队列，${formatWakeClock(nextAt)} 重试。${forceFullNote}`;
+  const bannerButton = document.createElement('button');
+  bannerButton.type = 'button';
+  bannerButton.className = 'wake-now';
+  bannerButton.textContent = 'Wake now';
+  bannerButton.disabled = forceFull;
+  if (forceFull) {
+    bannerButton.title = `force 池 ${forceUsed}/${forceLimit} 已满，${forceReset} 重置`;
+  }
+  bannerButton.setAttribute(
+    'aria-label',
+    forceFull
+      ? `Wake now unavailable: force pool full until ${forceReset}`
+      : `Wake now: ${total} queued mentions`,
+  );
+  bannerButton.addEventListener('click', () => { void wakeRoomNow(entries, bannerButton); });
+  wakeBannerEl.append(bannerText, bannerButton);
+  wakeBannerEl.classList.remove('hidden');
+
+  wakePanelEl.replaceChildren();
+  for (const entry of entries) {
+    const row = document.createElement('div');
+    row.className = 'wake-entry';
+    const info = document.createElement('span');
+    info.className = 'wake-entry-info';
+    const who = document.createElement('b');
+    who.textContent = wakeEntryLabel(entry);
+    info.append(who);
+    const detail = entry.failed
+      ? ` · ${entry.count} 条 · 自动重试已用尽`
+      : ` · ${entry.count} 条 · ${formatWakeClock(entry.nextAt)} 重试`;
+    info.append(document.createTextNode(detail));
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'wake-now';
+    button.textContent = 'Wake now';
+    button.disabled = forceFull;
+    if (forceFull) {
+      button.title = `force 池 ${forceUsed}/${forceLimit} 已满，${forceReset} 重置`;
+    }
+    button.setAttribute(
+      'aria-label',
+      forceFull
+        ? `Wake now for ${entry.handle} unavailable: force pool full until ${forceReset}`
+        : `Wake now for ${entry.handle}`,
+    );
+    button.addEventListener('click', () => { void wakeNowFor(entry, button); });
+    row.append(info, button);
+    wakePanelEl.append(row);
+  }
+  if (wakeChipEl.getAttribute('aria-expanded') !== 'true') wakePanelEl.classList.add('hidden');
 }
 
 async function service<T>(method: Method, path: string, body?: unknown): Promise<T> {
@@ -802,10 +1125,15 @@ function setComposerEnabled(enabled: boolean): void {
 
 function renderRoomSelect(): void {
   const rooms = state?.rooms ?? [];
+  const pendingByRoom = new Map<string, number>();
+  for (const entry of state?.wake?.pending ?? []) {
+    pendingByRoom.set(entry.roomId, (pendingByRoom.get(entry.roomId) ?? 0) + entry.count);
+  }
   const options = rooms.map((room) => {
     const unread = room.id !== selectedId && (room.lastMessage?.ts ?? 0) > seenAt(room.id);
     const mention = (room.lastMentionAt ?? 0) > seenAt(room.id);
-    const prefix = mention ? '@ ' : unread ? '• ' : '';
+    const queued = (pendingByRoom.get(room.id) ?? 0) > 0;
+    const prefix = queued ? '⏳ ' : mention ? '@ ' : unread ? '• ' : '';
     const option = document.createElement('option');
     option.value = room.id;
     option.textContent = `${prefix}#${room.name} (${room.members.length})`;
@@ -845,6 +1173,7 @@ function renderHeader(): void {
   renderMembers();
   renderDocBadge();
   renderTicketBadge();
+  renderWake();
 }
 
 function renderMembers(): void {
@@ -1350,7 +1679,7 @@ function messageNode(message: RoomMessage, grouped: boolean): HTMLElement {
   }
   const node = document.createElement('div');
   if (message.author.kind === 'system') {
-    node.className = 'msg system';
+    node.className = message.notice ? 'msg system notice' : 'msg system';
     const text = document.createElement('div');
     text.className = 'text';
     text.textContent = readableSystemText(message.text);
@@ -5112,23 +5441,32 @@ host.onServiceEvent(({ topic, data }) => {
     return;
   }
   if (topic === 'wake-skipped') {
-    const payload = data as { reason?: unknown; kind?: unknown } | null;
+    const payload = data as {
+      reason?: unknown;
+      kind?: unknown;
+      resetAt?: unknown;
+      queued?: unknown;
+    } | null;
+    const resetAt = Number(payload?.resetAt);
+    const when = Number.isFinite(resetAt) ? formatWakeClock(resetAt) : '';
+    const queued = Number(payload?.queued) || 0;
     if (payload?.reason === 'recipient-limit') {
-      showBanner('That message mentioned more agents than the wake cap of 12; the rest were not woken.', 'warning');
-    } else if (payload?.kind === 'human') {
-      showBanner('Your mentions reached the 10-per-hour human wake reserve. They are queued and will be sent when the window resets.', 'warning');
+      showBanner(`这条消息的可唤醒目标超过 ${12} 个，${queued} 个目标未排队；房间 notice 已记录。`, 'warning');
     } else {
-      showBanner('The agent wake budget is used up (40 per hour). Agents will see new room messages on their next turn.', 'warning');
+      const pool = payload?.kind === 'human' ? 'human' : payload?.kind === 'force' ? 'force' : 'agent';
+      showBanner(`${pool} 池已满，${queued} 条提及已排队${when ? `到 ${when}` : ''}，不是已送达。`, 'warning');
     }
+    scheduleSync();
     return;
   }
   if (topic === 'wake-failed') {
     const payload = data as { message?: unknown; retrying?: unknown } | null;
     const reason = payload?.message ? String(payload.message) : 'the session could not be reached';
     const suffix = payload?.retrying === true
-      ? 'Retrying shortly; the message is still in the room.'
-      : 'The message is still in the room.';
+      ? 'Retrying shortly; the message is still queued.'
+      : 'The message stays queued; open the wake chip and press Wake now.';
     showBanner(`Could not wake an agent: ${reason}. ${suffix}`, 'warning');
+    scheduleSync();
   }
 });
 

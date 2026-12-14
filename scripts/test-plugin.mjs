@@ -34,6 +34,8 @@ const ROOM_NAME = 'harness-room';
 
 const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), `agent-rooms-test-${randomUUID().slice(0, 8)}-`));
 process.env.OPENCHAMBER_AGENT_ROOMS_DIR = tempDir;
+// Keep the wake-now receipt poll short in the harness.
+process.env.OPENCHAMBER_AGENT_ROOMS_RECEIPT_MS = '1500';
 
 // Only sessions with a lead brief can join. The harness marks its four fake
 // sessions as leads and leaves NON_LEAD unmarked.
@@ -44,6 +46,10 @@ for (const [name, id] of Object.entries(SESSION)) {
   // <id>.entry.md (empty at first). Both mark the session as a lead.
   const fileName = name === 'qa' ? `${id}.entry.md` : `${id}.md`;
   await fs.writeFile(path.join(leadsDir, fileName), '# Lead brief\n', 'utf8');
+}
+// Extra leads for the wake-receipt recipient-cap check run at the end.
+for (let index = 0; index < 12; index += 1) {
+  await fs.writeFile(path.join(leadsDir, `ses_bulk${index}.md`), '# Lead brief\n', 'utf8');
 }
 process.env.OPENCHAMBER_AGENT_ROOMS_LEADS_DIR = leadsDir;
 
@@ -68,6 +74,63 @@ console.log(`Registered tools: ${tools.map((tool) => tool.name).join(', ') || '(
 
 async function readStore() {
   return JSON.parse(await fs.readFile(roomsFile, 'utf8'));
+}
+
+const wakeFile = path.join(tempDir, 'wake-state.json');
+
+async function writeWakeState(state) {
+  const { budget = {}, ...rest } = state ?? {};
+  await fs.writeFile(wakeFile, JSON.stringify({
+    v: 1,
+    budget: { windowStart: Date.now(), agent: 0, human: 0, force: 0, ...budget },
+    cursors: {},
+    skipped: 0,
+    pending: {},
+    notices: {},
+    ...rest,
+  }, null, 2), 'utf8');
+}
+
+async function deleteWakeState() {
+  await fs.rm(wakeFile, { force: true });
+}
+
+// Stands in for the service while room_post waits for a force receipt: watches
+// the room file for the new wake:"now" message, then either clears its pending
+// ref (a delivered prompt) or leaves an attempt behind (a failed one).
+async function fakeWakeService(roomId, { budget = { agent: 0, human: 0, force: 0 }, attempts = 0, holdMs = 500 } = {}) {
+  const startedAt = Date.now();
+  let stopped = false;
+  const done = (async () => {
+    const deadline = Date.now() + 4_000;
+    let target = null;
+    while (!stopped && Date.now() < deadline) {
+      try {
+        const { messages } = await readRoomFile(roomId);
+        target = messages.find((message) => (
+          message.wake === 'now'
+          && message.ts >= startedAt - 5
+          && message.author.kind === 'agent'
+        ));
+      } catch {
+        // The file may not exist yet.
+      }
+      if (target) break;
+      await sleep(25);
+    }
+    if (!target) return;
+    await writeWakeState({
+      budget,
+      pending: { [SESSION.backend]: [{ roomId, id: target.id, attempts }] },
+    });
+    if (attempts > 0) return;
+    await sleep(holdMs);
+    await writeWakeState({
+      budget: { ...budget, force: Number(budget.force) + 1 },
+      pending: {},
+    });
+  })();
+  return { stop: () => { stopped = true; }, done };
 }
 
 async function readRoomFile(roomId) {
@@ -774,6 +837,121 @@ await check('when the lead leaves, the earliest remaining member becomes the lea
     handle: 'stranger',
   }, SESSION.backend);
   assert.ok(promoted.includes('Added'), promoted);
+});
+
+// ---------------------------------------------------------------------------
+// Wake receipts and wake:"now"
+//
+// These run last: they add bulk members for the recipient cap.
+
+await check('room_post reports a scheduled wake while the service has not delivered yet', async () => {
+  await deleteWakeState();
+  const content = await call('room_post', { room: roomId, text: 'receipt scheduled @backend' }, SESSION.lead);
+  assert.ok(content.includes('Wake receipt: scheduled'), content);
+  assert.ok(content.includes('将在 30s 内尝试'), content);
+  assert.ok(!content.includes('已唤醒'), content);
+  assert.ok(content.includes('"status":"scheduled"'), content);
+  const { messages } = await readRoomFile(roomId);
+  assert.equal(messages[messages.length - 1].wake, undefined, 'a normal post must not carry wake:"now"');
+});
+
+await check('room_post reports queued, a retry time and "not delivered" when the agent pool is full', async () => {
+  await writeWakeState({ budget: { agent: 50, human: 0, force: 0 } });
+  try {
+    const content = await call('room_post', { room: roomId, text: 'receipt queued @backend' }, SESSION.lead);
+    assert.ok(content.includes('Wake receipt: queued'), content);
+    assert.ok(content.includes('已排队，预计'), content);
+    assert.ok(content.includes('重试，不是已送达'), content);
+    assert.ok(!content.includes('已唤醒'), content);
+    assert.ok(content.includes('agent-budget 池已满'), content);
+    assert.ok(content.includes('"status":"queued"'), content);
+    assert.ok(content.includes('"reason":"agent-budget"'), content);
+    const { messages } = await readRoomFile(roomId);
+    assert.equal(messages[messages.length - 1].text, 'receipt queued @backend');
+  } finally {
+    await deleteWakeState();
+  }
+});
+
+await check('room_post wake:"now" waits for the force receipt and reports delivered', async () => {
+  await deleteWakeState();
+  const watcher = await fakeWakeService(roomId);
+  try {
+    const content = await call('room_post', {
+      room: roomId,
+      text: 'receipt delivered @backend',
+      wake: 'now',
+    }, SESSION.lead);
+    assert.ok(content.includes('Wake receipt: delivered'), content);
+    assert.ok(content.includes('已唤醒 @backend'), content);
+    assert.ok(content.includes('"status":"delivered"'), content);
+    assert.ok(!content.includes('已排队'), content);
+  } finally {
+    watcher.stop();
+    await watcher.done;
+  }
+  const { messages } = await readRoomFile(roomId);
+  const posted = messages.find((message) => message.text === 'receipt delivered @backend');
+  assert.equal(posted?.wake, 'now', 'wake:"now" must be persisted on the message');
+});
+
+await check('room_post wake:"now" reports queued when the last send failed', async () => {
+  await deleteWakeState();
+  const watcher = await fakeWakeService(roomId, { attempts: 1 });
+  try {
+    const content = await call('room_post', {
+      room: roomId,
+      text: 'receipt send-failed @backend',
+      wake: 'now',
+    }, SESSION.lead);
+    assert.ok(content.includes('Wake receipt: queued'), content);
+    assert.ok(content.includes('send-failed'), content);
+    assert.ok(content.includes('不是已送达'), content);
+    assert.ok(!content.includes('已唤醒 @backend'), content);
+  } finally {
+    watcher.stop();
+    await watcher.done;
+    await deleteWakeState();
+  }
+});
+
+await check('wake:"now" refuses everyone and only-human posts without writing a message', async () => {
+  const before = (await readRoomFile(roomId)).messages.length;
+  const everyone = await call('room_post', {
+    room: roomId,
+    text: 'force everyone @backend',
+    mentions: ['everyone'],
+    wake: 'now',
+  }, SESSION.lead);
+  assert.ok(everyone.includes('cannot be combined with everyone'), everyone);
+  const human = await call('room_post', {
+    room: roomId,
+    text: 'force the human @user',
+    wake: 'now',
+  }, SESSION.lead);
+  assert.ok(human.includes('needs at least one agent member'), human);
+  const after = (await readRoomFile(roomId)).messages.length;
+  assert.equal(after, before, 'a refused wake:"now" must not append a message');
+});
+
+await check('room_post reports queued recipient-limit without pretending delivery', async () => {
+  // The room now holds 13 agents besides the author; everyone exceeds the cap.
+  for (let index = 0; index < 12; index += 1) {
+    const sessionId = `ses_bulk${index}`;
+    const handle = `bulk${index}`;
+    const added = await call('room_add', { room: roomId, sessionId, handle }, SESSION.lead);
+    assert.ok(added.includes(`@${handle}`), added);
+  }
+  const content = await call('room_post', {
+    room: roomId,
+    text: 'everyone gets this',
+    mentions: ['everyone'],
+  }, SESSION.lead);
+  assert.ok(content.includes('Wake receipt: queued'), content);
+  assert.ok(content.includes('recipient-limit'), content);
+  assert.ok(content.includes('不是已送达'), content);
+  assert.ok(!content.includes('已唤醒'), content);
+  assert.ok(content.includes('"status":"queued"'), content);
 });
 
 // ---------------------------------------------------------------------------
