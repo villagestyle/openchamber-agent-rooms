@@ -245,11 +245,21 @@ function isTicketUpdatePayload(value) {
   if (value.expectedUpdatedAt !== void 0 && (typeof value.expectedUpdatedAt !== "number" || !Number.isFinite(value.expectedUpdatedAt))) return false;
   return value.status !== void 0 || value.priority !== void 0 || value.assignee !== void 0 || value.comment !== void 0;
 }
+function isApprovalDecidePayload(value) {
+  if (!isRecord(value)) return false;
+  if (typeof value.approvalId !== "string" || !value.approvalId) return false;
+  if (typeof value.value !== "string" || !value.value.trim() || value.value.length > 500) return false;
+  if (value.message !== void 0 && (typeof value.message !== "string" || value.message.length > 2e3)) return false;
+  if (typeof value.decisionId !== "string" || !value.decisionId.trim() || value.decisionId.length > 120) return false;
+  if (value.expectedVersion !== void 0 && (typeof value.expectedVersion !== "number" || !Number.isFinite(value.expectedVersion))) return false;
+  return true;
+}
 function isCommandInput(value) {
   if (!isRecord(value) || typeof value.type !== "string") return false;
   if (value.type === "message.post") return isMessagePostPayload(value.payload);
   if (value.type === "ticket.create") return isTicketCreatePayload(value.payload);
   if (value.type === "ticket.update") return isTicketUpdatePayload(value.payload);
+  if (value.type === "approval.decide") return isApprovalDecidePayload(value.payload);
   return false;
 }
 function isAuthorView(value) {
@@ -270,6 +280,8 @@ function isMessageView(value) {
       if (!isRecord(ref) || typeof ref.id !== "string" || typeof ref.title !== "string" || typeof ref.rev !== "number" || typeof ref.bytes !== "number") return false;
     }
   }
+  if (value.topic !== void 0 && (typeof value.topic !== "string" || value.topic.length > 40)) return false;
+  if (value.approvalId !== void 0 && (typeof value.approvalId !== "string" || value.approvalId.length > 64)) return false;
   return true;
 }
 

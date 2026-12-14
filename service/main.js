@@ -552,11 +552,21 @@ function isTicketUpdatePayload(value) {
   if (value.expectedUpdatedAt !== void 0 && (typeof value.expectedUpdatedAt !== "number" || !Number.isFinite(value.expectedUpdatedAt))) return false;
   return value.status !== void 0 || value.priority !== void 0 || value.assignee !== void 0 || value.comment !== void 0;
 }
+function isApprovalDecidePayload(value) {
+  if (!isRecord(value)) return false;
+  if (typeof value.approvalId !== "string" || !value.approvalId) return false;
+  if (typeof value.value !== "string" || !value.value.trim() || value.value.length > 500) return false;
+  if (value.message !== void 0 && (typeof value.message !== "string" || value.message.length > 2e3)) return false;
+  if (typeof value.decisionId !== "string" || !value.decisionId.trim() || value.decisionId.length > 120) return false;
+  if (value.expectedVersion !== void 0 && (typeof value.expectedVersion !== "number" || !Number.isFinite(value.expectedVersion))) return false;
+  return true;
+}
 function isCommandInput(value) {
   if (!isRecord(value) || typeof value.type !== "string") return false;
   if (value.type === "message.post") return isMessagePostPayload(value.payload);
   if (value.type === "ticket.create") return isTicketCreatePayload(value.payload);
   if (value.type === "ticket.update") return isTicketUpdatePayload(value.payload);
+  if (value.type === "approval.decide") return isApprovalDecidePayload(value.payload);
   return false;
 }
 
@@ -872,6 +882,8 @@ async function startRemote(options) {
       messageCount: room.messageCount,
       docCount: room.docCount,
       ticketCount: room.ticketCount,
+      ...typeof room.approvalCount === "number" ? { approvalCount: room.approvalCount } : {},
+      ...typeof room.pendingApprovals === "number" ? { pendingApprovals: room.pendingApprovals } : {},
       lastMessage: last,
       updatedAt: Math.max(room.createdAt, last?.ts ?? 0)
     };
@@ -885,6 +897,8 @@ async function startRemote(options) {
     messageCount: snapshot.messageCount,
     docCount: snapshot.docCount,
     ticketCount: snapshot.ticketCount,
+    approvalCount: snapshot.approvalCount ?? 0,
+    pendingApprovals: snapshot.pendingApprovals ?? 0,
     last: snapshot.lastMessage?.id ?? null,
     createdAt: snapshot.createdAt
   });
@@ -907,7 +921,9 @@ async function startRemote(options) {
           author: authorOf(message.author),
           text: message.text,
           mentions: Array.isArray(message.mentions) ? message.mentions : [],
-          ...Array.isArray(message.docRefs) && message.docRefs.length ? { docRefs: message.docRefs } : {}
+          ...Array.isArray(message.docRefs) && message.docRefs.length ? { docRefs: message.docRefs } : {},
+          ...message.topic ? { topic: message.topic } : {},
+          ...message.approvalId ? { approvalId: message.approvalId } : {}
         };
         enqueue(current, { type: "message.append", roomId: room.id, message: view });
       }
@@ -986,6 +1002,22 @@ async function startRemote(options) {
       delete known.ticketVersions[ticketId];
     }
   };
+  const syncApprovals = async (current, room, known) => {
+    const answer = await local("GET", `/sync/rooms/${encodeURIComponent(room.id)}/approvals`);
+    const approvals = Array.isArray(answer?.approvals) ? answer.approvals : [];
+    const seen = /* @__PURE__ */ new Set();
+    for (const approval of approvals) {
+      seen.add(approval.id);
+      const version = `${approval.version}:${approval.updatedAt}`;
+      if (known.approvalVersions[approval.id] === version) continue;
+      enqueue(current, { type: "approval.upsert", roomId: room.id, approval });
+      known.approvalVersions[approval.id] = version;
+    }
+    for (const approvalId of Object.keys(known.approvalVersions)) {
+      if (seen.has(approvalId)) continue;
+      delete known.approvalVersions[approvalId];
+    }
+  };
   const syncCycle = async (config) => {
     if (syncing) return;
     syncing = true;
@@ -1012,8 +1044,10 @@ async function startRemote(options) {
             fingerprint: "",
             docsVersion: "",
             ticketsVersion: "",
+            approvalsVersion: "",
             docRevs: {},
-            ticketVersions: {}
+            ticketVersions: {},
+            approvalVersions: {}
           };
           current.rooms[room.id] = known;
         }
@@ -1031,6 +1065,11 @@ async function startRemote(options) {
         if (known.ticketsVersion !== ticketsVersion) {
           await syncTickets(current, room, known);
           known.ticketsVersion = ticketsVersion;
+        }
+        const approvalsVersion = `${room.approvalCount ?? 0}:${room.approvalUpdatedAt ?? 0}`;
+        if (known.approvalsVersion !== approvalsVersion) {
+          await syncApprovals(current, room, known);
+          known.approvalsVersion = approvalsVersion;
         }
       }
       await persist();
@@ -1099,7 +1138,7 @@ async function startRemote(options) {
   const executeCommand = async (config, command) => {
     const current = await ensureCredentials(config);
     if (!isCommandInput(command) || command.nodeId !== current.nodeId || typeof command.id !== "string" || !Number.isFinite(command.expiresAt)) throw new Error("The Hub returned an invalid command.");
-    if (command.type !== "message.post" && !config.enableTicketWrites) {
+    if (command.type !== "message.post" && command.type !== "approval.decide" && !config.enableTicketWrites) {
       await finishCommand(config, command.id, "rejected", void 0, "Ticket writes are disabled on this node.");
       return;
     }
@@ -1185,6 +1224,28 @@ async function startRemote(options) {
         await finishCommand(config, command.id, "succeeded", {
           ticketId: answer?.ticket?.id ?? null,
           updatedAt: answer?.ticket?.updatedAt ?? null
+        });
+        return;
+      }
+      if (input.type === "approval.decide") {
+        const payload = input.payload;
+        const answer = await local(
+          "POST",
+          `/rooms/${encodeURIComponent(command.roomId)}/approvals/${encodeURIComponent(payload.approvalId)}/decide`,
+          {
+            value: payload.value,
+            message: payload.message,
+            decisionId: payload.decisionId,
+            expectedVersion: payload.expectedVersion,
+            remote: { commandId: command.id }
+          }
+        );
+        await markExecuted(current, command.id);
+        await finishCommand(config, command.id, "succeeded", {
+          approvalId: answer?.approval?.id ?? payload.approvalId,
+          status: answer?.approval?.status ?? null,
+          version: answer?.approval?.version ?? null,
+          decisionId: answer?.approval?.decision?.decisionId ?? payload.decisionId
         });
         return;
       }
@@ -1364,6 +1425,25 @@ var MAX_TICKET_EVENTS = 500;
 var TICKET_ID_RE = /^t_[a-z0-9_]+$/;
 var TICKET_STATUSES = ["open", "doing", "blocked", "done", "cancelled"];
 var TICKET_PRIORITIES = ["low", "normal", "high", "urgent"];
+var APPROVALS_DIR = path2.join(DATA_DIR, "approvals");
+var MAX_APPROVALS_PER_ROOM = 500;
+var MAX_APPROVAL_TITLE = 200;
+var MAX_APPROVAL_BODY = 4e3;
+var MAX_APPROVAL_OPTIONS = 6;
+var MAX_APPROVAL_OPTION_VALUE = 80;
+var MAX_APPROVAL_OPTION_LABEL = 120;
+var MAX_APPROVAL_MESSAGE = 2e3;
+var MAX_APPROVAL_EVENTS = 200;
+var APPROVAL_ID_RE = /^a_[a-f0-9]{12}$/;
+var APPROVAL_KINDS = ["approval", "inquiry"];
+var APPROVAL_STATUSES = ["pending", "approved", "denied", "answered", "expired", "cancelled"];
+var APPROVAL_DEFAULT_TTL_MS = { approval: 24 * 60 * 60 * 1e3, inquiry: 72 * 60 * 60 * 1e3 };
+var APPROVAL_MIN_TTL_MINUTES = 10;
+var APPROVAL_MAX_TTL_MINUTES = 7 * 24 * 60;
+var APPROVAL_SWEEP_MS = (() => {
+  const raw = Number(process.env.OPENCHAMBER_AGENT_ROOMS_APPROVAL_SWEEP_MS);
+  return Number.isFinite(raw) && raw >= 500 ? Math.min(raw, 6e4) : 6e4;
+})();
 var POLL_MS = 1200;
 var MARK_REFRESH_MS = 5e3;
 var MARK_TEXT_MAX = 200;
@@ -2283,11 +2363,16 @@ async function stateAnswer() {
   const store = await readStore();
   const leadData = await leadSnapshot();
   const rooms = [];
+  let pendingApprovals = 0;
   for (const room of store.rooms) {
     const messages = await readMessages(room.id);
     const docs = await readDocIndex(room.id);
     const tickets = await readTicketStore(room.id).catch(() => null);
+    const approvals = await readApprovalStore(room.id).catch(() => null);
     const ticketList = tickets?.tickets ?? [];
+    const approvalList = approvals?.approvals ?? [];
+    const roomPending = approvalList.filter((approval) => approval.status === "pending").length;
+    pendingApprovals += roomPending;
     const lastMentionAt = messages.reduce(
       (max, message) => mentionsUser(message, room) ? Math.max(max, message.ts) : max,
       0
@@ -2299,7 +2384,10 @@ async function stateAnswer() {
       docUpdatedAt: docs.docs.reduce((max, doc) => Math.max(max, doc.updatedAt), 0),
       ticketCount: ticketList.filter(isActiveTicket).length,
       ticketTotal: ticketList.length,
-      ticketUpdatedAt: ticketList.reduce((max, ticket) => Math.max(max, ticket.updatedAt), 0)
+      ticketUpdatedAt: ticketList.reduce((max, ticket) => Math.max(max, ticket.updatedAt), 0),
+      approvalCount: approvalList.length,
+      pendingApprovals: roomPending,
+      approvalUpdatedAt: approvalList.reduce((max, approval) => Math.max(max, approval.updatedAt), 0)
     });
   }
   rooms.sort((a, b) => (b.lastMessage?.ts ?? b.createdAt) - (a.lastMessage?.ts ?? a.createdAt));
@@ -2309,6 +2397,7 @@ async function stateAnswer() {
     wake: budgetView(),
     leads: leadData.ids,
     leadsDir: leadData.dir,
+    pendingApprovals,
     rooms
   };
 }
@@ -2760,6 +2849,436 @@ async function updateTicket(roomId, ticketRef, input, actor = PANEL_AUTHOR) {
     return { room, ticket, assignmentChanged };
   });
 }
+function approvalFile(roomId) {
+  if (!/^r_[a-z0-9_]+$/.test(roomId)) throw new HttpError(400, "The room id is not valid.");
+  return path2.join(APPROVALS_DIR, `${roomId}.json`);
+}
+function emptyApprovalStore() {
+  return { v: 1, approvals: [] };
+}
+function validApprovalOption(value) {
+  return Boolean(value) && typeof value.value === "string" && typeof value.label === "string";
+}
+async function readApprovalStore(roomId) {
+  try {
+    const raw = await fs2.readFile(approvalFile(roomId), "utf8");
+    const parsed = JSON.parse(raw);
+    if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.approvals)) return emptyApprovalStore();
+    return {
+      v: 1,
+      approvals: parsed.approvals.filter((approval) => approval && typeof approval.id === "string" && APPROVAL_ID_RE.test(approval.id) && APPROVAL_KINDS.includes(approval.kind) && APPROVAL_STATUSES.includes(approval.status) && typeof approval.title === "string" && Array.isArray(approval.options) && Array.isArray(approval.events))
+    };
+  } catch (error) {
+    if (error?.code === "ENOENT") return emptyApprovalStore();
+    throw error;
+  }
+}
+async function writeApprovalStore(roomId, store) {
+  await fs2.mkdir(APPROVALS_DIR, { recursive: true });
+  const target = approvalFile(roomId);
+  const tmp = `${target}.${process.pid}.${randomBytes2(4).toString("hex")}.tmp`;
+  await fs2.writeFile(tmp, JSON.stringify(store, null, 2), "utf8");
+  await fs2.rename(tmp, target);
+}
+function findApproval(store, ref) {
+  const raw = String(ref ?? "").trim();
+  if (!raw) return null;
+  return store.approvals.find((approval) => approval.id === raw) ?? null;
+}
+function cleanApprovalKind(value) {
+  if (typeof value !== "string" || !APPROVAL_KINDS.includes(value)) {
+    throw new HttpError(400, `kind must be one of: ${APPROVAL_KINDS.join(", ")}.`);
+  }
+  return value;
+}
+function cleanApprovalTitle(value) {
+  const title = String(value ?? "").trim().replace(/\s+/g, " ");
+  if (!title) throw new HttpError(400, "title is required.");
+  if (title.length > MAX_APPROVAL_TITLE) {
+    throw new HttpError(400, `title is longer than ${MAX_APPROVAL_TITLE} characters.`);
+  }
+  return title;
+}
+function cleanApprovalBody(value) {
+  const body = String(value ?? "");
+  if (body.length > MAX_APPROVAL_BODY) {
+    throw new HttpError(400, `body is longer than ${MAX_APPROVAL_BODY} characters.`);
+  }
+  return body;
+}
+function cleanApprovalOptions(value, kind) {
+  if (kind === "approval") {
+    return [
+      { value: "approve", label: "Approve" },
+      { value: "deny", label: "Deny" }
+    ];
+  }
+  if (value === void 0 || value === null) return [];
+  if (!Array.isArray(value)) throw new HttpError(400, "options must be an array.");
+  if (value.length > MAX_APPROVAL_OPTIONS) {
+    throw new HttpError(400, `options is limited to ${MAX_APPROVAL_OPTIONS} entries.`);
+  }
+  const seen = /* @__PURE__ */ new Set();
+  return value.map((entry) => {
+    if (!validApprovalOption(entry)) {
+      throw new HttpError(400, "Each option needs a string value and label.");
+    }
+    const optionValue = entry.value.trim();
+    const label = entry.label.trim();
+    if (!optionValue || optionValue.length > MAX_APPROVAL_OPTION_VALUE) {
+      throw new HttpError(400, `An option value must be 1-${MAX_APPROVAL_OPTION_VALUE} characters.`);
+    }
+    if (!label || label.length > MAX_APPROVAL_OPTION_LABEL) {
+      throw new HttpError(400, `An option label must be 1-${MAX_APPROVAL_OPTION_LABEL} characters.`);
+    }
+    if (seen.has(optionValue)) throw new HttpError(400, `Duplicate option value "${optionValue}".`);
+    seen.add(optionValue);
+    return { value: optionValue, label };
+  });
+}
+function cleanApprovalMessage(value) {
+  if (value === void 0 || value === null) return void 0;
+  if (typeof value !== "string") throw new HttpError(400, "message must be a string.");
+  const message = value.trim();
+  if (!message) return void 0;
+  if (message.length > MAX_APPROVAL_MESSAGE) {
+    throw new HttpError(400, `message is longer than ${MAX_APPROVAL_MESSAGE} characters.`);
+  }
+  return message;
+}
+function cleanDecisionId(value) {
+  if (typeof value !== "string" || !value.trim() || value.trim().length > 120) {
+    throw new HttpError(400, "decisionId is required (1-120 characters).");
+  }
+  return value.trim();
+}
+function approvalExpiry(kind, value) {
+  if (value === void 0 || value === null) {
+    return Date.now() + APPROVAL_DEFAULT_TTL_MS[kind];
+  }
+  const minutes = Number(value);
+  if (!Number.isFinite(minutes) || minutes < APPROVAL_MIN_TTL_MINUTES || minutes > APPROVAL_MAX_TTL_MINUTES) {
+    throw new HttpError(400, `expiresInMinutes must be between ${APPROVAL_MIN_TTL_MINUTES} and ${APPROVAL_MAX_TTL_MINUTES}.`);
+  }
+  return Date.now() + Math.round(minutes * 6e4);
+}
+function pushApprovalEvent(approval, event) {
+  approval.events.push(event);
+  if (approval.events.length > MAX_APPROVAL_EVENTS) {
+    approval.events.splice(0, approval.events.length - MAX_APPROVAL_EVENTS);
+  }
+}
+function approvalSummary(approval) {
+  return {
+    id: approval.id,
+    roomId: approval.roomId,
+    kind: approval.kind,
+    status: approval.status,
+    title: approval.title,
+    options: approval.options,
+    requestedBy: approval.requestedBy,
+    assignee: approval.assignee,
+    ...approval.decision ? { decision: approval.decision } : {},
+    expiresAt: approval.expiresAt,
+    version: approval.version,
+    createdAt: approval.createdAt,
+    updatedAt: approval.updatedAt,
+    eventCount: approval.events.length
+  };
+}
+function approvalDetail(approval) {
+  return {
+    ...approvalSummary(approval),
+    body: approval.body,
+    events: approval.events
+  };
+}
+function compareApprovals(a, b) {
+  const active = Number(b.status === "pending") - Number(a.status === "pending");
+  if (active) return active;
+  if (a.status === "pending" && b.status === "pending") return a.expiresAt - b.expiresAt;
+  return b.updatedAt - a.updatedAt;
+}
+function cleanApprovalStatusFilter(value) {
+  const raw = normalize(value || "all");
+  if (!raw || raw === "all") return "all";
+  if (APPROVAL_STATUSES.includes(raw)) return raw;
+  throw new HttpError(400, `status must be one of: all, ${APPROVAL_STATUSES.join(", ")}.`);
+}
+async function withRoomApproval(roomId, mutate) {
+  await acquireLock();
+  try {
+    const store = await readStore();
+    const room = findRoom(store, roomId);
+    if (!room) throw new HttpError(404, "Room not found.");
+    const approvalStore = await readApprovalStore(room.id);
+    const result = await mutate(room, approvalStore);
+    await writeApprovalStore(room.id, approvalStore);
+    return result;
+  } finally {
+    await releaseLock();
+  }
+}
+async function appendApprovalMessage(room, approval, text, mentions = [], silent = true) {
+  const message = messageFor(
+    room,
+    { kind: "system", handle: "rooms" },
+    text,
+    mentions,
+    silent,
+    "approval"
+  );
+  message.approvalId = approval.id;
+  await appendMessage(room.id, message);
+}
+async function createApproval(roomId, input, actor) {
+  return withRoomApproval(roomId, async (room, store) => {
+    if (store.approvals.length >= MAX_APPROVALS_PER_ROOM) {
+      throw new HttpError(409, `This room already has ${MAX_APPROVALS_PER_ROOM} approval requests.`);
+    }
+    const kind = cleanApprovalKind(input.kind);
+    const title = cleanApprovalTitle(input.title);
+    const body = cleanApprovalBody(input.body);
+    const options = cleanApprovalOptions(input.options, kind);
+    const now = Date.now();
+    const expiresAt = approvalExpiry(kind, input.expiresInMinutes);
+    const approval = {
+      id: `a_${randomBytes2(6).toString("hex")}`,
+      roomId: room.id,
+      kind,
+      status: "pending",
+      title,
+      body,
+      options,
+      requestedBy: {
+        ...actor.sessionId ? { sessionId: actor.sessionId } : {},
+        handle: actor.handle
+      },
+      assignee: { sessionId: null, handle: "you" },
+      expiresAt,
+      version: 1,
+      events: [{
+        ts: now,
+        kind: "created",
+        by: actor.sessionId ? `@${actor.handle}` : "the user",
+        text: `Requested ${kind === "approval" ? "an approval" : "an answer"}.`
+      }],
+      createdAt: now,
+      updatedAt: now
+    };
+    store.approvals.push(approval);
+    await appendApprovalMessage(room, approval, `\u5BA1\u6279\u8BF7\u6C42\uFF1A${title}\uFF08\u5F85\u6279\uFF09`);
+    return { room, approval };
+  });
+}
+function approvalDecisionStatus(approval, value) {
+  if (approval.kind === "inquiry") return "answered";
+  return value === "approve" ? "approved" : "denied";
+}
+function cleanDecisionValue(approval, value) {
+  if (typeof value !== "string" || !value.trim()) {
+    throw new HttpError(400, "value is required.");
+  }
+  const raw = value.trim();
+  if (approval.kind === "approval") {
+    if (raw !== "approve" && raw !== "deny") {
+      throw new HttpError(400, 'value must be "approve" or "deny" for an approval.');
+    }
+    return raw;
+  }
+  if (raw.length > 500) throw new HttpError(400, "An answer is limited to 500 characters.");
+  return raw;
+}
+function approvalOutcomeText(approval, status, decision) {
+  const label = status === "approved" ? "\u6279\u51C6" : status === "denied" ? "\u9A73\u56DE" : status === "answered" ? `\u56DE\u7B54\uFF1A${decision.value}` : status;
+  const note = decision.message ? `\uFF08\u5907\u6CE8\uFF1A${decision.message}\uFF09` : "";
+  return `\u5BA1\u6279\u7ED3\u679C\uFF1A${approval.title} \u2192 ${label}${note}`;
+}
+async function decideApproval(roomId, approvalRef, input, actor) {
+  return withRoomApproval(roomId, async (room, store) => {
+    const approval = findApproval(store, approvalRef);
+    if (!approval) throw new HttpError(404, "Approval request not found.");
+    const decisionId = cleanDecisionId(input.decisionId);
+    if (approval.status !== "pending") {
+      if (approval.decision) return { room, approval, duplicate: true };
+      throw new HttpError(409, `This request is already ${approval.status}.`, { approval: approvalDetail(approval) });
+    }
+    const now = Date.now();
+    if (approval.expiresAt <= now) {
+      approval.status = "expired";
+      approval.version += 1;
+      approval.updatedAt = now;
+      pushApprovalEvent(approval, { ts: now, kind: "expired", by: "rooms", text: "Expired without a decision." });
+      await writeApprovalStore(room.id, store);
+      await appendApprovalMessage(room, approval, `\u5BA1\u6279\u8BF7\u6C42\uFF1A${approval.title}\uFF08\u5DF2\u8FC7\u671F\uFF09`);
+      throw new HttpError(409, "This request has expired.", { approval: approvalDetail(approval) });
+    }
+    if (input.expectedVersion !== void 0 && input.expectedVersion !== null) {
+      const expected = Number(input.expectedVersion);
+      if (!Number.isFinite(expected) || expected !== approval.version) {
+        throw new HttpError(409, "This request changed since it was loaded. Refresh and try again.", {
+          approval: approvalDetail(approval)
+        });
+      }
+    }
+    const value = cleanDecisionValue(approval, input.value);
+    const message = cleanApprovalMessage(input.message);
+    const status = approvalDecisionStatus(approval, value);
+    const decision = {
+      by: { kind: actor.kind === "remote-admin" ? "remote-admin" : "user", handle: "you" },
+      at: now,
+      value,
+      ...message ? { message } : {},
+      source: actor.source,
+      ...actor.ip ? { ip: actor.ip } : {},
+      ...actor.commandId ? { commandId: actor.commandId } : {},
+      decisionId
+    };
+    approval.status = status;
+    approval.decision = decision;
+    approval.version += 1;
+    approval.updatedAt = now;
+    pushApprovalEvent(approval, {
+      ts: now,
+      kind: "decided",
+      by: actor.kind === "remote-admin" ? "remote-admin" : "the user",
+      text: `${status}${message ? `: ${message}` : ""}`
+    });
+    await appendApprovalMessage(
+      room,
+      approval,
+      approvalOutcomeText(approval, status, decision),
+      approval.requestedBy.handle ? [approval.requestedBy.handle] : [],
+      false
+    );
+    return { room, approval, duplicate: false };
+  });
+}
+async function cancelApproval(roomId, approvalRef, input, actor) {
+  return withRoomApproval(roomId, async (room, store) => {
+    const approval = findApproval(store, approvalRef);
+    if (!approval) throw new HttpError(404, "Approval request not found.");
+    if (approval.status === "cancelled") return { room, approval, duplicate: true };
+    if (approval.status !== "pending") {
+      throw new HttpError(409, `This request is already ${approval.status}.`, { approval: approvalDetail(approval) });
+    }
+    if (actor.kind === "agent" && approval.requestedBy.sessionId !== actor.sessionId) {
+      throw new HttpError(403, "Only the requester can cancel this request.");
+    }
+    const now = Date.now();
+    if (approval.expiresAt <= now) {
+      approval.status = "expired";
+      approval.version += 1;
+      approval.updatedAt = now;
+      pushApprovalEvent(approval, { ts: now, kind: "expired", by: "rooms", text: "Expired without a decision." });
+      await writeApprovalStore(room.id, store);
+      await appendApprovalMessage(room, approval, `\u5BA1\u6279\u8BF7\u6C42\uFF1A${approval.title}\uFF08\u5DF2\u8FC7\u671F\uFF09`);
+      throw new HttpError(409, "This request has expired.", { approval: approvalDetail(approval) });
+    }
+    const reason = cleanApprovalMessage(input.reason);
+    approval.status = "cancelled";
+    approval.version += 1;
+    approval.updatedAt = now;
+    pushApprovalEvent(approval, {
+      ts: now,
+      kind: "cancelled",
+      by: actor.kind === "agent" ? `@${actor.handle}` : "the user",
+      ...reason ? { text: reason } : {}
+    });
+    await appendApprovalMessage(
+      room,
+      approval,
+      `\u5BA1\u6279\u8BF7\u6C42\uFF1A${approval.title}\uFF08\u5DF2\u53D6\u6D88\uFF09${reason ? `\uFF08\u539F\u56E0\uFF1A${reason}\uFF09` : ""}`
+    );
+    return { room, approval, duplicate: false };
+  });
+}
+async function listApprovals(roomId, status) {
+  const store = await readStore();
+  const room = findRoom(store, roomId);
+  if (!room) throw new HttpError(404, "Room not found.");
+  const approvalStore = await readApprovalStore(room.id);
+  const selected = approvalStore.approvals.filter((approval) => status === "all" || approval.status === status).sort(compareApprovals);
+  return {
+    roomId: room.id,
+    approvals: selected.map(approvalSummary),
+    counts: {
+      total: approvalStore.approvals.length,
+      pending: approvalStore.approvals.filter((approval) => approval.status === "pending").length
+    }
+  };
+}
+async function listAllApprovals(status, limit) {
+  const store = await readStore();
+  const rows = [];
+  let pending = 0;
+  let total = 0;
+  for (const room of store.rooms) {
+    const approvalStore = await readApprovalStore(room.id);
+    for (const approval of approvalStore.approvals) {
+      total += 1;
+      if (approval.status === "pending") pending += 1;
+      if (status !== "all" && approval.status !== status) continue;
+      rows.push({ ...approvalSummary(approval), roomName: room.name });
+    }
+  }
+  rows.sort((a, b) => {
+    const active = Number(b.status === "pending") - Number(a.status === "pending");
+    if (active) return active;
+    if (a.status === "pending" && b.status === "pending") return a.expiresAt - b.expiresAt;
+    return b.updatedAt - a.updatedAt;
+  });
+  return {
+    approvals: rows.slice(0, limit),
+    counts: { pending, total }
+  };
+}
+async function readApproval(roomId, approvalRef) {
+  const store = await readStore();
+  const room = findRoom(store, roomId);
+  if (!room) throw new HttpError(404, "Room not found.");
+  const approvalStore = await readApprovalStore(room.id);
+  const approval = findApproval(approvalStore, approvalRef);
+  if (!approval) throw new HttpError(404, "Approval request not found.");
+  return { roomId: room.id, approval: approvalDetail(approval) };
+}
+async function expireApprovals() {
+  let files;
+  try {
+    files = await fs2.readdir(APPROVALS_DIR);
+  } catch (error) {
+    if (error?.code === "ENOENT") return 0;
+    throw error;
+  }
+  await acquireLock();
+  try {
+    const store = await readStore();
+    const now = Date.now();
+    const changedRooms = /* @__PURE__ */ new Set();
+    for (const file of files) {
+      if (!file.endsWith(".json")) continue;
+      const roomId = file.slice(0, -".json".length);
+      const room = store.rooms.find((entry) => entry.id === roomId);
+      if (!room) continue;
+      const approvalStore = await readApprovalStore(room.id);
+      let changed = false;
+      for (const approval of approvalStore.approvals) {
+        if (approval.status !== "pending" || approval.expiresAt > now) continue;
+        approval.status = "expired";
+        approval.version += 1;
+        approval.updatedAt = now;
+        pushApprovalEvent(approval, { ts: now, kind: "expired", by: "rooms", text: "Expired without a decision." });
+        await appendApprovalMessage(room, approval, `\u5BA1\u6279\u8BF7\u6C42\uFF1A${approval.title}\uFF08\u5DF2\u8FC7\u671F\uFF09`);
+        changed = true;
+        changedRooms.add(room.id);
+      }
+      if (changed) await writeApprovalStore(room.id, approvalStore);
+    }
+    return changedRooms.size;
+  } finally {
+    await releaseLock();
+  }
+}
 async function createRoom(name) {
   const clean = name.trim();
   if (!clean || clean.length > 60) throw new HttpError(400, "Room name must be 1-60 characters.");
@@ -2995,6 +3514,36 @@ async function syncRoomTickets(roomId) {
     tickets: ticketStore.tickets.map(ticketDetail)
   };
 }
+function approvalHubView(approval) {
+  return {
+    id: approval.id,
+    roomId: approval.roomId,
+    kind: approval.kind,
+    status: approval.status,
+    title: approval.title,
+    body: approval.body,
+    options: approval.options,
+    requestedBy: { handle: approval.requestedBy.handle },
+    assignee: { handle: approval.assignee.handle },
+    ...approval.decision ? { decision: approval.decision } : {},
+    expiresAt: approval.expiresAt,
+    version: approval.version,
+    events: approval.events,
+    createdAt: approval.createdAt,
+    updatedAt: approval.updatedAt
+  };
+}
+async function syncRoomApprovals(roomId) {
+  const store = await readStore();
+  const room = findRoom(store, roomId);
+  if (!room) throw new HttpError(404, "Room not found.");
+  if (room.remote !== true) throw new HttpError(403, "This room is not shared to the remote Hub.");
+  const approvalStore = await readApprovalStore(room.id);
+  return {
+    roomId: room.id,
+    approvals: approvalStore.approvals.map(approvalHubView)
+  };
+}
 async function syncRoomRuntime(roomId) {
   const store = await readStore();
   const room = findRoom(store, roomId);
@@ -3013,9 +3562,11 @@ async function syncRoomRuntime(roomId) {
 }
 var HttpError = class extends Error {
   status;
-  constructor(status, message) {
+  details;
+  constructor(status, message, details) {
     super(message);
     this.status = status;
+    if (details) this.details = details;
   }
 };
 async function route(method, url, body) {
@@ -3029,7 +3580,7 @@ async function route(method, url, body) {
     }
     return postAsUser(decodeURIComponent(remoteMessage[1]), input, { id: input.commandId, expiresAt: input.expiresAt });
   }
-  const syncMatch = pathname.match(/^\/sync\/rooms\/([^/]+)\/(messages|docs|tickets|runtime)$/);
+  const syncMatch = pathname.match(/^\/sync\/rooms\/([^/]+)\/(messages|docs|tickets|approvals|runtime)$/);
   if (syncMatch) {
     if (method !== "GET") throw new HttpError(404, "Not found.");
     let roomId2;
@@ -3041,6 +3592,7 @@ async function route(method, url, body) {
     if (syncMatch[2] === "messages") return syncRoomMessages(roomId2, url);
     if (syncMatch[2] === "docs") return syncRoomDocs(roomId2);
     if (syncMatch[2] === "tickets") return syncRoomTickets(roomId2);
+    if (syncMatch[2] === "approvals") return syncRoomApprovals(roomId2);
     return syncRoomRuntime(roomId2);
   }
   if (pathname === "/rooms" && method === "POST") {
@@ -3049,6 +3601,58 @@ async function route(method, url, body) {
     const messages = await readMessages(room.id);
     void emit("rooms-changed", { at: Date.now() });
     return { room: roomView(room, messages[messages.length - 1] ?? null, messages.length) };
+  }
+  if (pathname === "/approvals" && method === "GET") {
+    const status = cleanApprovalStatusFilter(url.searchParams.get("status") || "pending");
+    const limit = Math.min(500, Math.max(1, Number(url.searchParams.get("limit")) || 200));
+    return listAllApprovals(status, limit);
+  }
+  const approvalsMatch = pathname.match(/^\/rooms\/([^/]+)\/approvals(?:\/([^/]+))?(?:\/(decide|cancel))?$/);
+  if (approvalsMatch) {
+    let roomId2;
+    let approvalId = null;
+    try {
+      roomId2 = decodeURIComponent(approvalsMatch[1]);
+      if (approvalsMatch[2]) approvalId = decodeURIComponent(approvalsMatch[2]);
+    } catch {
+      throw new HttpError(400, "The room or approval id is not valid URL encoding.");
+    }
+    const action2 = approvalsMatch[3];
+    const panelActor = { kind: "user", handle: "you", source: "panel" };
+    if (!approvalId && method === "GET") {
+      return listApprovals(roomId2, cleanApprovalStatusFilter(url.searchParams.get("status") || "all"));
+    }
+    if (!approvalId && method === "POST") {
+      const input = parseJson(body);
+      const result = await createApproval(roomId2, input, panelActor);
+      void emit("approvals-changed", { roomId: result.room.id, approvalId: result.approval.id });
+      void emit("rooms-changed", { at: Date.now() });
+      return { approval: approvalDetail(result.approval) };
+    }
+    if (approvalId && !action2 && method === "GET") return readApproval(roomId2, approvalId);
+    if (approvalId && action2 === "decide" && method === "POST") {
+      const input = parseJson(body);
+      const remote = input.remote && typeof input.remote === "object" ? input.remote : null;
+      const actor = remote ? {
+        kind: "remote-admin",
+        handle: "remote-admin",
+        source: "hub",
+        ...typeof remote.ip === "string" && remote.ip ? { ip: remote.ip.slice(0, 80) } : {},
+        ...typeof remote.commandId === "string" && remote.commandId ? { commandId: remote.commandId.slice(0, 120) } : {}
+      } : panelActor;
+      const result = await decideApproval(roomId2, approvalId, input, actor);
+      void emit("approvals-changed", { roomId: result.room.id, approvalId: result.approval.id });
+      void emit("rooms-changed", { at: Date.now() });
+      return { approval: approvalDetail(result.approval), duplicate: result.duplicate };
+    }
+    if (approvalId && action2 === "cancel" && method === "POST") {
+      const input = parseJson(body);
+      const result = await cancelApproval(roomId2, approvalId, input, panelActor);
+      void emit("approvals-changed", { roomId: result.room.id, approvalId: result.approval.id });
+      void emit("rooms-changed", { at: Date.now() });
+      return { approval: approvalDetail(result.approval), duplicate: result.duplicate };
+    }
+    throw new HttpError(404, "Not found.");
   }
   const docsMatch = pathname.match(/^\/rooms\/([^/]+)\/docs(?:\/([^/]+))?$/);
   if (docsMatch) {
@@ -3182,7 +3786,10 @@ var server = http2.createServer((req, res) => {
     const status = error instanceof HttpError ? error.status : 500;
     const message = error instanceof Error ? error.message : String(error);
     if (status >= 500) console.warn("Agent Rooms: request failed:", error);
-    json(res, status, { error: message });
+    json(res, status, {
+      error: message,
+      ...error instanceof HttpError && error.details ? error.details : {}
+    });
   });
 });
 async function emit(topic, data) {
@@ -3200,6 +3807,9 @@ async function main() {
   await loadWakeState();
   await restorePendingWakes();
   await seedExistingCursors();
+  await expireApprovals().catch((error) => {
+    console.warn("Agent Rooms: could not sweep expired approvals at startup:", error);
+  });
   await new Promise((resolve, reject) => {
     server.once("error", reject);
     server.listen(port, "127.0.0.1", () => resolve());
@@ -3217,6 +3827,15 @@ async function main() {
   setInterval(() => {
     void scan();
   }, POLL_MS);
+  setInterval(() => {
+    void expireApprovals().then((count) => {
+      if (!count) return;
+      void emit("approvals-changed", { rooms: count, at: Date.now() });
+      void emit("rooms-changed", { at: Date.now() });
+    }).catch((error) => {
+      console.warn("Agent Rooms: approval expiry sweep failed:", error);
+    });
+  }, APPROVAL_SWEEP_MS);
 }
 for (const signal of ["SIGTERM", "SIGINT"]) {
   process.on(signal, () => {

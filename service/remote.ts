@@ -25,6 +25,7 @@ import {
   REMOTE_PROTOCOL_VERSION,
   isCommandInput,
   type AuthorView,
+  type ApprovalView,
   type CommandInput,
   type CommandView,
   type DocSnapshot,
@@ -62,8 +63,10 @@ type KnownRoom = {
   fingerprint: string;
   docsVersion: string;
   ticketsVersion: string;
+  approvalsVersion: string;
   docRevs: Record<string, string>;
   ticketVersions: Record<string, string>;
+  approvalVersions: Record<string, string>;
 };
 
 type HubState = {
@@ -93,6 +96,9 @@ type LocalRoom = {
   ticketCount: number;
   ticketTotal?: number;
   ticketUpdatedAt?: number;
+  approvalCount?: number;
+  pendingApprovals?: number;
+  approvalUpdatedAt?: number;
   lastMessage: {
     id: string;
     ts: number;
@@ -112,6 +118,8 @@ type LocalMessagePage = {
     text: string;
     mentions: string[];
     docRefs?: Array<{ id: string; title: string; rev: number; bytes: number }>;
+    topic?: string;
+    approvalId?: string;
   }>;
   lastId: string;
   remaining: number;
@@ -483,6 +491,8 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
       messageCount: room.messageCount,
       docCount: room.docCount,
       ticketCount: room.ticketCount,
+      ...(typeof room.approvalCount === 'number' ? { approvalCount: room.approvalCount } : {}),
+      ...(typeof room.pendingApprovals === 'number' ? { pendingApprovals: room.pendingApprovals } : {}),
       lastMessage: last,
       updatedAt: Math.max(room.createdAt, last?.ts ?? 0),
     };
@@ -497,6 +507,8 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
     messageCount: snapshot.messageCount,
     docCount: snapshot.docCount,
     ticketCount: snapshot.ticketCount,
+    approvalCount: snapshot.approvalCount ?? 0,
+    pendingApprovals: snapshot.pendingApprovals ?? 0,
     last: snapshot.lastMessage?.id ?? null,
     createdAt: snapshot.createdAt,
   });
@@ -522,6 +534,8 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
           text: message.text,
           mentions: Array.isArray(message.mentions) ? message.mentions : [],
           ...(Array.isArray(message.docRefs) && message.docRefs.length ? { docRefs: message.docRefs } : {}),
+          ...(message.topic ? { topic: message.topic } : {}),
+          ...(message.approvalId ? { approvalId: message.approvalId } : {}),
         };
         enqueue(current, { type: 'message.append', roomId: room.id, message: view });
       }
@@ -603,6 +617,25 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
     }
   };
 
+  const syncApprovals = async (current: HubState, room: LocalRoom, known: KnownRoom): Promise<void> => {
+    const answer = await local('GET', `/sync/rooms/${encodeURIComponent(room.id)}/approvals`);
+    const approvals = (Array.isArray(answer?.approvals) ? answer.approvals : []) as ApprovalView[];
+    const seen = new Set<string>();
+    for (const approval of approvals) {
+      seen.add(approval.id);
+      const version = `${approval.version}:${approval.updatedAt}`;
+      if (known.approvalVersions[approval.id] === version) continue;
+      enqueue(current, { type: 'approval.upsert', roomId: room.id, approval });
+      known.approvalVersions[approval.id] = version;
+    }
+    for (const approvalId of Object.keys(known.approvalVersions)) {
+      if (seen.has(approvalId)) continue;
+      // Approvals are never hard-deleted on the node. If one disappears, stop
+      // tracking it; the Hub keeps the last synced copy for its history.
+      delete known.approvalVersions[approvalId];
+    }
+  };
+
   const syncCycle = async (config: HubConfig): Promise<void> => {
     if (syncing) return;
     syncing = true;
@@ -634,8 +667,10 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
             fingerprint: '',
             docsVersion: '',
             ticketsVersion: '',
+            approvalsVersion: '',
             docRevs: {},
             ticketVersions: {},
+            approvalVersions: {},
           };
           current.rooms[room.id] = known;
         }
@@ -656,6 +691,12 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
         if (known.ticketsVersion !== ticketsVersion) {
           await syncTickets(current, room, known);
           known.ticketsVersion = ticketsVersion;
+        }
+
+        const approvalsVersion = `${room.approvalCount ?? 0}:${room.approvalUpdatedAt ?? 0}`;
+        if (known.approvalsVersion !== approvalsVersion) {
+          await syncApprovals(current, room, known);
+          known.approvalsVersion = approvalsVersion;
         }
       }
 
@@ -739,7 +780,7 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
     const current = await ensureCredentials(config);
     if (!isCommandInput(command) || command.nodeId !== current.nodeId || typeof command.id !== 'string'
       || !Number.isFinite(command.expiresAt)) throw new Error('The Hub returned an invalid command.');
-    if (command.type !== 'message.post' && !config.enableTicketWrites) {
+    if (command.type !== 'message.post' && command.type !== 'approval.decide' && !config.enableTicketWrites) {
       await finishCommand(config, command.id, 'rejected', undefined, 'Ticket writes are disabled on this node.');
       return;
     }
@@ -831,6 +872,28 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
         await finishCommand(config, command.id, 'succeeded', {
           ticketId: answer?.ticket?.id ?? null,
           updatedAt: answer?.ticket?.updatedAt ?? null,
+        });
+        return;
+      }
+      if (input.type === 'approval.decide') {
+        const payload = input.payload;
+        const answer = await local(
+          'POST',
+          `/rooms/${encodeURIComponent(command.roomId)}/approvals/${encodeURIComponent(payload.approvalId)}/decide`,
+          {
+            value: payload.value,
+            message: payload.message,
+            decisionId: payload.decisionId,
+            expectedVersion: payload.expectedVersion,
+            remote: { commandId: command.id },
+          },
+        );
+        await markExecuted(current, command.id);
+        await finishCommand(config, command.id, 'succeeded', {
+          approvalId: answer?.approval?.id ?? payload.approvalId,
+          status: answer?.approval?.status ?? null,
+          version: answer?.approval?.version ?? null,
+          decisionId: answer?.approval?.decision?.decisionId ?? payload.decisionId,
         });
         return;
       }

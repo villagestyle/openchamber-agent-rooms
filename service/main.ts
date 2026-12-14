@@ -72,6 +72,25 @@ const MAX_TICKET_EVENTS = 500;
 const TICKET_ID_RE = /^t_[a-z0-9_]+$/;
 const TICKET_STATUSES = ['open', 'doing', 'blocked', 'done', 'cancelled'] as const;
 const TICKET_PRIORITIES = ['low', 'normal', 'high', 'urgent'] as const;
+const APPROVALS_DIR = path.join(DATA_DIR, 'approvals');
+const MAX_APPROVALS_PER_ROOM = 500;
+const MAX_APPROVAL_TITLE = 200;
+const MAX_APPROVAL_BODY = 4_000;
+const MAX_APPROVAL_OPTIONS = 6;
+const MAX_APPROVAL_OPTION_VALUE = 80;
+const MAX_APPROVAL_OPTION_LABEL = 120;
+const MAX_APPROVAL_MESSAGE = 2_000;
+const MAX_APPROVAL_EVENTS = 200;
+const APPROVAL_ID_RE = /^a_[a-f0-9]{12}$/;
+const APPROVAL_KINDS = ['approval', 'inquiry'] as const;
+const APPROVAL_STATUSES = ['pending', 'approved', 'denied', 'answered', 'expired', 'cancelled'] as const;
+const APPROVAL_DEFAULT_TTL_MS = { approval: 24 * 60 * 60 * 1_000, inquiry: 72 * 60 * 60 * 1_000 };
+const APPROVAL_MIN_TTL_MINUTES = 10;
+const APPROVAL_MAX_TTL_MINUTES = 7 * 24 * 60;
+const APPROVAL_SWEEP_MS = (() => {
+  const raw = Number(process.env.OPENCHAMBER_AGENT_ROOMS_APPROVAL_SWEEP_MS);
+  return Number.isFinite(raw) && raw >= 500 ? Math.min(raw, 60_000) : 60_000;
+})();
 const POLL_MS = 1_200;
 const MARK_REFRESH_MS = 5_000;
 const MARK_TEXT_MAX = 200;
@@ -148,6 +167,41 @@ type Ticket = {
 };
 type TicketStore = { v: 1; next: number; tickets: Ticket[] };
 
+type ApprovalKind = typeof APPROVAL_KINDS[number];
+type ApprovalStatus = typeof APPROVAL_STATUSES[number];
+type ApprovalOption = { value: string; label: string };
+type ApprovalRequester = { sessionId?: string; handle: string };
+type ApprovalDecision = {
+  by: { kind: 'user' | 'remote-admin'; handle: 'you' };
+  at: number;
+  value: string;
+  message?: string;
+  source: 'panel' | 'hub';
+  ip?: string;
+  commandId?: string;
+  decisionId: string;
+};
+type ApprovalEventKind = 'created' | 'decided' | 'expired' | 'cancelled';
+type ApprovalEvent = { ts: number; kind: ApprovalEventKind; by: string; text?: string };
+type Approval = {
+  id: string;
+  roomId: string;
+  kind: ApprovalKind;
+  status: ApprovalStatus;
+  title: string;
+  body: string;
+  options: ApprovalOption[];
+  requestedBy: ApprovalRequester;
+  assignee: { sessionId: null; handle: 'you' };
+  decision?: ApprovalDecision;
+  expiresAt: number;
+  version: number;
+  events: ApprovalEvent[];
+  createdAt: number;
+  updatedAt: number;
+};
+type ApprovalStore = { v: 1; approvals: Approval[] };
+
 type Message = {
   v: 1;
   id: string;
@@ -157,6 +211,7 @@ type Message = {
   text: string;
   mentions: string[];
   docRefs?: DocRef[];
+  approvalId?: string;
   silent?: boolean;
   topic?: string;
   remoteCommandId?: string;
@@ -1307,11 +1362,16 @@ async function stateAnswer() {
   const store = await readStore();
   const leadData = await leadSnapshot();
   const rooms = [];
+  let pendingApprovals = 0;
   for (const room of store.rooms) {
     const messages = await readMessages(room.id);
     const docs = await readDocIndex(room.id);
     const tickets = await readTicketStore(room.id).catch(() => null);
+    const approvals = await readApprovalStore(room.id).catch(() => null);
     const ticketList = tickets?.tickets ?? [];
+    const approvalList = approvals?.approvals ?? [];
+    const roomPending = approvalList.filter((approval) => approval.status === 'pending').length;
+    pendingApprovals += roomPending;
     const lastMentionAt = messages.reduce(
       (max, message) => (mentionsUser(message, room) ? Math.max(max, message.ts) : max),
       0,
@@ -1324,6 +1384,9 @@ async function stateAnswer() {
       ticketCount: ticketList.filter(isActiveTicket).length,
       ticketTotal: ticketList.length,
       ticketUpdatedAt: ticketList.reduce((max, ticket) => Math.max(max, ticket.updatedAt), 0),
+      approvalCount: approvalList.length,
+      pendingApprovals: roomPending,
+      approvalUpdatedAt: approvalList.reduce((max, approval) => Math.max(max, approval.updatedAt), 0),
     });
   }
   rooms.sort((a, b) => (b.lastMessage?.ts ?? b.createdAt) - (a.lastMessage?.ts ?? a.createdAt));
@@ -1333,6 +1396,7 @@ async function stateAnswer() {
     wake: budgetView(),
     leads: leadData.ids,
     leadsDir: leadData.dir,
+    pendingApprovals,
     rooms,
   };
 }
@@ -1872,6 +1936,538 @@ async function updateTicket(
   });
 }
 
+// ---------------------------------------------------------------------------
+// Room approvals and inquiries
+//
+// An agent asks the user to decide something. The entity lives in
+// approvals/<roomId>.json and the room message log stays the event authority:
+// creation, decisions and expiry each append a message with topic="approval"
+// and the approval id, so the panel can draw a card for the request.
+
+type ApprovalActor = {
+  kind: 'user' | 'agent' | 'remote-admin';
+  sessionId?: string;
+  handle: string;
+  source: 'panel' | 'hub';
+  ip?: string;
+  commandId?: string;
+};
+
+function approvalFile(roomId: string): string {
+  if (!/^r_[a-z0-9_]+$/.test(roomId)) throw new HttpError(400, 'The room id is not valid.');
+  return path.join(APPROVALS_DIR, `${roomId}.json`);
+}
+
+function emptyApprovalStore(): ApprovalStore {
+  return { v: 1, approvals: [] };
+}
+
+function validApprovalOption(value: unknown): value is ApprovalOption {
+  return Boolean(value)
+    && typeof (value as ApprovalOption).value === 'string'
+    && typeof (value as ApprovalOption).label === 'string';
+}
+
+async function readApprovalStore(roomId: string): Promise<ApprovalStore> {
+  try {
+    const raw = await fs.readFile(approvalFile(roomId), 'utf8');
+    const parsed = JSON.parse(raw) as ApprovalStore;
+    if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.approvals)) return emptyApprovalStore();
+    return {
+      v: 1,
+      approvals: parsed.approvals.filter((approval) => (
+        approval
+        && typeof approval.id === 'string'
+        && APPROVAL_ID_RE.test(approval.id)
+        && APPROVAL_KINDS.includes(approval.kind)
+        && APPROVAL_STATUSES.includes(approval.status)
+        && typeof approval.title === 'string'
+        && Array.isArray(approval.options)
+        && Array.isArray(approval.events)
+      )),
+    };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return emptyApprovalStore();
+    throw error;
+  }
+}
+
+async function writeApprovalStore(roomId: string, store: ApprovalStore): Promise<void> {
+  await fs.mkdir(APPROVALS_DIR, { recursive: true });
+  const target = approvalFile(roomId);
+  const tmp = `${target}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify(store, null, 2), 'utf8');
+  await fs.rename(tmp, target);
+}
+
+function findApproval(store: ApprovalStore, ref: string): Approval | null {
+  const raw = String(ref ?? '').trim();
+  if (!raw) return null;
+  return store.approvals.find((approval) => approval.id === raw) ?? null;
+}
+
+function cleanApprovalKind(value: unknown): ApprovalKind {
+  if (typeof value !== 'string' || !APPROVAL_KINDS.includes(value as ApprovalKind)) {
+    throw new HttpError(400, `kind must be one of: ${APPROVAL_KINDS.join(', ')}.`);
+  }
+  return value as ApprovalKind;
+}
+
+function cleanApprovalTitle(value: unknown): string {
+  const title = String(value ?? '').trim().replace(/\s+/g, ' ');
+  if (!title) throw new HttpError(400, 'title is required.');
+  if (title.length > MAX_APPROVAL_TITLE) {
+    throw new HttpError(400, `title is longer than ${MAX_APPROVAL_TITLE} characters.`);
+  }
+  return title;
+}
+
+function cleanApprovalBody(value: unknown): string {
+  const body = String(value ?? '');
+  if (body.length > MAX_APPROVAL_BODY) {
+    throw new HttpError(400, `body is longer than ${MAX_APPROVAL_BODY} characters.`);
+  }
+  return body;
+}
+
+function cleanApprovalOptions(value: unknown, kind: ApprovalKind): ApprovalOption[] {
+  if (kind === 'approval') {
+    return [
+      { value: 'approve', label: 'Approve' },
+      { value: 'deny', label: 'Deny' },
+    ];
+  }
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value)) throw new HttpError(400, 'options must be an array.');
+  if (value.length > MAX_APPROVAL_OPTIONS) {
+    throw new HttpError(400, `options is limited to ${MAX_APPROVAL_OPTIONS} entries.`);
+  }
+  const seen = new Set<string>();
+  return value.map((entry) => {
+    if (!validApprovalOption(entry)) {
+      throw new HttpError(400, 'Each option needs a string value and label.');
+    }
+    const optionValue = entry.value.trim();
+    const label = entry.label.trim();
+    if (!optionValue || optionValue.length > MAX_APPROVAL_OPTION_VALUE) {
+      throw new HttpError(400, `An option value must be 1-${MAX_APPROVAL_OPTION_VALUE} characters.`);
+    }
+    if (!label || label.length > MAX_APPROVAL_OPTION_LABEL) {
+      throw new HttpError(400, `An option label must be 1-${MAX_APPROVAL_OPTION_LABEL} characters.`);
+    }
+    if (seen.has(optionValue)) throw new HttpError(400, `Duplicate option value "${optionValue}".`);
+    seen.add(optionValue);
+    return { value: optionValue, label };
+  });
+}
+
+function cleanApprovalMessage(value: unknown): string | undefined {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value !== 'string') throw new HttpError(400, 'message must be a string.');
+  const message = value.trim();
+  if (!message) return undefined;
+  if (message.length > MAX_APPROVAL_MESSAGE) {
+    throw new HttpError(400, `message is longer than ${MAX_APPROVAL_MESSAGE} characters.`);
+  }
+  return message;
+}
+
+function cleanDecisionId(value: unknown): string {
+  if (typeof value !== 'string' || !value.trim() || value.trim().length > 120) {
+    throw new HttpError(400, 'decisionId is required (1-120 characters).');
+  }
+  return value.trim();
+}
+
+function approvalExpiry(kind: ApprovalKind, value: unknown): number {
+  if (value === undefined || value === null) {
+    return Date.now() + APPROVAL_DEFAULT_TTL_MS[kind];
+  }
+  const minutes = Number(value);
+  if (!Number.isFinite(minutes) || minutes < APPROVAL_MIN_TTL_MINUTES || minutes > APPROVAL_MAX_TTL_MINUTES) {
+    throw new HttpError(400, `expiresInMinutes must be between ${APPROVAL_MIN_TTL_MINUTES} and ${APPROVAL_MAX_TTL_MINUTES}.`);
+  }
+  return Date.now() + Math.round(minutes * 60_000);
+}
+
+function pushApprovalEvent(approval: Approval, event: ApprovalEvent): void {
+  approval.events.push(event);
+  if (approval.events.length > MAX_APPROVAL_EVENTS) {
+    approval.events.splice(0, approval.events.length - MAX_APPROVAL_EVENTS);
+  }
+}
+
+function approvalSummary(approval: Approval) {
+  return {
+    id: approval.id,
+    roomId: approval.roomId,
+    kind: approval.kind,
+    status: approval.status,
+    title: approval.title,
+    options: approval.options,
+    requestedBy: approval.requestedBy,
+    assignee: approval.assignee,
+    ...(approval.decision ? { decision: approval.decision } : {}),
+    expiresAt: approval.expiresAt,
+    version: approval.version,
+    createdAt: approval.createdAt,
+    updatedAt: approval.updatedAt,
+    eventCount: approval.events.length,
+  };
+}
+
+function approvalDetail(approval: Approval) {
+  return {
+    ...approvalSummary(approval),
+    body: approval.body,
+    events: approval.events,
+  };
+}
+
+function compareApprovals(a: Approval, b: Approval): number {
+  const active = Number(b.status === 'pending') - Number(a.status === 'pending');
+  if (active) return active;
+  if (a.status === 'pending' && b.status === 'pending') return a.expiresAt - b.expiresAt;
+  return b.updatedAt - a.updatedAt;
+}
+
+function cleanApprovalStatusFilter(value: string | null): ApprovalStatus | 'all' {
+  const raw = normalize(value || 'all');
+  if (!raw || raw === 'all') return 'all';
+  if (APPROVAL_STATUSES.includes(raw as ApprovalStatus)) return raw as ApprovalStatus;
+  throw new HttpError(400, `status must be one of: all, ${APPROVAL_STATUSES.join(', ')}.`);
+}
+
+async function withRoomApproval<T>(
+  roomId: string,
+  mutate: (room: Room, store: ApprovalStore) => Promise<T> | T,
+): Promise<T> {
+  await acquireLock();
+  try {
+    const store = await readStore();
+    const room = findRoom(store, roomId);
+    if (!room) throw new HttpError(404, 'Room not found.');
+    const approvalStore = await readApprovalStore(room.id);
+    const result = await mutate(room, approvalStore);
+    await writeApprovalStore(room.id, approvalStore);
+    return result;
+  } finally {
+    await releaseLock();
+  }
+}
+
+async function appendApprovalMessage(
+  room: Room,
+  approval: Approval,
+  text: string,
+  mentions: string[] = [],
+  silent = true,
+): Promise<void> {
+  const message = messageFor(
+    room,
+    { kind: 'system', handle: 'rooms' },
+    text,
+    mentions,
+    silent,
+    'approval',
+  );
+  message.approvalId = approval.id;
+  await appendMessage(room.id, message);
+}
+
+async function createApproval(
+  roomId: string,
+  input: { kind?: unknown; title?: unknown; body?: unknown; options?: unknown; expiresInMinutes?: unknown },
+  actor: ApprovalActor,
+) {
+  return withRoomApproval(roomId, async (room, store) => {
+    if (store.approvals.length >= MAX_APPROVALS_PER_ROOM) {
+      throw new HttpError(409, `This room already has ${MAX_APPROVALS_PER_ROOM} approval requests.`);
+    }
+    const kind = cleanApprovalKind(input.kind);
+    const title = cleanApprovalTitle(input.title);
+    const body = cleanApprovalBody(input.body);
+    const options = cleanApprovalOptions(input.options, kind);
+    const now = Date.now();
+    const expiresAt = approvalExpiry(kind, input.expiresInMinutes);
+    const approval: Approval = {
+      id: `a_${randomBytes(6).toString('hex')}`,
+      roomId: room.id,
+      kind,
+      status: 'pending',
+      title,
+      body,
+      options,
+      requestedBy: {
+        ...(actor.sessionId ? { sessionId: actor.sessionId } : {}),
+        handle: actor.handle,
+      },
+      assignee: { sessionId: null, handle: 'you' },
+      expiresAt,
+      version: 1,
+      events: [{
+        ts: now,
+        kind: 'created',
+        by: actor.sessionId ? `@${actor.handle}` : 'the user',
+        text: `Requested ${kind === 'approval' ? 'an approval' : 'an answer'}.`,
+      }],
+      createdAt: now,
+      updatedAt: now,
+    };
+    store.approvals.push(approval);
+    await appendApprovalMessage(room, approval, `审批请求：${title}（待批）`);
+    return { room, approval };
+  });
+}
+
+function approvalDecisionStatus(approval: Approval, value: string): ApprovalStatus {
+  if (approval.kind === 'inquiry') return 'answered';
+  return value === 'approve' ? 'approved' : 'denied';
+}
+
+function cleanDecisionValue(approval: Approval, value: unknown): string {
+  if (typeof value !== 'string' || !value.trim()) {
+    throw new HttpError(400, 'value is required.');
+  }
+  const raw = value.trim();
+  if (approval.kind === 'approval') {
+    if (raw !== 'approve' && raw !== 'deny') {
+      throw new HttpError(400, 'value must be "approve" or "deny" for an approval.');
+    }
+    return raw;
+  }
+  if (raw.length > 500) throw new HttpError(400, 'An answer is limited to 500 characters.');
+  return raw;
+}
+
+function approvalOutcomeText(approval: Approval, status: ApprovalStatus, decision: ApprovalDecision): string {
+  const label = status === 'approved'
+    ? '批准'
+    : status === 'denied'
+      ? '驳回'
+      : status === 'answered'
+        ? `回答：${decision.value}`
+        : status;
+  const note = decision.message ? `（备注：${decision.message}）` : '';
+  return `审批结果：${approval.title} → ${label}${note}`;
+}
+
+async function decideApproval(
+  roomId: string,
+  approvalRef: string,
+  input: {
+    value?: unknown;
+    message?: unknown;
+    decisionId?: unknown;
+    expectedVersion?: unknown;
+  },
+  actor: ApprovalActor,
+) {
+  return withRoomApproval(roomId, async (room, store) => {
+    const approval = findApproval(store, approvalRef);
+    if (!approval) throw new HttpError(404, 'Approval request not found.');
+    const decisionId = cleanDecisionId(input.decisionId);
+
+    if (approval.status !== 'pending') {
+      // Repeating the same decision, or any decision on a settled request,
+      // returns the stored result. It never overwrites or wakes again.
+      if (approval.decision) return { room, approval, duplicate: true };
+      throw new HttpError(409, `This request is already ${approval.status}.`, { approval: approvalDetail(approval) });
+    }
+
+    const now = Date.now();
+    if (approval.expiresAt <= now) {
+      approval.status = 'expired';
+      approval.version += 1;
+      approval.updatedAt = now;
+      pushApprovalEvent(approval, { ts: now, kind: 'expired', by: 'rooms', text: 'Expired without a decision.' });
+      await writeApprovalStore(room.id, store);
+      await appendApprovalMessage(room, approval, `审批请求：${approval.title}（已过期）`);
+      throw new HttpError(409, 'This request has expired.', { approval: approvalDetail(approval) });
+    }
+
+    if (input.expectedVersion !== undefined && input.expectedVersion !== null) {
+      const expected = Number(input.expectedVersion);
+      if (!Number.isFinite(expected) || expected !== approval.version) {
+        throw new HttpError(409, 'This request changed since it was loaded. Refresh and try again.', {
+          approval: approvalDetail(approval),
+        });
+      }
+    }
+
+    const value = cleanDecisionValue(approval, input.value);
+    const message = cleanApprovalMessage(input.message);
+    const status = approvalDecisionStatus(approval, value);
+    const decision: ApprovalDecision = {
+      by: { kind: actor.kind === 'remote-admin' ? 'remote-admin' : 'user', handle: 'you' },
+      at: now,
+      value,
+      ...(message ? { message } : {}),
+      source: actor.source,
+      ...(actor.ip ? { ip: actor.ip } : {}),
+      ...(actor.commandId ? { commandId: actor.commandId } : {}),
+      decisionId,
+    };
+    approval.status = status;
+    approval.decision = decision;
+    approval.version += 1;
+    approval.updatedAt = now;
+    pushApprovalEvent(approval, {
+      ts: now,
+      kind: 'decided',
+      by: actor.kind === 'remote-admin' ? 'remote-admin' : 'the user',
+      text: `${status}${message ? `: ${message}` : ''}`,
+    });
+    await appendApprovalMessage(
+      room,
+      approval,
+      approvalOutcomeText(approval, status, decision),
+      approval.requestedBy.handle ? [approval.requestedBy.handle] : [],
+      false,
+    );
+    return { room, approval, duplicate: false };
+  });
+}
+
+async function cancelApproval(
+  roomId: string,
+  approvalRef: string,
+  input: { reason?: unknown },
+  actor: ApprovalActor,
+) {
+  return withRoomApproval(roomId, async (room, store) => {
+    const approval = findApproval(store, approvalRef);
+    if (!approval) throw new HttpError(404, 'Approval request not found.');
+    if (approval.status === 'cancelled') return { room, approval, duplicate: true };
+    if (approval.status !== 'pending') {
+      throw new HttpError(409, `This request is already ${approval.status}.`, { approval: approvalDetail(approval) });
+    }
+    if (actor.kind === 'agent' && approval.requestedBy.sessionId !== actor.sessionId) {
+      throw new HttpError(403, 'Only the requester can cancel this request.');
+    }
+    const now = Date.now();
+    if (approval.expiresAt <= now) {
+      approval.status = 'expired';
+      approval.version += 1;
+      approval.updatedAt = now;
+      pushApprovalEvent(approval, { ts: now, kind: 'expired', by: 'rooms', text: 'Expired without a decision.' });
+      await writeApprovalStore(room.id, store);
+      await appendApprovalMessage(room, approval, `审批请求：${approval.title}（已过期）`);
+      throw new HttpError(409, 'This request has expired.', { approval: approvalDetail(approval) });
+    }
+    const reason = cleanApprovalMessage(input.reason);
+    approval.status = 'cancelled';
+    approval.version += 1;
+    approval.updatedAt = now;
+    pushApprovalEvent(approval, {
+      ts: now,
+      kind: 'cancelled',
+      by: actor.kind === 'agent' ? `@${actor.handle}` : 'the user',
+      ...(reason ? { text: reason } : {}),
+    });
+    await appendApprovalMessage(
+      room,
+      approval,
+      `审批请求：${approval.title}（已取消）${reason ? `（原因：${reason}）` : ''}`,
+    );
+    return { room, approval, duplicate: false };
+  });
+}
+
+async function listApprovals(roomId: string, status: ApprovalStatus | 'all') {
+  const store = await readStore();
+  const room = findRoom(store, roomId);
+  if (!room) throw new HttpError(404, 'Room not found.');
+  const approvalStore = await readApprovalStore(room.id);
+  const selected = approvalStore.approvals
+    .filter((approval) => status === 'all' || approval.status === status)
+    .sort(compareApprovals);
+  return {
+    roomId: room.id,
+    approvals: selected.map(approvalSummary),
+    counts: {
+      total: approvalStore.approvals.length,
+      pending: approvalStore.approvals.filter((approval) => approval.status === 'pending').length,
+    },
+  };
+}
+
+async function listAllApprovals(status: ApprovalStatus | 'all', limit: number) {
+  const store = await readStore();
+  const rows: Array<ReturnType<typeof approvalSummary> & { roomName: string }> = [];
+  let pending = 0;
+  let total = 0;
+  for (const room of store.rooms) {
+    const approvalStore = await readApprovalStore(room.id);
+    for (const approval of approvalStore.approvals) {
+      total += 1;
+      if (approval.status === 'pending') pending += 1;
+      if (status !== 'all' && approval.status !== status) continue;
+      rows.push({ ...approvalSummary(approval), roomName: room.name });
+    }
+  }
+  rows.sort((a, b) => {
+    const active = Number(b.status === 'pending') - Number(a.status === 'pending');
+    if (active) return active;
+    if (a.status === 'pending' && b.status === 'pending') return a.expiresAt - b.expiresAt;
+    return b.updatedAt - a.updatedAt;
+  });
+  return {
+    approvals: rows.slice(0, limit),
+    counts: { pending, total },
+  };
+}
+
+async function readApproval(roomId: string, approvalRef: string) {
+  const store = await readStore();
+  const room = findRoom(store, roomId);
+  if (!room) throw new HttpError(404, 'Room not found.');
+  const approvalStore = await readApprovalStore(room.id);
+  const approval = findApproval(approvalStore, approvalRef);
+  if (!approval) throw new HttpError(404, 'Approval request not found.');
+  return { roomId: room.id, approval: approvalDetail(approval) };
+}
+
+// Expiry is time-driven, not an agent action: it writes one system message
+// per expired request and never mentions the requester, so nobody is woken.
+async function expireApprovals(): Promise<number> {
+  let files: string[];
+  try {
+    files = await fs.readdir(APPROVALS_DIR);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return 0;
+    throw error;
+  }
+  await acquireLock();
+  try {
+    const store = await readStore();
+    const now = Date.now();
+    const changedRooms = new Set<string>();
+    for (const file of files) {
+      if (!file.endsWith('.json')) continue;
+      const roomId = file.slice(0, -'.json'.length);
+      const room = store.rooms.find((entry) => entry.id === roomId);
+      if (!room) continue;
+      const approvalStore = await readApprovalStore(room.id);
+      let changed = false;
+      for (const approval of approvalStore.approvals) {
+        if (approval.status !== 'pending' || approval.expiresAt > now) continue;
+        approval.status = 'expired';
+        approval.version += 1;
+        approval.updatedAt = now;
+        pushApprovalEvent(approval, { ts: now, kind: 'expired', by: 'rooms', text: 'Expired without a decision.' });
+        await appendApprovalMessage(room, approval, `审批请求：${approval.title}（已过期）`);
+        changed = true;
+        changedRooms.add(room.id);
+      }
+      if (changed) await writeApprovalStore(room.id, approvalStore);
+    }
+    return changedRooms.size;
+  } finally {
+    await releaseLock();
+  }
+}
+
 async function createRoom(name: string) {
   const clean = name.trim();
   if (!clean || clean.length > 60) throw new HttpError(400, 'Room name must be 1-60 characters.');
@@ -2132,6 +2728,40 @@ async function syncRoomTickets(roomId: string) {
   };
 }
 
+// The Hub never needs local session ids. An approval is synced with only the
+// handles and audit fields the remote console shows.
+function approvalHubView(approval: Approval) {
+  return {
+    id: approval.id,
+    roomId: approval.roomId,
+    kind: approval.kind,
+    status: approval.status,
+    title: approval.title,
+    body: approval.body,
+    options: approval.options,
+    requestedBy: { handle: approval.requestedBy.handle },
+    assignee: { handle: approval.assignee.handle },
+    ...(approval.decision ? { decision: approval.decision } : {}),
+    expiresAt: approval.expiresAt,
+    version: approval.version,
+    events: approval.events,
+    createdAt: approval.createdAt,
+    updatedAt: approval.updatedAt,
+  };
+}
+
+async function syncRoomApprovals(roomId: string) {
+  const store = await readStore();
+  const room = findRoom(store, roomId);
+  if (!room) throw new HttpError(404, 'Room not found.');
+  if (room.remote !== true) throw new HttpError(403, 'This room is not shared to the remote Hub.');
+  const approvalStore = await readApprovalStore(room.id);
+  return {
+    roomId: room.id,
+    approvals: approvalStore.approvals.map(approvalHubView),
+  };
+}
+
 async function syncRoomRuntime(roomId: string) {
   const store = await readStore();
   const room = findRoom(store, roomId);
@@ -2151,9 +2781,11 @@ async function syncRoomRuntime(roomId: string) {
 
 class HttpError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  details?: Record<string, unknown>;
+  constructor(status: number, message: string, details?: Record<string, unknown>) {
     super(message);
     this.status = status;
+    if (details) this.details = details;
   }
 }
 
@@ -2171,7 +2803,7 @@ async function route(method: string, url: URL, body: string): Promise<JsonValue>
     return postAsUser(decodeURIComponent(remoteMessage[1]!), input, { id: input.commandId, expiresAt: input.expiresAt });
   }
 
-  const syncMatch = pathname.match(/^\/sync\/rooms\/([^/]+)\/(messages|docs|tickets|runtime)$/);
+  const syncMatch = pathname.match(/^\/sync\/rooms\/([^/]+)\/(messages|docs|tickets|approvals|runtime)$/);
   if (syncMatch) {
     if (method !== 'GET') throw new HttpError(404, 'Not found.');
     let roomId: string;
@@ -2183,6 +2815,7 @@ async function route(method: string, url: URL, body: string): Promise<JsonValue>
     if (syncMatch[2] === 'messages') return syncRoomMessages(roomId, url);
     if (syncMatch[2] === 'docs') return syncRoomDocs(roomId);
     if (syncMatch[2] === 'tickets') return syncRoomTickets(roomId);
+    if (syncMatch[2] === 'approvals') return syncRoomApprovals(roomId);
     return syncRoomRuntime(roomId);
   }
 
@@ -2192,6 +2825,68 @@ async function route(method: string, url: URL, body: string): Promise<JsonValue>
     const messages = await readMessages(room.id);
     void emit('rooms-changed', { at: Date.now() });
     return { room: roomView(room, messages[messages.length - 1] ?? null, messages.length) };
+  }
+
+  if (pathname === '/approvals' && method === 'GET') {
+    const status = cleanApprovalStatusFilter(url.searchParams.get('status') || 'pending');
+    const limit = Math.min(500, Math.max(1, Number(url.searchParams.get('limit')) || 200));
+    return listAllApprovals(status, limit);
+  }
+
+  const approvalsMatch = pathname.match(/^\/rooms\/([^/]+)\/approvals(?:\/([^/]+))?(?:\/(decide|cancel))?$/);
+  if (approvalsMatch) {
+    let roomId: string;
+    let approvalId: string | null = null;
+    try {
+      roomId = decodeURIComponent(approvalsMatch[1]!);
+      if (approvalsMatch[2]) approvalId = decodeURIComponent(approvalsMatch[2]);
+    } catch {
+      throw new HttpError(400, 'The room or approval id is not valid URL encoding.');
+    }
+    const action = approvalsMatch[3];
+    const panelActor: ApprovalActor = { kind: 'user', handle: 'you', source: 'panel' };
+    if (!approvalId && method === 'GET') {
+      return listApprovals(roomId, cleanApprovalStatusFilter(url.searchParams.get('status') || 'all'));
+    }
+    if (!approvalId && method === 'POST') {
+      const input = parseJson<{ kind?: unknown; title?: unknown; body?: unknown; options?: unknown; expiresInMinutes?: unknown }>(body);
+      const result = await createApproval(roomId, input, panelActor);
+      void emit('approvals-changed', { roomId: result.room.id, approvalId: result.approval.id });
+      void emit('rooms-changed', { at: Date.now() });
+      return { approval: approvalDetail(result.approval) };
+    }
+    if (approvalId && !action && method === 'GET') return readApproval(roomId, approvalId);
+    if (approvalId && action === 'decide' && method === 'POST') {
+      const input = parseJson<{
+        value?: unknown;
+        message?: unknown;
+        decisionId?: unknown;
+        expectedVersion?: unknown;
+        remote?: { ip?: unknown; commandId?: unknown };
+      }>(body);
+      const remote = input.remote && typeof input.remote === 'object' ? input.remote : null;
+      const actor: ApprovalActor = remote
+        ? {
+          kind: 'remote-admin',
+          handle: 'remote-admin',
+          source: 'hub',
+          ...(typeof remote.ip === 'string' && remote.ip ? { ip: remote.ip.slice(0, 80) } : {}),
+          ...(typeof remote.commandId === 'string' && remote.commandId ? { commandId: remote.commandId.slice(0, 120) } : {}),
+        }
+        : panelActor;
+      const result = await decideApproval(roomId, approvalId, input, actor);
+      void emit('approvals-changed', { roomId: result.room.id, approvalId: result.approval.id });
+      void emit('rooms-changed', { at: Date.now() });
+      return { approval: approvalDetail(result.approval), duplicate: result.duplicate };
+    }
+    if (approvalId && action === 'cancel' && method === 'POST') {
+      const input = parseJson<{ reason?: unknown }>(body);
+      const result = await cancelApproval(roomId, approvalId, input, panelActor);
+      void emit('approvals-changed', { roomId: result.room.id, approvalId: result.approval.id });
+      void emit('rooms-changed', { at: Date.now() });
+      return { approval: approvalDetail(result.approval), duplicate: result.duplicate };
+    }
+    throw new HttpError(404, 'Not found.');
   }
 
   const docsMatch = pathname.match(/^\/rooms\/([^/]+)\/docs(?:\/([^/]+))?$/);
@@ -2345,7 +3040,10 @@ const server = http.createServer((req, res) => {
       const status = error instanceof HttpError ? error.status : 500;
       const message = error instanceof Error ? error.message : String(error);
       if (status >= 500) console.warn('Agent Rooms: request failed:', error);
-      json(res, status, { error: message });
+      json(res, status, {
+        error: message,
+        ...(error instanceof HttpError && error.details ? error.details : {}),
+      });
     });
 });
 
@@ -2365,6 +3063,9 @@ async function main(): Promise<void> {
   await loadWakeState();
   await restorePendingWakes();
   await seedExistingCursors();
+  await expireApprovals().catch((error) => {
+    console.warn('Agent Rooms: could not sweep expired approvals at startup:', error);
+  });
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, '127.0.0.1', () => resolve());
@@ -2380,6 +3081,15 @@ async function main(): Promise<void> {
   });
   void scan();
   setInterval(() => { void scan(); }, POLL_MS);
+  setInterval(() => {
+    void expireApprovals().then((count) => {
+      if (!count) return;
+      void emit('approvals-changed', { rooms: count, at: Date.now() });
+      void emit('rooms-changed', { at: Date.now() });
+    }).catch((error) => {
+      console.warn('Agent Rooms: approval expiry sweep failed:', error);
+    });
+  }, APPROVAL_SWEEP_MS);
 }
 
 for (const signal of ['SIGTERM', 'SIGINT'] as const) {
