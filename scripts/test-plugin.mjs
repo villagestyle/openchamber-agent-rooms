@@ -150,7 +150,15 @@ function receiptJson(content) {
 }
 
 async function fakeWakeService(roomId, { budget = { agent: 0, human: 0, force: 0 }, attempts = 0, holdMs = 500, hostLimited = false } = {}) {
-  const startedAt = Date.now();
+  // Snapshot existing messages before room_post runs. Matching only ids unseen
+  // in this baseline avoids picking an earlier test's wake:"now" message that
+  // happens to fall inside a timestamp fudge window on a fast run.
+  let baselineIds = new Set();
+  try {
+    baselineIds = new Set((await readRoomFile(roomId)).messages.map((message) => message.id));
+  } catch {
+    // The room file may not exist yet.
+  }
   let stopped = false;
   const done = (async () => {
     const deadline = Date.now() + 4_000;
@@ -160,8 +168,8 @@ async function fakeWakeService(roomId, { budget = { agent: 0, human: 0, force: 0
         const { messages } = await readRoomFile(roomId);
         target = messages.find((message) => (
           message.wake === 'now'
-          && message.ts >= startedAt - 5
           && message.author.kind === 'agent'
+          && !baselineIds.has(message.id)
         ));
       } catch {
         // The file may not exist yet.
