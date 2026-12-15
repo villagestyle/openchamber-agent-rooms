@@ -187,6 +187,46 @@ function normalizeUrl(value: unknown): string {
   return String(value ?? '').trim().replace(/\/+$/, '');
 }
 
+function stringField(value: unknown): string {
+  return typeof value === 'string' ? value : '';
+}
+
+function stringRecord(value: unknown): Record<string, string> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  const record: Record<string, string> = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (typeof entry === 'string') record[key] = entry;
+  }
+  return record;
+}
+
+// 0.2.3 wrote no approval bookkeeping, and a torn or hand-edited file may hold
+// null or array fields. Normalise every known room on load so one stale room
+// cannot make the whole sync cycle throw before it persists anything.
+function knownRoom(value: unknown): KnownRoom {
+  const saved = value && typeof value === 'object' && !Array.isArray(value)
+    ? value as Record<string, unknown>
+    : {};
+  return {
+    ...saved,
+    cursor: stringField(saved.cursor),
+    fingerprint: stringField(saved.fingerprint),
+    docsVersion: stringField(saved.docsVersion),
+    ticketsVersion: stringField(saved.ticketsVersion),
+    approvalsVersion: stringField(saved.approvalsVersion),
+    docRevs: stringRecord(saved.docRevs),
+    ticketVersions: stringRecord(saved.ticketVersions),
+    approvalVersions: stringRecord(saved.approvalVersions),
+  } as KnownRoom;
+}
+
+function knownRooms(value: unknown): Record<string, KnownRoom> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return {};
+  return Object.fromEntries(
+    Object.entries(value).map(([roomId, room]) => [roomId, knownRoom(room)]),
+  );
+}
+
 function authorOf(value: { kind: 'agent' | 'user' | 'system'; handle: string }): AuthorView {
   return { kind: value.kind, handle: value.handle };
 }
@@ -302,7 +342,7 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
         name: config.name || saved.name,
         seq: Number(saved.seq) || 0,
         pending: Array.isArray(saved.pending) ? saved.pending : [],
-        rooms: saved.rooms && typeof saved.rooms === 'object' ? saved.rooms : {},
+        rooms: knownRooms(saved.rooms),
         executed: Array.isArray(saved.executed) ? saved.executed.filter((id) => typeof id === 'string') : [],
       };
     } else {

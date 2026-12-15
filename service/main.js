@@ -623,6 +623,37 @@ function emptyState(hubUrl2, name) {
 function normalizeUrl(value) {
   return String(value ?? "").trim().replace(/\/+$/, "");
 }
+function stringField(value) {
+  return typeof value === "string" ? value : "";
+}
+function stringRecord(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const record = {};
+  for (const [key, entry] of Object.entries(value)) {
+    if (typeof entry === "string") record[key] = entry;
+  }
+  return record;
+}
+function knownRoom(value) {
+  const saved = value && typeof value === "object" && !Array.isArray(value) ? value : {};
+  return {
+    ...saved,
+    cursor: stringField(saved.cursor),
+    fingerprint: stringField(saved.fingerprint),
+    docsVersion: stringField(saved.docsVersion),
+    ticketsVersion: stringField(saved.ticketsVersion),
+    approvalsVersion: stringField(saved.approvalsVersion),
+    docRevs: stringRecord(saved.docRevs),
+    ticketVersions: stringRecord(saved.ticketVersions),
+    approvalVersions: stringRecord(saved.approvalVersions)
+  };
+}
+function knownRooms(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  return Object.fromEntries(
+    Object.entries(value).map(([roomId, room]) => [roomId, knownRoom(room)])
+  );
+}
 function authorOf(value) {
   return { kind: value.kind, handle: value.handle };
 }
@@ -735,7 +766,7 @@ async function startRemote(options) {
         name: config.name || saved.name,
         seq: Number(saved.seq) || 0,
         pending: Array.isArray(saved.pending) ? saved.pending : [],
-        rooms: saved.rooms && typeof saved.rooms === "object" ? saved.rooms : {},
+        rooms: knownRooms(saved.rooms),
         executed: Array.isArray(saved.executed) ? saved.executed.filter((id) => typeof id === "string") : []
       };
     } else {

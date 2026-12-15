@@ -46,7 +46,8 @@
     "test:remote-admin": "node scripts/test-remote-admin.mjs",
     "test:proxy": "node scripts/test-hub-proxy.mjs",
     "test:hub-approvals": "node scripts/test-hub-approvals.mjs",
-    "test:e2e-approvals": "node scripts/e2e-hub-approvals.mjs"
+    "test:e2e-approvals": "node scripts/e2e-hub-approvals.mjs",
+    "test:upgrade": "node scripts/test-upgrade.mjs"
   },
   "dependencies": {
     "@openchamber/sdk": "2.9.1"

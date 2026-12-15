@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// End-to-end test for the 0.3.1 wake scheduler.
+// End-to-end test for the 0.3.3 wake scheduler.
 //
 // Covers the acceptance matrix in the product note (§6.1):
 //   - three independent pools: agent 100 (40 per room) / human 10 / force 10, total 120
