@@ -502,6 +502,12 @@ export function quotaQueueReasonLabel(reason?: string | null): string {
   return '';
 }
 
+// Truncation hints are only meaningful when at least one message was actually
+// loaded; otherwise a fresh/purged room would say "仅显示最近 0 条".
+export function shouldShowTruncatedHint(loaded: number, total: number): boolean {
+  return Number(loaded) > 0 && Number(total) > Number(loaded);
+}
+
 export type QuotaRetryLike = {
   hostPrompt?: { nextAt?: number | null } | null;
   room?: { queued?: { nextAt?: number | null } | null } | null;

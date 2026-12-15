@@ -17,6 +17,7 @@ import {
   quotaQueueReasonLabel,
   quotaWarnPercent,
   resolveMemberStatus,
+  shouldShowTruncatedHint,
   wakeBannerText,
   wakeFailedBannerText,
   wakeRetryLabel,
@@ -6641,7 +6642,7 @@ function renderRemoteMessages(): void {
   const messages = detail.messages.slice(-200);
   const total = Math.max(0, Number(detail.room.messageCount) || 0);
   const nodes: HTMLElement[] = [];
-  if (total > messages.length) {
+  if (shouldShowTruncatedHint(messages.length, total)) {
     const hint = document.createElement('div');
     hint.className = 'remote-truncated-hint';
     hint.id = 'remote-messages-truncated';

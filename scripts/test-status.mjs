@@ -23,6 +23,7 @@ import {
   quotaLimitDetailText,
   quotaQueueReasonLabel,
   resolveMemberStatus,
+  shouldShowTruncatedHint,
   wakeBannerText,
   wakeFailedBannerText,
   wakeRetryLabel,
@@ -904,7 +905,7 @@ test('card strings never contain the session id', () => {
 });
 
 // ---------------------------------------------------------------------------
-// H2 remote quota helpers / H3 sanitized leader fields
+// H2 remote quota helpers / H3 sanitized leader fields / H1 truncation guard
 // ---------------------------------------------------------------------------
 
 test('quota queue reason helper maps only the sanitized enum and leaves unknown/legacy blank', () => {
@@ -953,6 +954,14 @@ test('H3 leader status sanitizer keeps safe bounded snippets and rejects paths/i
   assert.equal(sanitizeLeaderStatusLabel('ses_deadbeef', 'other'), '其他');
   assert.equal(sanitizeLeaderStatusLabel('x'.repeat(41), 'other'), '其他');
   assert.equal(sanitizeLeaderStatusLabel('/Users/private', 'other'), '其他');
+});
+
+test('H1 truncation hint is hidden when zero messages were loaded', () => {
+  assert.equal(shouldShowTruncatedHint(0, 0), false);
+  assert.equal(shouldShowTruncatedHint(0, 212), false);
+  assert.equal(shouldShowTruncatedHint(200, 200), false);
+  assert.equal(shouldShowTruncatedHint(200, 212), true);
+  assert.equal(shouldShowTruncatedHint(1, 2), true);
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);
