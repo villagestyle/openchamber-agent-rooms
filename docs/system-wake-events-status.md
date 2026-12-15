@@ -119,17 +119,17 @@
 | `npm run check` | 通过（Package is ready to add in Settings → Extensions） |
 | `npm run build` | 通过（已重建 `panel/main.js`；`service/main.js`、`hub/main.js` 构建后还原，源文件零改动） |
 | `node scripts/test-status.mjs` | **34 passed, 0 failed** |
-| `npm run test:plugin` | **43/43 checks passed, 0 failed** |
-| `npm run test:service` | **37 checks, 0 failed** |
-| `npm run test:wake` | **39 checks, 0 failed** |
+| `npm run test:plugin` | **53/53 checks passed, 0 failed**（0.3.5 集成最终结果） |
+| `npm run test:service` | **38 checks, 0 failed**（0.3.5 集成最终结果） |
+| `npm run test:wake` | **56 checks, 0 failed**（0.3.5 集成最终结果） |
 
 关键断言：quota badge 在 30/60 配置下正确插值且不含硬编码 60；warn 阈值 80% / full 100% / host-limit；正常态无直接私聊文字；详情满额行与 `不是已送达` 仅随排队出现；成员卡仅在 warn/full/queued/host-limit 展示指引；旧禁用词与 `@handle`/`ses_` 不出现。
 
 ## 证据与已知限制（面板候选）
 
-- 证据目录：`C:\Users\Administrator\work\ar-035-evidence\panel\`（真实 panel 构建 + 本地 mock service/host + 隔离 Chrome CDP；480×900 与 1280×900 PNG + JSON + README/manifest）。
+- 证据目录：发布验收证据目录（真实 panel 构建 + 本地 mock service/host + 隔离 Chrome CDP；480×900 与 1280×900 PNG + JSON + README/manifest）。
 - 覆盖场景：normal（<80%，无指引）、≥80% warn、host-limit 100% 排队（banner + notice + Wake now）、quota badge 详情（1280 popover / 480 bottom sheet）、成员卡 host-limit 排队、直接私聊指引。
-- 已知集成依赖（非本分支改动范围）：
-  - 当前分支服务（T1）尚未输出 `wake.quota` / `wake.limits.quotaWarnPercent` 与 `/state` 的 `pending[].reason`；面板已兼容推导，T4/T5 落地后自动优先使用完整快照。
+- 兼容与限制：
+  - 0.3.5 集成后服务已输出 `wake.quota` / `wake.limits.quotaWarnPercent` 与 `/state` 的 `pending[].reason`；面板优先使用完整快照，并保留对 T1 字段的兼容推导。
   - 语音/读屏方面只使用既有静态 live 区域策略；badge 与详情不放入 live region。
   - 证据在集成前以本地 fixture 服务驱动，不触碰 live 服务/会话/force。
