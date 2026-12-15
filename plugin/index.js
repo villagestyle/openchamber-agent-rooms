@@ -509,6 +509,15 @@ const WAKE_AGENT_MAX = 1_000;
 const WAKE_ROOM_DEFAULT = 40;
 const WAKE_ROOM_MIN = 0;
 const WAKE_ROOM_MAX = 1_000;
+const WAKE_HUMAN_LIMIT = 10;
+const WAKE_FORCE_LIMIT = 10;
+const HOST_PROMPT_LIMIT_DEFAULT = 60;
+const HOST_PROMPT_LIMIT_MIN = 1;
+const HOST_PROMPT_LIMIT_MAX = 10_000;
+const HOST_PROMPT_WINDOW_DEFAULT = 3_600_000;
+const HOST_PROMPT_WINDOW_MIN = 60_000;
+const HOST_PROMPT_WINDOW_MAX = 86_400_000;
+const HOST_PROMPT_MARGIN_MS = 1_000;
 
 function configuredWakeLimit(value, min, max, field, fallback) {
   if (value === undefined) return fallback;
@@ -518,6 +527,12 @@ function configuredWakeLimit(value, min, max, field, fallback) {
 }
 
 function readWakeLimitConfig() {
+  const defaults = {
+    agentLimit: WAKE_AGENT_DEFAULT,
+    roomLimit: WAKE_ROOM_DEFAULT,
+    hostPromptLimit: HOST_PROMPT_LIMIT_DEFAULT,
+    hostPromptWindowMs: HOST_PROMPT_WINDOW_DEFAULT,
+  };
   let parsed;
   try {
     parsed = JSON.parse(readFileSync(CONFIG_FILE, 'utf8'));
@@ -525,21 +540,35 @@ function readWakeLimitConfig() {
     if (error?.code !== 'ENOENT') {
       console.warn(`Agent Rooms plugin: could not read ${CONFIG_FILE}; using default wake limits:`, error);
     }
-    return { agentLimit: WAKE_AGENT_DEFAULT, roomLimit: WAKE_ROOM_DEFAULT };
+    return defaults;
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     console.warn('Agent Rooms plugin: config.json must be a JSON object; using default wake limits');
-    return { agentLimit: WAKE_AGENT_DEFAULT, roomLimit: WAKE_ROOM_DEFAULT };
+    return defaults;
   }
   const wake = parsed.wake;
-  if (wake === undefined) return { agentLimit: WAKE_AGENT_DEFAULT, roomLimit: WAKE_ROOM_DEFAULT };
+  if (wake === undefined) return defaults;
   if (!wake || typeof wake !== 'object' || Array.isArray(wake)) {
     console.warn('Agent Rooms plugin: config.json wake must be an object; using default wake limits');
-    return { agentLimit: WAKE_AGENT_DEFAULT, roomLimit: WAKE_ROOM_DEFAULT };
+    return defaults;
   }
   return {
     agentLimit: configuredWakeLimit(wake.agentLimit, WAKE_AGENT_MIN, WAKE_AGENT_MAX, 'wake.agentLimit', WAKE_AGENT_DEFAULT),
     roomLimit: configuredWakeLimit(wake.roomLimit, WAKE_ROOM_MIN, WAKE_ROOM_MAX, 'wake.roomLimit', WAKE_ROOM_DEFAULT),
+    hostPromptLimit: configuredWakeLimit(
+      wake.hostPromptLimit,
+      HOST_PROMPT_LIMIT_MIN,
+      HOST_PROMPT_LIMIT_MAX,
+      'wake.hostPromptLimit',
+      HOST_PROMPT_LIMIT_DEFAULT,
+    ),
+    hostPromptWindowMs: configuredWakeLimit(
+      wake.hostPromptWindowMs,
+      HOST_PROMPT_WINDOW_MIN,
+      HOST_PROMPT_WINDOW_MAX,
+      'wake.hostPromptWindowMs',
+      HOST_PROMPT_WINDOW_DEFAULT,
+    ),
   };
 }
 
@@ -570,6 +599,18 @@ const WAKE_ROOM_LIMIT = envWakeLimit(
   WAKE_CONFIG.roomLimit,
   WAKE_ROOM_MIN,
   WAKE_ROOM_MAX,
+);
+const WAKE_HOST_PROMPT_LIMIT = envWakeLimit(
+  ['OPENCHAMBER_AGENT_ROOMS_HOST_PROMPT_LIMIT', 'HOST_PROMPT_LIMIT'],
+  WAKE_CONFIG.hostPromptLimit,
+  HOST_PROMPT_LIMIT_MIN,
+  HOST_PROMPT_LIMIT_MAX,
+);
+const WAKE_HOST_PROMPT_WINDOW_MS = envWakeLimit(
+  ['OPENCHAMBER_AGENT_ROOMS_HOST_PROMPT_WINDOW_MS', 'HOST_PROMPT_WINDOW_MS'],
+  WAKE_CONFIG.hostPromptWindowMs,
+  HOST_PROMPT_WINDOW_MIN,
+  HOST_PROMPT_WINDOW_MAX,
 );
 const WAKE_POOL_LIMITS = { agent: WAKE_AGENT_LIMIT, human: 10, force: 10 };
 const WAKE_RECEIPT_WAIT_MS = (() => {
@@ -608,6 +649,34 @@ function effectiveRoomLimit(state) {
     : WAKE_ROOM_LIMIT;
 }
 
+function effectiveHostPromptLimit(state) {
+  const saved = Number(state?.limits?.hostPromptLimit);
+  return Number.isInteger(saved) && saved >= HOST_PROMPT_LIMIT_MIN && saved <= HOST_PROMPT_LIMIT_MAX
+    ? saved
+    : WAKE_HOST_PROMPT_LIMIT;
+}
+
+function effectiveHostPromptWindowMs(state) {
+  const saved = Number(state?.limits?.hostPromptWindowMs);
+  return Number.isInteger(saved) && saved >= HOST_PROMPT_WINDOW_MIN && saved <= HOST_PROMPT_WINDOW_MAX
+    ? saved
+    : WAKE_HOST_PROMPT_WINDOW_MS;
+}
+
+function quotaInt(value, fallback = 0, min = 0, max = Number.MAX_SAFE_INTEGER) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  const valueInt = Math.floor(n);
+  if (valueInt < min) return min;
+  if (valueInt > max) return max;
+  return valueInt;
+}
+
+function quotaTime(value) {
+  const n = Number(value);
+  return Number.isFinite(n) && n > 0 ? n : null;
+}
+
 function wakePoolFull(state, pool) {
   const used = Number(state?.budget?.[pool]);
   const limit = pool === 'agent' ? effectiveAgentLimit(state) : WAKE_POOL_LIMITS[pool];
@@ -619,6 +688,85 @@ function wakeRoomFull(state, roomId) {
   if (limit <= 0) return false;
   const used = Number(state?.budget?.rooms?.[roomId]);
   return Number.isFinite(used) && used >= limit;
+}
+
+function hostPromptFromLedger(state, now = Date.now()) {
+  const limit = effectiveHostPromptLimit(state);
+  const windowMs = effectiveHostPromptWindowMs(state);
+  const ledger = state?.hostPrompt && typeof state.hostPrompt === 'object' ? state.hostPrompt : {};
+  const cutoff = now - windowMs;
+  const events = (Array.isArray(ledger.events) ? ledger.events : [])
+    .map((event) => ({ at: Number(event?.at) }))
+    .filter((event) => Number.isFinite(event.at) && event.at > cutoff)
+    .sort((a, b) => a.at - b.at);
+  const used = events.length;
+  let nextAt = null;
+  if (used >= limit) {
+    const index = Math.max(0, used - limit);
+    nextAt = events[index].at + windowMs + HOST_PROMPT_MARGIN_MS;
+  } else {
+    const until = Number(ledger.lastLimitUntil);
+    if (Number.isFinite(until) && until > now) nextAt = until;
+  }
+  const observed = Number(ledger.lastLimitAt);
+  return {
+    used,
+    limit,
+    windowMs,
+    remaining: Math.max(0, limit - used),
+    nextAt,
+    resetAt: used > 0 ? events[used - 1].at + windowMs : null,
+    limited: nextAt !== null,
+    observedLimitAt: Number.isFinite(observed) && observed > 0 ? observed : null,
+  };
+}
+
+function normalizeHostPrompt(raw, state, now) {
+  const ledger = hostPromptFromLedger(state, now);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return ledger;
+  const rawLimit = Number(raw.limit);
+  const limit = Number.isInteger(rawLimit) && rawLimit >= HOST_PROMPT_LIMIT_MIN && rawLimit <= HOST_PROMPT_LIMIT_MAX
+    ? rawLimit
+    : ledger.limit;
+  const rawWindow = Number(raw.windowMs);
+  const windowMs = Number.isInteger(rawWindow) && rawWindow >= HOST_PROMPT_WINDOW_MIN && rawWindow <= HOST_PROMPT_WINDOW_MAX
+    ? rawWindow
+    : ledger.windowMs;
+  const used = quotaInt(raw.used, ledger.used, 0);
+  let nextAt = quotaTime(raw.nextAt);
+  const resetAt = quotaTime(raw.resetAt);
+  const observedLimitAt = quotaTime(raw.observedLimitAt);
+  let limited = raw.limited === true || used >= limit;
+  if (nextAt !== null && nextAt <= now) {
+    if (state?.hostPrompt && typeof state.hostPrompt === 'object' && Array.isArray(state.hostPrompt.events) && raw.limited === true) {
+      return ledger;
+    }
+    nextAt = null;
+    if (used < limit) limited = false;
+  }
+  if (used >= limit) limited = true;
+  if (!limited && nextAt !== null && nextAt > now) limited = true;
+  if (used >= limit && nextAt === null) nextAt = ledger.nextAt;
+  if (!limited) nextAt = null;
+  if (limited && nextAt === null) nextAt = ledger.nextAt;
+  return {
+    used,
+    limit,
+    windowMs,
+    remaining: Math.max(0, limit - used),
+    nextAt,
+    resetAt,
+    limited,
+    observedLimitAt,
+  };
+}
+
+function hostPromptFromState(state, now = Date.now()) {
+  if (!state) return null;
+  if (state.quota && typeof state.quota === 'object' && state.quota.hostPrompt) {
+    return normalizeHostPrompt(state.quota.hostPrompt, state, now);
+  }
+  return hostPromptFromLedger(state, now);
 }
 
 function pendingRefsFor(state, roomId, sessionIds) {
@@ -633,13 +781,36 @@ function pendingRefsFor(state, roomId, sessionIds) {
 
 function retryAtFor(state, attempts) {
   if (!state) return undefined;
+  const host = hostPromptFromState(state);
+  if (host?.limited && host.nextAt) return host.nextAt;
+  if (attempts > 0) return Date.now() + Math.min(60_000, WAKE_RETRY_BASE_MS * 2 ** Math.max(0, attempts - 1));
   const start = Number(state.budget?.windowStart);
   if (!Number.isFinite(start)) return undefined;
-  if (attempts > 0) return Date.now() + Math.min(60_000, WAKE_RETRY_BASE_MS * 2 ** Math.max(0, attempts - 1));
   return start + 3_600_000;
 }
 
 const WAKE_RETRY_BASE_MS = 5_000;
+
+function hostLimitReceipt(state, pool, refs, count) {
+  const host = hostPromptFromState(state);
+  const nextAt = host?.nextAt ?? null;
+  return {
+    status: 'queued',
+    pool,
+    queuedCount: Math.max(refs.length, Number(count) || 0),
+    ...(nextAt ? { retryAt: nextAt } : {}),
+    reason: 'host-limit',
+    hostPrompt: {
+      used: host?.used ?? 0,
+      limit: host?.limit ?? effectiveHostPromptLimit(state),
+      nextAt,
+    },
+  };
+}
+
+function refsRequestHostLimit(refs) {
+  return refs.some((ref) => ref.reason === 'host-limit');
+}
 
 async function wakeReceipt({ room, message, targetMembers, wakeNow }) {
   const pool = wakeNow ? 'force' : 'agent';
@@ -652,6 +823,10 @@ async function wakeReceipt({ room, message, targetMembers, wakeNow }) {
     queuedCount: initialRefs.length,
     retryAt: wakeNow ? undefined : Date.now() + 30_000,
   };
+  const initialHost = hostPromptFromState(initial);
+  if (initialHost?.limited || refsRequestHostLimit(initialRefs)) {
+    return hostLimitReceipt(initial, pool, initialRefs, targetMembers.length);
+  }
   const poolFull = Boolean(initial && wakePoolFull(initial, pool));
   const roomFull = pool === 'agent' && Boolean(initial && wakeRoomFull(initial, room.id));
   if (poolFull || roomFull) {
@@ -670,7 +845,7 @@ async function wakeReceipt({ room, message, targetMembers, wakeNow }) {
   let latest = initial;
   const deadline = Date.now() + WAKE_RECEIPT_WAIT_MS;
   while (Date.now() < deadline) {
-    const state = await readWakeState() ?? latest;
+    const state = (await readWakeState()) ?? latest;
     latest = state;
     const refs = pendingRefsFor(state, room.id, sessionIds);
     const mine = refs.some((ref) => ref.id === message.id);
@@ -680,27 +855,46 @@ async function wakeReceipt({ room, message, targetMembers, wakeNow }) {
     else if (seen) {
       return { status: 'delivered', pool, queuedCount: 0 };
     }
+    const host = hostPromptFromState(state);
+    if (mine && (host?.limited || refsRequestHostLimit(refs))) {
+      return hostLimitReceipt(state, pool, refs, targetMembers.length);
+    }
+    if (mine && refs.some((ref) => ref.hold === true)) {
+      return { status: 'queued', pool, queuedCount: refs.length, reason: 'unconfirmed' };
+    }
     const attempts = refs.reduce((max, ref) => Math.max(max, Number(ref.attempts) || 0), 0);
-    if (mine && (wakePoolFull(state, pool) || attempts > 0)) {
+    const poolFullNow = wakePoolFull(state, pool);
+    const roomFullNow = pool === 'agent' && wakeRoomFull(state, room.id);
+    if (mine && (poolFullNow || roomFullNow || attempts > 0)) {
       return {
         status: 'queued',
         pool,
         queuedCount: refs.length,
         retryAt: retryAtFor(state, attempts),
-        reason: attempts > 0 ? 'send-failed' : `${pool}-budget`,
+        reason: attempts > 0 ? 'send-failed' : (roomFullNow ? 'room-budget' : `${pool}-budget`),
+        ...(roomFullNow && attempts === 0 ? { roomLimit: effectiveRoomLimit(state) } : {}),
       };
     }
     await sleep(150);
   }
   const refs = pendingRefsFor(latest, room.id, sessionIds);
   if (seen) {
+    const host = hostPromptFromState(latest);
+    if (host?.limited || refsRequestHostLimit(refs)) {
+      return hostLimitReceipt(latest, pool, refs, targetMembers.length);
+    }
+    if (refs.some((ref) => ref.hold === true)) {
+      return { status: 'queued', pool, queuedCount: refs.length, reason: 'unconfirmed' };
+    }
     const attempts = refs.reduce((max, ref) => Math.max(max, Number(ref.attempts) || 0), 0);
+    const roomFullNow = pool === 'agent' && wakeRoomFull(latest, room.id);
     return {
       status: 'queued',
       pool,
       queuedCount: refs.length,
       retryAt: retryAtFor(latest, attempts),
-      reason: attempts > 0 ? 'send-failed' : `${pool}-budget`,
+      reason: attempts > 0 ? 'send-failed' : (roomFullNow ? 'room-budget' : `${pool}-budget`),
+      ...(roomFullNow && attempts === 0 ? { roomLimit: effectiveRoomLimit(latest) } : {}),
     };
   }
   // The service has not scanned the message yet. It is not delivered; call it
@@ -709,7 +903,7 @@ async function wakeReceipt({ room, message, targetMembers, wakeNow }) {
 }
 
 function wakeReceiptText(receipt, targets) {
-  const who = targets.map((handle) => `@${handle}`).join(', ');
+  const who = targets.join(', ');
   if (receipt.status === 'delivered') {
     return `Wake receipt: delivered. 已唤醒 ${who}（${receipt.pool} 池）。`;
   }
@@ -717,15 +911,28 @@ function wakeReceiptText(receipt, targets) {
     return `Wake receipt: scheduled. 将在 ${receipt.pool === 'force' ? 2 : 30}s 内尝试唤醒 ${who}；尚未送达。`;
   }
   const when = receipt.retryAt ? wakeClock(receipt.retryAt) : '';
+  const retry = when ? `预计 ${when} 自动重试，` : '将自动重试，';
+  if (receipt.reason === 'host-limit') {
+    const host = receipt.hostPrompt ?? {};
+    const used = Number.isFinite(Number(host.used)) ? Number(host.used) : 0;
+    const limit = Number.isFinite(Number(host.limit)) && Number(host.limit) > 0
+      ? Number(host.limit)
+      : WAKE_HOST_PROMPT_LIMIT;
+    return `Wake receipt: queued. 已排队，${retry}不是已送达。原因：唤醒额度已满（${used}/${limit}，OpenChamber 每小时共享上限）；紧急事项请直接私聊对方负责人，非紧急等待自动重试。`;
+  }
   const reason = receipt.reason === 'recipient-limit'
-    ? `超过单条消息 ${MAX_WAKE_TARGETS} 个唤醒目标的上限，${receipt.queuedCount} 个目标未排队；房间 notice 已记录明细`
-    : receipt.reason === 'send-failed'
-      ? '上次投递未成功，服务会按退避重试'
-      : receipt.reason === 'room-budget'
-        ? `本房 agent 池 ${receipt.roomLimit ?? WAKE_ROOM_LIMIT}/小时已满（会自动重试）`
-        : `${receipt.reason ?? `${receipt.pool}-budget`} 池已满`;
-  const retry = when ? `预计 ${when} 重试，` : '';
-  return `Wake receipt: queued. 已排队，${retry}不是已送达。原因：${reason}。打开面板房间头部点「Wake now」可立即唤醒。`;
+    ? `超过单条消息 ${MAX_WAKE_TARGETS} 个唤醒目标的上限，${receipt.queuedCount} 个目标未排队；请拆分消息或分别提及后重发`
+    : receipt.reason === 'unconfirmed'
+      ? '宿主已接受但目标尚未确认启动（尚未确认，自动重发已暂停）；点面板唤醒条「Wake now」重试'
+      : receipt.reason === 'send-failed'
+        ? '上次投递未成功，服务会按退避重试'
+        : receipt.reason === 'room-budget'
+          ? `本房 agent 池 ${receipt.roomLimit ?? WAKE_ROOM_LIMIT}/小时已满（本房额度已满）`
+          : `全局唤醒池已满（${receipt.reason ?? `${receipt.pool}-budget`} 池已满）`;
+  const wakeNowNote = receipt.reason === 'recipient-limit' || receipt.reason === 'unconfirmed'
+    ? ''
+    : ' 额度释放后可在面板点「Wake now」（force 池未满且唤醒额度未满时才会发送）。';
+  return `Wake receipt: queued. 已排队，${retry}不是已送达。原因：${reason}。${wakeNowNote}`.trim();
 }
 
 function memberList(room) {
@@ -1517,7 +1724,7 @@ const tools = [
   },
   {
     name: 'room_post',
-    description: 'Post a short message to a shared agent room. Members mentioned with @handle (or in mentions) are woken with a short prompt telling them to read the room. Mention the human with @user (aliases: @you, @human); their panel highlights the message and no session wake is used. The reply includes a wake receipt (delivered, scheduled or queued with a retry time); tell the user the truth when it is queued. Document ids written in the text are stored as citation snapshots; pass docs for title-only references. Use room_read first to catch up. For documents longer than 2,000 characters, use room_doc_write and post a short note with the document id instead.',
+    description: 'Post a short message to a shared agent room. Members mentioned with @handle (or in mentions) are woken with a short prompt telling them to read the room. Mention the human with @user (aliases: @you, @human); their panel highlights the message and no session wake is used. The reply includes a wake receipt (delivered, scheduled or queued with a retry time); tell the user the truth when it is queued, including host-limit (wake quota full), pool-budget, room-budget, send-failed, unconfirmed and recipient-limit receipts. Document ids written in the text are stored as citation snapshots; pass docs for title-only references. Use room_read first to catch up. For documents longer than 2,000 characters, use room_doc_write and post a short note with the document id instead.',
     input: {
       type: 'object',
       properties: {
@@ -2098,7 +2305,7 @@ const tools = [
   },
   {
     name: 'room_ticket_create',
-    description: 'Create a ticket in a room: a short task with an optional assignee, priority and description. Assigning it to another member wakes that member once; "user" assigns it to the human without a wake. Use tickets for work items; long documents belong in room_doc_write.',
+    description: 'Create a ticket in a room: a short task with an optional assignee, priority and description. Assigning it to another member requests one wake for that member (the room receipt is authoritative; the wake may queue when wake quota is full); "user" assigns it to the human without a wake. Use tickets for work items; long documents belong in room_doc_write.',
     input: {
       type: 'object',
       properties: {
@@ -2126,14 +2333,14 @@ const tools = [
       if (result.notMember) return fail(`this session is not a member of #${result.room.name}. Ask the room's lead to add it with room_add.`);
       const { room, ticket } = result;
       const wake = ticket.assignee?.sessionId && ticket.assignee.sessionId !== sessionId
-        ? ` @${ticket.assignee.handle} was woken.`
+        ? ` 已请求唤醒 ${ticket.assignee.handle}（以房间回执为准）。`
         : '';
       return ok(`Created ${ticketLine(ticket)} in #${room.name}.${wake}\nRead it with room_ticket_read { "room": ${JSON.stringify(room.id)}, "ticket": ${JSON.stringify(ticket.id)} }.\nUpdate status, priority, assignee or add a note with room_ticket_update.`);
     },
   },
   {
     name: 'room_ticket_update',
-    description: 'Update a ticket: status, priority, assignee, title, description, or add a history note. Reassigning to another member wakes that member once; "user" assigns it to the human without a wake. Every change is recorded in the ticket history.',
+    description: 'Update a ticket: status, priority, assignee, title, description, or add a history note. Reassigning to another member requests one wake for that member (the room receipt is authoritative; the wake may queue when wake quota is full); "user" assigns it to the human without a wake. Every change is recorded in the ticket history.',
     input: {
       type: 'object',
       properties: {
@@ -2166,7 +2373,7 @@ const tools = [
       if (result.update.unchanged) return ok(`No change: ${ticketLine(result.update.ticket)}`);
       const { ticket, assignmentChanged } = result.update;
       const wake = assignmentChanged && ticket.assignee?.sessionId && ticket.assignee.sessionId !== sessionId
-        ? ` @${ticket.assignee.handle} was woken.`
+        ? ` 已请求唤醒 ${ticket.assignee.handle}（以房间回执为准）。`
         : '';
       return ok(`Updated ${ticketLine(ticket)} in #${result.room.name}.${wake}\nRead the full history with room_ticket_read { "room": ${JSON.stringify(result.room.id)}, "ticket": ${JSON.stringify(ticket.id)} }.`);
     },

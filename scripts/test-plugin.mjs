@@ -98,7 +98,46 @@ async function deleteWakeState() {
 // Stands in for the service while room_post waits for a force receipt: watches
 // the room file for the new wake:"now" message, then either clears its pending
 // ref (a delivered prompt) or leaves an attempt behind (a failed one).
-async function fakeWakeService(roomId, { budget = { agent: 0, human: 0, force: 0 }, attempts = 0, holdMs = 500 } = {}) {
+const BANNED_WORDS = [
+  '房间头部',
+  '可立即唤醒',
+  '可立即发送',
+  '宿主拒绝',
+  '重试 5 次',
+  '唤醒失败（已重试 5 次）',
+];
+
+function assertNoBanned(text, label = 'output') {
+  for (const word of BANNED_WORDS) {
+    assert.ok(!text.includes(word), `${label} must not contain banned wording ${JSON.stringify(word)}:\n${text}`);
+  }
+}
+
+function mentionMatches(text) {
+  return [...String(text).matchAll(/@([a-zA-Z0-9][a-zA-Z0-9_-]{0,31})/g)].map((match) => match[1]);
+}
+
+function assertNoMentions(text, label = 'output') {
+  const mentions = mentionMatches(text);
+  assert.deepEqual(mentions, [], `${label} must not contain parseable @handle mentions:\n${text}`);
+}
+
+function receiptText(content, status) {
+  const marker = `Wake receipt: ${status}.`;
+  const index = content.indexOf(marker);
+  assert.ok(index >= 0, `expected ${marker} in:\n${content}`);
+  const rest = content.slice(index);
+  const end = rest.search(/\r?\n/);
+  return end >= 0 ? rest.slice(0, end) : rest;
+}
+
+function receiptJson(content) {
+  const line = content.split('\n').find((entry) => entry.startsWith('Wake receipt: {'));
+  assert.ok(line, `expected a wake receipt JSON line in:\n${content}`);
+  return JSON.parse(line.slice('Wake receipt: '.length));
+}
+
+async function fakeWakeService(roomId, { budget = { agent: 0, human: 0, force: 0 }, attempts = 0, holdMs = 500, hostLimited = false } = {}) {
   const startedAt = Date.now();
   let stopped = false;
   const done = (async () => {
@@ -119,11 +158,22 @@ async function fakeWakeService(roomId, { budget = { agent: 0, human: 0, force: 0
       await sleep(25);
     }
     if (!target) return;
+    const now = Date.now();
+    const hostPrompt = hostLimited
+      ? {
+        events: Array.from({ length: 60 }, (_, index) => ({
+          at: now - (59 - index) * 500,
+          kind: 'agent',
+          outcome: 'accepted',
+        })),
+      }
+      : undefined;
     await writeWakeState({
       budget,
-      pending: { [SESSION.backend]: [{ roomId, id: target.id, attempts }] },
+      ...(hostPrompt ? { hostPrompt } : {}),
+      pending: { [SESSION.backend]: [{ roomId, id: target.id, attempts, ...(hostLimited ? { reason: 'host-limit' } : {}) }] },
     });
-    if (attempts > 0) return;
+    if (hostLimited || attempts > 0) return;
     await sleep(holdMs);
     await writeWakeState({
       budget: { ...budget, force: Number(budget.force) + 1 },
@@ -562,7 +612,11 @@ await check('room_ticket_create stores an assigned ticket and wakes the assignee
     assignee: 'lead',
   }, SESSION.backend);
   assert.ok(content.includes('Created #1 "Review migration PR"'), content);
-  assert.ok(content.includes('@lead was woken'), content);
+  const wakeRequest = '已请求唤醒 lead（以房间回执为准）';
+  assert.ok(content.includes(wakeRequest), content);
+  assert.ok(!content.includes('@lead was woken'), content);
+  assert.ok(!content.includes('was woken'), content);
+  assertNoMentions(wakeRequest, 'ticket create wake receipt');
 
   const ticketsFile = path.join(tempDir, 'tickets', `${roomId}.json`);
   const store = JSON.parse(await fs.readFile(ticketsFile, 'utf8'));
@@ -641,7 +695,11 @@ await check('room_ticket_update reassigns; room_ticket_list assignee "me" follow
     assignee: 'backend',
     status: 'blocked',
   }, SESSION.lead);
-  assert.ok(content.includes('@backend was woken'), content);
+  const wakeRequest = '已请求唤醒 backend（以房间回执为准）';
+  assert.ok(content.includes(wakeRequest), content);
+  assert.ok(!content.includes('@backend was woken'), content);
+  assert.ok(!content.includes('was woken'), content);
+  assertNoMentions(wakeRequest, 'ticket update wake receipt');
 
   const { messages } = await readRoomFile(roomId);
   const assignMarker = messages.find((message) => message.systemWake?.id === `ticket:${ticketId}:v3:assigned`);
@@ -938,8 +996,11 @@ await check('room_post reports a scheduled wake while the service has not delive
   const content = await call('room_post', { room: roomId, text: 'receipt scheduled @backend' }, SESSION.lead);
   assert.ok(content.includes('Wake receipt: scheduled'), content);
   assert.ok(content.includes('将在 30s 内尝试'), content);
+  assert.ok(content.includes('将在 30s 内尝试唤醒 backend；尚未送达。'), content);
   assert.ok(!content.includes('已唤醒'), content);
   assert.ok(content.includes('"status":"scheduled"'), content);
+  assertNoBanned(content, 'scheduled receipt');
+  assertNoMentions(receiptText(content, 'scheduled'), 'scheduled receipt');
   const { messages } = await readRoomFile(roomId);
   assert.equal(messages[messages.length - 1].wake, undefined, 'a normal post must not carry wake:"now"');
 });
@@ -953,6 +1014,9 @@ await check('room_post reports queued, a retry time and "not delivered" when the
     assert.ok(content.includes('重试，不是已送达'), content);
     assert.ok(!content.includes('已唤醒'), content);
     assert.ok(content.includes('agent-budget 池已满'), content);
+    assert.ok(content.includes('额度释放后可在面板点「Wake now」（force 池未满且唤醒额度未满时才会发送）。'), content);
+    assertNoBanned(content, 'agent-budget receipt');
+    assertNoMentions(receiptText(content, 'queued'), 'agent-budget receipt');
     assert.ok(content.includes('"status":"queued"'), content);
     assert.ok(content.includes('"reason":"agent-budget"'), content);
     const { messages } = await readRoomFile(roomId);
@@ -971,6 +1035,9 @@ await check('room_post reports a room-budget queue when only this room is at 40'
     assert.ok(content.includes('不是已送达'), content);
     assert.ok(content.includes('本房 agent 池 40/小时已满'), content);
     assert.ok(content.includes('"reason":"room-budget"'), content);
+    assert.ok(content.includes('额度释放后可在面板点「Wake now」（force 池未满且唤醒额度未满时才会发送）。'), content);
+    assertNoBanned(content, 'room-budget receipt');
+    assertNoMentions(receiptText(content, 'queued'), 'room-budget receipt');
   } finally {
     await deleteWakeState();
   }
@@ -986,9 +1053,12 @@ await check('room_post wake:"now" waits for the force receipt and reports delive
       wake: 'now',
     }, SESSION.lead);
     assert.ok(content.includes('Wake receipt: delivered'), content);
-    assert.ok(content.includes('已唤醒 @backend'), content);
+    assert.ok(content.includes('已唤醒 backend'), content);
+    assert.ok(!content.includes('已唤醒 @backend'), content);
     assert.ok(content.includes('"status":"delivered"'), content);
     assert.ok(!content.includes('已排队'), content);
+    assertNoBanned(content, 'delivered post');
+    assertNoMentions(receiptText(content, 'delivered'), 'delivered receipt');
   } finally {
     watcher.stop();
     await watcher.done;
@@ -1011,6 +1081,8 @@ await check('room_post wake:"now" reports queued when the last send failed', asy
     assert.ok(content.includes('send-failed'), content);
     assert.ok(content.includes('不是已送达'), content);
     assert.ok(!content.includes('已唤醒 @backend'), content);
+    assert.ok(content.includes('额度释放后可在面板点「Wake now」（force 池未满且唤醒额度未满时才会发送）。'), content);
+    assertNoBanned(content, 'send-failed receipt');
   } finally {
     watcher.stop();
     await watcher.done;
@@ -1053,8 +1125,116 @@ await check('room_post reports queued recipient-limit without pretending deliver
   assert.ok(content.includes('Wake receipt: queued'), content);
   assert.ok(content.includes('recipient-limit'), content);
   assert.ok(content.includes('不是已送达'), content);
+  assert.ok(content.includes('请拆分消息或分别提及后重发'), content);
+  assert.ok(!content.includes('Wake now'), content);
   assert.ok(!content.includes('已唤醒'), content);
   assert.ok(content.includes('"status":"queued"'), content);
+  assertNoBanned(content, 'recipient-limit receipt');
+});
+
+await check('wakeReceipt reports host-limit with nextAt and directs urgent matters to direct lead chat', async () => {
+  await deleteWakeState();
+  const now = Date.now();
+  const events = Array.from({ length: 60 }, (_, index) => ({
+    at: now - (59 - index) * 500,
+    kind: 'agent',
+    outcome: 'accepted',
+  }));
+  const expectedNextAt = events[0].at + 3_600_000 + 1_000;
+  await writeWakeState({
+    budget: { agent: 100, human: 0, force: 10 },
+    hostPrompt: { events },
+  });
+  try {
+    const content = await call('room_post', { room: roomId, text: 'host limit receipt @backend' }, SESSION.lead);
+    const receipt = receiptJson(content);
+    assert.equal(receipt.status, 'queued');
+    assert.equal(receipt.reason, 'host-limit');
+    assert.equal(receipt.retryAt, expectedNextAt);
+    assert.deepEqual(receipt.hostPrompt, { used: 60, limit: 60, nextAt: expectedNextAt });
+    const receiptLine = receiptText(content, 'queued');
+    const when = new Date(expectedNextAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
+    assert.equal(
+      receiptLine,
+      `Wake receipt: queued. 已排队，预计 ${when} 自动重试，不是已送达。原因：唤醒额度已满（60/60，OpenChamber 每小时共享上限）；紧急事项请直接私聊对方负责人，非紧急等待自动重试。`,
+    );
+    assertNoBanned(receiptLine, 'host-limit receipt');
+    assertNoMentions(receiptLine, 'host-limit receipt');
+    assert.ok(!receiptLine.includes('@'), receiptLine);
+    assert.ok(!receiptLine.includes('宿主拒绝'), receiptLine);
+    assert.ok(!receiptLine.includes('重试 5 次'), receiptLine);
+    assert.ok(!receiptLine.includes('唤醒失败'), receiptLine);
+    assert.ok(!receiptLine.includes('send-failed'), receiptLine);
+
+    const forceContent = await call('room_post', {
+      room: roomId,
+      text: 'host limit force receipt @backend',
+      wake: 'now',
+    }, SESSION.lead);
+    const forceReceipt = receiptJson(forceContent);
+    assert.equal(forceReceipt.status, 'queued');
+    assert.equal(forceReceipt.reason, 'host-limit');
+    assert.equal(forceReceipt.pool, 'force');
+    assert.equal(forceReceipt.retryAt, receipt.retryAt);
+  } finally {
+    await deleteWakeState();
+  }
+});
+
+await check('wake:"now" polling reports queued host-limit instead of delivered or send-failed', async () => {
+  await deleteWakeState();
+  const watcher = await fakeWakeService(roomId, { hostLimited: true });
+  try {
+    const content = await call('room_post', {
+      room: roomId,
+      text: 'receipt host limit wake now @backend',
+      wake: 'now',
+    }, SESSION.lead);
+    const receipt = receiptJson(content);
+    assert.equal(receipt.status, 'queued');
+    assert.equal(receipt.reason, 'host-limit');
+    assert.equal(receipt.pool, 'force');
+    assert.ok(receipt.retryAt > Date.now(), JSON.stringify(receipt));
+    assert.equal(receipt.hostPrompt.used, 60);
+    assert.equal(receipt.hostPrompt.limit, 60);
+    const receiptLine = receiptText(content, 'queued');
+    assert.ok(receiptLine.includes('原因：唤醒额度已满（60/60，OpenChamber 每小时共享上限）'), receiptLine);
+    assert.ok(!content.includes('send-failed'), content);
+    assert.ok(!content.includes('"status":"delivered"'), content);
+    assertNoBanned(content, 'host-limit wake-now');
+    assertNoMentions(receiptLine, 'host-limit wake-now receipt');
+  } finally {
+    watcher.stop();
+    await watcher.done;
+    await deleteWakeState();
+  }
+});
+
+await check('effective hostPromptLimit 30 renders 30 in host-limit receipts', async () => {
+  await deleteWakeState();
+  const now = Date.now();
+  const events = Array.from({ length: 30 }, (_, index) => ({
+    at: now - (29 - index) * 500,
+    kind: 'agent',
+    outcome: 'accepted',
+  }));
+  await writeWakeState({
+    budget: { agent: 30, human: 0, force: 0, rooms: { [roomId]: 15 } },
+    limits: { agentLimit: 100, roomLimit: 40, hostPromptLimit: 30, hostPromptWindowMs: 3_600_000, quotaWarnPercent: 80 },
+    hostPrompt: { events },
+  });
+  try {
+    const content = await call('room_post', { room: roomId, text: 'configured thirty @backend' }, SESSION.lead);
+    const receipt = receiptJson(content);
+    assert.equal(receipt.status, 'queued');
+    assert.equal(receipt.reason, 'host-limit');
+    assert.equal(receipt.hostPrompt.limit, 30);
+    const receiptLine = receiptText(content, 'queued');
+    assert.ok(receiptLine.includes('原因：唤醒额度已满（30/30，OpenChamber 每小时共享上限）'), receiptLine);
+    assert.ok(!receiptLine.includes('60'), receiptLine);
+  } finally {
+    await deleteWakeState();
+  }
 });
 
 // ---------------------------------------------------------------------------
