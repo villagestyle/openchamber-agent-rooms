@@ -1,0 +1,621 @@
+// Pure display rules for the room-header member status chips and the member
+// detail card (#25). No DOM or browser APIs live here, so the status-line
+// parser, priority order and anti-fake-completion guards can be unit-tested
+// directly with Node.
+
+export type StatusTone = 'success' | 'info' | 'warning' | 'error' | 'neutral';
+export type ChipHighlight = 'none' | 'warning' | 'error';
+export type SessionLoadState = 'loading' | 'ready' | 'error';
+
+export type StatusMessageLike = {
+  id: string;
+  ts: number;
+  author: { kind: string; handle: string; sessionId?: string };
+  text: string;
+  notice?: boolean;
+};
+
+export type StatusLineKind = 'done' | 'waiting' | 'needs-decision' | 'blocked' | 'failed' | 'other';
+
+export type ParsedStatusBody = {
+  label: string;
+  kind: StatusLineKind;
+  tone: StatusTone;
+  supplement: string;
+  progress: string;
+  next: string;
+};
+
+export type ParsedStatusLine = ParsedStatusBody & {
+  messageId: string;
+  ts: number;
+};
+
+export type ConclusionKind =
+  | 'done'
+  | 'maybe-done'
+  | 'prev-failed'
+  | 'waiting'
+  | 'needs-decision'
+  | 'blocked'
+  | 'failed'
+  | 'other'
+  | 'none';
+
+export type Conclusion = {
+  kind: ConclusionKind;
+  badgeLabel: string;
+  chipLabel: string;
+  tone: StatusTone;
+  supplement: string;
+  progress: string;
+  next: string;
+  sourceTs: number | null;
+  sourceLine: string;
+  explanation: string;
+  fromStatusLine: boolean;
+};
+
+export type WakeStateName = 'failed' | 'held' | 'queued' | 'waking';
+
+export type WakeBlock = {
+  state: WakeStateName;
+  tone: 'error' | 'warning' | 'info';
+  title: string;
+  detail: string;
+  action: 'retry' | 'retry-held' | null;
+  actionLabel: string;
+};
+
+export type WakePendingLike = {
+  roomId: string;
+  sessionId: string;
+  count: number;
+  oldestAt: number;
+  nextAt: number;
+  attempts?: number;
+  failed?: boolean;
+  held?: boolean;
+};
+
+export type WakeStatusInput = {
+  count: number;
+  oldestAt: number;
+  nextAt: number;
+  failed: boolean;
+  held: boolean;
+  waking: boolean;
+  reason?: string | null;
+  resetAt?: number | null;
+};
+
+export type SessionStatusInput = {
+  title?: string | null;
+  activity?: string | null;
+  outcome?: string | null;
+  doneSuggested?: boolean | null;
+  updatedAt?: number | null;
+};
+
+export type MemberStatusInput = {
+  handle: string;
+  sessionId?: string;
+  sessionState: SessionLoadState;
+  session: SessionStatusInput | null;
+  statusLine: ParsedStatusLine | null;
+  wake: WakeStatusInput | null;
+  now: number;
+};
+
+export type MemberStatus = {
+  handle: string;
+  sessionId: string;
+  sessionState: SessionLoadState;
+  hasSession: boolean;
+  statusClass: 'running' | 'waiting' | 'idle' | 'unknown' | 'loading';
+  statusWord: string;
+  statusActive: boolean;
+  dotTone: 'success' | 'warning' | 'info' | 'unknown';
+  title: string;
+  updatedAt: number | null;
+  lastActivityRelative: string;
+  lastActivityAbsolute: string;
+  wakeState: WakeStateName | null;
+  wakeCount: number;
+  wakeOldestAt: number | null;
+  wakeBlock: WakeBlock | null;
+  secondLine: string;
+  secondTone: StatusTone;
+  highlight: ChipHighlight;
+  conclusion: Conclusion | null;
+  conclusionRole: 'current' | 'previous' | 'latest-line';
+  conclusionTitle: string;
+  conclusionUnfinished: boolean;
+  unknownNote: string;
+  cardMeta: string;
+  ariaLabel: string;
+  tooltipTitle: string;
+};
+
+const KNOWN_LABELS: Record<string, { kind: StatusLineKind; tone: StatusTone }> = {
+  '完成': { kind: 'done', tone: 'success' },
+  '等待': { kind: 'waiting', tone: 'info' },
+  '需决策': { kind: 'needs-decision', tone: 'warning' },
+  '阻塞': { kind: 'blocked', tone: 'error' },
+  '失败': { kind: 'failed', tone: 'error' },
+};
+
+function pad2(value: number): string {
+  return String(value).padStart(2, '0');
+}
+
+function sameDate(a: Date, b: Date): boolean {
+  return a.getFullYear() === b.getFullYear()
+    && a.getMonth() === b.getMonth()
+    && a.getDate() === b.getDate();
+}
+
+export function formatClock(ts: number): string {
+  const date = new Date(ts);
+  return `${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+}
+
+export function formatAbsolute(ts: number): string {
+  const date = new Date(ts);
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+}
+
+export function formatRelativeTime(ts: number | null | undefined, now: number = Date.now()): string {
+  if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return '';
+  const diff = now - ts;
+  if (diff < 60_000) return '刚刚';
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
+  if (diff > 365 * 86_400_000) {
+    const date = new Date(ts);
+    return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+  }
+  const date = new Date(ts);
+  const nowDate = new Date(now);
+  const yesterday = new Date(now);
+  yesterday.setDate(nowDate.getDate() - 1);
+  if (sameDate(date, yesterday)) return `昨天 ${formatClock(ts)}`;
+  return `${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${formatClock(ts)}`;
+}
+
+function stripOuterEmphasis(value: string): string {
+  let text = value.trim();
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const marker of ['**', '__', '*', '_']) {
+      if (text.length > marker.length * 2 && text.startsWith(marker) && text.endsWith(marker)) {
+        text = text.slice(marker.length, -marker.length).trim();
+        changed = true;
+        break;
+      }
+    }
+  }
+  return text;
+}
+
+function cleanSegment(value: string): string {
+  let text = stripOuterEmphasis(value);
+  text = text.replace(/^[*_]+/, '').replace(/[*_]+$/, '');
+  return text.trim();
+}
+
+function splitLabel(segment: string): { label: string; supplement: string } {
+  const seg = cleanSegment(segment);
+  const openFull = seg.indexOf('（');
+  const openHalf = seg.indexOf('(');
+  let open = -1;
+  if (openFull >= 0 && (openHalf < 0 || openFull < openHalf)) open = openFull;
+  else if (openHalf >= 0) open = openHalf;
+  if (open >= 0) {
+    const label = cleanSegment(seg.slice(0, open));
+    const rest = seg.slice(open + 1);
+    const close = Math.max(rest.lastIndexOf('）'), rest.lastIndexOf(')'));
+    const inside = close >= 0 ? rest.slice(0, close) : rest;
+    const tail = close >= 0 ? rest.slice(close + 1).trim() : '';
+    let supplement = inside.trim();
+    if (tail) supplement = supplement ? `${supplement} ${tail}` : tail;
+    return { label, supplement };
+  }
+  const match = /^([^\s]+)(?:\s+([\s\S]*))?$/.exec(seg);
+  if (!match) return { label: seg, supplement: '' };
+  return { label: cleanSegment(match[1]), supplement: (match[2] ?? '').trim() };
+}
+
+export function parseStatusLine(text: string): ParsedStatusBody | null {
+  const lines = String(text ?? '').replace(/\r\n?/g, '\n').split('\n');
+  let parsed: ParsedStatusBody | null = null;
+  for (const line of lines) {
+    const body = parseStatusLineSegment(line);
+    if (body) parsed = body;
+  }
+  return parsed;
+}
+
+function parseStatusLineSegment(line: string): ParsedStatusBody | null {
+  const trimmed = line.trim();
+  if (!trimmed) return null;
+  const unwrapped = stripOuterEmphasis(trimmed);
+  const prefix = /^[*_]{0,3}\s*状态\s*[:：]\s*/.exec(unwrapped);
+  if (!prefix) return null;
+  const rest = unwrapped.slice(prefix[0].length);
+  const parts = rest.split(/[|｜]/);
+  const first = parts[0] ?? '';
+  if (!cleanSegment(first)) return null;
+  const { label, supplement } = splitLabel(first);
+  if (!label) return null;
+  const known = KNOWN_LABELS[label];
+  const progressParts: string[] = [];
+  const nextParts: string[] = [];
+  for (const raw of parts.slice(1)) {
+    const segment = cleanSegment(raw);
+    if (!segment) continue;
+    const nextMatch = /^下一步\s*[:：]\s*([\s\S]*)$/.exec(segment);
+    if (nextMatch) {
+      const value = stripOuterEmphasis(nextMatch[1].trim());
+      if (value) nextParts.push(value);
+      continue;
+    }
+    const progressMatch = /^进展\s*[:：]\s*([\s\S]*)$/.exec(segment);
+    if (progressMatch) {
+      const value = stripOuterEmphasis(progressMatch[1].trim());
+      if (value) progressParts.push(value);
+      continue;
+    }
+    progressParts.push(segment);
+  }
+  return {
+    label,
+    kind: known ? known.kind : 'other',
+    tone: known ? known.tone : 'neutral',
+    supplement,
+    progress: progressParts.join(' · '),
+    next: nextParts.join(' · '),
+  };
+}
+
+export function findLatestStatusLine(
+  messages: StatusMessageLike[],
+  member: { handle: string; sessionId: string },
+): ParsedStatusLine | null {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (!message || message.notice) continue;
+    if (message.author?.kind !== 'agent') continue;
+    if (message.author.handle !== member.handle) continue;
+    if (message.author.sessionId && member.sessionId && message.author.sessionId !== member.sessionId) continue;
+    const body = parseStatusLine(message.text);
+    if (body) return { ...body, messageId: message.id, ts: message.ts };
+  }
+  return null;
+}
+
+export type ActivityInfo = {
+  className: 'running' | 'waiting' | 'idle' | 'unknown';
+  word: string;
+  dotTone: 'success' | 'warning' | 'info' | 'unknown';
+  active: boolean;
+};
+
+export function normalizeActivity(activity: string | null | undefined): ActivityInfo {
+  switch (String(activity ?? '').trim()) {
+    case 'running':
+    case 'busy':
+    case 'retrying':
+      return { className: 'running', word: '运行中', dotTone: 'success', active: true };
+    case 'waiting-permission':
+      return { className: 'waiting', word: '等待审批', dotTone: 'warning', active: true };
+    case 'waiting-question':
+      return { className: 'waiting', word: '等待回答', dotTone: 'warning', active: true };
+    case 'waiting':
+      return { className: 'waiting', word: '等待中', dotTone: 'warning', active: true };
+    case 'idle':
+      return { className: 'idle', word: '空闲', dotTone: 'info', active: false };
+    default:
+      return { className: 'unknown', word: '状态未知', dotTone: 'unknown', active: false };
+  }
+}
+
+export function queueReasonLabel(reason?: string | null): string {
+  if (reason === 'room-budget') return '房间额度已满';
+  if (reason === 'agent-budget' || reason === 'human-budget' || reason === 'force-budget') {
+    return '全局唤醒池已满';
+  }
+  return '其他';
+}
+
+export function aggregateWakeEntries(
+  entries: WakePendingLike[],
+  roomId: string,
+  sessionId: string,
+  waking: boolean,
+  reason?: string | null,
+  resetAt?: number | null,
+): WakeStatusInput | null {
+  let count = 0;
+  let oldestAt = 0;
+  let nextAt = 0;
+  let failed = false;
+  let held = false;
+  for (const entry of entries) {
+    if (!entry || entry.roomId !== roomId || entry.sessionId !== sessionId) continue;
+    count += Math.max(0, Number(entry.count) || 0);
+    if (entry.oldestAt > 0 && (oldestAt === 0 || entry.oldestAt < oldestAt)) oldestAt = entry.oldestAt;
+    if (entry.nextAt > 0 && (nextAt === 0 || entry.nextAt < nextAt)) nextAt = entry.nextAt;
+    failed = failed || entry.failed === true;
+    held = held || entry.held === true;
+  }
+  if (count <= 0) return null;
+  return { count, oldestAt, nextAt, failed, held, waking, reason: reason ?? null, resetAt: resetAt ?? null };
+}
+
+function truncateLabel(label: string, max = 8): string {
+  const chars = Array.from(label);
+  if (chars.length <= max) return label;
+  return `${chars.slice(0, max - 1).join('')}…`;
+}
+
+function joinRelative(label: string, ts: number | null | undefined, now: number): string {
+  const relative = formatRelativeTime(ts, now);
+  return relative ? `${label} · ${relative}` : label;
+}
+
+function conclusionFromStatusLine(line: ParsedStatusLine): Conclusion {
+  const badgeLabel = line.kind === 'other' ? line.label : line.label;
+  const chipLabel = line.kind === 'other' ? truncateLabel(line.label, 8) : line.label;
+  return {
+    kind: line.kind,
+    badgeLabel,
+    chipLabel,
+    tone: line.tone,
+    supplement: line.supplement,
+    progress: line.progress,
+    next: line.next,
+    sourceTs: line.ts,
+    sourceLine: `结论来自 ${formatClock(line.ts)} 的房间消息`,
+    explanation: '',
+    fromStatusLine: true,
+  };
+}
+
+function fallbackConclusion(kind: 'maybe-done' | 'prev-failed'): Conclusion {
+  if (kind === 'prev-failed') {
+    return {
+      kind: 'prev-failed',
+      badgeLabel: '上轮失败',
+      chipLabel: '上轮失败',
+      tone: 'error',
+      supplement: '',
+      progress: '',
+      next: '',
+      sourceTs: null,
+      sourceLine: '',
+      explanation: '上一轮以失败结束，且没有发本轮状态行。',
+      fromStatusLine: false,
+    };
+  }
+  return {
+    kind: 'maybe-done',
+    badgeLabel: '可能完成',
+    chipLabel: '可能完成',
+    tone: 'neutral',
+    supplement: '',
+    progress: '',
+    next: '',
+    sourceTs: null,
+    sourceLine: '',
+    explanation: '上一轮看起来已结束，但还没有发本轮结论。请确认后再安排下一步。',
+    fromStatusLine: false,
+  };
+}
+
+function noneConclusion(): Conclusion {
+  return {
+    kind: 'none',
+    badgeLabel: '',
+    chipLabel: '',
+    tone: 'neutral',
+    supplement: '',
+    progress: '',
+    next: '',
+    sourceTs: null,
+    sourceLine: '',
+    explanation: '暂无本轮结论。',
+    fromStatusLine: false,
+  };
+}
+
+export function conclusionHighlight(kind: ConclusionKind): ChipHighlight {
+  if (kind === 'needs-decision') return 'warning';
+  if (kind === 'blocked' || kind === 'failed' || kind === 'prev-failed') return 'error';
+  return 'none';
+}
+
+export function resolveMemberStatus(input: MemberStatusInput): MemberStatus {
+  const session = input.session;
+  const loading = !session && input.sessionState === 'loading';
+  const activity = normalizeActivity(session?.activity);
+  const statusClass: MemberStatus['statusClass'] = loading
+    ? 'loading'
+    : session
+      ? activity.className
+      : 'unknown';
+  const statusWord = loading ? '状态加载中…' : session ? activity.word : '状态未知';
+  const dotTone: MemberStatus['dotTone'] = loading ? 'unknown' : session ? activity.dotTone : 'unknown';
+  const statusActive = !loading && Boolean(session) && activity.active;
+
+  const title = (session?.title ?? '').trim();
+  const updatedAt = session && typeof session.updatedAt === 'number'
+    && Number.isFinite(session.updatedAt) && session.updatedAt > 0
+    ? session.updatedAt
+    : null;
+  const lastActivityRelative = formatRelativeTime(updatedAt, input.now);
+  const lastActivityAbsolute = formatAbsolute(updatedAt ?? 0);
+  const hasLastActivity = updatedAt !== null;
+
+  const statusLine = input.statusLine;
+  let conclusion: Conclusion | null = null;
+  if (!loading) {
+    if (statusLine) {
+      conclusion = conclusionFromStatusLine(statusLine);
+    } else if (session && session.outcome === 'failed') {
+      conclusion = fallbackConclusion('prev-failed');
+    } else if (session && session.doneSuggested === true) {
+      conclusion = fallbackConclusion('maybe-done');
+    } else {
+      conclusion = noneConclusion();
+    }
+  }
+
+  const conclusionRole: MemberStatus['conclusionRole'] = loading
+    ? 'current'
+    : statusActive
+      ? 'previous'
+      : statusClass === 'unknown' && statusLine
+        ? 'latest-line'
+        : 'current';
+  const conclusionTitle = loading
+    ? ''
+    : conclusionRole === 'previous'
+      ? '上一轮结论'
+      : conclusionRole === 'latest-line'
+        ? '最近一条状态行'
+        : '最近一轮结论';
+  const conclusionUnfinished = conclusionRole === 'previous' && Boolean(conclusion) && conclusion!.kind !== 'none';
+
+  let wakeState: WakeStateName | null = null;
+  let wakeCount = 0;
+  let wakeOldestAt: number | null = null;
+  let wakeBlock: WakeBlock | null = null;
+  let secondLine = '';
+  let secondTone: StatusTone = 'neutral';
+  let highlight: ChipHighlight = 'none';
+
+  const wake = input.wake;
+  if (wake && wake.count > 0) {
+    wakeCount = wake.count;
+    wakeOldestAt = wake.oldestAt > 0 ? wake.oldestAt : null;
+    if (wake.failed) {
+      wakeState = 'failed';
+      secondLine = joinRelative('唤醒失败', wake.oldestAt, input.now);
+      secondTone = 'error';
+      highlight = 'error';
+      wakeBlock = {
+        state: 'failed',
+        tone: 'error',
+        title: `唤醒失败 · ${wake.count} 条提及未送达`,
+        detail: '关闭后点房间头『Wake now』也可重试',
+        action: 'retry',
+        actionLabel: '重试唤醒',
+      };
+    } else if (wake.waking) {
+      wakeState = 'waking';
+      secondLine = joinRelative('唤醒中…', wake.oldestAt, input.now);
+      secondTone = 'info';
+      highlight = 'none';
+      wakeBlock = {
+        state: 'waking',
+        tone: 'info',
+        title: '正在唤醒… 等待服务端回执',
+        detail: '',
+        action: null,
+        actionLabel: '',
+      };
+    } else if (wake.held) {
+      wakeState = 'held';
+      secondLine = joinRelative('尚未确认', wake.oldestAt, input.now);
+      secondTone = 'warning';
+      highlight = 'warning';
+      wakeBlock = {
+        state: 'held',
+        tone: 'warning',
+        title: `尚未确认 · ${wake.count} 条提及等待重试（自动重发已暂停）`,
+        detail: '',
+        action: 'retry-held',
+        actionLabel: '再试',
+      };
+    } else {
+      wakeState = 'queued';
+      secondLine = joinRelative(`排队 ${wake.count}`, wake.oldestAt, input.now);
+      secondTone = 'warning';
+      highlight = 'none';
+      const retryText = wake.nextAt > 0
+        ? `预计 ${formatClock(wake.nextAt)} 自动重试`
+        : '等待自动重试';
+      wakeBlock = {
+        state: 'queued',
+        tone: 'warning',
+        title: `唤醒排队 · ${wake.count} 条提及`,
+        detail: `${queueReasonLabel(wake.reason)} · ${retryText}`,
+        action: null,
+        actionLabel: '',
+      };
+    }
+  } else if (loading) {
+    secondLine = '状态加载中…';
+    secondTone = 'neutral';
+    highlight = 'none';
+  } else if (statusClass === 'idle' && conclusion && conclusion.kind !== 'none') {
+    const timeSource = conclusion.sourceTs ?? updatedAt;
+    secondLine = joinRelative(conclusion.chipLabel, timeSource, input.now);
+    secondTone = conclusion.tone;
+    highlight = conclusionHighlight(conclusion.kind);
+  } else if (statusClass === 'waiting') {
+    secondLine = joinRelative(statusWord, updatedAt, input.now);
+    secondTone = 'neutral';
+    highlight = 'warning';
+  } else if (statusClass === 'unknown') {
+    secondLine = joinRelative('状态未知', updatedAt, input.now);
+    secondTone = 'neutral';
+    highlight = 'none';
+  } else {
+    secondLine = joinRelative(statusWord, updatedAt, input.now);
+    secondTone = 'neutral';
+    highlight = 'none';
+  }
+
+  const unknownNote = statusClass === 'unknown'
+    ? '暂时拿不到该成员的状态（可能未连接或会话已归档）。'
+    : '';
+  const cardMeta = [title, `最后活动 ${lastActivityRelative || '未知'}`].filter(Boolean).join(' · ');
+  const who = title ? `${title} (@${input.handle})` : `@${input.handle}`;
+  const fullStatus = secondLine.includes(statusWord) ? secondLine : `${secondLine}（${statusWord}）`;
+  const activityAbs = hasLastActivity ? lastActivityAbsolute : '';
+  const tooltipTitle = `${who} — ${fullStatus}；最后活动 ${activityAbs || '未知'}；点击查看最近结论`;
+  const ariaLabel = `查看 @${input.handle} 的状态与最近结论，${statusWord}，${secondLine}`;
+
+  return {
+    handle: input.handle,
+    sessionId: input.sessionId ?? '',
+    sessionState: input.sessionState,
+    hasSession: Boolean(session),
+    statusClass,
+    statusWord,
+    statusActive,
+    dotTone,
+    title,
+    updatedAt,
+    lastActivityRelative,
+    lastActivityAbsolute: activityAbs,
+    wakeState,
+    wakeCount,
+    wakeOldestAt,
+    wakeBlock,
+    secondLine,
+    secondTone,
+    highlight,
+    conclusion,
+    conclusionRole,
+    conclusionTitle,
+    conclusionUnfinished,
+    unknownNote,
+    cardMeta,
+    ariaLabel,
+    tooltipTitle,
+  };
+}
