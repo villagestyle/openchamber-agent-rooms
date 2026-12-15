@@ -29,6 +29,21 @@ import {
   type SessionStatusInput,
   type WakePendingLike,
 } from './status';
+import { renderMarkdown } from '../shared/markdown-render';
+import { attachMemberStripPan } from './member-strip';
+import {
+  applyMentionTrigger,
+  buildMentionCandidates,
+  computeMentionPopupPlacement,
+  decideMentionKey,
+  filterMentionCandidates,
+  findMentionTrigger,
+  insertMentionText,
+  mentionCandidateAriaLabel,
+  moveMentionActiveIndex,
+  type MentionCandidate,
+  type MentionTrigger,
+} from './composer-mentions';
 import './styles.css';
 
 type Author = { kind: 'agent' | 'user' | 'system'; sessionId?: string; handle: string };
@@ -552,6 +567,8 @@ let approvalDetailToken = 0;
 let approvalSaving = false;
 let approvalTrigger: HTMLElement | null = null;
 let approvalClockTimer: number | null = null;
+let localMentionUi: MentionAutocompleteUi | null = null;
+let remoteMentionUi: MentionAutocompleteUi | null = null;
 
 // Remote Hub state is separate from the local room state on purpose: switching
 // modes never overwrites selectedId, and a remote room is keyed by
@@ -2406,63 +2423,60 @@ function docReferenceButton(label: string, doc: Doc, className: string): HTMLBut
   return button;
 }
 
-// Messages carry light Markdown from agents (`**bold**`, inline `code`). Draw it
-// with DOM nodes only: message text never becomes HTML. A known @handle is drawn
-// as the member's title and clicking it inserts the real handle. Document ids and
-// exact 《titles》 become links once the room document index is available.
-function renderRichText(container: HTMLElement, text: string): void {
-  const pattern = /(\*\*[^*\n]+\*\*|`[^`\n]+`|@[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}|d_[a-z0-9_]+|《[^》\n]{1,160}》)/g;
-  const lines = text.replace(/\r\n/g, '\n').split('\n');
-  lines.forEach((line, index) => {
-    if (index) container.append(document.createElement('br'));
-    let last = 0;
-    for (const match of line.matchAll(pattern)) {
-      const start = match.index ?? 0;
-      if (start > last) container.append(document.createTextNode(line.slice(last, start)));
-      const token = match[0];
-      if (token.startsWith('**')) {
-        const strong = document.createElement('strong');
-        strong.textContent = token.slice(2, -2);
-        container.append(strong);
-      } else if (token.startsWith('`')) {
-        const code = document.createElement('code');
-        code.textContent = token.slice(1, -1);
-        container.append(code);
-      } else if (token.startsWith('d_') || token.startsWith('《')) {
-        const ref = token.startsWith('《') ? token.slice(1, -1) : token;
-        const doc = findIndexedDoc(ref);
-        if (doc) container.append(docReferenceButton(token, doc, 'doc-ref-inline'));
-        else container.append(document.createTextNode(token));
+// Plain text leaves in messages still get @mention buttons (member title / You)
+// and clickable d_… / 《title》 doc references. The shared Markdown renderer calls
+// this hook for every plain inline text chunk, so tokens keep working inside
+// paragraphs, list items, headings, quotes and table cells.
+function renderPanelMarkdownTokens(container: Element, text: string): boolean {
+  const pattern = /(@[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}|d_[a-z0-9_]+|《[^》\n]{1,160}》)/g;
+  let last = 0;
+  let matched = false;
+  for (const match of text.matchAll(pattern)) {
+    const start = match.index ?? 0;
+    if (start > last) container.append(document.createTextNode(text.slice(last, start)));
+    const token = match[0];
+    matched = true;
+    if (token.startsWith('d_') || token.startsWith('《')) {
+      const ref = token.startsWith('《') ? token.slice(1, -1) : token;
+      const doc = findIndexedDoc(ref);
+      if (doc) container.append(docReferenceButton(token, doc, 'doc-ref-inline'));
+      else container.append(document.createTextNode(token));
+    } else {
+      const handle = token.slice(1);
+      const member = selectedRoom()?.members.find((entry) => entry.handle === handle);
+      const title = member ? sessionTitle(member.sessionId) : '';
+      if (member && title) {
+        const mention = document.createElement('button');
+        mention.type = 'button';
+        mention.className = 'mention';
+        mention.textContent = `@${title}`;
+        mention.title = `Mention ${handleTag(handle)}`;
+        mention.setAttribute('aria-label', `Mention ${handleTag(handle)} (${title})`);
+        mention.addEventListener('click', () => insertMention(handle));
+        container.append(mention);
+      } else if (!member && HUMAN_ALIASES.has(handle)) {
+        const mention = document.createElement('button');
+        mention.type = 'button';
+        mention.className = 'mention mention-you';
+        mention.textContent = 'You';
+        mention.title = `Mention the user (${handleTag(handle)})`;
+        mention.setAttribute('aria-label', `Mention the user (${handleTag(handle)})`);
+        mention.addEventListener('click', () => insertMention(handle));
+        container.append(mention);
       } else {
-        const handle = token.slice(1);
-        const member = selectedRoom()?.members.find((entry) => entry.handle === handle);
-        const title = member ? sessionTitle(member.sessionId) : '';
-        if (member && title) {
-          const mention = document.createElement('button');
-          mention.type = 'button';
-          mention.className = 'mention';
-          mention.textContent = `@${title}`;
-          mention.title = `Mention ${handleTag(handle)}`;
-          mention.setAttribute('aria-label', `Mention ${handleTag(handle)} (${title})`);
-          mention.addEventListener('click', () => insertMention(handle));
-          container.append(mention);
-        } else if (!member && HUMAN_ALIASES.has(handle)) {
-          const mention = document.createElement('button');
-          mention.type = 'button';
-          mention.className = 'mention mention-you';
-          mention.textContent = 'You';
-          mention.title = `Mention the user (${handleTag(handle)})`;
-          mention.setAttribute('aria-label', `Mention the user (${handleTag(handle)})`);
-          mention.addEventListener('click', () => insertMention(handle));
-          container.append(mention);
-        } else {
-          container.append(document.createTextNode(token));
-        }
+        container.append(document.createTextNode(token));
       }
-      last = start + token.length;
     }
-    if (last < line.length) container.append(document.createTextNode(line.slice(last)));
-  });
+    last = start + token.length;
+  }
+  if (!matched) return false;
+  if (last < text.length) container.append(document.createTextNode(text.slice(last)));
+  return true;
+}
+
+// Room messages use the shared safe Markdown renderer with the panel token hook.
+function renderRichText(container: HTMLElement, text: string): void {
+  renderMarkdown(container, text, { mode: 'message', textHook: renderPanelMarkdownTokens });
 }
 
 // System messages name members by handle; add their titles so the history stays
@@ -2737,7 +2751,6 @@ type StatusDetailState = { roomId: string; handle: string; sessionId: string };
 
 const chipRefs = new Map<string, ChipRef>();
 let statusDetail: StatusDetailState | null = null;
-let stripPointer: { x: number; y: number; scrollLeft: number } | null = null;
 let stripRoomId = '';
 
 const statusAppEl = $<HTMLDivElement>('.app');
@@ -2893,25 +2906,9 @@ statusDialogEl.addEventListener('keydown', (event) => {
   }
 });
 
-membersEl.addEventListener('pointerdown', (event) => {
-  stripPointer = { x: event.clientX, y: event.clientY, scrollLeft: membersEl.scrollLeft };
-}, true);
-membersEl.addEventListener('pointerup', () => {
-  window.setTimeout(() => { stripPointer = null; }, 0);
-}, true);
-membersEl.addEventListener('pointercancel', () => { stripPointer = null; }, true);
-membersEl.addEventListener('click', (event) => {
-  if (!stripPointer) return;
-  const pointer = stripPointer;
-  stripPointer = null;
-  const moved = Math.abs(event.clientX - pointer.x) > 8
-    || Math.abs(event.clientY - pointer.y) > 8
-    || Math.abs(membersEl.scrollLeft - pointer.scrollLeft) > 4;
-  if (moved) {
-    event.preventDefault();
-    event.stopPropagation();
-  }
-}, true);
+// Wheel-to-horizontal panning, mouse/pen drag panning (click suppression),
+// native touch pan-x and Tab focus reveal all live in one shared helper (#43).
+attachMemberStripPan(membersEl, { onScroll: updateStatusFade });
 membersEl.addEventListener('scroll', () => { updateStatusFade(); }, { passive: true });
 window.addEventListener('resize', () => {
   updateStatusFade();
@@ -3373,124 +3370,8 @@ function appendDocRefs(node: HTMLElement, message: RoomMessage): void {
   node.append(row);
 }
 
-function renderEventInline(container: HTMLElement, text: string): void {
-  const pattern = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|https?:\/\/[^\s<>()]+)/g;
-  let last = 0;
-  for (const match of text.matchAll(pattern)) {
-    const start = match.index ?? 0;
-    if (start > last) container.append(document.createTextNode(text.slice(last, start)));
-    const token = match[0];
-    if (token.startsWith('`')) {
-      const code = document.createElement('code');
-      code.className = 'event-code';
-      code.textContent = token.slice(1, -1);
-      container.append(code);
-    } else if (token.startsWith('**')) {
-      const strong = document.createElement('strong');
-      strong.textContent = token.slice(2, -2);
-      container.append(strong);
-    } else {
-      const link = token.startsWith('[')
-        ? token.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/)
-        : null;
-      const label = link ? link[1]! : token;
-      const href = link ? link[2]! : token;
-      let safe = false;
-      try {
-        const url = new URL(href);
-        safe = url.protocol === 'http:' || url.protocol === 'https:';
-      } catch {
-        safe = false;
-      }
-      if (!safe) {
-        container.append(document.createTextNode(token));
-      } else {
-        const anchor = document.createElement('a');
-        anchor.className = 'event-link';
-        anchor.href = href;
-        anchor.target = '_blank';
-        anchor.rel = 'noopener noreferrer';
-        anchor.textContent = label;
-        container.append(anchor);
-      }
-    }
-    last = start + token.length;
-  }
-  if (last < text.length) container.append(document.createTextNode(text.slice(last)));
-}
-
-type EventListLine = { indent: number; ordered: boolean; text: string };
-
-function eventListLine(line: string): EventListLine | null {
-  const match = line.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
-  if (!match) return null;
-  const indent = match[1]!.replace(/\t/g, '    ').length;
-  return {
-    indent,
-    ordered: /^\d/.test(match[2]!),
-    text: match[3]!,
-  };
-}
-
-function renderEventList(lines: string[], start: number, container: HTMLElement): number {
-  let index = start;
-  const first = eventListLine(lines[index]!)!;
-  const root = document.createElement(first.ordered ? 'ol' : 'ul');
-  root.className = 'event-list';
-  container.append(root);
-  const indentStack = [first.indent];
-  const levelOf = (indent: number): number => {
-    while (indentStack.length > 1 && indent < indentStack[indentStack.length - 1]!) indentStack.pop();
-    if (indent > indentStack[indentStack.length - 1]!) indentStack.push(indent);
-    return indentStack.length - 1;
-  };
-  const stack: { level: number; list: HTMLUListElement | HTMLOListElement; last: HTMLLIElement | null }[] = [
-    { level: 0, list: root, last: null },
-  ];
-  while (index < lines.length) {
-    const line = lines[index]!;
-    if (!line.trim()) {
-      let look = index + 1;
-      while (look < lines.length && !lines[look]!.trim()) look += 1;
-      if (look < lines.length && eventListLine(lines[look]!)) {
-        index = look;
-        continue;
-      }
-      break;
-    }
-    const item = eventListLine(line);
-    if (!item) break;
-    const level = levelOf(item.indent);
-    while (stack.length > 1 && level < stack[stack.length - 1]!.level) stack.pop();
-    let current = stack[stack.length - 1]!;
-    if (level > current.level && current.last) {
-      const nested = document.createElement(item.ordered ? 'ol' : 'ul');
-      nested.className = 'event-list event-list-nested';
-      current.last.append(nested);
-      current = { level, list: nested, last: null };
-      stack.push(current);
-    } else if (item.ordered !== (current.list.tagName === 'OL')) {
-      // A different marker at the same indent starts a sibling list.
-      const sibling = document.createElement(item.ordered ? 'ol' : 'ul');
-      sibling.className = 'event-list';
-      const parent = stack.length > 1
-        ? stack[stack.length - 2]!.last
-        : container;
-      parent?.append(sibling);
-      current = { level: current.level, list: sibling, last: null };
-      stack[stack.length - 1] = current;
-    }
-    const li = document.createElement('li');
-    renderEventInline(li, item.text);
-    current.list.append(li);
-    current.last = li;
-    index += 1;
-  }
-  return index;
-}
-
-// Event notes use a deliberately small Markdown subset: paragraphs, real
-// (nested) lists, inline code, bold and http(s) links. Nothing becomes HTML.
+// Event notes and approval bodies share the same renderer with the compact
+// event class names; the legacy bare-URL autolink is kept for event notes.
 let eventNoteSeq = 0;
 
 function renderEventNote(container: HTMLElement, text: string): void {
@@ -3501,47 +3382,7 @@ function renderEventNote(container: HTMLElement, text: string): void {
   container.dataset.noteLength = String(text.length);
   container.dataset.notePending = 'true';
 
-  const lines = text.replace(/\r\n/g, '\n').split('\n');
-  let index = 0;
-  while (index < lines.length) {
-    const line = lines[index]!;
-    if (!line.trim()) {
-      index += 1;
-      continue;
-    }
-    if (/^```/.test(line)) {
-      index += 1;
-      const code: string[] = [];
-      while (index < lines.length && !/^```\s*$/.test(lines[index]!)) {
-        code.push(lines[index]!);
-        index += 1;
-      }
-      index += 1;
-      const pre = document.createElement('pre');
-      pre.className = 'event-pre';
-      const node = document.createElement('code');
-      node.textContent = code.join('\n');
-      pre.append(node);
-      content.append(pre);
-      continue;
-    }
-    if (eventListLine(line)) {
-      index = renderEventList(lines, index, content);
-      continue;
-    }
-    const paragraph: string[] = [];
-    while (index < lines.length && lines[index]!.trim() && !eventListLine(lines[index]!) && !/^```/.test(lines[index]!)) {
-      paragraph.push(lines[index]!);
-      index += 1;
-    }
-    const node = document.createElement('p');
-    node.className = 'event-p';
-    paragraph.forEach((entry, position) => {
-      if (position) node.append(document.createElement('br'));
-      renderEventInline(node, entry);
-    });
-    content.append(node);
-  }
+  renderMarkdown(content, text, { mode: 'event', autolinkBare: true });
 
   const toggle = document.createElement('button');
   toggle.type = 'button';
@@ -3793,7 +3634,7 @@ function messageNode(message: RoomMessage, grouped: boolean): HTMLElement {
     node.className = message.notice ? 'msg system notice' : 'msg system';
     const text = document.createElement('div');
     text.className = 'text';
-    text.textContent = readableSystemText(message.text);
+    renderMarkdown(text, readableSystemText(message.text), { mode: 'message' });
     node.append(text);
     appendDocRefs(node, message);
     return node;
@@ -4343,7 +4184,7 @@ function renderApprovalBody(container: HTMLElement, text: string): void {
   content.className = 'event-note-content';
   const id = `approval-body-${++eventNoteSeq}`;
   content.id = id;
-  renderRichText(content, text);
+  renderMarkdown(content, text, { mode: 'event', textHook: renderPanelMarkdownTokens });
   const toggle = document.createElement('button');
   toggle.type = 'button';
   toggle.className = 'event-note-toggle';
@@ -4722,6 +4563,7 @@ async function cancelApprovalRequest(): Promise<void> {
 
 function openRoom(roomId: string): void {
   if (statusDetail) closeStatusDetail({ restoreFocus: false });
+  localMentionUi?.close();
   rememberSelected(roomId);
   renderRoomSelect();
   renderHeader();
@@ -4752,21 +4594,418 @@ function openRoom(roomId: string): void {
   void loadMessages(roomId).catch((error) => toastError(error));
 }
 
-function insertMention(handle: string): void {
-  const start = inputEl.selectionStart ?? inputEl.value.length;
-  const end = inputEl.selectionEnd ?? start;
-  const before = inputEl.value.slice(0, start);
-  const after = inputEl.value.slice(end);
-  const lead = before && !/\s$/.test(before) ? ' ' : '';
-  // Keep the trailing space that lets the user keep typing, unless the text
-  // after the cursor already starts with whitespace (never insert two).
-  const trail = /^\s/.test(after) ? '' : ' ';
-  const inserted = `${lead}@${handle}${trail}`;
-  inputEl.value = `${before}${inserted}${after}`;
-  const caret = before.length + inserted.length;
-  inputEl.focus();
-  inputEl.setSelectionRange(caret, caret);
-  autosize();
+function mentionLimitFor(target: HTMLTextAreaElement): number | undefined {
+  return target.maxLength > 0 ? target.maxLength : undefined;
+}
+
+// Shared mention insertion (#25/#44). Without a trigger this keeps the
+// original strip/message-chip insertion at the caret or selection; with a
+// trigger it replaces the active @query range (autocomplete confirmation).
+function insertMention(handle: string, target: HTMLTextAreaElement = inputEl, trigger: MentionTrigger | null = null): boolean {
+  const start = target.selectionStart ?? target.value.length;
+  const end = target.selectionEnd ?? start;
+  const limit = mentionLimitFor(target);
+  const result = trigger
+    ? applyMentionTrigger(target.value, trigger, handle, { maxLength: limit })
+    : insertMentionText(target.value, start, end, handle, { maxLength: limit });
+  if (!result.inserted) {
+    target.focus();
+    return false;
+  }
+  target.value = result.value;
+  target.focus();
+  target.setSelectionRange(result.caret, result.caret);
+  if (target === inputEl) autosize();
+  return true;
+}
+
+function localMentionCandidates(room: Room | null): MentionCandidate[] {
+  if (!room) return [];
+  const leadHandle = room.leadSessionId
+    ? room.members.find((member) => member.sessionId === room.leadSessionId)?.handle ?? ''
+    : '';
+  const ownerHandle = String(room.owner ?? '').toLowerCase();
+  const inputs = room.members.map((member) => {
+    const session = sessions.get(member.sessionId);
+    const handle = member.handle.toLowerCase();
+    const isLead = (!!ownerHandle && handle === ownerHandle) || (!!leadHandle && handle === leadHandle.toLowerCase());
+    const activity = session ? (ACTIVITY_LABEL[session.activity] ?? session.activity) : '';
+    return {
+      handle: member.handle,
+      title: session?.title?.trim() || '',
+      role: isLead ? '负责人' : '成员',
+      detail: [activity, session?.projectName].filter(Boolean).join(' · '),
+    };
+  });
+  return buildMentionCandidates(inputs, {
+    includeHuman: true,
+    humanTitle: '你自己（人类）',
+    humanRole: '人类',
+  });
+}
+
+function remoteMentionCandidates(room: RemoteRoom | null): MentionCandidate[] {
+  if (!room) return [];
+  const runtimeLabel: Record<string, string> = {
+    idle: '空闲',
+    busy: '工作中',
+    waiting: '等待中',
+    unknown: '状态未知',
+  };
+  const leadHandle = String(room.leadHandle ?? room.owner ?? '').toLowerCase();
+  const inputs = room.members.map((member) => {
+    const runtime = runtimeLabel[member.runtime] ?? member.runtime ?? '';
+    return {
+      handle: member.handle,
+      title: runtime ? `远程成员 · 状态：${runtime}` : '远程成员',
+      role: leadHandle && member.handle.toLowerCase() === leadHandle ? '负责人' : '成员',
+      detail: '当前远程房间成员',
+    };
+  });
+  return buildMentionCandidates(inputs, {
+    includeHuman: true,
+    humanTitle: '你自己（人类，远程）',
+    humanRole: '人类',
+  });
+}
+
+type MentionAutocompleteUi = {
+  close: () => void;
+  refresh: () => void;
+  isOpen: () => boolean;
+  handleKeydown: (event: KeyboardEvent) => boolean;
+};
+
+type MentionAutocompleteOptions = {
+  key: string;
+  textarea: HTMLTextAreaElement;
+  getCandidates: () => MentionCandidate[];
+  onConfirm: (candidate: MentionCandidate, trigger: MentionTrigger) => boolean;
+};
+
+function setupMentionAutocomplete(options: MentionAutocompleteOptions): MentionAutocompleteUi {
+  const { key, textarea, getCandidates, onConfirm } = options;
+
+  const popup = document.createElement('div');
+  popup.id = `mention-popup-${key}`;
+  popup.className = 'mention-popup hidden';
+  popup.dataset.for = key;
+  const head = document.createElement('div');
+  head.className = 'mention-popup-head';
+  const title = document.createElement('span');
+  title.className = 'mention-popup-title';
+  title.textContent = '提及成员';
+  const countEl = document.createElement('span');
+  countEl.id = `mention-count-${key}`;
+  countEl.className = 'mention-popup-count';
+  countEl.setAttribute('aria-live', 'polite');
+  head.append(title, countEl);
+  const listbox = document.createElement('div');
+  listbox.id = `mention-listbox-${key}`;
+  listbox.className = 'mention-listbox';
+  listbox.setAttribute('role', 'listbox');
+  listbox.setAttribute('aria-label', '成员候选');
+  listbox.tabIndex = -1;
+  const emptyEl = document.createElement('div');
+  emptyEl.id = `mention-empty-${key}`;
+  emptyEl.className = 'mention-popup-empty hidden';
+  emptyEl.setAttribute('role', 'status');
+  emptyEl.textContent = '没有匹配的成员';
+  const hint = document.createElement('div');
+  hint.className = 'mention-popup-hint';
+  hint.textContent = '↑↓ 选择 · Enter/Tab 插入 · Esc 关闭';
+  popup.append(head, listbox, emptyEl, hint);
+  document.body.append(popup);
+
+  textarea.setAttribute('role', 'combobox');
+  textarea.setAttribute('aria-haspopup', 'listbox');
+  textarea.setAttribute('aria-autocomplete', 'list');
+  textarea.setAttribute('aria-expanded', 'false');
+  textarea.setAttribute('aria-controls', listbox.id);
+  if (!textarea.getAttribute('aria-label')) {
+    textarea.setAttribute('aria-label', key === 'local' ? '消息输入框，输入 @ 提及成员' : '远程消息输入框，输入 @ 提及成员');
+  }
+
+  let open = false;
+  let trigger: MentionTrigger | null = null;
+  let candidates: MentionCandidate[] = [];
+  let activeIndex = -1;
+  let composing = false;
+  let optionEls: HTMLElement[] = [];
+
+  function updateActiveUi(scroll = false): void {
+    if (!open) return;
+    for (let index = 0; index < optionEls.length; index += 1) {
+      optionEls[index].setAttribute('aria-selected', index === activeIndex ? 'true' : 'false');
+    }
+    const current = candidates[activeIndex];
+    if (!current) {
+      textarea.removeAttribute('aria-activedescendant');
+      countEl.textContent = candidates.length ? `${candidates.length} 个候选` : '无匹配成员';
+      return;
+    }
+    const activeEl = optionEls[activeIndex];
+    if (activeEl) textarea.setAttribute('aria-activedescendant', activeEl.id);
+    else textarea.removeAttribute('aria-activedescendant');
+    countEl.textContent = `${candidates.length} 个候选 · 当前 @${current.handle}（${current.role}）`;
+    if (scroll && activeEl && typeof activeEl.scrollIntoView === 'function') {
+      activeEl.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  }
+
+  function setActive(index: number, scroll = true): void {
+    if (!candidates.length) return;
+    const next = Math.max(0, Math.min(candidates.length - 1, index));
+    if (next === activeIndex && !scroll) return;
+    activeIndex = next;
+    updateActiveUi(scroll);
+  }
+
+  function positionPopup(): void {
+    if (!open) return;
+    popup.style.visibility = 'hidden';
+    popup.style.maxHeight = '';
+    popup.style.left = '0px';
+    popup.style.top = '0px';
+    const anchor = textarea.getBoundingClientRect();
+    const anchorWidth = Math.max(0, anchor.right - anchor.left);
+    const width = Math.max(120, Math.min(360, Math.max(240, anchorWidth), Math.max(120, window.innerWidth - 16)));
+    popup.style.width = `${Math.round(width)}px`;
+    const measured = popup.getBoundingClientRect();
+    const placement = computeMentionPopupPlacement({
+      anchor: { left: anchor.left, top: anchor.top, right: anchor.right, bottom: anchor.bottom },
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      popup: { height: measured.height },
+    });
+    popup.style.left = `${Math.round(placement.left)}px`;
+    popup.style.top = `${Math.round(placement.top)}px`;
+    popup.style.width = `${Math.round(placement.width)}px`;
+    popup.style.maxHeight = `${Math.round(placement.maxHeight)}px`;
+    popup.dataset.placement = placement.placement;
+    popup.style.visibility = 'visible';
+  }
+
+  function render(): void {
+    optionEls = [];
+    listbox.replaceChildren();
+    if (!candidates.length) {
+      listbox.classList.add('hidden');
+      emptyEl.classList.remove('hidden');
+      listbox.setAttribute('aria-label', '成员候选，无匹配');
+      textarea.setAttribute('aria-expanded', 'true');
+      popup.classList.remove('hidden');
+      updateActiveUi();
+      positionPopup();
+      return;
+    }
+    listbox.classList.remove('hidden');
+    emptyEl.classList.add('hidden');
+    candidates.forEach((candidate, index) => {
+      const option = document.createElement('div');
+      option.className = 'mention-option';
+      option.id = `${listbox.id}-option-${index}`;
+      option.setAttribute('role', 'option');
+      option.dataset.index = String(index);
+      option.dataset.handle = candidate.handle;
+      option.dataset.kind = candidate.kind;
+      option.setAttribute('aria-label', mentionCandidateAriaLabel(candidate));
+      option.setAttribute('aria-selected', index === activeIndex ? 'true' : 'false');
+      const top = document.createElement('span');
+      top.className = 'mention-option-top';
+      const handleEl = document.createElement('span');
+      handleEl.className = 'mention-option-handle';
+      handleEl.textContent = `@${candidate.handle}`;
+      const roleEl = document.createElement('span');
+      roleEl.className = 'mention-option-role';
+      roleEl.textContent = candidate.role;
+      top.append(handleEl, roleEl);
+      if (candidate.kind === 'human') {
+        const humanEl = document.createElement('span');
+        humanEl.className = 'mention-option-human';
+        humanEl.textContent = '你';
+        top.append(humanEl);
+      }
+      const titleEl = document.createElement('span');
+      titleEl.className = 'mention-option-title';
+      titleEl.textContent = candidate.title || candidate.detail || (candidate.kind === 'human' ? '你自己（人类）' : '房间成员');
+      option.append(top, titleEl);
+      option.addEventListener('pointerdown', (event) => {
+        if (event.pointerType !== 'touch') event.preventDefault();
+      });
+      option.addEventListener('pointermove', () => {
+        if (activeIndex !== index) setActive(index, false);
+      });
+      option.addEventListener('click', (event) => {
+        event.preventDefault();
+        choose(index);
+      });
+      optionEls.push(option);
+      listbox.append(option);
+    });
+    listbox.setAttribute('aria-label', `成员候选，共 ${candidates.length} 个`);
+    textarea.setAttribute('aria-expanded', 'true');
+    popup.classList.remove('hidden');
+    updateActiveUi();
+    positionPopup();
+  }
+
+  function close(): void {
+    open = false;
+    trigger = null;
+    candidates = [];
+    activeIndex = -1;
+    optionEls = [];
+    popup.classList.add('hidden');
+    popup.style.visibility = '';
+    listbox.replaceChildren();
+    listbox.classList.remove('hidden');
+    emptyEl.classList.add('hidden');
+    countEl.textContent = '';
+    textarea.setAttribute('aria-expanded', 'false');
+    textarea.removeAttribute('aria-activedescendant');
+  }
+
+  function refresh(): void {
+    if (composing) return;
+    if (textarea.disabled) {
+      close();
+      return;
+    }
+    const value = textarea.value;
+    const selectionStart = textarea.selectionStart ?? value.length;
+    const selectionEnd = textarea.selectionEnd ?? selectionStart;
+    const nextTrigger = findMentionTrigger(value, selectionStart, selectionEnd);
+    if (!nextTrigger) {
+      close();
+      return;
+    }
+    const filtered = filterMentionCandidates(getCandidates(), nextTrigger.query);
+    const triggerChanged = !open
+      || !trigger
+      || trigger.start !== nextTrigger.start
+      || trigger.end !== nextTrigger.end
+      || trigger.query !== nextTrigger.query;
+    open = true;
+    trigger = nextTrigger;
+    candidates = filtered;
+    if (triggerChanged) activeIndex = candidates.length ? 0 : -1;
+    else if (activeIndex >= candidates.length) activeIndex = candidates.length ? 0 : -1;
+    if (candidates.length && activeIndex < 0) activeIndex = 0;
+    render();
+  }
+
+  function choose(index: number): void {
+    if (!open) return;
+    const candidate = candidates[index];
+    if (!candidate) return;
+    const value = textarea.value;
+    const selectionStart = textarea.selectionStart ?? value.length;
+    const selectionEnd = textarea.selectionEnd ?? selectionStart;
+    let currentTrigger = findMentionTrigger(value, selectionStart, selectionEnd);
+    if (!currentTrigger && trigger && trigger.end <= value.length && value.slice(trigger.start, trigger.end) === `@${trigger.query}`) {
+      currentTrigger = trigger;
+    }
+    if (!currentTrigger) {
+      close();
+      textarea.focus();
+      return;
+    }
+    const inserted = onConfirm(candidate, currentTrigger);
+    close();
+    if (inserted) textarea.focus();
+  }
+
+  function handleKeydown(event: KeyboardEvent): boolean {
+    const action = decideMentionKey({
+      key: event.key,
+      shiftKey: event.shiftKey,
+      ctrlKey: event.ctrlKey,
+      metaKey: event.metaKey,
+      altKey: event.altKey,
+      isComposing: event.isComposing,
+      keyCode: event.keyCode,
+      composing,
+    }, { open, itemCount: candidates.length });
+    if (action === 'ignore') return true;
+    if (action === 'next' || action === 'prev') {
+      event.preventDefault();
+      const next = moveMentionActiveIndex(activeIndex, candidates.length, action === 'next' ? 1 : -1);
+      setActive(next, true);
+      return true;
+    }
+    if (action === 'confirm') {
+      event.preventDefault();
+      choose(activeIndex >= 0 ? activeIndex : 0);
+      return true;
+    }
+    if (action === 'dismiss') {
+      if (event.key === 'Escape') event.preventDefault();
+      close();
+      return true;
+    }
+    return false;
+  }
+
+  const onInput = (event: Event): void => {
+    if (composing || (event as InputEvent).isComposing) return;
+    refresh();
+  };
+  const onKeyUp = (event: KeyboardEvent): void => {
+    if (composing || event.isComposing) return;
+    if (open && (event.key === 'ArrowLeft' || event.key === 'ArrowRight' || event.key === 'Home' || event.key === 'End')) {
+      refresh();
+    }
+  };
+  const onClick = (): void => {
+    if (open) refresh();
+  };
+  const onSelect = (): void => {
+    if (open) refresh();
+  };
+  const onCompositionStart = (): void => {
+    composing = true;
+    close();
+  };
+  const onCompositionEnd = (): void => {
+    composing = false;
+    refresh();
+  };
+  const onDocumentPointerDown = (event: PointerEvent): void => {
+    if (!open) return;
+    const target = event.target as Node | null;
+    if (target && (popup.contains(target) || target === textarea)) return;
+    close();
+  };
+  const onFocusOut = (): void => {
+    if (!open) return;
+    // Let a touch tap on an option dispatch its click before closing; mouse and
+    // pen option presses already keep focus on the textarea.
+    window.setTimeout(() => {
+      if (!open) return;
+      const active = document.activeElement;
+      if (active !== textarea && !(active && popup.contains(active))) close();
+    }, 180);
+  };
+  const onResize = (): void => {
+    if (open) positionPopup();
+  };
+
+  textarea.addEventListener('input', onInput);
+  textarea.addEventListener('keyup', onKeyUp);
+  textarea.addEventListener('click', onClick);
+  textarea.addEventListener('select', onSelect);
+  textarea.addEventListener('compositionstart', onCompositionStart);
+  textarea.addEventListener('compositionend', onCompositionEnd);
+  textarea.addEventListener('focusout', onFocusOut);
+  document.addEventListener('pointerdown', onDocumentPointerDown, true);
+  window.addEventListener('resize', onResize);
+
+  return {
+    close,
+    refresh,
+    isOpen: () => open,
+    handleKeydown,
+  };
 }
 
 function autosize(): void {
@@ -4775,6 +5014,7 @@ function autosize(): void {
 }
 
 async function send(): Promise<void> {
+  localMentionUi?.close();
   const text = inputEl.value.trim();
   if (!text || !selectedId || sending) return;
   sending = true;
@@ -5092,132 +5332,10 @@ function docAuthorLabel(author: DocAuthor | undefined): string {
   return title ? `${title} (${handleTag(author.handle)})` : handleTag(author.handle);
 }
 
-// Inline Markdown only (`**bold**`, `*italic*`, `` `code` ``); documents never
-// become HTML.
-function renderInlineMarkup(container: HTMLElement, text: string): void {
-  const pattern = /(\*\*[^*\n]+\*\*|\*[^*\n]+\*|`[^`\n]+`)/g;
-  let last = 0;
-  for (const match of text.matchAll(pattern)) {
-    const start = match.index ?? 0;
-    if (start > last) container.append(document.createTextNode(text.slice(last, start)));
-    const token = match[0];
-    if (token.startsWith('**')) {
-      const strong = document.createElement('strong');
-      strong.textContent = token.slice(2, -2);
-      container.append(strong);
-    } else if (token.startsWith('`')) {
-      const code = document.createElement('code');
-      code.textContent = token.slice(1, -1);
-      container.append(code);
-    } else {
-      const em = document.createElement('em');
-      em.textContent = token.slice(1, -1);
-      container.append(em);
-    }
-    last = start + token.length;
-  }
-  if (last < text.length) container.append(document.createTextNode(text.slice(last)));
-}
-
-function isDocBlockStart(line: string): boolean {
-  return /^```/.test(line)
-    || /^#{1,4}\s+/.test(line)
-    || /^>\s?/.test(line)
-    || /^\s*[-*]\s+/.test(line)
-    || /^\s*\d+[.)]\s+/.test(line)
-    || /^\s*(?:---+|\*\*\*+)\s*$/.test(line);
-}
-
-// A small, safe Markdown reader: headings, lists, quotes, code fences and
-// paragraphs. Good enough for specs and reports written by people and agents.
+// Documents use the shared safe Markdown renderer in doc mode: headings shift
+// down one level below the viewer's own title and raw HTML stays literal text.
 function renderDocBody(container: HTMLElement, text: string): void {
-  container.replaceChildren();
-  const lines = text.replace(/\r\n/g, '\n').split('\n');
-  let index = 0;
-  while (index < lines.length) {
-    const line = lines[index]!;
-    if (!line.trim()) {
-      index += 1;
-      continue;
-    }
-    if (/^```/.test(line)) {
-      index += 1;
-      const code: string[] = [];
-      while (index < lines.length && !/^```\s*$/.test(lines[index]!)) {
-        code.push(lines[index]!);
-        index += 1;
-      }
-      index += 1;
-      const pre = document.createElement('pre');
-      const node = document.createElement('code');
-      node.textContent = code.join('\n');
-      pre.append(node);
-      container.append(pre);
-      continue;
-    }
-    const heading = line.match(/^(#{1,4})\s+(.*)$/);
-    if (heading) {
-      const node = document.createElement(`h${Math.min(4, heading[1]!.length)}`);
-      renderInlineMarkup(node, heading[2]!);
-      container.append(node);
-      index += 1;
-      continue;
-    }
-    if (/^\s*(?:---+|\*\*\*+)\s*$/.test(line)) {
-      container.append(document.createElement('hr'));
-      index += 1;
-      continue;
-    }
-    if (/^>\s?/.test(line)) {
-      const quote = document.createElement('blockquote');
-      while (index < lines.length && /^>\s?/.test(lines[index]!)) {
-        if (quote.childNodes.length) quote.append(document.createElement('br'));
-        renderInlineMarkup(quote, lines[index]!.replace(/^>\s?/, ''));
-        index += 1;
-      }
-      container.append(quote);
-      continue;
-    }
-    if (/^\s*[-*]\s+/.test(line)) {
-      const list = document.createElement('ul');
-      while (index < lines.length && /^\s*[-*]\s+/.test(lines[index]!)) {
-        const item = document.createElement('li');
-        renderInlineMarkup(item, lines[index]!.replace(/^\s*[-*]\s+/, ''));
-        list.append(item);
-        index += 1;
-      }
-      container.append(list);
-      continue;
-    }
-    if (/^\s*\d+[.)]\s+/.test(line)) {
-      const list = document.createElement('ol');
-      while (index < lines.length && /^\s*\d+[.)]\s+/.test(lines[index]!)) {
-        const item = document.createElement('li');
-        renderInlineMarkup(item, lines[index]!.replace(/^\s*\d+[.)]\s+/, ''));
-        list.append(item);
-        index += 1;
-      }
-      container.append(list);
-      continue;
-    }
-    const paragraph: string[] = [];
-    while (index < lines.length && lines[index]!.trim() && !isDocBlockStart(lines[index]!)) {
-      paragraph.push(lines[index]!);
-      index += 1;
-    }
-    if (!paragraph.length) {
-      // A line that only looks like a block start but matched no branch above;
-      // keep it as text rather than looping forever.
-      paragraph.push(lines[index]!);
-      index += 1;
-    }
-    const node = document.createElement('p');
-    paragraph.forEach((entry, position) => {
-      if (position) node.append(document.createElement('br'));
-      renderInlineMarkup(node, entry);
-    });
-    container.append(node);
-  }
+  renderMarkdown(container, text, { mode: 'doc' });
 }
 
 function renderDocBadge(): void {
@@ -6062,6 +6180,8 @@ function applyModeChrome(): void {
 
 function setMode(next: 'local' | 'remote'): void {
   if (mode === next) return;
+  localMentionUi?.close();
+  remoteMentionUi?.close();
   mode = next;
   applyModeChrome();
   if (next === 'remote') {
@@ -6350,6 +6470,7 @@ function renderRemoteBrowser(): void {
 // --- Remote room ------------------------------------------------------------
 
 async function enterRemoteRoom(room: RemoteRoom): Promise<void> {
+  remoteMentionUi?.close();
   remoteNodeId = room.nodeId;
   remoteRoomId = room.roomId;
   remoteKey = `${remoteStatus?.url ?? ''}|${room.nodeId}|${room.roomId}`;
@@ -6370,6 +6491,7 @@ async function enterRemoteRoom(room: RemoteRoom): Promise<void> {
 }
 
 function leaveRemoteRoom(): void {
+  remoteMentionUi?.close();
   remoteKey = '';
   remoteNodeId = '';
   remoteRoomId = '';
@@ -6438,6 +6560,8 @@ function renderRemoteRoom(): void {
   remoteApprovalCountEl.textContent = String(remoteApprovals.filter((entry) => entry.status === 'pending').length || '');
   remoteInputEl.disabled = !room.syncEnabled || remoteSending;
   remoteSendBtn.disabled = !room.syncEnabled || remoteSending;
+  if (remoteInputEl.disabled) remoteMentionUi?.close();
+  else if (remoteMentionUi?.isOpen()) remoteMentionUi.refresh();
   remoteHintEl.textContent = room.syncEnabled
     ? '消息经本地 service 代理发送；房间顶部显示命令回执。'
     : 'Hub 上这个房间的同步已关闭，只能阅读。';
@@ -6511,6 +6635,7 @@ function renderRemoteMessages(): void {
 }
 
 async function sendRemoteMessage(): Promise<void> {
+  remoteMentionUi?.close();
   const text = remoteInputEl.value.trim();
   if (!text || !remoteKey || !remoteDetail?.room.syncEnabled || remoteSending) return;
   remoteSending = true;
@@ -7367,13 +7492,20 @@ forYouEl.addEventListener('change', () => {
 });
 
 sendBtn.addEventListener('click', () => { void send(); });
+inputEl.addEventListener('input', autosize);
+localMentionUi = setupMentionAutocomplete({
+  key: 'local',
+  textarea: inputEl,
+  getCandidates: () => localMentionCandidates(selectedRoom()),
+  onConfirm: (candidate, trigger) => insertMention(candidate.handle, inputEl, trigger),
+});
 inputEl.addEventListener('keydown', (event) => {
+  if (localMentionUi?.handleKeydown(event)) return;
   if (event.key === 'Enter' && !event.shiftKey) {
     event.preventDefault();
     void send();
   }
 });
-inputEl.addEventListener('input', autosize);
 
 tabChatBtn.addEventListener('click', () => setView('chat'));
 tabTicketsBtn.addEventListener('click', () => setView('tickets'));
@@ -7517,7 +7649,14 @@ rtabTicketsBtn.addEventListener('click', () => setRemoteTab('tickets'));
 rtabDocsBtn.addEventListener('click', () => setRemoteTab('docs'));
 rtabApprovalsBtn.addEventListener('click', () => setRemoteTab('approvals'));
 remoteSendBtn.addEventListener('click', () => { void sendRemoteMessage(); });
+remoteMentionUi = setupMentionAutocomplete({
+  key: 'remote',
+  textarea: remoteInputEl,
+  getCandidates: () => remoteMentionCandidates(remoteDetail?.room ?? null),
+  onConfirm: (candidate, trigger) => insertMention(candidate.handle, remoteInputEl, trigger),
+});
 remoteInputEl.addEventListener('keydown', (event) => {
+  if (remoteMentionUi?.handleKeydown(event)) return;
   if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
     event.preventDefault();
     void sendRemoteMessage();

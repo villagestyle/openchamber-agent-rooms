@@ -350,11 +350,80 @@
   .doc-item.active { border-color: var(--accent); }
   .doc-item .title { font-weight: 650; font-size: 12.5px; }
   .doc-item .meta { color: var(--muted); font-size: 10.5px; margin-top: 2px; }
-  .doc-view { min-height: 220px; padding: 14px 16px; overflow: auto; max-width: 100%; -webkit-overflow-scrolling: touch; }
-  .doc-view h2 { margin: 0 0 4px; font-size: 18px; }
+  .doc-view { min-height: 220px; padding: 14px 16px; overflow: auto; max-width: 100%; min-width: 0; -webkit-overflow-scrolling: touch; }
+  .doc-view > h2 { margin: 0 0 4px; font-size: 18px; overflow-wrap: anywhere; }
   .doc-view .meta { color: var(--muted); font-size: 11.5px; margin-bottom: 12px; }
-  .doc-body { white-space: pre-wrap; overflow-wrap: anywhere; word-break: break-word; font: 12.5px/1.6 var(--mono); margin: 0; max-width: 100%; overflow-x: auto; }
+  .doc-body { font-size: 13px; line-height: 1.65; margin: 0; max-width: 100%; min-width: 0; overflow-wrap: anywhere; word-break: break-word; }
   .empty-pane { color: var(--muted); border: 1px dashed var(--line); border-radius: var(--radius); padding: 24px; text-align: center; }
+
+  /* Markdown (shared safe renderer) --------------------------------------- */
+  .md-rendered { white-space: normal; overflow-wrap: anywhere; word-break: break-word; }
+  .md-rendered .md-pre,
+  .md-rendered .md-code-block-code { white-space: pre; }
+  .md-heading { overflow-wrap: anywhere; }
+  .md-p { margin: 0 0 9px; }
+  .md-p:last-child,
+  .md-list:last-child,
+  .md-quote:last-child,
+  .md-code-block:last-child,
+  .md-table-wrap:last-child,
+  .md-hr:last-child { margin-bottom: 0; }
+  .md-list { margin: 4px 0 9px; padding-left: 22px; }
+  .md-list-nested { margin: 2px 0; padding-left: 18px; }
+  .md-li { margin: 2px 0; }
+  .md-list-fallback { margin-left: 1.1em; }
+  .md-quote { margin: 6px 0 10px; padding: 2px 10px; border-left: 3px solid var(--line); color: var(--muted); }
+  .md-code-block { margin: 6px 0 10px; max-width: 100%; min-width: 0; }
+  .md-code-lang { margin-bottom: 2px; color: var(--muted); font: 10.5px/1.3 var(--mono); }
+  .md-pre { margin: 0; padding: 8px 10px; max-width: 100%; overflow-x: auto; border-radius: 8px; background: var(--panel-2); border: 1px solid var(--line); -webkit-overflow-scrolling: touch; }
+  .md-pre code,
+  .md-code-block-code { padding: 0; border: 0; background: transparent; font: 12px/1.55 var(--mono); }
+  .md-code { padding: 0.08em 0.32em; border-radius: 4px; background: var(--panel-2); font: 0.92em/1.4 var(--mono); overflow-wrap: anywhere; }
+  .md-link { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; overflow-wrap: anywhere; word-break: break-word; }
+  .md-image { color: var(--muted); font-style: italic; overflow-wrap: anywhere; }
+  .md-hr { margin: 10px 0; border: 0; border-top: 1px solid var(--line); }
+  .md-table-wrap { margin: 6px 0 10px; max-width: 100%; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+  .md-table { border-collapse: collapse; font-size: 12px; line-height: 1.5; }
+  .md-table th,
+  .md-table td { padding: 5px 8px; border: 1px solid var(--line); text-align: left; vertical-align: top; white-space: normal; overflow-wrap: anywhere; word-break: break-word; }
+  .md-table th { background: var(--panel-2); font-weight: 650; }
+  .md-table .md-align-center { text-align: center; }
+  .md-table .md-align-right { text-align: right; }
+  .md-task { display: inline-block; width: 0.85em; height: 0.85em; margin-right: 0.4em; border: 1px solid var(--line); border-radius: 2px; vertical-align: -0.06em; text-align: center; line-height: 0.78em; font-size: 0.78em; }
+  .md-task-checked { border-color: var(--accent); background: var(--accent-soft); color: var(--accent); }
+  .md-task-checked::after { content: "\2713"; }
+  .md-truncated { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 10px 0 2px; padding: 8px 10px; border: 1px dashed var(--line); border-radius: 10px; color: var(--muted); font-size: 12px; }
+  .md-expand-btn { display: inline-flex; align-items: center; justify-content: center; min-width: 44px; min-height: 44px; padding: 4px 12px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); color: var(--accent); font: inherit; font-size: 12px; font-weight: 650; cursor: pointer; touch-action: manipulation; }
+  .md-expand-btn:hover { background: var(--panel-2); }
+  .doc-body .md-heading { margin: 16px 0 6px; line-height: 1.35; }
+  .doc-body .md-h2 { font-size: 18px; }
+  .doc-body .md-h3 { font-size: 15.5px; }
+  .doc-body .md-h4 { font-size: 14px; }
+  .doc-body .md-h5 { font-size: 13.5px; }
+  .doc-body > .md-p:first-child,
+  .doc-body > .md-heading:first-child,
+  .doc-body > .md-list:first-child,
+  .doc-body > .md-quote:first-child,
+  .doc-body > .md-code-block:first-child,
+  .doc-body > .md-table-wrap:first-child { margin-top: 0; }
+  .bubble { min-width: 0; max-width: 100%; }
+  .bubble .md-p { margin: 0 0 6px; }
+  .bubble .md-heading { margin: 8px 0 4px; font-weight: 650; line-height: 1.35; }
+  .bubble .md-h1 { font-size: 14px; }
+  .bubble .md-h2 { font-size: 13.5px; }
+  .bubble .md-h3,
+  .bubble .md-h4,
+  .bubble .md-h5 { font-size: 13px; }
+  .bubble .md-list { margin: 3px 0 6px; padding-left: 20px; }
+  .bubble .md-list-nested { margin: 2px 0; padding-left: 16px; }
+  .bubble .md-quote { margin: 4px 0 6px; padding: 2px 8px; }
+  .bubble .md-code-block { margin: 4px 0 6px; }
+  .bubble .md-table-wrap { margin: 4px 0 6px; }
+  .bubble .md-p:last-child,
+  .bubble .md-list:last-child,
+  .bubble .md-quote:last-child,
+  .bubble .md-code-block:last-child,
+  .bubble .md-table-wrap:last-child { margin-bottom: 0; }
 
   .gate { min-height: calc(100vh - 58px); display: grid; place-items: center; padding: 20px; margin-top: 58px; box-sizing: border-box; }
   .gate-card { width: min(430px, 100%); background: var(--panel); border: 1px solid var(--line); border-radius: 18px; padding: 26px; box-shadow: var(--shadow); }
@@ -653,16 +722,7 @@
       padding: 8px 12px;
     }
     .doc-view { min-height: 220px; padding: 12px 14px; overflow-x: auto; max-width: 100%; }
-    .doc-body {
-      white-space: pre-wrap;
-      overflow-wrap: break-word;
-      word-break: break-word;
-      font: 13px/1.6 var(--mono);
-      margin: 0;
-      max-width: 100%;
-      overflow-x: auto;
-      -webkit-overflow-scrolling: touch;
-    }
+    .doc-body { font-size: 13px; line-height: 1.6; }
 
     /* H1: Safe area insets & modal & toast */
     .new-msg-pill {
@@ -857,6 +917,14 @@
 <div id="toast" class="toast hidden"></div>
 
 <script>
+/* @shared-markdown-render:start */
+var AgentRoomsMarkdown=(()=>{var x=Object.defineProperty;var A=Object.getOwnPropertyDescriptor;var H=Object.getOwnPropertyNames;var y=Object.prototype.hasOwnProperty;var S=(e,t)=>{for(var n in t)x(e,n,{get:t[n],enumerable:!0})},_=(e,t,n,i)=>{if(t&&typeof t=="object"||typeof t=="function")for(let l of H(t))!y.call(e,l)&&l!==n&&x(e,l,{get:()=>t[l],enumerable:!(i=A(t,l))||i.enumerable});return e};var P=e=>_(x({},"__esModule",{value:!0}),e);var G={};S(G,{isSafeMarkdownUrl:()=>W,renderMarkdown:()=>z});function B(e){let t=e.ownerDocument;if(t)return t;let n=globalThis.document;if(!n)throw new Error("renderMarkdown requires a DOM container");return n}function I(e){let t=e.trim();if(!t||/[\u0000-\u001f\u007f]/.test(t))return null;try{let n=new URL(t);if(n.protocol==="http:"||n.protocol==="https:")return t}catch{}return null}function W(e){return I(e)!==null}function p(e,t){return e.createElement(t)}function L(e,t,n){return e.mode==="event"?`${t} ${n}`:t}function q(e,t,n,i){n&&(!i.inLink&&i.textHook&&i.textHook(t,n)||t.append(e.createTextNode(n)))}function R(e){let t=new Map,n=new Map,i=[],l=[];for(let r=0;r<e.length;r+=1){let c=e[r];if(c==="\\"){r+=1;continue}if(c===`
+`){i.length=0,l.length=0;continue}if(c==="[")i.push(r);else if(c==="]"){let s=i.pop();s!==void 0&&t.set(s,r)}else if(c==="(")l.push(r);else if(c===")"){let s=l.pop();s!==void 0&&n.set(s,r)}}return{brackets:t,parens:n}}function $(e,t,n){let i=n.brackets.get(t);if(i===void 0||e[i+1]!=="(")return null;let l=n.parens.get(i+1);return l===void 0?null:{label:e.slice(t+1,i),url:e.slice(i+2,l).trim(),end:l+1}}function k(e,t,n,i){let l=R(n),r="",c=()=>{r&&(q(e,t,r,i),r="")},s=0;for(;s<n.length;){let u=n[s];if(u==="`"){let d=n.indexOf("`",s+1);if(d>s+1){c();let o=p(e,"code");o.className=L(i,"md-code","event-code"),o.textContent=n.slice(s+1,d),t.append(o),s=d+1;continue}r+=u,s+=1;continue}if(u==="!"&&n[s+1]==="["){let d=$(n,s+1,l);if(d){c();let o=p(e,"span");o.className="md-image";let a=d.label.trim(),f=d.url.trim(),h;a&&f?h=`${a} (${f})`:h=a||f,o.textContent=h,t.append(o),s=d.end;continue}r+=u,s+=1;continue}if(u==="["&&!i.inLink){let d=$(n,s,l);if(d){c();let o=I(d.url);if(o){let a=p(e,"a");a.className=L(i,"md-link","event-link"),a.setAttribute("href",o),a.setAttribute("target","_blank"),a.setAttribute("rel","noopener noreferrer");let f=d.label||o,h={...i,inLink:!0};k(e,a,f,h),t.append(a)}else{let a=d.label.trim(),f=d.url.trim(),h=a&&f?`${a} (${f})`:a||f||d.label;t.append(e.createTextNode(h))}s=d.end;continue}r+=u,s+=1;continue}if(u==="*"&&n[s+1]==="*"){let d=n.indexOf("**",s+2);if(d>s+2){c();let o=p(e,"strong");k(e,o,n.slice(s+2,d),i),t.append(o),s=d+2;continue}r+="**",s+=2;continue}if(u==="*"&&n[s+1]!=="*"){let d=-1;for(let o=s+1;o<n.length;o+=1)if(n[o]==="*"){if(n[o+1]==="*"){o+=1;continue}if(n[o-1]!=="*"){d=o;break}}if(d>s+1){c();let o=p(e,"em");k(e,o,n.slice(s+1,d),i),t.append(o),s=d+1;continue}r+=u,s+=1;continue}if(i.autolinkBare&&u==="h"&&!i.inLink){let d=n.slice(s),o=/^https?:\/\/[^\s<>()]+/.exec(d);if(o){let a=o[0],f=/[.,;:!?]+$/.exec(a);f&&(a=a.slice(0,a.length-f[0].length));let h=I(a);if(h&&a.length>0){c();let m=p(e,"a");m.className=L(i,"md-link","event-link"),m.setAttribute("href",h),m.setAttribute("target","_blank"),m.setAttribute("rel","noopener noreferrer"),m.textContent=a,t.append(m),s+=a.length;continue}}}r+=u,s+=1}c()}function M(e){let t=e.trim();t.startsWith("|")&&(t=t.slice(1)),t.endsWith("|")&&!t.endsWith("\\|")&&(t=t.slice(0,-1));let n=[],i="";for(let l=0;l<t.length;l+=1){let r=t[l];if(r==="\\"&&t[l+1]==="|"){i+="|",l+=1;continue}if(r==="|"){n.push(i.trim()),i="";continue}i+=r}return n.push(i.trim()),n}function C(e){let t=e.trim();if(!/^:?-+:?$/.test(t))return null;let n=t.startsWith(":"),i=t.endsWith(":");return n&&i?"center":i?"right":"left"}function O(e,t){if(t+1>=e.length)return!1;let n=e[t],i=e[t+1];if(!n.includes("|")||!i.includes("|")||!i.includes("-"))return!1;let l=M(n),r=M(i);return!l.length||l.length!==r.length?!1:r.every(c=>C(c)!==null)}function U(e,t,n,i,l){let r=M(n[i]),s=M(n[i+1]).map(m=>C(m)??"left"),u=i+2,d=[];for(;u<n.length;){let m=n[u];if(!m.trim()||!m.includes("|")||/^```/.test(m)||/^#{1,4}\s+/.test(m)||/^>\s?/.test(m))break;let g=M(m),b=[];for(let w=0;w<r.length;w+=1)b.push(g[w]??"");d.push(b),u+=1}let o=p(e,"div");o.className="md-table-wrap";let a=p(e,"table");a.className="md-table";let f=p(e,"thead"),h=p(e,"tr");if(r.forEach((m,g)=>{let b=p(e,"th");b.className=`md-align-${s[g]??"left"}`,k(e,b,m,l),h.append(b)}),f.append(h),a.append(f),d.length){let m=p(e,"tbody");for(let g of d){let b=p(e,"tr");g.forEach((w,D)=>{let N=p(e,"td");N.className=`md-align-${s[D]??"left"}`,k(e,N,w,l),b.append(N)}),m.append(b)}a.append(m)}return o.append(a),t.append(o),u}function v(e){let t=/^(\s*)([-*+]|\d+[.)])\s+(.*)$/.exec(e);return t?{indent:t[1].replace(/\t/g,"    ").length,ordered:/^\d/.test(t[2]),marker:t[2],text:t[3]}:null}function E(e,t){let n=t?"md-list md-list-nested":"md-list";return e.mode!=="event"?n:t?`${n} event-list event-list-nested`:`${n} event-list`}function F(e,t,n,i,l){let r=v(n[i]),c=p(e,r.ordered?"ol":"ul");c.className=E(l,!1),t.append(c);let s=[{indent:r.indent,depth:0,list:c,lastLi:null,ordered:r.ordered}],u=i,d=(o,a)=>{let f=/^\[([ xX])\]\s+([\s\S]*)$/.exec(a.text);if(f){let h=f[1].toLowerCase()==="x",m=p(e,"span");m.className=`md-task ${h?"md-task-checked":"md-task-unchecked"}`,m.setAttribute("data-checked",h?"true":"false"),m.setAttribute("role","img"),m.setAttribute("aria-label",h?"Checked":"Unchecked"),o.append(m),k(e,o,f[2],l);return}k(e,o,a.text,l)};for(;u<n.length;){let o=n[u];if(!o.trim()){let m=u+1;for(;m<n.length&&!n[m].trim();)m+=1;if(m<n.length&&v(n[m])){u=m;continue}break}let a=v(o);if(!a)break;for(;s.length>1&&a.indent<s[s.length-1].indent;)s.pop();let f=s[s.length-1];if(a.indent>f.indent){let m=f.depth+1;if(m>2){let g=f.lastLi??f.list,b=p(e,"div");b.className="md-list-fallback",b.setAttribute("data-depth",String(m)),d(b,a),g.append(b),u+=1;continue}if(f.lastLi){let g=p(e,a.ordered?"ol":"ul");g.className=E(l,!0),f.lastLi.append(g);let b={indent:a.indent,depth:m,list:g,lastLi:null,ordered:a.ordered};s.push(b),f=b}}else if(a.ordered!==f.ordered){let m=p(e,a.ordered?"ol":"ul");m.className=E(l,f.depth>0),((s.length>1?s[s.length-2].lastLi:t)??t).append(m),f={indent:a.indent,depth:f.depth,list:m,lastLi:null,ordered:a.ordered},s[s.length-1]=f}let h=p(e,"li");h.className="md-li",d(h,a),f.list.append(h),f.lastLi=h,u+=1}return u}function X(e,t){let n=e[t];return!!(/^```/.test(n)||/^#{1,4}\s+/.test(n)||/^\s*(?:-{3,}|\*{3,})\s*$/.test(n)||/^>\s?/.test(n)||v(n)||O(e,t))}function j(e,t,n,i,l){let r=p(e,"div");if(r.className="md-code-block",n){let u=p(e,"div");u.className="md-code-lang",u.textContent=n,r.append(u)}let c=p(e,"pre");c.className=L(l,"md-pre","event-pre"),n&&c.setAttribute("data-lang",n);let s=p(e,"code");s.className="md-code-block-code",s.textContent=i,c.append(s),r.append(c),t.append(r)}function V(e,t,n,i,l){let r=l.mode==="doc"?1:0,c=Math.min(5,Math.max(1,n+r)),s=p(e,`h${c}`);s.className=`md-heading md-h${c}`,k(e,s,i,l),t.append(s)}function T(e,t,n,i){let l=n.split(`
+`),r=0;for(;r<l.length;){let c=l[r];if(!c.trim()){r+=1;continue}if(/^```/.test(c)){let o=c.slice(3).trim().split(/\s+/)[0]??"";r+=1;let a=[];for(;r<l.length&&!/^```\s*$/.test(l[r]);)a.push(l[r]),r+=1;r<l.length&&(r+=1),j(e,t,o,a.join(`
+`),i);continue}let s=/^(#{1,4})\s+(.*)$/.exec(c);if(s){V(e,t,s[1].length,s[2],i),r+=1;continue}if(/^\s*(?:-{3,}|\*{3,})\s*$/.test(c)){let o=p(e,"hr");o.className="md-hr",t.append(o),r+=1;continue}if(/^>\s?/.test(c)){let o=p(e,"blockquote");o.className="md-quote";let a=!0;for(;r<l.length&&/^>\s?/.test(l[r]);)a||o.append(p(e,"br")),a=!1,k(e,o,l[r].replace(/^>\s?/,""),i),r+=1;t.append(o);continue}if(O(l,r)){r=U(e,t,l,r,i);continue}if(v(c)){r=F(e,t,l,r,i);continue}let u=[];for(;r<l.length&&l[r].trim()&&!X(l,r);)u.push(l[r]),r+=1;u.length||(u.push(l[r]),r+=1);let d=p(e,"p");d.className=L(i,"md-p","event-p"),u.forEach((o,a)=>{a&&d.append(p(e,"br")),k(e,d,o,i)}),t.append(d)}}function K(e,t,n,i,l){let r=p(e,"div");r.className="md-truncated";let c=p(e,"span");c.className="md-truncated-text";let s=n.length;c.textContent=`\u5185\u5BB9\u8F83\u5927\uFF1A\u5148\u663E\u793A\u524D ${Math.min(l,n.length)} \u5B57\u7B26\uFF08\u5171 ${s} \u5B57\u7B26\uFF0C\u7EA6 ${Math.ceil(s/1024)} KB\uFF09\u3002`;let u=p(e,"button");u.type="button",u.className="md-expand-btn",u.textContent="\u5C55\u5F00\u5168\u90E8",u.setAttribute("aria-label","\u5C55\u5F00\u5168\u90E8 Markdown \u5185\u5BB9"),u.addEventListener("click",()=>{t.replaceChildren();let d={...i};delete d.maxInitial,T(e,t,n,d)}),r.append(c,u),t.append(r)}function z(e,t,n={}){let i=B(e);e.classList&&e.classList.add("md-rendered");let l=String(t??"").replace(/\r\n?/g,`
+`),r=n.maxInitial??102400;if(r>0&&l.length>r){e.replaceChildren();let c=l.lastIndexOf(`
+`,r);c<r*.8&&(c=r);let s=l.slice(0,c),u={...n};delete u.maxInitial,T(i,e,s,u),K(i,e,l,n,c);return}e.replaceChildren(),T(i,e,l,n)}return P(G);})();
+/* @shared-markdown-render:end */
 (() => {
   'use strict';
   const $ = (selector) => document.querySelector(selector);
@@ -1596,9 +1664,30 @@
     });
   };
 
-  const renderText = (text) => esc(text)
-    .replace(/\n/g, '<br>')
-    .replace(/@([a-z0-9][a-z0-9_-]{0,31})/gi, '<span class="mention">@$1</span>');
+  // Plain text chunks get the Hub's @mention spans. The shared renderer calls
+  // this hook for text only, so code spans and link labels stay untouched.
+  const renderMarkdownTokens = (container, text) => {
+    const pattern = /@[a-z0-9][a-z0-9_-]{0,31}/gi;
+    let last = 0;
+    let matched = false;
+    for (const match of text.matchAll(pattern)) {
+      const start = match.index ?? 0;
+      if (start > last) container.append(document.createTextNode(text.slice(last, start)));
+      const span = document.createElement('span');
+      span.className = 'mention';
+      span.textContent = match[0];
+      container.append(span);
+      matched = true;
+      last = start + match[0].length;
+    }
+    if (!matched) return false;
+    if (last < text.length) container.append(document.createTextNode(text.slice(last)));
+    return true;
+  };
+
+  const renderText = (container, text, mode = 'message') => {
+    window.AgentRoomsMarkdown.renderMarkdown(container, text, { mode, textHook: renderMarkdownTokens });
+  };
 
   const renderMessages = () => {
     const room = currentRoom();
@@ -1610,29 +1699,69 @@
       host.innerHTML = '<div class="empty-pane">No messages yet. Start the conversation, or mention an agent with @handle.</div>';
       return;
     }
-    host.innerHTML = messages.map((message) => {
+    const nodes = messages.map((message) => {
       if (message.author?.kind === 'system') {
+        const node = document.createElement('div');
+        node.className = 'msg system';
+        const bubble = document.createElement('div');
+        bubble.className = 'bubble';
+        renderText(bubble, message.text);
         const approvalRequest = /^审批请求[:：]/.test(message.text) || Boolean(message.approvalId);
-        const action = approvalRequest
-          ? '<button class="secondary approval-jump" type="button" data-approval-jump="1">去处理</button>'
-          : '';
-        return '<div class="msg system"><div class="bubble">' + renderText(message.text) + action + '<div class="msg-top" style="justify-content:center"><time>' + fmtTime(message.ts) + '</time></div></div></div>';
+        if (approvalRequest) {
+          const action = document.createElement('button');
+          action.className = 'secondary approval-jump';
+          action.type = 'button';
+          action.dataset.approvalJump = '1';
+          action.textContent = '去处理';
+          action.addEventListener('click', () => {
+            const current = currentRoom();
+            if (current) openApprovals({ nodeId: current.nodeId, roomId: current.roomId });
+          });
+          bubble.append(action);
+        }
+        const top = document.createElement('div');
+        top.className = 'msg-top';
+        top.style.justifyContent = 'center';
+        const time = document.createElement('time');
+        time.textContent = fmtTime(message.ts);
+        top.append(time);
+        bubble.append(top);
+        node.append(bubble);
+        return node;
       }
       const mine = message.author?.kind === 'user';
-      const refs = (message.docRefs || []).map((doc) =>
-        '<span class="docref" title="' + esc(doc.title) + '">▤ <b>' + esc(doc.title) + '</b> rev ' + doc.rev + '</span>'
-      ).join('');
-      return '<div class="msg ' + (mine ? 'user' : 'agent') + '">' +
-        '<span class="avatar">' + esc(initials(message.author?.handle)) + '</span>' +
-        '<div class="msg-body"><div class="msg-top"><b>' + (mine ? esc(message.author?.handle || 'You') : '@' + esc(message.author?.handle)) + '</b><time title="' + esc(fmtFull(message.ts)) + '">' + fmtTime(message.ts) + '</time></div>' +
-        '<div class="bubble">' + renderText(message.text) + refs + '</div></div></div>';
-    }).join('');
-    host.querySelectorAll('[data-approval-jump]').forEach((button) => {
-      button.addEventListener('click', () => {
-        const room = currentRoom();
-        if (room) openApprovals({ nodeId: room.nodeId, roomId: room.roomId });
-      });
+      const node = document.createElement('div');
+      node.className = 'msg ' + (mine ? 'user' : 'agent');
+      const avatar = document.createElement('span');
+      avatar.className = 'avatar';
+      avatar.textContent = String(initials(message.author?.handle) ?? '');
+      const body = document.createElement('div');
+      body.className = 'msg-body';
+      const top = document.createElement('div');
+      top.className = 'msg-top';
+      const who = document.createElement('b');
+      who.textContent = mine ? (message.author?.handle || 'You') : '@' + (message.author?.handle || '');
+      const time = document.createElement('time');
+      time.textContent = fmtTime(message.ts);
+      time.title = fmtFull(message.ts);
+      top.append(who, time);
+      const bubble = document.createElement('div');
+      bubble.className = 'bubble';
+      renderText(bubble, message.text);
+      for (const doc of message.docRefs || []) {
+        const ref = document.createElement('span');
+        ref.className = 'docref';
+        ref.title = doc.title || '';
+        const name = document.createElement('b');
+        name.textContent = doc.title || '';
+        ref.append(document.createTextNode('▤ '), name, document.createTextNode(' rev ' + doc.rev));
+        bubble.append(ref);
+      }
+      body.append(top, bubble);
+      node.append(avatar, body);
+      return node;
     });
+    host.replaceChildren(...nodes);
     if (atBottom) host.scrollTop = host.scrollHeight;
   };
 
@@ -1862,9 +1991,16 @@
   const renderDoc = () => {
     const doc = state.doc;
     if (!doc) return;
-    $('#doc-view').innerHTML = '<h2>' + esc(doc.title) + '</h2>' +
-      '<div class="meta">rev ' + doc.rev + ' · ' + fmtBytes(doc.bytes) + ' · updated ' + fmtFull(doc.updatedAt) + ' by ' + esc(doc.updatedBy?.handle || '') + '</div>' +
-      '<pre class="doc-body">' + esc(doc.content || '') + '</pre>';
+    const host = $('#doc-view');
+    const title = document.createElement('h2');
+    title.textContent = doc.title;
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    meta.textContent = 'rev ' + doc.rev + ' · ' + fmtBytes(doc.bytes) + ' · updated ' + fmtFull(doc.updatedAt) + ' by ' + (doc.updatedBy?.handle || '');
+    const body = document.createElement('div');
+    body.className = 'doc-body';
+    window.AgentRoomsMarkdown.renderMarkdown(body, doc.content || '', { mode: 'doc' });
+    host.replaceChildren(title, meta, body);
   };
 
   const approvalStatusLabel = (status) => ({
@@ -2003,10 +2139,14 @@
       '<div class="approval-detail-meta"><span>' + esc(approval.nodeName) + ' · ' + esc(approval.roomName) + '</span>' +
       '<span>发起 @' + esc(approval.requestedBy?.handle || '') + '</span><span>版本 v' + approval.version + '</span>' +
       '<span>截止 ' + esc(fmtFull(approval.expiresAt)) + '</span></div>' +
-      (approval.body ? '<div class="approval-body">' + renderText(approval.body) + '</div>' : '') +
+      (approval.body ? '<div class="approval-body"></div>' : '') +
       formHtml +
       noticeHtml +
       decisionHtml;
+    if (approval.body) {
+      const body = panel.querySelector('.approval-body');
+      if (body) renderText(body, approval.body);
+    }
     $('#approval-back')?.addEventListener('click', () => {
       $('#approvals').classList.remove('detail-open');
       if (window.innerWidth <= 820) {
