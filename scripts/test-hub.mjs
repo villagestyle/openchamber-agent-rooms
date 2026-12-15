@@ -19,6 +19,21 @@ const PACKAGE_VERSION = JSON.parse(await fs.readFile(path.join(ROOT, 'package.js
 const TEST_CA = await fs.readFile(path.join(ROOT, 'scripts/fixtures/tls/hub-test-cert.pem'));
 const ADMIN = 'hub-test-admin-token-0123456789abcdef-abcdefghijklmnopqrstuvwxyz';
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const quotaOk = {
+  asOf: 100,
+  warnPercent: 80,
+  level: 'ok',
+  overallLevel: 'ok',
+  hostPrompt: { used: 1, limit: 60, windowMs: 3_600_000, nextAt: null, resetAt: null, limited: false },
+  pools: {
+    agent: { used: 0, limit: 100 },
+    human: { used: 0, limit: 10 },
+    force: { used: 0, limit: 10 },
+    total: { used: 0, limit: 120 },
+  },
+  room: { agent: { used: 0, limit: 40 }, queued: { mentions: 0, nextAt: null, hostLimited: false } },
+  queued: { mentions: 0, nextAt: null, hostLimited: false },
+};
 
 const listen = (server, port = 0) => new Promise((resolve, reject) => {
   server.once('error', reject);
@@ -352,8 +367,10 @@ const main = async () => {
       assert.equal(answer.headers.get('access-control-allow-origin'), null);
       const html = await answer.text();
       assert.match(html, /Remote room console/);
+      assert.match(html, /id="room-signals"/);
       assert.match(html, /id="messages-truncated"/);
       assert.match(html, /notice-label/);
+      assert.match(html, /quota-signal/);
     });
 
     await check('one-time registration creates a node secret', async () => {
@@ -380,6 +397,13 @@ const main = async () => {
     });
 
     await check('a room snapshot, message, runtime, doc and ticket sync', async () => {
+      const quota = {
+        ...quotaOk,
+        level: 'warn',
+        overallLevel: 'warn',
+        room: { agent: { used: 32, limit: 40 }, queued: { mentions: 1, nextAt: 1200, hostLimited: false } },
+        queued: { mentions: 1, nextAt: 1200, hostLimited: false },
+      };
       const room = {
         roomId: 'r_test',
         name: 'Test room',
@@ -399,6 +423,7 @@ const main = async () => {
           mentions: [],
           notice: true,
         },
+        quota,
         updatedAt: 4.5,
       };
       const noticeMessage = {
@@ -444,12 +469,15 @@ const main = async () => {
       assert.equal(rooms.data.rooms.length, 1);
       assert.equal(rooms.data.rooms[0].members[0].runtime, 'waiting');
       assert.equal(rooms.data.rooms[0].messageCount, 2);
+      assert.equal(rooms.data.rooms[0].quota.level, 'warn');
+      assert.equal(rooms.data.rooms[0].quota.room.queued.mentions, 1);
       assert.equal(rooms.data.rooms[0].lastMessage.notice, true);
       const detail = await admin('GET', `/v1/admin/rooms/${nodeId}/r_test`);
       assert.equal(detail.status, 200);
       assert.equal(detail.data.messages[0].text, 'hello');
       assert.equal(detail.data.messages[0].notice, undefined);
       assert.equal(detail.data.messages[1].notice, true);
+      assert.equal(detail.data.room.quota.level, 'warn');
       assert.equal(detail.data.docs[0].title, 'Spec');
       assert.equal(detail.data.tickets[0].title, 'Fix it');
       const limited = await admin('GET', `/v1/admin/rooms/${nodeId}/r_test?limit=1`);
@@ -509,7 +537,7 @@ const main = async () => {
       assert.equal(wrongNode.status, 401);
     });
 
-    await check('notice fields validate strictly while legacy snapshots stay compatible', async () => {
+    await check('new optional fields validate strictly while legacy snapshots stay compatible', async () => {
       const syncOne = (eventId, seq, event) => request(base, 'POST', '/v1/node/sync', {
         token: secret,
         body: { batchId: `validate-${eventId}`, events: [{ eventId, seq, event }] },
@@ -530,6 +558,18 @@ const main = async () => {
         legacyExtra: { keep: true },
       });
 
+      const badQuotaExtra = await syncOne('bad-quota-extra', 20, {
+        type: 'room.upsert',
+        room: { ...legacyRoom('r_bad'), quota: { ...quotaOk, guidance: 'private text' } },
+      });
+      assert.equal(badQuotaExtra.status, 400, badQuotaExtra.text);
+      assert.match(String(badQuotaExtra.data?.error), /quota summary is invalid/i);
+      const badQuotaShape = await syncOne('bad-quota-shape', 21, {
+        type: 'room.upsert',
+        room: { ...legacyRoom('r_bad'), quota: { ...quotaOk, level: 'almost-full' } },
+      });
+      assert.equal(badQuotaShape.status, 400, badQuotaShape.text);
+
       const badLastNotice = await syncOne('bad-last-notice', 24, {
         type: 'room.upsert',
         room: {
@@ -549,12 +589,37 @@ const main = async () => {
       assert.equal(legacy.status, 200, legacy.text);
       const legacyRoomView = (await admin('GET', '/v1/admin/rooms')).data.rooms.find((entry) => entry.roomId === 'r_legacy');
       assert.ok(legacyRoomView, 'legacy room was not stored');
+      assert.equal(legacyRoomView.quota, undefined);
       assert.equal(legacyRoomView.lastMessage, null);
       const legacyDetail = await admin('GET', `/v1/admin/rooms/${nodeId}/r_legacy`);
       assert.equal(legacyDetail.status, 200);
+      assert.equal(legacyDetail.data.room.quota, undefined);
       await syncOne('legacy-pause', 28, { type: 'room.pause', roomId: 'r_legacy' });
       const legacyPurge = await admin('POST', `/v1/admin/rooms/${nodeId}/r_legacy/purge`, { confirm: 'r_legacy' });
       assert.equal(legacyPurge.status, 200, legacyPurge.text);
+
+      const hostLimit = {
+        ...quotaOk,
+        level: 'host-limit',
+        overallLevel: 'host-limit',
+        hostPrompt: { ...quotaOk.hostPrompt, used: 60, limited: true, nextAt: 2000 },
+        queued: { mentions: 2, nextAt: 2000, hostLimited: true },
+      };
+      const abnormal = await syncOne('limits-room', 27, {
+        type: 'room.upsert',
+        room: {
+          ...legacyRoom('r_limits'),
+          quota: hostLimit,
+        },
+      });
+      assert.equal(abnormal.status, 200, abnormal.text);
+      const limitsView = (await admin('GET', '/v1/admin/rooms')).data.rooms.find((entry) => entry.roomId === 'r_limits');
+      assert.ok(limitsView, 'abnormal-state room was not stored');
+      assert.equal(limitsView.quota.level, 'host-limit');
+      assert.equal(limitsView.quota.queued.mentions, 2);
+      await syncOne('limits-pause', 29, { type: 'room.pause', roomId: 'r_limits' });
+      const limitsPurge = await admin('POST', `/v1/admin/rooms/${nodeId}/r_limits/purge`, { confirm: 'r_limits' });
+      assert.equal(limitsPurge.status, 200, limitsPurge.text);
       const remaining = await admin('GET', '/v1/admin/rooms');
       assert.deepEqual(remaining.data.rooms.map((entry) => entry.roomId), ['r_test']);
     });

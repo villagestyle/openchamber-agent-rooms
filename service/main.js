@@ -594,6 +594,41 @@ function isCommandInput(value) {
   if (value.type === "approval.decide") return isApprovalDecidePayload(value.payload);
   return false;
 }
+function isQuotaLevel(value) {
+  return value === "ok" || value === "warn" || value === "full" || value === "host-limit";
+}
+function isFiniteNonNegative(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+function isNullableFinite(value) {
+  return value === null || typeof value === "number" && Number.isFinite(value);
+}
+function isQuotaPool(value) {
+  return isRecord(value) && isFiniteNonNegative(value.used) && isFiniteNonNegative(value.limit) && Object.keys(value).every((key) => key === "used" || key === "limit");
+}
+function isRoomQuotaSummary(value) {
+  if (!isRecord(value)) return false;
+  if (!isFiniteNonNegative(value.asOf) || !isFiniteNonNegative(value.warnPercent)) return false;
+  if (!isQuotaLevel(value.level) || !isQuotaLevel(value.overallLevel)) return false;
+  const host2 = value.hostPrompt;
+  if (!isRecord(host2) || !isFiniteNonNegative(host2.used) || !isFiniteNonNegative(host2.limit) || !isFiniteNonNegative(host2.windowMs) || !isNullableFinite(host2.nextAt) || !isNullableFinite(host2.resetAt) || typeof host2.limited !== "boolean") return false;
+  const pools = value.pools;
+  if (!isRecord(pools) || !isQuotaPool(pools.agent) || !isQuotaPool(pools.human) || !isQuotaPool(pools.force) || !isQuotaPool(pools.total)) return false;
+  const room = value.room;
+  if (!isRecord(room) || !isQuotaPool(room.agent) || !isRecord(room.queued) || !isFiniteNonNegative(room.queued.mentions) || !isNullableFinite(room.queued.nextAt) || typeof room.queued.hostLimited !== "boolean") return false;
+  const queued = value.queued;
+  if (!isRecord(queued) || !isFiniteNonNegative(queued.mentions) || !isNullableFinite(queued.nextAt) || typeof queued.hostLimited !== "boolean") return false;
+  const allowedTop = /* @__PURE__ */ new Set(["asOf", "warnPercent", "level", "overallLevel", "hostPrompt", "pools", "room", "queued"]);
+  if (!Object.keys(value).every((key) => allowedTop.has(key))) return false;
+  const allowedHost = /* @__PURE__ */ new Set(["used", "limit", "windowMs", "nextAt", "resetAt", "limited"]);
+  if (!Object.keys(host2).every((key) => allowedHost.has(key))) return false;
+  const allowedQueued = /* @__PURE__ */ new Set(["mentions", "nextAt", "hostLimited"]);
+  if (!Object.keys(queued).every((key) => allowedQueued.has(key))) return false;
+  if (!Object.keys(room.queued).every((key) => allowedQueued.has(key))) return false;
+  if (!Object.keys(pools).every((key) => key === "agent" || key === "human" || key === "force" || key === "total")) return false;
+  if (!Object.keys(room).every((key) => key === "agent" || key === "queued")) return false;
+  return true;
+}
 
 // service/remote.ts
 var CONFIG_FILE = "hub.json";
@@ -912,7 +947,7 @@ async function startRemote(options) {
       await persist();
     }
   };
-  const roomSnapshot = (room, runtime) => {
+  const roomSnapshot = (room, runtime, quota) => {
     const members = room.members.map((member) => ({
       handle: member.handle,
       joinedAt: member.joinedAt,
@@ -942,8 +977,14 @@ async function startRemote(options) {
       ...typeof room.approvalCount === "number" ? { approvalCount: room.approvalCount } : {},
       ...typeof room.pendingApprovals === "number" ? { pendingApprovals: room.pendingApprovals } : {},
       lastMessage: last,
-      updatedAt: Math.max(room.createdAt, last?.ts ?? 0)
+      updatedAt: Math.max(room.createdAt, last?.ts ?? 0),
+      ...quota ? { quota } : {}
     };
+  };
+  const quotaFingerprint = (quota) => {
+    if (!quota) return null;
+    const { asOf: _asOf, ...rest } = quota;
+    return rest;
   };
   const fingerprintOf = (snapshot) => JSON.stringify({
     name: snapshot.name,
@@ -957,11 +998,21 @@ async function startRemote(options) {
     approvalCount: snapshot.approvalCount ?? 0,
     pendingApprovals: snapshot.pendingApprovals ?? 0,
     last: snapshot.lastMessage?.id ?? null,
-    createdAt: snapshot.createdAt
+    createdAt: snapshot.createdAt,
+    // asOf ticks every sync; only a real quota change should re-upsert.
+    quota: quotaFingerprint(snapshot.quota)
   });
   const runtimeOf = async (roomId) => {
     const answer = await local("GET", `/sync/rooms/${encodeURIComponent(roomId)}/runtime`);
     return Array.isArray(answer?.members) ? answer.members : [];
+  };
+  const quotaOf = async (roomId) => {
+    try {
+      const answer = await local("GET", `/sync/rooms/${encodeURIComponent(roomId)}/quota`);
+      return isRoomQuotaSummary(answer) ? answer : void 0;
+    } catch {
+      return void 0;
+    }
   };
   const syncText = async (current, room, known) => {
     let after = known.cursor;
@@ -1093,7 +1144,8 @@ async function startRemote(options) {
       }
       for (const room of rooms) {
         const runtime = lastRuntime[room.id] ?? {};
-        const snapshot = roomSnapshot(room, runtime);
+        const quota = await quotaOf(room.id);
+        const snapshot = roomSnapshot(room, runtime, quota);
         const fingerprint = fingerprintOf(snapshot);
         let known = current.rooms[room.id];
         if (!known) {
@@ -6006,6 +6058,54 @@ async function syncRoomRuntime(roomId) {
   }));
   return { roomId: room.id, members };
 }
+function sanitizedRoomQuota(roomId) {
+  const snapshot = quotaSnapshotFor({ roomIds: [roomId], now: Date.now() });
+  const entry = snapshot.rooms?.[roomId];
+  const roomPool = entry?.agent ?? makeQuotaPool(roomAgentUsed(roomId), WAKE_ROOM_LIMIT);
+  const roomQueued = entry?.queued ?? { mentions: 0, nextAt: null, reasons: [] };
+  const pool = (value) => ({ used: value.used, limit: value.limit });
+  const roomHostLimited = roomQueued.reasons.includes("host-limit") || entry?.level === "host-limit";
+  return {
+    asOf: snapshot.asOf,
+    warnPercent: snapshot.warnPercent,
+    level: entry?.level ?? "ok",
+    overallLevel: snapshot.overallLevel,
+    hostPrompt: {
+      used: snapshot.hostPrompt.used,
+      limit: snapshot.hostPrompt.limit,
+      windowMs: snapshot.hostPrompt.windowMs,
+      nextAt: snapshot.hostPrompt.nextAt,
+      resetAt: snapshot.hostPrompt.resetAt,
+      limited: snapshot.hostPrompt.limited
+    },
+    pools: {
+      agent: pool(snapshot.pools.agent),
+      human: pool(snapshot.pools.human),
+      force: pool(snapshot.pools.force),
+      total: { used: snapshot.pools.total.used, limit: snapshot.pools.total.limit }
+    },
+    room: {
+      agent: pool(roomPool),
+      queued: {
+        mentions: roomQueued.mentions,
+        nextAt: roomQueued.nextAt,
+        hostLimited: roomHostLimited
+      }
+    },
+    queued: {
+      mentions: snapshot.queued.mentions,
+      nextAt: snapshot.queued.nextAt,
+      hostLimited: snapshot.queued.hostLimited
+    }
+  };
+}
+async function syncRoomQuota(roomId) {
+  const store = await readStore();
+  const room = findRoom(store, roomId);
+  if (!room) throw new HttpError(404, "Room not found.");
+  if (room.remote !== true) throw new HttpError(403, "This room is not shared to the remote Hub.");
+  return sanitizedRoomQuota(room.id);
+}
 var HttpError = class extends Error {
   status;
   details;
@@ -6169,7 +6269,7 @@ async function route(method, url, body) {
     }
     return postAsUser(decodeURIComponent(remoteMessage[1]), input, { id: input.commandId, expiresAt: input.expiresAt });
   }
-  const syncMatch = pathname.match(/^\/sync\/rooms\/([^/]+)\/(messages|docs|tickets|approvals|runtime)$/);
+  const syncMatch = pathname.match(/^\/sync\/rooms\/([^/]+)\/(messages|docs|tickets|approvals|runtime|quota)$/);
   if (syncMatch) {
     if (method !== "GET") throw new HttpError(404, "Not found.");
     let roomId2;
@@ -6182,6 +6282,7 @@ async function route(method, url, body) {
     if (syncMatch[2] === "docs") return syncRoomDocs(roomId2);
     if (syncMatch[2] === "tickets") return syncRoomTickets(roomId2);
     if (syncMatch[2] === "approvals") return syncRoomApprovals(roomId2);
+    if (syncMatch[2] === "quota") return syncRoomQuota(roomId2);
     return syncRoomRuntime(roomId2);
   }
   if (pathname === "/rooms" && method === "POST") {

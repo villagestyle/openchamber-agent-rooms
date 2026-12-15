@@ -191,7 +191,7 @@ const main = async () => {
     const invited = await local('POST', `/rooms/${roomId}/join`, { sessionId: 'ses_remote_test', handle: 'alpha' });
     assert.equal(invited.status, 200, invited.text);
 
-    // Seed H1 notice messages.
+    // Make alpha the room lead and seed H1 notice messages.
     const roomsFile = path.join(dataDir, 'rooms.json');
     const store = JSON.parse(await fs.readFile(roomsFile, 'utf8'));
     const savedRoom = store.rooms.find((entry) => entry.id === roomId);
@@ -223,10 +223,10 @@ const main = async () => {
       notice: true,
     });
 
-    const shared = await waitFor('shared room on the Hub with notice', async () => {
+    const shared = await waitFor('shared room on the Hub with quota and notice', async () => {
       const rooms = await admin('GET', '/v1/admin/rooms');
       const entry = rooms.data.rooms.find((item) => item.roomId === roomId);
-      if (!entry) return null;
+      if (!entry || entry.leadHandle !== 'alpha' || !entry.quota) return null;
       const detail = await admin('GET', `/v1/admin/rooms/${entry.nodeId}/${roomId}`);
       const notice = detail.data.messages.find((message) => message.id === 'm_notice_remote');
       const noticeStatus = detail.data.messages.find((message) => message.id === 'm_notice_status');
@@ -261,6 +261,31 @@ const main = async () => {
       assert.equal(limited.status, 200);
       assert.equal(limited.data.messages.length, 2);
       assert.ok(limited.data.room.messageCount > limited.data.messages.length);
+    });
+
+    await check('H2 quota summary is synced read-only and desensitized', async () => {
+      const detail = await admin('GET', `/v1/admin/rooms/${nodeId}/${roomId}`);
+      const quota = detail.data.room.quota;
+      assert.ok(quota, 'quota summary missing on the Hub');
+      assert.ok(['ok', 'warn', 'full', 'host-limit'].includes(quota.level), `unexpected quota level ${quota.level}`);
+      assert.ok(['ok', 'warn', 'full', 'host-limit'].includes(quota.overallLevel), `unexpected overall quota level ${quota.overallLevel}`);
+      assert.equal(quota.warnPercent, 80);
+      assert.equal(quota.hostPrompt.limit, 60);
+      assert.equal(quota.hostPrompt.windowMs, 3_600_000);
+      assert.equal(quota.pools.agent.limit, 100);
+      assert.equal(quota.room.agent.limit, 40);
+      assert.equal(typeof quota.room.queued.mentions, 'number');
+      assert.ok(quota.room.queued.mentions >= 0);
+      assert.equal(typeof quota.queued.mentions, 'number');
+      assert.deepEqual(
+        Object.keys(quota).sort(),
+        ['asOf', 'hostPrompt', 'level', 'overallLevel', 'pools', 'queued', 'room', 'warnPercent'],
+      );
+      const blob = JSON.stringify({ quota, room: detail.data.room });
+      for (const forbidden of ['guidance', 'rooms', 'reasons', 'roomId', 'ses_', LOCAL_TOKEN, 'Remote test room']) {
+        assert.equal(JSON.stringify(quota).includes(forbidden), false, `quota leaked ${forbidden}`);
+      }
+      assert.ok(blob.includes('"leadHandle":"alpha"'));
     });
 
     await check('session ids never leave the machine', async () => {

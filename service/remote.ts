@@ -24,11 +24,13 @@ import {
   MAX_SYNC_EVENTS_PER_BATCH,
   REMOTE_PROTOCOL_VERSION,
   isCommandInput,
+  isRoomQuotaSummary,
   type AuthorView,
   type CommandInput,
   type CommandView,
   type DocSnapshot,
   type MessageView,
+  type RoomQuotaSummary,
   type RoomSnapshot,
   type SyncEvent,
   type SyncEventEnvelope,
@@ -503,7 +505,11 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
     }
   };
 
-  const roomSnapshot = (room: LocalRoom, runtime: Record<string, string>): RoomSnapshot => {
+  const roomSnapshot = (
+    room: LocalRoom,
+    runtime: Record<string, string>,
+    quota?: RoomQuotaSummary,
+  ): RoomSnapshot => {
     const members = room.members.map((member) => ({
       handle: member.handle,
       joinedAt: member.joinedAt,
@@ -538,7 +544,14 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
       ...(typeof room.pendingApprovals === 'number' ? { pendingApprovals: room.pendingApprovals } : {}),
       lastMessage: last,
       updatedAt: Math.max(room.createdAt, last?.ts ?? 0),
+      ...(quota ? { quota } : {}),
     };
+  };
+
+  const quotaFingerprint = (quota: RoomQuotaSummary | undefined): unknown => {
+    if (!quota) return null;
+    const { asOf: _asOf, ...rest } = quota;
+    return rest;
   };
 
   const fingerprintOf = (snapshot: RoomSnapshot): string => JSON.stringify({
@@ -554,11 +567,22 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
     pendingApprovals: snapshot.pendingApprovals ?? 0,
     last: snapshot.lastMessage?.id ?? null,
     createdAt: snapshot.createdAt,
+    // asOf ticks every sync; only a real quota change should re-upsert.
+    quota: quotaFingerprint(snapshot.quota),
   });
 
   const runtimeOf = async (roomId: string): Promise<RuntimeRow[]> => {
     const answer = await local('GET', `/sync/rooms/${encodeURIComponent(roomId)}/runtime`);
     return Array.isArray(answer?.members) ? answer.members as RuntimeRow[] : [];
+  };
+
+  const quotaOf = async (roomId: string): Promise<RoomQuotaSummary | undefined> => {
+    try {
+      const answer = await local('GET', `/sync/rooms/${encodeURIComponent(roomId)}/quota`);
+      return isRoomQuotaSummary(answer) ? answer : undefined;
+    } catch {
+      return undefined;
+    }
   };
 
   const syncText = async (current: HubState, room: LocalRoom, known: KnownRoom): Promise<void> => {
@@ -702,7 +726,8 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
 
       for (const room of rooms) {
         const runtime = lastRuntime[room.id] ?? {};
-        const snapshot = roomSnapshot(room, runtime);
+        const quota = await quotaOf(room.id);
+        const snapshot = roomSnapshot(room, runtime, quota);
         const fingerprint = fingerprintOf(snapshot);
         let known = current.rooms[room.id];
         if (!known) {

@@ -274,9 +274,11 @@ share it, and the Hub never sees the other rooms.
 - **Only explicit rooms sync.** In the rail panel, open a room and tick **Hub**.
   That room's messages, document bodies, tickets and member handles are copied.
   OpenCode session ids, project paths, prompts, transcripts, shell output and
-  environment variables are not sent. Runtime/session status is also off. Turning
-  **Hub** off pauses synchronization and makes the stored copy read-only; it
-  does not delete that copy. The console can delete a paused copy separately.
+  environment variables are not sent. Runtime/session status is off; shared
+  rooms also sync a read-only, desensitized wake-quota summary (counts, times and
+  state enums only). Turning **Hub** off pauses synchronization and makes the
+  stored copy read-only; it does not delete that copy. The console can delete a
+  paused copy separately.
 - **Remote wakes stay local.** A phone message that mentions `@agent` is stored
   by the owning machine, then its normal scan wakes the session. It uses that
   machine's existing agent / per-room / human / force hourly budgets; the Hub
@@ -462,6 +464,13 @@ GET  /v1/admin/...                      console: nodes, rooms, docs, commands
   messages with their notice flag. Remote ends render them as soft warnings
   instead of chat bubbles, and they remain read-only history: **Wake now** and
   「再试」 actions stay on the owning machine's panel.
+- Each shared room's snapshot carries a read-only wake-quota summary
+  (`quota`) with only counts, times and state enums: host prompt window, global
+  agent/human/force/total pools, the room's agent pool and queued mentions. The
+  Hub console and remote panel render it in the room header as
+  ok / warn / full / host-limit / queued; it is never a control and cannot spend
+  or reset quota. Older nodes that do not send it (or a paused room) show
+  `唤醒额度 未同步` instead.
 - The remote console does not add room members, create rooms, edit documents,
   modify tickets or answer approvals. Those stay in the local panel or the agent
   tools. The last synced Hub copy remains readable when the node is offline.

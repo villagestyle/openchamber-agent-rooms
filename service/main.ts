@@ -23,6 +23,7 @@ import {
   MAX_APPROVAL_TITLE,
 } from '../shared/approval-protocol.ts';
 import { startRemote } from './remote.ts';
+import type { RoomQuotaSummary } from '../shared/remote-protocol.ts';
 import {
   HubAdminError,
   hubAdminApprovalDetail,
@@ -5548,6 +5549,59 @@ async function syncRoomRuntime(roomId: string) {
   return { roomId: room.id, members };
 }
 
+// Read-only wake-quota summary for one shared room. Built from the same
+// desensitized quotaSnapshotFor() the panel reads, then reduced again to the
+// wire allow-list: counts, times and state enums only.
+function sanitizedRoomQuota(roomId: string): RoomQuotaSummary {
+  const snapshot = quotaSnapshotFor({ roomIds: [roomId], now: Date.now() });
+  const entry = snapshot.rooms?.[roomId];
+  const roomPool = entry?.agent ?? makeQuotaPool(roomAgentUsed(roomId), WAKE_ROOM_LIMIT);
+  const roomQueued = entry?.queued ?? { mentions: 0, nextAt: null, reasons: [] as string[] };
+  const pool = (value: QuotaPool) => ({ used: value.used, limit: value.limit });
+  const roomHostLimited = roomQueued.reasons.includes('host-limit') || entry?.level === 'host-limit';
+  return {
+    asOf: snapshot.asOf,
+    warnPercent: snapshot.warnPercent,
+    level: entry?.level ?? 'ok',
+    overallLevel: snapshot.overallLevel,
+    hostPrompt: {
+      used: snapshot.hostPrompt.used,
+      limit: snapshot.hostPrompt.limit,
+      windowMs: snapshot.hostPrompt.windowMs,
+      nextAt: snapshot.hostPrompt.nextAt,
+      resetAt: snapshot.hostPrompt.resetAt,
+      limited: snapshot.hostPrompt.limited,
+    },
+    pools: {
+      agent: pool(snapshot.pools.agent),
+      human: pool(snapshot.pools.human),
+      force: pool(snapshot.pools.force),
+      total: { used: snapshot.pools.total.used, limit: snapshot.pools.total.limit },
+    },
+    room: {
+      agent: pool(roomPool),
+      queued: {
+        mentions: roomQueued.mentions,
+        nextAt: roomQueued.nextAt,
+        hostLimited: roomHostLimited,
+      },
+    },
+    queued: {
+      mentions: snapshot.queued.mentions,
+      nextAt: snapshot.queued.nextAt,
+      hostLimited: snapshot.queued.hostLimited,
+    },
+  };
+}
+
+async function syncRoomQuota(roomId: string): Promise<RoomQuotaSummary> {
+  const store = await readStore();
+  const room = findRoom(store, roomId);
+  if (!room) throw new HttpError(404, 'Room not found.');
+  if (room.remote !== true) throw new HttpError(403, 'This room is not shared to the remote Hub.');
+  return sanitizedRoomQuota(room.id);
+}
+
 class HttpError extends Error {
   status: number;
   details?: Record<string, unknown>;
@@ -5740,7 +5794,7 @@ async function route(method: string, url: URL, body: string): Promise<JsonValue>
     return postAsUser(decodeURIComponent(remoteMessage[1]!), input, { id: input.commandId, expiresAt: input.expiresAt });
   }
 
-  const syncMatch = pathname.match(/^\/sync\/rooms\/([^/]+)\/(messages|docs|tickets|approvals|runtime)$/);
+  const syncMatch = pathname.match(/^\/sync\/rooms\/([^/]+)\/(messages|docs|tickets|approvals|runtime|quota)$/);
   if (syncMatch) {
     if (method !== 'GET') throw new HttpError(404, 'Not found.');
     let roomId: string;
@@ -5753,6 +5807,7 @@ async function route(method: string, url: URL, body: string): Promise<JsonValue>
     if (syncMatch[2] === 'docs') return syncRoomDocs(roomId);
     if (syncMatch[2] === 'tickets') return syncRoomTickets(roomId);
     if (syncMatch[2] === 'approvals') return syncRoomApprovals(roomId);
+    if (syncMatch[2] === 'quota') return syncRoomQuota(roomId);
     return syncRoomRuntime(roomId);
   }
 

@@ -563,6 +563,41 @@ function isAuthorView(value) {
   if (value.kind !== "agent" && value.kind !== "user" && value.kind !== "system") return false;
   return typeof value.handle === "string" && value.handle.length > 0 && value.handle.length <= 32;
 }
+function isQuotaLevel(value) {
+  return value === "ok" || value === "warn" || value === "full" || value === "host-limit";
+}
+function isFiniteNonNegative(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+function isNullableFinite(value) {
+  return value === null || typeof value === "number" && Number.isFinite(value);
+}
+function isQuotaPool(value) {
+  return isRecord(value) && isFiniteNonNegative(value.used) && isFiniteNonNegative(value.limit) && Object.keys(value).every((key) => key === "used" || key === "limit");
+}
+function isRoomQuotaSummary(value) {
+  if (!isRecord(value)) return false;
+  if (!isFiniteNonNegative(value.asOf) || !isFiniteNonNegative(value.warnPercent)) return false;
+  if (!isQuotaLevel(value.level) || !isQuotaLevel(value.overallLevel)) return false;
+  const host2 = value.hostPrompt;
+  if (!isRecord(host2) || !isFiniteNonNegative(host2.used) || !isFiniteNonNegative(host2.limit) || !isFiniteNonNegative(host2.windowMs) || !isNullableFinite(host2.nextAt) || !isNullableFinite(host2.resetAt) || typeof host2.limited !== "boolean") return false;
+  const pools = value.pools;
+  if (!isRecord(pools) || !isQuotaPool(pools.agent) || !isQuotaPool(pools.human) || !isQuotaPool(pools.force) || !isQuotaPool(pools.total)) return false;
+  const room = value.room;
+  if (!isRecord(room) || !isQuotaPool(room.agent) || !isRecord(room.queued) || !isFiniteNonNegative(room.queued.mentions) || !isNullableFinite(room.queued.nextAt) || typeof room.queued.hostLimited !== "boolean") return false;
+  const queued = value.queued;
+  if (!isRecord(queued) || !isFiniteNonNegative(queued.mentions) || !isNullableFinite(queued.nextAt) || typeof queued.hostLimited !== "boolean") return false;
+  const allowedTop = /* @__PURE__ */ new Set(["asOf", "warnPercent", "level", "overallLevel", "hostPrompt", "pools", "room", "queued"]);
+  if (!Object.keys(value).every((key) => allowedTop.has(key))) return false;
+  const allowedHost = /* @__PURE__ */ new Set(["used", "limit", "windowMs", "nextAt", "resetAt", "limited"]);
+  if (!Object.keys(host2).every((key) => allowedHost.has(key))) return false;
+  const allowedQueued = /* @__PURE__ */ new Set(["mentions", "nextAt", "hostLimited"]);
+  if (!Object.keys(queued).every((key) => allowedQueued.has(key))) return false;
+  if (!Object.keys(room.queued).every((key) => allowedQueued.has(key))) return false;
+  if (!Object.keys(pools).every((key) => key === "agent" || key === "human" || key === "force" || key === "total")) return false;
+  if (!Object.keys(room).every((key) => key === "agent" || key === "queued")) return false;
+  return true;
+}
 function isMessageView(value) {
   if (!isRecord(value)) return false;
   if (typeof value.id !== "string" || !value.id) return false;
@@ -680,6 +715,7 @@ db.exec(`
     doc_count INTEGER NOT NULL DEFAULT 0,
     ticket_count INTEGER NOT NULL DEFAULT 0,
     last_message_json TEXT,
+    quota_json TEXT,
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (node_id, room_id)
   );
@@ -803,6 +839,9 @@ if (!db.prepare("PRAGMA table_info(rooms)").all().some((column) => column.name =
 if (!db.prepare("PRAGMA table_info(messages)").all().some((column) => column.name === "notice")) {
   db.exec("ALTER TABLE messages ADD COLUMN notice INTEGER NOT NULL DEFAULT 0");
 }
+if (!db.prepare("PRAGMA table_info(rooms)").all().some((column) => column.name === "quota_json")) {
+  db.exec("ALTER TABLE rooms ADD COLUMN quota_json TEXT");
+}
 var HttpError = class extends Error {
   status;
   constructor(status, message) {
@@ -873,8 +912,17 @@ function roomMembers(nodeId, roomId) {
     runtimeAt: row.runtime_at
   }));
 }
+function parseStoredJson(value) {
+  if (!value) return null;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return null;
+  }
+}
 function publicRoom(row) {
   const lastMessage = row.last_message_json ? JSON.parse(row.last_message_json) : null;
+  const quota = parseStoredJson(row.quota_json);
   return {
     nodeId: row.node_id,
     syncEnabled: row.sync_enabled === 1,
@@ -889,7 +937,8 @@ function publicRoom(row) {
     docCount: row.doc_count,
     ticketCount: row.ticket_count,
     lastMessage,
-    updatedAt: row.updated_at
+    updatedAt: row.updated_at,
+    ...quota && isRoomQuotaSummary(quota) ? { quota } : {}
   };
 }
 function publicMessage(row) {
@@ -1028,6 +1077,10 @@ function validateRoom(value) {
       ...last.notice === true ? { notice: true } : {}
     };
   })();
+  const quota = value.quota === void 0 || value.quota === null ? void 0 : (() => {
+    if (!isRoomQuotaSummary(value.quota)) throw new HttpError(400, "The room quota summary is invalid.");
+    return value.quota;
+  })();
   return {
     roomId,
     name,
@@ -1040,7 +1093,8 @@ function validateRoom(value) {
     docCount: typeof value.docCount === "number" ? value.docCount : 0,
     ticketCount: typeof value.ticketCount === "number" ? value.ticketCount : 0,
     lastMessage,
-    updatedAt: typeof value.updatedAt === "number" ? value.updatedAt : Date.now()
+    updatedAt: typeof value.updatedAt === "number" ? value.updatedAt : Date.now(),
+    ...quota ? { quota } : {}
   };
 }
 function validateDoc(value) {
@@ -1154,7 +1208,8 @@ function applyEvent(nodeId, event, pushJobs = []) {
       ensureRoom(nodeId, room.roomId);
       db.prepare(`
         UPDATE rooms SET name = ?, created_at = ?, notify = ?, owner = ?, lead_handle = ?,
-          message_count = ?, doc_count = ?, ticket_count = ?, last_message_json = ?, updated_at = ?
+          message_count = ?, doc_count = ?, ticket_count = ?, last_message_json = ?,
+          quota_json = ?, updated_at = ?
         WHERE node_id = ? AND room_id = ?
       `).run(
         room.name,
@@ -1166,6 +1221,7 @@ function applyEvent(nodeId, event, pushJobs = []) {
         room.docCount,
         room.ticketCount,
         room.lastMessage ? JSON.stringify(room.lastMessage) : null,
+        room.quota ? JSON.stringify(room.quota) : null,
         room.updatedAt,
         nodeId,
         room.roomId

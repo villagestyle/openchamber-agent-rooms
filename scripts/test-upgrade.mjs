@@ -400,7 +400,7 @@ const main = async () => {
       assert.equal(room.approvalVersions[approvalD.id], `1:${approvalD.updatedAt}`);
     });
 
-    await check('the 0.3.7 room advances its cursor from scratch and syncs the H1 notice', async () => {
+    await check('the 0.3.7 room advances its cursor from scratch and keeps H2 conservative', async () => {
       const room = upgradedWithE.rooms.r_upgrade_e;
       assert.equal(room.cursor, 'mE3');
       assert.equal(typeof room.fingerprint, 'string');
@@ -421,6 +421,19 @@ const main = async () => {
         event.type === 'message.append' && event.roomId === 'r_upgrade_e' && event.message.id === 'mE2'
       ));
       assert.equal(noticeEvent.message.notice, true);
+      const upsert = hub.state.events.filter((event) => (
+        event.type === 'room.upsert' && event.room.roomId === 'r_upgrade_e'
+      )).at(-1);
+      assert.ok(upsert, 'missing room.upsert for r_upgrade_e');
+      assert.ok(upsert.room.quota && typeof upsert.room.quota === 'object', 'quota summary missing from room.upsert');
+      assert.deepEqual(
+        Object.keys(upsert.room.quota).sort(),
+        ['asOf', 'hostPrompt', 'level', 'overallLevel', 'pools', 'queued', 'room', 'warnPercent'],
+      );
+      const quotaText = JSON.stringify(upsert.room.quota);
+      for (const forbidden of ['ses_', '/Users', 'guidance', 'reasons', 'roomId', '明天复验']) {
+        assert.equal(quotaText.includes(forbidden), false, `quota summary leaked ${forbidden}`);
+      }
     });
 
     await check('top-level state keeps its existing semantics', async () => {
@@ -489,8 +502,8 @@ const main = async () => {
       assert.equal(logs.fresh.includes('TypeError'), false, logs.fresh);
     });
 
-    // Old Hub database: created before the H1 notice column existed. Starting
-    // the current Hub must add messages.notice and keep old rows readable with
+    // Old Hub database: created before H1/H2 columns existed. Starting the
+    // current Hub must add notice/quota_json and keep old rows readable with
     // conservative missing optional fields.
     const oldHubDir = path.join(tempRoot, 'old-hub');
     await fs.mkdir(oldHubDir, { recursive: true });
@@ -579,12 +592,13 @@ const main = async () => {
         await request(oldHubBase, 'GET', '/health')
       ).status === 200, 15_000);
 
-      await check('an old Hub database migrates the H1 notice column and reads legacy rows', async () => {
+      await check('an old Hub database migrates H1/H2 columns and reads legacy rows', async () => {
         const rooms = await request(oldHubBase, 'GET', '/v1/admin/rooms', { token: oldHubAdmin });
         assert.equal(rooms.status, 200, rooms.text);
         assert.equal(rooms.data.rooms.length, 1);
         const legacyRoom = rooms.data.rooms[0];
         assert.equal(legacyRoom.roomId, 'r_oldhub');
+        assert.equal(legacyRoom.quota, undefined);
         assert.equal(legacyRoom.lastMessage.notice, undefined);
         const detail = await request(oldHubBase, 'GET', '/v1/admin/rooms/node_oldhub/r_oldhub', { token: oldHubAdmin });
         assert.equal(detail.status, 200, detail.text);
@@ -595,7 +609,9 @@ const main = async () => {
         try {
           const roomsCols = columns.prepare('PRAGMA table_info(rooms)').all().map((column) => column.name);
           const messageCols = columns.prepare('PRAGMA table_info(messages)').all().map((column) => column.name);
-          assert.ok(roomsCols.includes('sync_enabled'), 'rooms.sync_enabled missing after migration');
+          for (const name of ['sync_enabled', 'quota_json']) {
+            assert.ok(roomsCols.includes(name), `rooms.${name} missing after migration`);
+          }
           assert.ok(messageCols.includes('notice'), 'messages.notice missing after migration');
         } finally {
           columns.close();

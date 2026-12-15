@@ -201,6 +201,23 @@
   .node-pill { background: var(--panel); border: 1px solid var(--line); border-radius: 999px; padding: 2px 8px; }
   .room-head h1 { margin: 7px 0 4px; font-size: clamp(20px, 3vw, 28px); letter-spacing: -.02em; }
   .room-meta { color: var(--muted); font-size: 12.5px; display: flex; flex-wrap: wrap; gap: 6px 12px; }
+  .room-signals { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
+  .room-signals:empty { display: none; }
+  .signal-chip {
+    display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px 5px; max-width: 100%;
+    border: 1px solid var(--line); border-radius: 999px; padding: 4px 10px;
+    background: var(--panel); color: var(--muted); font-size: 11.5px; line-height: 1.35;
+    overflow-wrap: anywhere;
+  }
+  .signal-chip strong { color: var(--text); font-weight: 700; }
+  .signal-chip[data-tone="ok"] { background: var(--ok-soft); color: var(--ok); border-color: transparent; }
+  .signal-chip[data-tone="warn"] { background: var(--warning-soft); color: var(--warning); border-color: transparent; }
+  .signal-chip[data-tone="error"] { background: var(--danger-soft); color: var(--danger); border-color: transparent; }
+  .signal-chip[data-tone="info"] { background: var(--info-soft); color: var(--info); border-color: transparent; }
+  .signal-chip[data-tone="ok"] strong,
+  .signal-chip[data-tone="warn"] strong,
+  .signal-chip[data-tone="error"] strong,
+  .signal-chip[data-tone="info"] strong { color: inherit; }
   .members { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 11px; }
   .member {
     display: inline-flex; align-items: center; gap: 6px; background: var(--panel);
@@ -780,6 +797,7 @@
           <div class="room-kicker"><span class="node-pill" id="node-pill"></span><span id="room-id"></span></div>
           <h1 id="room-name"></h1>
           <div class="room-meta" id="room-meta"></div>
+          <div class="room-signals" id="room-signals"></div>
           <div class="members" id="members"></div>
           <button class="room-approvals-badge hidden" id="room-approvals-badge" type="button">待批 <b id="room-approvals-count">0</b></button>
           <div class="cmd-status hidden" id="cmd-status"></div>
@@ -1574,6 +1592,46 @@
       room.syncEnabled === false ? 'sharing paused · copy retained' : 'sharing active',
       room.leadHandle ? 'lead @' + esc(room.leadHandle) : '',
     ].filter(Boolean).join('<span>·</span>');
+    const signals = [];
+    const quota = room.quota;
+    if (quota && typeof quota === 'object') {
+      const roomQueued = Number(quota.room?.queued?.mentions) || 0;
+      const totalQueued = Number(quota.queued?.mentions) || 0;
+      let quotaState = 'ok';
+      if (quota.hostPrompt?.limited || quota.overallLevel === 'host-limit' || quota.level === 'host-limit') quotaState = 'host-limit';
+      else if (quota.level === 'full' || quota.overallLevel === 'full') quotaState = 'full';
+      else if (roomQueued > 0 || totalQueued > 0) quotaState = 'queued';
+      else if (quota.level === 'warn' || quota.overallLevel === 'warn') quotaState = 'warn';
+      const quotaTone = quotaState === 'ok' ? 'ok'
+        : quotaState === 'full' || quotaState === 'host-limit' ? 'error'
+          : quotaState === 'unknown' ? 'neutral' : 'warn';
+      const stateLabel = {
+        ok: '正常',
+        warn: '预警',
+        full: '已满',
+        'host-limit': '唤醒额度已满（限流）',
+        queued: (roomQueued || totalQueued) + ' 条排队',
+      }[quotaState] || '正常';
+      const host = quota.hostPrompt || {};
+      const pools = quota.pools || {};
+      const roomAgent = quota.room?.agent || {};
+      const detail = '宿主 ' + (Number(host.used) || 0) + '/' + (Number(host.limit) || 0)
+        + ' · 本房 ' + (Number(roomAgent.used) || 0) + '/' + (Number(roomAgent.limit) || 0)
+        + ' · 全局 agent ' + (Number(pools.agent?.used) || 0) + '/' + (Number(pools.agent?.limit) || 0)
+        + ((roomQueued || totalQueued) ? ' · 排队 ' + (roomQueued || totalQueued) : '');
+      signals.push(
+        '<span class="signal-chip quota-signal" data-signal="quota" data-state="' + esc(quotaState) + '" data-tone="' + quotaTone + '" role="status"'
+        + ' title="只读唤醒额度摘要，来自所属机器同步">'
+        + '<strong>唤醒额度</strong> ' + esc(stateLabel) + ' · ' + esc(detail) + '</span>'
+      );
+    } else {
+      signals.push(
+        '<span class="signal-chip quota-signal" data-signal="quota" data-state="unknown" data-tone="neutral" role="status"'
+        + ' title="该机器尚未同步唤醒额度摘要（旧节点或同步暂停）">'
+        + '<strong>唤醒额度</strong> 未同步</span>'
+      );
+    }
+    $('#room-signals').innerHTML = signals.join('');
     $('#members').innerHTML = room.members.map((member) =>
       '<span class="member" title="' + esc(runtimeLabel(member.runtime)) + '"><span class="avatar">' + esc(initials(member.handle)) + '</span>@' + esc(member.handle) +
        (member.runtime !== 'unknown' ? ' <span class="runtime ' + runtimeClass(member.runtime) + '">' + esc(runtimeLabel(member.runtime)) + '</span>' : '') + '</span>'

@@ -2733,6 +2733,68 @@ textarea::placeholder,
   white-space: nowrap;
 }
 
+.remote-signals {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 4px;
+}
+
+.remote-signals:empty {
+  display: none;
+}
+
+.remote-signal {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 3px;
+  max-width: 100%;
+  border: 1px solid var(--oc-border, rgba(127, 127, 127, 0.28));
+  border-radius: 999px;
+  padding: 2px 7px;
+  font-size: 0.6875rem;
+  line-height: 1.4;
+  color: var(--oc-muted, rgba(127, 127, 127, 0.95));
+  overflow-wrap: anywhere;
+}
+
+.remote-signal strong {
+  color: var(--oc-fg, inherit);
+  font-weight: 600;
+}
+
+.remote-signal[data-tone="ok"] {
+  background: color-mix(in oklab, var(--oc-success, #1a7f37) 12%, transparent);
+  color: var(--oc-success-text, var(--oc-success, #1a7f37));
+  border-color: transparent;
+}
+
+.remote-signal[data-tone="warn"] {
+  background: color-mix(in oklab, var(--oc-warning, #d69e2e) 13%, transparent);
+  color: var(--oc-warning-text, var(--oc-warning, #b7791f));
+  border-color: transparent;
+}
+
+.remote-signal[data-tone="error"] {
+  background: color-mix(in oklab, var(--oc-error, #e5484d) 12%, transparent);
+  color: var(--oc-error-text, var(--oc-error, #e5484d));
+  border-color: transparent;
+}
+
+.remote-signal[data-tone="info"] {
+  background: color-mix(in oklab, var(--oc-primary, #4c8eff) 12%, transparent);
+  color: var(--oc-primary-text, var(--oc-primary, #4c8eff));
+  border-color: transparent;
+}
+
+.remote-signal[data-tone="ok"] strong,
+.remote-signal[data-tone="warn"] strong,
+.remote-signal[data-tone="error"] strong,
+.remote-signal[data-tone="info"] strong {
+  color: inherit;
+}
+
 .remote-receipt {
   flex: 0 0 auto;
   display: flex;

@@ -45,6 +45,7 @@ import {
   isMessageView,
   isRecord,
   isRoomNotify,
+  isRoomQuotaSummary,
   isRuntimeStatus,
   isTicketPriority,
   isTicketStatus,
@@ -53,6 +54,7 @@ import {
   type DocSnapshot,
   type NodeRegisterRequest,
   type NodeView,
+  type RoomQuotaSummary,
   type RoomSnapshot,
   type RoomView,
   type SyncBatchRequest,
@@ -162,6 +164,7 @@ db.exec(`
     doc_count INTEGER NOT NULL DEFAULT 0,
     ticket_count INTEGER NOT NULL DEFAULT 0,
     last_message_json TEXT,
+    quota_json TEXT,
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (node_id, room_id)
   );
@@ -285,6 +288,9 @@ if (!(db.prepare('PRAGMA table_info(rooms)').all() as Array<{ name: string }>).s
 if (!(db.prepare('PRAGMA table_info(messages)').all() as Array<{ name: string }>).some((column) => column.name === 'notice')) {
   db.exec('ALTER TABLE messages ADD COLUMN notice INTEGER NOT NULL DEFAULT 0');
 }
+if (!(db.prepare('PRAGMA table_info(rooms)').all() as Array<{ name: string }>).some((column) => column.name === 'quota_json')) {
+  db.exec('ALTER TABLE rooms ADD COLUMN quota_json TEXT');
+}
 
 type NodeRow = {
   id: string;
@@ -308,6 +314,7 @@ type RoomRow = {
   doc_count: number;
   ticket_count: number;
   last_message_json: string | null;
+  quota_json: string | null;
   updated_at: number;
 };
 
@@ -499,10 +506,22 @@ function roomMembers(nodeId: string, roomId: string) {
   }));
 }
 
+function parseStoredJson<T>(value: string | null): T | null {
+  if (!value) return null;
+  try {
+    return JSON.parse(value) as T;
+  } catch {
+    // A torn or legacy value must not break the whole room list; the optional
+    // field is simply omitted until the owning node syncs a valid copy.
+    return null;
+  }
+}
+
 function publicRoom(row: RoomRow): RoomView {
   const lastMessage = row.last_message_json
     ? JSON.parse(row.last_message_json) as RoomView['lastMessage']
     : null;
+  const quota = parseStoredJson<RoomQuotaSummary>(row.quota_json);
   return {
     nodeId: row.node_id,
     syncEnabled: row.sync_enabled === 1,
@@ -518,6 +537,7 @@ function publicRoom(row: RoomRow): RoomView {
     ticketCount: row.ticket_count,
     lastMessage,
     updatedAt: row.updated_at,
+    ...(quota && isRoomQuotaSummary(quota) ? { quota } : {}),
   };
 }
 
@@ -679,6 +699,10 @@ function validateRoom(value: unknown): RoomSnapshot {
         ...(last.notice === true ? { notice: true as const } : {}),
       };
     })();
+  const quota = value.quota === undefined || value.quota === null ? undefined : (() => {
+    if (!isRoomQuotaSummary(value.quota)) throw new HttpError(400, 'The room quota summary is invalid.');
+    return value.quota;
+  })();
   return {
     roomId,
     name,
@@ -692,6 +716,7 @@ function validateRoom(value: unknown): RoomSnapshot {
     ticketCount: typeof value.ticketCount === 'number' ? value.ticketCount : 0,
     lastMessage,
     updatedAt: typeof value.updatedAt === 'number' ? value.updatedAt : Date.now(),
+    ...(quota ? { quota } : {}),
   };
 }
 
@@ -820,7 +845,8 @@ function applyEvent(nodeId: string, event: HubSyncEvent, pushJobs: ApprovalPushJ
       ensureRoom(nodeId, room.roomId);
       db.prepare(`
         UPDATE rooms SET name = ?, created_at = ?, notify = ?, owner = ?, lead_handle = ?,
-          message_count = ?, doc_count = ?, ticket_count = ?, last_message_json = ?, updated_at = ?
+          message_count = ?, doc_count = ?, ticket_count = ?, last_message_json = ?,
+          quota_json = ?, updated_at = ?
         WHERE node_id = ? AND room_id = ?
       `).run(
         room.name,
@@ -832,6 +858,7 @@ function applyEvent(nodeId: string, event: HubSyncEvent, pushJobs: ApprovalPushJ
         room.docCount,
         room.ticketCount,
         room.lastMessage ? JSON.stringify(room.lastMessage) : null,
+        room.quota ? JSON.stringify(room.quota) : null,
         room.updatedAt,
         nodeId,
         room.roomId,
