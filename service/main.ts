@@ -670,14 +670,34 @@ async function ensureDirs(): Promise<void> {
   await fs.mkdir(MESSAGES_DIR, { recursive: true });
 }
 
+// The quota snapshot is also persisted synchronously from places that do not
+// read the room store. Keep the current room ids in memory so the snapshot can
+// list every room without another async read; session ids and room names never
+// enter the snapshot.
+let knownRoomIds: string[] = [];
+
+function rememberRoomIds(store: Store): void {
+  const next = store.rooms.map((room) => room.id);
+  const changed = next.length !== knownRoomIds.length
+    || next.some((id, index) => id !== knownRoomIds[index]);
+  if (changed) knownRoomIds = next;
+}
+
 async function readStore(): Promise<Store> {
   try {
     const raw = await fs.readFile(ROOMS_FILE, 'utf8');
     const parsed = JSON.parse(raw) as Store;
-    if (!parsed || parsed.v !== VERSION || !Array.isArray(parsed.rooms)) return emptyStore();
+    if (!parsed || parsed.v !== VERSION || !Array.isArray(parsed.rooms)) {
+      knownRoomIds = [];
+      return emptyStore();
+    }
+    rememberRoomIds(parsed);
     return parsed;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return emptyStore();
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      knownRoomIds = [];
+      return emptyStore();
+    }
     throw error;
   }
 }
@@ -687,6 +707,8 @@ async function writeStore(store: Store): Promise<void> {
   const tmp = `${ROOMS_FILE}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
   await fs.writeFile(tmp, JSON.stringify(store, null, 2), 'utf8');
   await fs.rename(tmp, ROOMS_FILE);
+  rememberRoomIds(store);
+  scheduleSave();
 }
 
 async function acquireLock(): Promise<void> {
@@ -1318,7 +1340,9 @@ function flushWakeState(): Promise<void> {
   // a later mutation (the queue notice and its dedupe record are separate
   // updates), and writing it last would silently drop that record.
   saveChain = saveChain.then(async () => {
-    pruneHostPromptEvents(Date.now());
+    const now = Date.now();
+    pruneHostPromptEvents(now);
+    wakeState.quota = quotaSnapshotFor({ now });
     const payload = JSON.stringify(wakeState, null, 2);
     await ensureDirs();
     const tmp = `${WAKE_FILE}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
@@ -1867,7 +1891,7 @@ function armWake(
   sessionId: string,
   delay: number,
   kind: WakeKind,
-  options: { roomBlocked?: boolean; hostBlocked?: boolean } = {},
+  options: { roomBlocked?: boolean; hostBlocked?: boolean; dueAt?: number } = {},
 ): void {
   const existing = wakeTimers.get(sessionId);
   const wait = Math.max(0, delay);
@@ -1890,14 +1914,15 @@ function armWake(
     }
     clearTimeout(existing.timer);
   }
+  const dueAt = options.dueAt ?? (Date.now() + wait);
   const timer = setTimeout(() => {
     wakeTimers.delete(sessionId);
     void deliverWake(sessionId, { hintKind: kind });
-  }, wait);
+  }, Math.max(0, dueAt - Date.now()));
   timer.unref?.();
   wakeTimers.set(sessionId, {
     timer,
-    dueAt: Date.now() + wait,
+    dueAt,
     kind,
     ...(options.roomBlocked ? { roomBlocked: true } : {}),
     ...(options.hostBlocked ? { hostBlocked: true } : {}),
@@ -1946,6 +1971,206 @@ function roomHasPending(roomId: string): boolean {
     if (Array.isArray(refs) && refs.some((ref) => ref.roomId === roomId)) return true;
   }
   return false;
+}
+
+// ---------------------------------------------------------------------------
+// Quota snapshot (desensitized counts, times and state enums only)
+//
+// Single source for the panel/plugin views and the wake prompt tail: derived
+// from the hourly budget view, the host sliding-window ledger, pending refs and
+// effective limits. It must never carry a session id, room name, message body or
+// path; the persisted copy lives in wake-state.json as `quota`.
+
+const QUOTA_GUIDANCE_TEXT = '紧急事项可改为直接私聊对方负责人，非紧急等待自动重试；房间保留工单/文档记录。';
+
+function makeQuotaPool(used: number, limit: number): QuotaPool {
+  const safeUsed = Math.max(0, Math.floor(Number(used) || 0));
+  const safeLimit = Math.max(0, Math.floor(Number(limit) || 0));
+  const remaining = safeLimit > 0 ? Math.max(0, safeLimit - safeUsed) : 0;
+  const percent = safeLimit > 0 ? Math.min(100, Math.round((safeUsed / safeLimit) * 100)) : 0;
+  return {
+    used: safeUsed,
+    limit: safeLimit,
+    remaining,
+    percent,
+    full: safeLimit > 0 && safeUsed >= safeLimit,
+  };
+}
+
+function quotaSnapshotFor(options: {
+  roomIds?: string[];
+  excludePending?: { sessionId: string; keys: Set<string> };
+  now?: number;
+} = {}): QuotaSnapshot {
+  const now = options.now ?? Date.now();
+  const view = budgetView();
+  const host = hostPromptView(now);
+  const rawWarn = Number(wakeState.limits?.quotaWarnPercent);
+  const warnPercent = Number.isInteger(rawWarn) && rawWarn >= 1 && rawWarn <= 100
+    ? rawWarn
+    : QUOTA_WARN_PERCENT;
+  const scope = options.roomIds ? new Set(options.roomIds) : null;
+  const exclude = options.excludePending;
+
+  type RoomQueue = {
+    mentions: number;
+    nextAt: number | null;
+    reasons: Set<string>;
+    hostReason: boolean;
+  };
+  const roomQueues = new Map<string, RoomQueue>();
+  let queuedMentions = 0;
+  let queuedNextAt: number | null = null;
+  let queuedHostReason = false;
+
+  for (const [sessionId, refs] of Object.entries(wakeState.pending ?? {})) {
+    if (!Array.isArray(refs)) continue;
+    for (const ref of refs) {
+      if (!ref || typeof ref.roomId !== 'string') continue;
+      if (scope && !scope.has(ref.roomId)) continue;
+      if (exclude && exclude.sessionId === sessionId && exclude.keys.has(`${ref.roomId}|${ref.id}`)) continue;
+      const timerDue = wakeTimers.get(sessionId)?.dueAt ?? null;
+      const isHostReason = ref.reason === 'host-limit';
+      if (isHostReason) queuedHostReason = true;
+      let nextAt: number | null;
+      if (isHostReason) nextAt = host.nextAt ?? timerDue;
+      else if (timerDue !== null) nextAt = timerDue;
+      else if (!ref.hold) nextAt = view.resetAt;
+      else nextAt = null;
+      queuedMentions += 1;
+      if (nextAt !== null) {
+        queuedNextAt = queuedNextAt === null ? nextAt : Math.min(queuedNextAt, nextAt);
+      }
+      let entry = roomQueues.get(ref.roomId);
+      if (!entry) {
+        entry = { mentions: 0, nextAt: null, reasons: new Set(), hostReason: false };
+        roomQueues.set(ref.roomId, entry);
+      }
+      entry.mentions += 1;
+      if (ref.reason) entry.reasons.add(ref.reason);
+      if (isHostReason) entry.hostReason = true;
+      if (nextAt !== null) {
+        entry.nextAt = entry.nextAt === null ? nextAt : Math.min(entry.nextAt, nextAt);
+      }
+    }
+  }
+
+  const roomIds = new Set<string>();
+  for (const id of knownRoomIds) roomIds.add(id);
+  for (const id of Object.keys(view.agentRooms?.used ?? {})) roomIds.add(id);
+  for (const id of roomQueues.keys()) roomIds.add(id);
+  if (scope) {
+    for (const id of [...roomIds]) if (!scope.has(id)) roomIds.delete(id);
+  }
+
+  const rooms: NonNullable<QuotaSnapshot['rooms']> = {};
+  const roomEntries: NonNullable<QuotaSnapshot['rooms']>[string][] = [];
+  for (const roomId of [...roomIds].sort()) {
+    const roomUsed = Math.max(0, Math.floor(Number(view.agentRooms?.used?.[roomId]) || 0));
+    const agentPool = makeQuotaPool(roomUsed, view.agentRooms.limit);
+    const queuedRoom = roomQueues.get(roomId);
+    const reasons = [...(queuedRoom?.reasons ?? [])].sort();
+    const mentions = queuedRoom?.mentions ?? 0;
+    let level: 'ok' | 'warn' | 'full' | 'host-limit' = 'ok';
+    if (queuedRoom?.hostReason || (host.limited && mentions > 0)) level = 'host-limit';
+    else if (agentPool.full) level = 'full';
+    else if (agentPool.limit > 0 && roomUsed * 100 >= warnPercent * agentPool.limit) level = 'warn';
+    else if (mentions > 0) level = 'warn';
+    const entry = {
+      roomId,
+      agent: agentPool,
+      queued: {
+        mentions,
+        nextAt: queuedRoom?.nextAt ?? null,
+        reasons,
+      },
+      level,
+    };
+    rooms[roomId] = entry;
+    roomEntries.push(entry);
+  }
+
+  const pools = {
+    agent: makeQuotaPool(view.agent.used, view.agent.limit),
+    human: makeQuotaPool(view.human.used, view.human.limit),
+    force: makeQuotaPool(view.force.used, view.force.limit),
+    total: { used: Math.max(0, Math.floor(view.total.used)), limit: Math.max(0, Math.floor(view.total.limit)) },
+  };
+  const queuedHostLimited = queuedHostReason || host.limited;
+  const poolFull = pools.agent.full || pools.human.full || pools.force.full;
+  const poolWarn = [pools.agent, pools.human, pools.force]
+    .some((pool) => pool.limit > 0 && pool.used * 100 >= warnPercent * pool.limit);
+  const hostWarn = host.limit > 0 && host.used * 100 >= warnPercent * host.limit;
+  const roomFull = roomEntries.some((entry) => entry.level === 'full');
+  const roomWarn = roomEntries.some((entry) => entry.level === 'warn' || entry.level === 'host-limit');
+
+  let overallLevel: 'ok' | 'warn' | 'full' | 'host-limit' = 'ok';
+  if (host.limited || queuedHostLimited) overallLevel = 'host-limit';
+  else if (poolFull || roomFull) overallLevel = 'full';
+  else if (poolWarn || hostWarn || roomWarn || queuedMentions > 0) overallLevel = 'warn';
+
+  let guidanceLevel: 'normal' | 'near-limit' | 'limited';
+  if (overallLevel === 'host-limit' || overallLevel === 'full') guidanceLevel = 'limited';
+  else if (overallLevel === 'warn' || queuedMentions > 0) guidanceLevel = 'near-limit';
+  else guidanceLevel = 'normal';
+  const guidanceText = guidanceLevel === 'normal' ? null : QUOTA_GUIDANCE_TEXT;
+
+  return {
+    asOf: now,
+    warnPercent,
+    hostPrompt: {
+      used: host.used,
+      limit: host.limit,
+      windowMs: host.windowMs,
+      remaining: Math.max(0, host.limit - host.used),
+      nextAt: host.nextAt,
+      resetAt: host.resetAt,
+      limited: host.limited,
+      observedLimitAt: host.observedLimitAt,
+    },
+    pools,
+    rooms,
+    overallLevel,
+    queued: {
+      mentions: queuedMentions,
+      nextAt: queuedNextAt,
+      hostLimited: queuedHostLimited,
+    },
+    guidance: {
+      level: guidanceLevel,
+      text: guidanceText,
+    },
+  };
+}
+
+function quotaPromptTail(snapshot: QuotaSnapshot, roomId: string | undefined): string[] {
+  const host = snapshot.hostPrompt;
+  const hostSuffix = host.limited && host.nextAt !== null
+    ? `（最早 ${formatNoticeClock(host.nextAt)} 自动重试）`
+    : '';
+  const roomPool = roomId && snapshot.rooms?.[roomId]
+    ? snapshot.rooms[roomId].agent
+    : makeQuotaPool(roomId ? roomAgentUsed(roomId) : 0, WAKE_ROOM_LIMIT);
+  const lines = [
+    `唤醒额度：宿主 ${host.used}/${host.limit}${hostSuffix} · agent ${snapshot.pools.agent.used}/${snapshot.pools.agent.limit} · human ${snapshot.pools.human.used}/${snapshot.pools.human.limit} · force ${snapshot.pools.force.used}/${snapshot.pools.force.limit} · 本房 ${roomPool.used}/${roomPool.limit}；排队 ${snapshot.queued.mentions}。`,
+  ];
+  if (snapshot.guidance.text) lines.push(snapshot.guidance.text);
+  return lines;
+}
+
+function quotaSignature(snapshot: QuotaSnapshot): string {
+  const { asOf: _asOf, ...rest } = snapshot;
+  return JSON.stringify(rest);
+}
+
+// The poll loop refreshes the persisted snapshot so the plugin reading
+// wake-state.json sees window slides and queue changes without a new wake.
+// The file is only written when something other than asOf changed.
+function syncQuotaSnapshot(now = Date.now()): void {
+  const next = quotaSnapshotFor({ now });
+  const previous = wakeState.quota;
+  wakeState.quota = next;
+  if (!previous || quotaSignature(previous) !== quotaSignature(next)) scheduleSave();
 }
 
 function noticeText(input: {
@@ -2284,6 +2509,7 @@ function scheduleWake(room: Room, message: Message): void {
 
 function composeWake(
   groups: { room: Room; member: Member; messages: Message[] }[],
+  sessionId?: string,
 ): string {
   const lines = ['[Agent Rooms] You have new messages in a shared room.'];
   for (const group of groups) {
@@ -2303,7 +2529,18 @@ function composeWake(
   }
   lines.push('');
   lines.push('Answer in the room, not in this chat; this is only the notification.');
-  return lines.join('\n').slice(0, MAX_PROMPT_CHARS);
+  // M3: truncate the body by the existing limit first, then append the quota
+  // tail (at most two lines) without shrinking that body.
+  const body = lines.join('\n').slice(0, MAX_PROMPT_CHARS);
+  const excludePending = sessionId
+    ? {
+      sessionId,
+      keys: new Set(groups.flatMap((group) => group.messages).map((message) => `${message.roomId}|${message.id}`)),
+    }
+    : undefined;
+  const snapshot = quotaSnapshotFor({ ...(excludePending ? { excludePending } : {}) });
+  const tail = quotaPromptTail(snapshot, groups[0]?.room.id);
+  return `${body}\n\n${tail.join('\n')}`;
 }
 
 // The guest host answers a send before the target has necessarily taken the
@@ -2626,6 +2863,7 @@ async function deliverWake(
       scheduleSave();
       armWake(sessionId, hostWaitDelay(armAt), kind, {
         hostBlocked: true,
+        dueAt: armAt,
         ...(roomBlockedGroups.length ? { roomBlocked: true } : {}),
       });
       await flushWakeState();
@@ -2666,7 +2904,7 @@ async function deliverWake(
       roomBudgetRooms = [];
       const nextAt = hostPromptRetryAt(Date.now()) ?? Date.now() + HOST_PROMPT_PROBE_BASE_MS;
       const hostNotice = await queueHostLimitGroups(sessionId, sendGroups, kind, nextAt);
-      armWake(sessionId, hostWaitDelay(nextAt), kind, { hostBlocked: true });
+      armWake(sessionId, hostWaitDelay(nextAt), kind, { hostBlocked: true, dueAt: nextAt });
       await flushWakeState();
       return {
         status: 'queued',
@@ -2682,7 +2920,7 @@ async function deliverWake(
     // leave idle). A busy target already has a run; its prompt queues, and a
     // status that stays busy proves nothing either way.
     const before = await host.sessions.status(sessionId).catch(() => null);
-    const prompt = composeWake(sendGroups);
+    const prompt = composeWake(sendGroups, sessionId);
     await sendHostPrompt(sessionId, prompt);
     settleHostPrompt(hostReservation, 'accepted');
     hostReservation = null;
@@ -2810,6 +3048,7 @@ async function deliverWake(
         }
         armWake(sessionId, hostWaitDelay(armAt), budgetKind, {
           hostBlocked: true,
+          dueAt: armAt,
           ...(roomBlockedGroups.length ? { roomBlocked: true } : {}),
         });
         await flushWakeState();
@@ -3052,9 +3291,12 @@ async function pendingView(resetAt: number): Promise<WakePendingView[]> {
 
 async function wakeView() {
   const view = budgetView();
+  const quota = quotaSnapshotFor();
+  wakeState.quota = quota;
   return {
     ...view,
     hostPrompt: hostPromptView(),
+    quota,
     pending: await pendingView(view.resetAt),
     metrics: metricsView(),
   };
@@ -3237,6 +3479,7 @@ async function scan(): Promise<void> {
       if (fresh.some((message) => !message.silent || message.notice === true)) newMessages = true;
     }
     if (cursorsChanged) await flushWakeState();
+    syncQuotaSnapshot();
     if (newMessages) {
       // One event per scan: the panel reloads the thread on it, and this stays
       // inside the host's 30-events-per-second cap for a burst.
@@ -4907,9 +5150,22 @@ function hubRoomIds(match: RegExpMatchArray): { nodeId: string; roomId: string }
   };
 }
 
+async function quotaAnswer(url: URL): Promise<QuotaSnapshot> {
+  const store = await readStore();
+  const requested = (url.searchParams.get('room') ?? '').trim();
+  let scoped: string[] | undefined;
+  if (requested) {
+    const room = findRoom(store, requested) ?? store.rooms.find((entry) => entry.id === requested);
+    if (!room) throw new HttpError(404, 'Room not found.');
+    scoped = [room.id];
+  }
+  return quotaSnapshotFor({ ...(scoped ? { roomIds: scoped } : {}), now: Date.now() });
+}
+
 async function route(method: string, url: URL, body: string): Promise<JsonValue> {
   const pathname = url.pathname;
   if (pathname === '/state' && method === 'GET') return stateAnswer();
+  if (pathname === '/quota' && method === 'GET') return quotaAnswer(url);
 
   // Remote Hub administration. The panel only ever sees these loopback routes;
   // the admin token stays in hub-admin.json and is added by this service.

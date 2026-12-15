@@ -2045,14 +2045,27 @@ var defaultWakeState = () => ({
 async function ensureDirs() {
   await fs3.mkdir(MESSAGES_DIR, { recursive: true });
 }
+var knownRoomIds = [];
+function rememberRoomIds(store) {
+  const next = store.rooms.map((room) => room.id);
+  const changed = next.length !== knownRoomIds.length || next.some((id, index) => id !== knownRoomIds[index]);
+  if (changed) knownRoomIds = next;
+}
 async function readStore() {
   try {
     const raw = await fs3.readFile(ROOMS_FILE, "utf8");
     const parsed = JSON.parse(raw);
-    if (!parsed || parsed.v !== VERSION || !Array.isArray(parsed.rooms)) return emptyStore();
+    if (!parsed || parsed.v !== VERSION || !Array.isArray(parsed.rooms)) {
+      knownRoomIds = [];
+      return emptyStore();
+    }
+    rememberRoomIds(parsed);
     return parsed;
   } catch (error) {
-    if (error?.code === "ENOENT") return emptyStore();
+    if (error?.code === "ENOENT") {
+      knownRoomIds = [];
+      return emptyStore();
+    }
     throw error;
   }
 }
@@ -2061,6 +2074,8 @@ async function writeStore(store) {
   const tmp = `${ROOMS_FILE}.${process.pid}.${randomBytes3(4).toString("hex")}.tmp`;
   await fs3.writeFile(tmp, JSON.stringify(store, null, 2), "utf8");
   await fs3.rename(tmp, ROOMS_FILE);
+  rememberRoomIds(store);
+  scheduleSave();
 }
 async function acquireLock() {
   await ensureDirs();
@@ -2559,7 +2574,9 @@ var saveChain = Promise.resolve();
 var saveTimer = null;
 function flushWakeState() {
   saveChain = saveChain.then(async () => {
-    pruneHostPromptEvents(Date.now());
+    const now = Date.now();
+    pruneHostPromptEvents(now);
+    wakeState.quota = quotaSnapshotFor({ now });
     const payload = JSON.stringify(wakeState, null, 2);
     await ensureDirs();
     const tmp = `${WAKE_FILE}.${process.pid}.${randomBytes3(4).toString("hex")}.tmp`;
@@ -2999,14 +3016,15 @@ function armWake(sessionId, delay, kind, options = {}) {
     }
     clearTimeout(existing.timer);
   }
+  const dueAt = options.dueAt ?? Date.now() + wait;
   const timer = setTimeout(() => {
     wakeTimers.delete(sessionId);
     void deliverWake(sessionId, { hintKind: kind });
-  }, wait);
+  }, Math.max(0, dueAt - Date.now()));
   timer.unref?.();
   wakeTimers.set(sessionId, {
     timer,
-    dueAt: Date.now() + wait,
+    dueAt,
     kind,
     ...options.roomBlocked ? { roomBlocked: true } : {},
     ...options.hostBlocked ? { hostBlocked: true } : {}
@@ -3038,6 +3056,164 @@ function roomHasPending(roomId) {
     if (Array.isArray(refs) && refs.some((ref) => ref.roomId === roomId)) return true;
   }
   return false;
+}
+var QUOTA_GUIDANCE_TEXT = "\u7D27\u6025\u4E8B\u9879\u53EF\u6539\u4E3A\u76F4\u63A5\u79C1\u804A\u5BF9\u65B9\u8D1F\u8D23\u4EBA\uFF0C\u975E\u7D27\u6025\u7B49\u5F85\u81EA\u52A8\u91CD\u8BD5\uFF1B\u623F\u95F4\u4FDD\u7559\u5DE5\u5355/\u6587\u6863\u8BB0\u5F55\u3002";
+function makeQuotaPool(used, limit) {
+  const safeUsed = Math.max(0, Math.floor(Number(used) || 0));
+  const safeLimit = Math.max(0, Math.floor(Number(limit) || 0));
+  const remaining = safeLimit > 0 ? Math.max(0, safeLimit - safeUsed) : 0;
+  const percent = safeLimit > 0 ? Math.min(100, Math.round(safeUsed / safeLimit * 100)) : 0;
+  return {
+    used: safeUsed,
+    limit: safeLimit,
+    remaining,
+    percent,
+    full: safeLimit > 0 && safeUsed >= safeLimit
+  };
+}
+function quotaSnapshotFor(options = {}) {
+  const now = options.now ?? Date.now();
+  const view = budgetView();
+  const host2 = hostPromptView(now);
+  const rawWarn = Number(wakeState.limits?.quotaWarnPercent);
+  const warnPercent = Number.isInteger(rawWarn) && rawWarn >= 1 && rawWarn <= 100 ? rawWarn : QUOTA_WARN_PERCENT;
+  const scope = options.roomIds ? new Set(options.roomIds) : null;
+  const exclude = options.excludePending;
+  const roomQueues = /* @__PURE__ */ new Map();
+  let queuedMentions = 0;
+  let queuedNextAt = null;
+  let queuedHostReason = false;
+  for (const [sessionId, refs] of Object.entries(wakeState.pending ?? {})) {
+    if (!Array.isArray(refs)) continue;
+    for (const ref of refs) {
+      if (!ref || typeof ref.roomId !== "string") continue;
+      if (scope && !scope.has(ref.roomId)) continue;
+      if (exclude && exclude.sessionId === sessionId && exclude.keys.has(`${ref.roomId}|${ref.id}`)) continue;
+      const timerDue = wakeTimers.get(sessionId)?.dueAt ?? null;
+      const isHostReason = ref.reason === "host-limit";
+      if (isHostReason) queuedHostReason = true;
+      let nextAt;
+      if (isHostReason) nextAt = host2.nextAt ?? timerDue;
+      else if (timerDue !== null) nextAt = timerDue;
+      else if (!ref.hold) nextAt = view.resetAt;
+      else nextAt = null;
+      queuedMentions += 1;
+      if (nextAt !== null) {
+        queuedNextAt = queuedNextAt === null ? nextAt : Math.min(queuedNextAt, nextAt);
+      }
+      let entry = roomQueues.get(ref.roomId);
+      if (!entry) {
+        entry = { mentions: 0, nextAt: null, reasons: /* @__PURE__ */ new Set(), hostReason: false };
+        roomQueues.set(ref.roomId, entry);
+      }
+      entry.mentions += 1;
+      if (ref.reason) entry.reasons.add(ref.reason);
+      if (isHostReason) entry.hostReason = true;
+      if (nextAt !== null) {
+        entry.nextAt = entry.nextAt === null ? nextAt : Math.min(entry.nextAt, nextAt);
+      }
+    }
+  }
+  const roomIds = /* @__PURE__ */ new Set();
+  for (const id of knownRoomIds) roomIds.add(id);
+  for (const id of Object.keys(view.agentRooms?.used ?? {})) roomIds.add(id);
+  for (const id of roomQueues.keys()) roomIds.add(id);
+  if (scope) {
+    for (const id of [...roomIds]) if (!scope.has(id)) roomIds.delete(id);
+  }
+  const rooms = {};
+  const roomEntries = [];
+  for (const roomId of [...roomIds].sort()) {
+    const roomUsed = Math.max(0, Math.floor(Number(view.agentRooms?.used?.[roomId]) || 0));
+    const agentPool = makeQuotaPool(roomUsed, view.agentRooms.limit);
+    const queuedRoom = roomQueues.get(roomId);
+    const reasons = [...queuedRoom?.reasons ?? []].sort();
+    const mentions = queuedRoom?.mentions ?? 0;
+    let level = "ok";
+    if (queuedRoom?.hostReason || host2.limited && mentions > 0) level = "host-limit";
+    else if (agentPool.full) level = "full";
+    else if (agentPool.limit > 0 && roomUsed * 100 >= warnPercent * agentPool.limit) level = "warn";
+    else if (mentions > 0) level = "warn";
+    const entry = {
+      roomId,
+      agent: agentPool,
+      queued: {
+        mentions,
+        nextAt: queuedRoom?.nextAt ?? null,
+        reasons
+      },
+      level
+    };
+    rooms[roomId] = entry;
+    roomEntries.push(entry);
+  }
+  const pools = {
+    agent: makeQuotaPool(view.agent.used, view.agent.limit),
+    human: makeQuotaPool(view.human.used, view.human.limit),
+    force: makeQuotaPool(view.force.used, view.force.limit),
+    total: { used: Math.max(0, Math.floor(view.total.used)), limit: Math.max(0, Math.floor(view.total.limit)) }
+  };
+  const queuedHostLimited = queuedHostReason || host2.limited;
+  const poolFull = pools.agent.full || pools.human.full || pools.force.full;
+  const poolWarn = [pools.agent, pools.human, pools.force].some((pool) => pool.limit > 0 && pool.used * 100 >= warnPercent * pool.limit);
+  const hostWarn = host2.limit > 0 && host2.used * 100 >= warnPercent * host2.limit;
+  const roomFull = roomEntries.some((entry) => entry.level === "full");
+  const roomWarn = roomEntries.some((entry) => entry.level === "warn" || entry.level === "host-limit");
+  let overallLevel = "ok";
+  if (host2.limited || queuedHostLimited) overallLevel = "host-limit";
+  else if (poolFull || roomFull) overallLevel = "full";
+  else if (poolWarn || hostWarn || roomWarn || queuedMentions > 0) overallLevel = "warn";
+  let guidanceLevel;
+  if (overallLevel === "host-limit" || overallLevel === "full") guidanceLevel = "limited";
+  else if (overallLevel === "warn" || queuedMentions > 0) guidanceLevel = "near-limit";
+  else guidanceLevel = "normal";
+  const guidanceText = guidanceLevel === "normal" ? null : QUOTA_GUIDANCE_TEXT;
+  return {
+    asOf: now,
+    warnPercent,
+    hostPrompt: {
+      used: host2.used,
+      limit: host2.limit,
+      windowMs: host2.windowMs,
+      remaining: Math.max(0, host2.limit - host2.used),
+      nextAt: host2.nextAt,
+      resetAt: host2.resetAt,
+      limited: host2.limited,
+      observedLimitAt: host2.observedLimitAt
+    },
+    pools,
+    rooms,
+    overallLevel,
+    queued: {
+      mentions: queuedMentions,
+      nextAt: queuedNextAt,
+      hostLimited: queuedHostLimited
+    },
+    guidance: {
+      level: guidanceLevel,
+      text: guidanceText
+    }
+  };
+}
+function quotaPromptTail(snapshot, roomId) {
+  const host2 = snapshot.hostPrompt;
+  const hostSuffix = host2.limited && host2.nextAt !== null ? `\uFF08\u6700\u65E9 ${formatNoticeClock(host2.nextAt)} \u81EA\u52A8\u91CD\u8BD5\uFF09` : "";
+  const roomPool = roomId && snapshot.rooms?.[roomId] ? snapshot.rooms[roomId].agent : makeQuotaPool(roomId ? roomAgentUsed(roomId) : 0, WAKE_ROOM_LIMIT);
+  const lines = [
+    `\u5524\u9192\u989D\u5EA6\uFF1A\u5BBF\u4E3B ${host2.used}/${host2.limit}${hostSuffix} \xB7 agent ${snapshot.pools.agent.used}/${snapshot.pools.agent.limit} \xB7 human ${snapshot.pools.human.used}/${snapshot.pools.human.limit} \xB7 force ${snapshot.pools.force.used}/${snapshot.pools.force.limit} \xB7 \u672C\u623F ${roomPool.used}/${roomPool.limit}\uFF1B\u6392\u961F ${snapshot.queued.mentions}\u3002`
+  ];
+  if (snapshot.guidance.text) lines.push(snapshot.guidance.text);
+  return lines;
+}
+function quotaSignature(snapshot) {
+  const { asOf: _asOf, ...rest } = snapshot;
+  return JSON.stringify(rest);
+}
+function syncQuotaSnapshot(now = Date.now()) {
+  const next = quotaSnapshotFor({ now });
+  const previous = wakeState.quota;
+  wakeState.quota = next;
+  if (!previous || quotaSignature(previous) !== quotaSignature(next)) scheduleSave();
 }
 function noticeText(input) {
   const who = input.handles.length ? input.handles.join("\u3001") : "\u6709\u6210\u5458";
@@ -3288,7 +3464,7 @@ function scheduleWake(room, message) {
     armWake(member.sessionId, delay, kind);
   }
 }
-function composeWake(groups) {
+function composeWake(groups, sessionId) {
   const lines = ["[Agent Rooms] You have new messages in a shared room."];
   for (const group of groups) {
     lines.push("");
@@ -3303,7 +3479,16 @@ function composeWake(groups) {
   }
   lines.push("");
   lines.push("Answer in the room, not in this chat; this is only the notification.");
-  return lines.join("\n").slice(0, MAX_PROMPT_CHARS);
+  const body = lines.join("\n").slice(0, MAX_PROMPT_CHARS);
+  const excludePending = sessionId ? {
+    sessionId,
+    keys: new Set(groups.flatMap((group) => group.messages).map((message) => `${message.roomId}|${message.id}`))
+  } : void 0;
+  const snapshot = quotaSnapshotFor({ ...excludePending ? { excludePending } : {} });
+  const tail = quotaPromptTail(snapshot, groups[0]?.room.id);
+  return `${body}
+
+${tail.join("\n")}`;
 }
 async function waitForWakeStart(sessionId) {
   const deadline = Date.now() + WAKE_RECEIPT_TIMEOUT_MS;
@@ -3555,6 +3740,7 @@ async function deliverWake(sessionId, options = {}) {
       scheduleSave();
       armWake(sessionId, hostWaitDelay(armAt), kind, {
         hostBlocked: true,
+        dueAt: armAt,
         ...roomBlockedGroups.length ? { roomBlocked: true } : {}
       });
       await flushWakeState();
@@ -3589,7 +3775,7 @@ async function deliverWake(sessionId, options = {}) {
       roomBudgetRooms = [];
       const nextAt = hostPromptRetryAt(Date.now()) ?? Date.now() + HOST_PROMPT_PROBE_BASE_MS;
       const hostNotice = await queueHostLimitGroups(sessionId, sendGroups, kind, nextAt);
-      armWake(sessionId, hostWaitDelay(nextAt), kind, { hostBlocked: true });
+      armWake(sessionId, hostWaitDelay(nextAt), kind, { hostBlocked: true, dueAt: nextAt });
       await flushWakeState();
       return {
         status: "queued",
@@ -3602,7 +3788,7 @@ async function deliverWake(sessionId, options = {}) {
       };
     }
     const before = await host.sessions.status(sessionId).catch(() => null);
-    const prompt = composeWake(sendGroups);
+    const prompt = composeWake(sendGroups, sessionId);
     await sendHostPrompt(sessionId, prompt);
     settleHostPrompt(hostReservation, "accepted");
     hostReservation = null;
@@ -3715,6 +3901,7 @@ async function deliverWake(sessionId, options = {}) {
         }
         armWake(sessionId, hostWaitDelay(armAt), budgetKind, {
           hostBlocked: true,
+          dueAt: armAt,
           ...roomBlockedGroups.length ? { roomBlocked: true } : {}
         });
         await flushWakeState();
@@ -3915,9 +4102,12 @@ async function pendingView(resetAt) {
 }
 async function wakeView() {
   const view = budgetView();
+  const quota = quotaSnapshotFor();
+  wakeState.quota = quota;
   return {
     ...view,
     hostPrompt: hostPromptView(),
+    quota,
     pending: await pendingView(view.resetAt),
     metrics: metricsView()
   };
@@ -4071,6 +4261,7 @@ async function scan() {
       if (fresh.some((message) => !message.silent || message.notice === true)) newMessages = true;
     }
     if (cursorsChanged) await flushWakeState();
+    syncQuotaSnapshot();
     if (newMessages) {
       void emit("message", { roomIds: store.rooms.map((room) => room.id), at: Date.now() });
     }
@@ -5468,9 +5659,21 @@ function hubRoomIds(match) {
     roomId: hubPathPart(match[2], "room id")
   };
 }
+async function quotaAnswer(url) {
+  const store = await readStore();
+  const requested = (url.searchParams.get("room") ?? "").trim();
+  let scoped;
+  if (requested) {
+    const room = findRoom(store, requested) ?? store.rooms.find((entry) => entry.id === requested);
+    if (!room) throw new HttpError(404, "Room not found.");
+    scoped = [room.id];
+  }
+  return quotaSnapshotFor({ ...scoped ? { roomIds: scoped } : {}, now: Date.now() });
+}
 async function route(method, url, body) {
   const pathname = url.pathname;
   if (pathname === "/state" && method === "GET") return stateAnswer();
+  if (pathname === "/quota" && method === "GET") return quotaAnswer(url);
   if (pathname === "/hub/admin/status" && method === "GET") return hubRoute(hubAdminStatus(DATA_DIR));
   if (pathname === "/hub/admin/test" && method === "POST") {
     const input = parseJson(body);

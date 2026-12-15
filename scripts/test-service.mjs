@@ -249,6 +249,31 @@ const main = async () => {
         limited: false,
         observedLimitAt: null,
       });
+      assert.ok(wake.quota && Number.isFinite(wake.quota.asOf), 'missing quota snapshot in /state');
+      assert.deepEqual({ ...wake.quota, asOf: 0 }, {
+        asOf: 0,
+        warnPercent: 80,
+        hostPrompt: {
+          used: 0,
+          limit: 60,
+          windowMs: 3_600_000,
+          remaining: 60,
+          nextAt: null,
+          resetAt: null,
+          limited: false,
+          observedLimitAt: null,
+        },
+        pools: {
+          agent: { used: 0, limit: 100, remaining: 100, percent: 0, full: false },
+          human: { used: 0, limit: 10, remaining: 10, percent: 0, full: false },
+          force: { used: 0, limit: 10, remaining: 10, percent: 0, full: false },
+          total: { used: 0, limit: 120 },
+        },
+        rooms: {},
+        overallLevel: 'ok',
+        queued: { mentions: 0, nextAt: null, hostLimited: false },
+        guidance: { level: 'normal', text: null },
+      });
       assert.deepEqual(wake.pending, []);
       assert.ok(Number.isFinite(wake.resetAt) && wake.resetAt > Date.now(), `unexpected resetAt: ${wake.resetAt}`);
       assert.ok(Array.isArray(response.json?.leads), 'missing leads in /state');
@@ -809,6 +834,32 @@ const main = async () => {
       assert.equal(typeof response.json?.error, 'string', `expected JSON error body, got ${response.text}`);
     });
 
+    await check('GET /quota is read-only, desensitized, and scoped to one room when asked', async () => {
+      const beforeCalls = dummy.calls.length;
+      const state = await api('GET', '/state');
+      assertStatus(state, 200);
+      const wakeQuota = state.json?.wake?.quota;
+      assert.ok(wakeQuota && Number.isFinite(wakeQuota.asOf), '/state has no wake.quota');
+      const quota = await api('GET', '/quota');
+      assertStatus(quota, 200);
+      assert.deepEqual({ ...quota.json, asOf: 0 }, { ...wakeQuota, asOf: 0 });
+      assert.equal(JSON.stringify(quota.json).includes('ses_'), false, 'GET /quota leaked a session id');
+      assert.equal(JSON.stringify(quota.json).includes(TOKEN), false, 'GET /quota leaked the service token');
+      assert.ok(quota.json?.rooms && Object.keys(quota.json.rooms).length >= 1, 'GET /quota has no room entries');
+      const scoped = await api('GET', `/quota?room=${encodeURIComponent(roomId())}`);
+      assertStatus(scoped, 200);
+      assert.deepEqual(Object.keys(scoped.json?.rooms ?? {}), [roomId()]);
+      assert.equal(JSON.stringify(scoped.json).includes('ses_'), false);
+      const missing = await api('GET', '/quota?room=r_missing');
+      assertStatus(missing, 404);
+      const noAuth = await api('GET', '/quota', { auth: false });
+      assertStatus(noAuth, 401);
+      assert.equal(dummy.calls.length, beforeCalls, 'GET /quota must not call the host');
+      const disk = JSON.parse(await fs.readFile(path.join(dataDir, 'wake-state.json'), 'utf8'));
+      assert.equal(disk.quota?.hostPrompt?.limit, 60);
+      assert.equal(disk.quota?.overallLevel, wakeQuota.overallLevel);
+    });
+
     await check('on-disk rooms.json, messages/*.jsonl and wake-state.json parse', async () => {
       const store = JSON.parse(await fs.readFile(path.join(dataDir, 'rooms.json'), 'utf8'));
       assert.equal(store.v, 1);
@@ -883,6 +934,9 @@ const main = async () => {
         assert.deepEqual(wake.hostPrompt.events.map((event) => event.outcome), ['uncertain', 'uncertain', 'uncertain']);
         assert.deepEqual(wake.hostPrompt.events.map((event) => event.kind).sort(), ['agent', 'force', 'human']);
         assert.deepEqual(wake.quotaNotices, {});
+        assert.ok(wake.quota && Number.isFinite(wake.quota.asOf), 'wake-state.json has no quota snapshot');
+        assert.deepEqual(wake.quota.pools.agent, { used: 0, limit: 100, remaining: 100, percent: 0, full: false });
+        assert.equal(JSON.stringify(wake.quota).includes('ses_'), false, 'quota snapshot must not contain session ids');
         assert.ok(wake.cursors && typeof wake.cursors === 'object', 'wake-state.json has no cursors object');
         assert.ok(Number.isFinite(wake.skipped), 'wake-state.json skipped is not a number');
       }

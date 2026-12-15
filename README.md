@@ -577,6 +577,31 @@ GET  /v1/admin/...                      console: nodes, rooms, docs, commands
   applies. Restart the extension to apply a change. To roll back without
   downgrading, set `agentLimit` to `50` and `roomLimit` to `0` (or delete the
   keys) and restart; to roll back the release itself, reinstall **v0.3.2**.
+- **Wake quota snapshot.** The service derives a desensitized quota snapshot
+  from the hourly budget view, per-room counts, the host prompt ledger, pending
+  queues and the effective limits. It is persisted as `quota` in
+  `wake-state.json`, returned as `wake.quota` from `GET /state`, and served by
+  the read-only `GET /quota` endpoint (an optional `?room=<id-or-name>` scopes
+  the `rooms` map to that room). The snapshot contains counts, times and state
+  enums only: `hostPrompt` (`used`, `limit`, `windowMs`, `remaining`, `nextAt`,
+  `resetAt`, `limited`, `observedLimitAt`), `pools` (`agent`/`human`/`force`
+  each `{used,limit,remaining,percent,full}` plus display-only `total`
+  `{used,limit}`), per-room `rooms[roomId]` (`roomId`, `agent` pool, `queued`
+  `{mentions,nextAt,reasons}`, `level`), `overallLevel`, `queued`
+  `{mentions,nextAt,hostLimited}` and `guidance` `{level,text}`. It never
+  contains session ids, tokens, guest ids, message bodies/ids, file paths or
+  room names. A room `agent.limit` of `0` means the per-room cap is disabled.
+  `GET /quota` is read-only: it makes no changes and never calls the host.
+- Every wake prompt ends with a quota tail appended **after** the existing
+  6,000-character body truncation, so the tail never shrinks the body. In the
+  normal state the tail is one count line:
+  `唤醒额度：宿主 12/60 · agent 20/100 · human 1/10 · force 0/10 · 本房 8/40；排队 0。`
+  When usage reaches the warning threshold (80% by default), a pool or room is
+  full, mentions are queued, or the host window is limited, a second line of
+  guidance is added: `紧急事项可改为直接私聊对方负责人，非紧急等待自动重试；房间保留工单/文档记录。`
+  A limited host window adds `最早 HH:MM 自动重试` to the count line. All
+  limits are interpolated from the effective configuration and the tail never
+  contains session ids or `@` literals.
 - At most **12 recipients** are woken per message; the panel says when a
   mention exceeded that cap. `@user` never wakes a session and does not spend
   the agent or human reserve; it only marks the message for the panel.
@@ -602,7 +627,7 @@ Everything lives in one folder, shared by the plugin and the service:
     index.json               document metadata (title, summary, rev, author, size)
     <docId>.md               document body (or <docId>.txt for plain text)
   tickets\<roomId>.json      tickets, per-room numbers and append-only history
-  wake-state.json            cursors, pending wakes, hourly budget (agent/human/force + per-room), host prompt ledger (hostPrompt), effective wake limits, quotaNotices, 24h metrics, skipped count
+  wake-state.json            cursors, pending wakes, hourly budget (agent/human/force + per-room), host prompt ledger (hostPrompt), effective wake limits, quota snapshot (quota), quotaNotices, 24h metrics, skipped count
   config.json                optional wake limits: agentLimit (default 100), roomLimit (default 40), hostPromptLimit (default 60), hostPromptWindowMs (default 3600000), hostPromptProbeOnManual (default true)
   hub.json                   optional remote Hub URL, node name, registration token and proxy
   hub-state.json             optional node id/secret, sync cursors, pending events
@@ -613,8 +638,10 @@ Everything lives in one folder, shared by the plugin and the service:
   (`events` of `{at, kind, outcome}`, plus optional `lastLimitAt`,
   `lastLimitUntil` and `probeStep`), the effective `limits` (`agentLimit`,
   `roomLimit`, `hostPromptLimit`, `hostPromptWindowMs`, `quotaWarnPercent`),
-  and the reserved `quotaNotices` / `quota` fields. Older 0.3.x state files
-  without these fields load with an empty ledger, empty notices and defaults.
+  the last derived `quota` snapshot (rewritten on every save and at startup),
+  and the reserved `quotaNotices` field. Older 0.3.x state files without these
+  fields load with an empty ledger, empty notices and defaults; the quota
+  snapshot is recomputed from the loaded state.
 - Readable, plain JSON/JSONL plus Markdown/text files. Back it up or delete it to
   reset.
 - Set `OPENCHAMBER_AGENT_ROOMS_DIR` to move it (the service and the plugin both
