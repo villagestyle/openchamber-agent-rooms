@@ -12,7 +12,14 @@ import {
   hostLimitSettleText,
   normalizeActivity,
   parseStatusLine,
+  QUOTA_GUIDANCE_TEXT,
   queueReasonLabel,
+  quotaAriaLabel,
+  quotaBadgeText,
+  quotaDetailModel,
+  quotaGuidanceFor,
+  quotaLevel,
+  quotaLimitDetailText,
   resolveMemberStatus,
   wakeBannerText,
   wakeFailedBannerText,
@@ -643,10 +650,190 @@ test('member card queued host-limit detail names the limit reason and next retry
   assert.equal(result.wakeBlock.action, null);
   assert.equal(result.wakeBlock.detail, '唤醒额度已满（限流） · 最早 12:30 自动重试');
   assert.equal(result.secondLine.startsWith('额度已满'), true);
+  assert.equal(result.ariaLabel.includes('最早 12:30 自动重试'), true);
+  assert.equal(result.ariaLabel.includes('不是已送达'), true);
+  assert.equal(result.tooltipTitle.includes('最早 12:30 自动重试'), true);
   const card = `${result.secondLine} ${result.wakeBlock.title} ${result.wakeBlock.detail}`;
   assert.equal(card.includes('失败'), false);
   assert.equal(card.includes('宿主拒绝'), false);
   assert.equal(card.includes('ses_'), false);
+});
+
+test('quota badge shows host, agent and room counts and crosses warn/full thresholds', () => {
+  const normal = {
+    hostUsed: 12,
+    hostLimit: 60,
+    agentUsed: 20,
+    agentLimit: 100,
+    roomUsed: 8,
+    roomLimit: 40,
+    humanUsed: 1,
+    humanLimit: 10,
+    forceUsed: 0,
+    forceLimit: 10,
+  };
+  assert.equal(
+    quotaBadgeText(normal),
+    '唤醒额度 宿主 12/60 · agent 20/100 · 本房 8/40',
+  );
+  assert.equal(quotaLevel(normal), 'ok');
+  assert.equal(quotaGuidanceFor('ok', false), '');
+  assert.equal(quotaBadgeText({ ...normal, hostUsed: 20, hostLimit: 30 }).includes('20/30'), true);
+  assert.equal(quotaBadgeText({ ...normal, hostUsed: 20, hostLimit: 30 }).includes('60'), false);
+
+  assert.equal(quotaLevel({ ...normal, hostUsed: 47 }), 'ok');
+  assert.equal(quotaLevel({ ...normal, hostUsed: 48 }), 'warn');
+  assert.equal(quotaLevel({ ...normal, agentUsed: 80 }), 'warn');
+  assert.equal(quotaLevel({ ...normal, roomUsed: 32 }), 'warn');
+  assert.equal(quotaLevel({ ...normal, hostUsed: 60 }), 'host-limit');
+  assert.equal(quotaLevel({ ...normal, hostUsed: 10, limited: true }), 'host-limit');
+  assert.equal(quotaLevel({ ...normal, forceUsed: 10 }), 'full');
+  assert.equal(quotaLevel({ ...normal, queued: 2 }), 'warn');
+  assert.equal(quotaGuidanceFor('warn', false), QUOTA_GUIDANCE_TEXT);
+  assert.equal(quotaGuidanceFor('host-limit', false), QUOTA_GUIDANCE_TEXT);
+  assert.equal(
+    QUOTA_GUIDANCE_TEXT,
+    '唤醒额度不足时：紧急事项可改为直接私聊对方负责人；非紧急等待自动重试；房间保留工单/文档记录。',
+  );
+});
+
+test('normal quota badge and detail stay free of direct-chat guidance until warn/full/queued/limited', () => {
+  const normal = {
+    hostUsed: 12,
+    hostLimit: 60,
+    agentUsed: 20,
+    agentLimit: 100,
+    roomUsed: 8,
+    roomLimit: 40,
+    humanUsed: 1,
+    humanLimit: 10,
+    forceUsed: 0,
+    forceLimit: 10,
+    hostNextAt: new Date(2026, 11, 15, 12, 30, 0).getTime(),
+    hostResetAt: new Date(2026, 11, 15, 13, 0, 0).getTime(),
+  };
+  const detail = quotaDetailModel(normal);
+  assert.equal(detail.level, 'ok');
+  assert.equal(detail.statusLabel, '');
+  assert.equal(detail.guidance, '');
+  assert.equal(detail.limitLine, '');
+  assert.equal(detail.notDelivered, false);
+  assert.equal(detail.lines.some((line) => line.label === '宿主 prompt 窗口'), true);
+  assert.equal(detail.lines.some((line) => line.value.includes('human 1/10') && line.value.includes('force 0/10')), true);
+  assert.equal(detail.lines.some((line) => line.value.includes('本房') || line.value === 'agent 8/40'), true);
+  const normalText = [
+    detail.badgeText,
+    detail.statusLabel,
+    detail.guidance,
+    detail.limitLine,
+    ...detail.lines.flatMap((line) => [line.label, line.value]),
+  ].join(' ');
+  assert.equal(normalText.includes('私聊'), false);
+  assert.equal(normalText.includes('不是已送达'), false);
+  assert.equal(normalText.includes('宿主拒绝'), false);
+  assert.equal(normalText.includes('ses_'), false);
+  assert.equal(/@[a-zA-Z0-9]/.test(normalText), false);
+  // The technical term lives only in the detail rows, never in the badge,
+  // status label or guidance.
+  assert.equal(detail.badgeText.includes('宿主 prompt 窗口'), false);
+  assert.equal(detail.guidance.includes('宿主 prompt 窗口'), false);
+
+  const warn = quotaDetailModel({ ...normal, hostUsed: 48 });
+  assert.equal(warn.level, 'warn');
+  assert.equal(warn.statusLabel, '接近上限');
+  assert.equal(warn.guidance, QUOTA_GUIDANCE_TEXT);
+  assert.equal(warn.guidance.includes('直接私聊对方负责人'), true);
+  // At 80% the pool is only near the limit, so the "已满" limit line stays hidden.
+  assert.equal(warn.limitLine, '');
+
+  const hostLimit = quotaDetailModel({
+    ...normal,
+    hostUsed: 57,
+    limited: true,
+    queued: 2,
+    queuedReason: 'host-limit',
+    queuedNextAt: normal.hostNextAt,
+  });
+  assert.equal(hostLimit.level, 'host-limit');
+  assert.equal(hostLimit.statusLabel, '唤醒额度已满（限流）');
+  assert.equal(hostLimit.guidance, QUOTA_GUIDANCE_TEXT);
+  assert.equal(hostLimit.notDelivered, true);
+  assert.equal(
+    hostLimit.limitLine,
+    '唤醒额度已满 · 最早 12:30 自动重试 · 紧急事项可改为直接私聊对方负责人，非紧急等待自动重试 · 不是已送达',
+  );
+  assert.equal(hostLimit.lines.find((line) => line.label === '宿主 prompt 窗口').value.includes('57/60'), true);
+  assert.equal(hostLimit.lines.find((line) => line.label === '时间').value.includes('最早 12:30 自动重试'), true);
+  assert.equal(hostLimit.lines.find((line) => line.label === '时间').value.includes('窗口重置 13:00'), true);
+  assert.equal(hostLimit.lines.find((line) => line.label === '排队').value.includes('唤醒额度已满（限流）'), true);
+  assert.equal(hostLimit.lines.find((line) => line.label === '排队').value.includes('不是已送达'), true);
+
+  const hostLimitNoQueue = quotaDetailModel({ ...normal, hostUsed: 60, limited: true, queued: 0 });
+  assert.equal(hostLimitNoQueue.notDelivered, false);
+  assert.equal(hostLimitNoQueue.limitLine.includes('不是已送达'), false);
+  assert.equal(
+    hostLimitNoQueue.limitLine,
+    '唤醒额度已满 · 最早 12:30 自动重试 · 紧急事项可改为直接私聊对方负责人，非紧急等待自动重试',
+  );
+  assert.equal(quotaLimitDetailText('12:30', false).includes('不是已送达'), false);
+  assert.equal(quotaLimitDetailText('12:30', true).endsWith('不是已送达'), true);
+});
+
+test('quota aria label includes counts and retry time, and quota copy avoids banned words', () => {
+  const view = {
+    hostUsed: 57,
+    hostLimit: 60,
+    agentUsed: 55,
+    agentLimit: 100,
+    roomUsed: 20,
+    roomLimit: 40,
+    limited: true,
+    queued: 2,
+    hostNextAt: new Date(2026, 11, 15, 12, 30, 0).getTime(),
+    queuedReason: 'host-limit',
+  };
+  const aria = quotaAriaLabel(view);
+  assert.equal(aria.includes('57/60'), true);
+  assert.equal(aria.includes('55/100'), true);
+  assert.equal(aria.includes('20/40'), true);
+  assert.equal(aria.includes('唤醒额度已满（限流）'), true);
+  assert.equal(aria.includes('最早 12:30 自动重试'), true);
+  assert.equal(aria.includes('ses_'), false);
+  assert.equal(/@[a-zA-Z0-9]/.test(aria), false);
+
+  const detail = quotaDetailModel(view);
+  const all = [aria, detail.badgeText, detail.statusLabel, detail.guidance, detail.limitLine, ...detail.lines.flatMap((line) => [line.label, line.value])].join('\n');
+  for (const banned of ['宿主拒绝', '重试 5 次', '唤醒失败（已重试 5 次）', '房间头部', '可立即唤醒', '可立即发送']) {
+    assert.equal(all.includes(banned), false, banned);
+  }
+});
+
+test('member card shows direct-chat guidance only at warn/full/queued/host-limit', () => {
+  const base = {
+    session: { title: 'Dev', activity: 'idle', outcome: null, updatedAt: NOW - 60_000 },
+  };
+  assert.equal(status(base).guidance, '');
+  assert.equal(status({ ...base, quotaLevel: 'warn' }).guidance, QUOTA_GUIDANCE_TEXT);
+  assert.equal(status({ ...base, quotaLevel: 'full' }).guidance, QUOTA_GUIDANCE_TEXT);
+  assert.equal(status({ ...base, quotaLevel: 'host-limit' }).guidance, QUOTA_GUIDANCE_TEXT);
+  const queued = status({
+    ...base,
+    wake: { count: 1, oldestAt: NOW - 60_000, nextAt: 0, failed: false, held: false, waking: false, reason: 'room-budget' },
+  });
+  assert.equal(queued.guidance, QUOTA_GUIDANCE_TEXT);
+  const failed = status({
+    ...base,
+    wake: { count: 1, oldestAt: NOW - 60_000, nextAt: 0, failed: true, held: false, waking: false, reason: null },
+  });
+  assert.equal(failed.guidance, '');
+  const hostLimit = status({
+    ...base,
+    quotaLevel: 'host-limit',
+    wake: { count: 2, oldestAt: NOW - 60_000, nextAt: new Date(2026, 11, 15, 12, 30, 0).getTime(), failed: false, held: false, waking: false, reason: 'host-limit' },
+  });
+  assert.equal(hostLimit.guidance, QUOTA_GUIDANCE_TEXT);
+  assert.equal(hostLimit.guidance.includes('@'), false);
+  assert.equal(hostLimit.guidance.includes('ses_'), false);
 });
 
 test('a notice message mentioning a wake count/完成 never becomes the live wake badge or conclusion', () => {

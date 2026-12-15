@@ -98,6 +98,8 @@ export type SessionStatusInput = {
   updatedAt?: number | null;
 };
 
+export type QuotaLevel = 'ok' | 'warn' | 'full' | 'host-limit';
+
 export type MemberStatusInput = {
   handle: string;
   sessionId?: string;
@@ -105,6 +107,7 @@ export type MemberStatusInput = {
   session: SessionStatusInput | null;
   statusLine: ParsedStatusLine | null;
   wake: WakeStatusInput | null;
+  quotaLevel?: QuotaLevel | null;
   now: number;
 };
 
@@ -125,6 +128,9 @@ export type MemberStatus = {
   wakeCount: number;
   wakeOldestAt: number | null;
   wakeBlock: WakeBlock | null;
+  // Shown at the bottom of the member card only when the quota is near/full,
+  // a host-limit wait is active, or mentions are queued. Empty in normal use.
+  guidance: string;
   secondLine: string;
   secondTone: StatusTone;
   highlight: ChipHighlight;
@@ -384,6 +390,190 @@ export function wakeSkippedPoolBudgetText(pool: string, total: number, nextClock
 
 export function wakeSkippedRecipientLimitText(totalTargets: number, queued: number): string {
   return `这条消息的可唤醒目标超过 ${totalTargets} 个，${queued} 个目标未排队；房间 notice 已记录。`;
+}
+
+// ---------------------------------------------------------------------------
+// Wake quota badge, detail sheet and direct-chat guidance (#31 / #21)
+
+export const QUOTA_WARN_PERCENT_DEFAULT = 80;
+export const QUOTA_GUIDANCE_TEXT = '唤醒额度不足时：紧急事项可改为直接私聊对方负责人；非紧急等待自动重试；房间保留工单/文档记录。';
+
+export type QuotaViewInput = {
+  hostUsed: number;
+  hostLimit: number;
+  agentUsed: number;
+  agentLimit: number;
+  roomUsed: number;
+  roomLimit: number;
+  humanUsed?: number;
+  humanLimit?: number;
+  forceUsed?: number;
+  forceLimit?: number;
+  warnPercent?: number;
+  limited?: boolean;
+  overallLevel?: string | null;
+  queued?: number;
+  hostNextAt?: number | null;
+  hostResetAt?: number | null;
+  queuedNextAt?: number | null;
+  queuedReason?: string | null;
+  now?: number;
+};
+
+export type QuotaDetailModel = {
+  level: QuotaLevel;
+  badgeText: string;
+  statusLabel: string;
+  guidance: string;
+  limitLine: string;
+  lines: { label: string; value: string }[];
+  queued: boolean;
+  notDelivered: boolean;
+};
+
+function percentOf(used: number, limit: number): number {
+  const safeUsed = Math.max(0, Number(used) || 0);
+  const safeLimit = Number(limit) || 0;
+  if (safeLimit <= 0) return 0;
+  return (safeUsed / safeLimit) * 100;
+}
+
+export function quotaWarnPercent(value?: number | null): number {
+  const percent = Number(value);
+  if (!Number.isFinite(percent) || percent <= 0 || percent > 100) return QUOTA_WARN_PERCENT_DEFAULT;
+  return percent;
+}
+
+export function quotaLevel(input: QuotaViewInput): QuotaLevel {
+  const hostLimit = normalizeHostLimit(input.hostLimit);
+  const hostPct = percentOf(input.hostUsed, hostLimit);
+  const warn = quotaWarnPercent(input.warnPercent);
+  if (
+    input.limited === true
+    || input.overallLevel === 'host-limit'
+    || (hostLimit > 0 && hostPct >= 100)
+  ) {
+    return 'host-limit';
+  }
+  const scopes: Array<[number, number]> = [
+    [input.hostUsed, hostLimit],
+    [input.agentUsed, input.agentLimit],
+    [input.roomUsed, input.roomLimit],
+    [input.humanUsed ?? 0, input.humanLimit ?? 0],
+    [input.forceUsed ?? 0, input.forceLimit ?? 0],
+  ];
+  if (input.overallLevel === 'full' || scopes.some(([used, limit]) => limit > 0 && percentOf(used, limit) >= 100)) {
+    return 'full';
+  }
+  if (
+    input.overallLevel === 'warn'
+    || (Number(input.queued) || 0) > 0
+    || scopes.some(([used, limit]) => limit > 0 && percentOf(used, limit) >= warn)
+  ) {
+    return 'warn';
+  }
+  return 'ok';
+}
+
+export function quotaBadgeText(input: QuotaViewInput): string {
+  const hostLimit = normalizeHostLimit(input.hostLimit);
+  return `唤醒额度 宿主 ${Math.max(0, Number(input.hostUsed) || 0)}/${hostLimit} · agent ${Math.max(0, Number(input.agentUsed) || 0)}/${Math.max(0, Number(input.agentLimit) || 0)} · 本房 ${Math.max(0, Number(input.roomUsed) || 0)}/${Math.max(0, Number(input.roomLimit) || 0)}`;
+}
+
+export function quotaLevelLabel(level: QuotaLevel): string {
+  switch (level) {
+    case 'warn': return '接近上限';
+    case 'full': return '已满';
+    case 'host-limit': return '唤醒额度已满（限流）';
+    default: return '';
+  }
+}
+
+export function quotaGuidanceFor(level: QuotaLevel, queued: boolean): string {
+  return level !== 'ok' || queued ? QUOTA_GUIDANCE_TEXT : '';
+}
+
+export function quotaLimitDetailText(whenClock: string, queued: boolean): string {
+  const base = `唤醒额度已满 · 最早 ${whenClock} 自动重试 · 紧急事项可改为直接私聊对方负责人，非紧急等待自动重试`;
+  return queued ? `${base} · 不是已送达` : base;
+}
+
+export function quotaAriaLabel(input: QuotaViewInput): string {
+  const level = quotaLevel(input);
+  const status = quotaLevelLabel(level);
+  const nextAt = Number(input.hostNextAt);
+  const when = Number.isFinite(nextAt) && nextAt > 0 ? `；最早 ${formatClock(nextAt)} 自动重试` : '';
+  return `唤醒额度：宿主 ${Math.max(0, Number(input.hostUsed) || 0)}/${normalizeHostLimit(input.hostLimit)}，agent ${Math.max(0, Number(input.agentUsed) || 0)}/${Math.max(0, Number(input.agentLimit) || 0)}，本房 ${Math.max(0, Number(input.roomUsed) || 0)}/${Math.max(0, Number(input.roomLimit) || 0)}${status ? `；${status}` : ''}${when}。打开详情`;
+}
+
+export function quotaDetailModel(input: QuotaViewInput): QuotaDetailModel {
+  const level = quotaLevel(input);
+  const queuedCount = Math.max(0, Number(input.queued) || 0);
+  const queued = queuedCount > 0;
+  const hostLimit = normalizeHostLimit(input.hostLimit);
+  const hostUsed = Math.max(0, Number(input.hostUsed) || 0);
+  const agentLimit = Math.max(0, Number(input.agentLimit) || 0);
+  const agentUsed = Math.max(0, Number(input.agentUsed) || 0);
+  const roomLimit = Math.max(0, Number(input.roomLimit) || 0);
+  const roomUsed = Math.max(0, Number(input.roomUsed) || 0);
+  const humanLimit = Math.max(0, Number(input.humanLimit) || 0);
+  const humanUsed = Math.max(0, Number(input.humanUsed) || 0);
+  const forceLimit = Math.max(0, Number(input.forceLimit) || 0);
+  const forceUsed = Math.max(0, Number(input.forceUsed) || 0);
+  const hostNextAt = Number(input.hostNextAt);
+  const hostResetAt = Number(input.hostResetAt);
+  const queuedNextAt = Number(input.queuedNextAt);
+  const whenClock = Number.isFinite(hostNextAt) && hostNextAt > 0
+    ? formatClock(hostNextAt)
+    : Number.isFinite(queuedNextAt) && queuedNextAt > 0
+      ? formatClock(queuedNextAt)
+      : '稍后';
+  const timeParts: string[] = [];
+  if (Number.isFinite(hostNextAt) && hostNextAt > 0) timeParts.push(`最早 ${formatClock(hostNextAt)} 自动重试`);
+  if (Number.isFinite(hostResetAt) && hostResetAt > 0) timeParts.push(`窗口重置 ${formatClock(hostResetAt)}`);
+  if (!timeParts.length && queued && Number.isFinite(queuedNextAt) && queuedNextAt > 0) {
+    timeParts.push(`最早 ${formatClock(queuedNextAt)} 自动重试`);
+  }
+  const limitedNow = level === 'host-limit' || input.limited === true;
+  const queuePart = queued
+    ? [
+      queueReasonLabel(input.queuedReason),
+      `${queuedCount} 条提及`,
+      Number.isFinite(queuedNextAt) && queuedNextAt > 0 ? `最早 ${formatClock(queuedNextAt)} 自动重试` : '',
+      '不是已送达',
+    ].filter(Boolean).join(' · ')
+    : '无';
+  return {
+    level,
+    badgeText: quotaBadgeText(input),
+    statusLabel: quotaLevelLabel(level),
+    guidance: quotaGuidanceFor(level, queued),
+    limitLine: limitedNow || level === 'full' ? quotaLimitDetailText(whenClock, queued) : '',
+    queued,
+    notDelivered: queued,
+    lines: [
+      {
+        label: '宿主 prompt 窗口',
+        value: `${hostUsed}/${hostLimit}${limitedNow ? ' · 已限流' : ` · ${Math.round(percentOf(hostUsed, hostLimit))}%`}`,
+      },
+      {
+        label: '全局池',
+        value: `agent ${agentUsed}/${agentLimit} · human ${humanUsed}/${humanLimit} · force ${forceUsed}/${forceLimit}`,
+      },
+      {
+        label: '本房',
+        value: `agent ${roomUsed}/${roomLimit}`,
+      },
+      {
+        label: '时间',
+        value: timeParts.length ? timeParts.join(' · ') : '窗口正常',
+      },
+      {
+        label: '排队',
+        value: queuePart,
+      },
+    ],
+  };
 }
 
 // The room wake banner has one retry action. Its button and any mention of it
@@ -685,12 +875,21 @@ export function resolveMemberStatus(input: MemberStatusInput): MemberStatus {
   const unknownNote = statusClass === 'unknown'
     ? '暂时拿不到该成员的状态（可能未连接或会话已归档）。'
     : '';
+  const quotaLevelValue = input.quotaLevel ?? 'ok';
+  const showGuidance = quotaLevelValue === 'warn'
+    || quotaLevelValue === 'full'
+    || quotaLevelValue === 'host-limit'
+    || wakeState === 'queued';
+  const guidance = showGuidance ? QUOTA_GUIDANCE_TEXT : '';
   const cardMeta = [title, `最后活动 ${lastActivityRelative || '未知'}`].filter(Boolean).join(' · ');
   const who = title ? `${title} (@${input.handle})` : `@${input.handle}`;
   const fullStatus = secondLine.includes(statusWord) ? secondLine : `${secondLine}（${statusWord}）`;
   const activityAbs = hasLastActivity ? lastActivityAbsolute : '';
-  const tooltipTitle = `${who} — ${fullStatus}；最后活动 ${activityAbs || '未知'}；点击查看最近结论`;
-  const ariaLabel = `查看 @${input.handle} 的状态与最近结论，${statusWord}，${secondLine}`;
+  const queueWaitNote = wakeState === 'queued' && wake?.reason === 'host-limit' && wake.nextAt > 0
+    ? `；最早 ${formatClock(wake.nextAt)} 自动重试，不是已送达`
+    : '';
+  const tooltipTitle = `${who} — ${fullStatus}${queueWaitNote}；最后活动 ${activityAbs || '未知'}；点击查看最近结论`;
+  const ariaLabel = `查看 @${input.handle} 的状态与最近结论，${statusWord}，${secondLine}${queueWaitNote}`;
 
   return {
     handle: input.handle,
@@ -709,6 +908,7 @@ export function resolveMemberStatus(input: MemberStatusInput): MemberStatus {
     wakeCount,
     wakeOldestAt,
     wakeBlock,
+    guidance,
     secondLine,
     secondTone,
     highlight,

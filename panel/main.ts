@@ -8,6 +8,10 @@ import {
   hostLimitReasonText,
   hostLimitSettleText,
   normalizeHostLimit,
+  quotaAriaLabel,
+  quotaDetailModel,
+  quotaLevel,
+  quotaWarnPercent,
   resolveMemberStatus,
   wakeBannerText,
   wakeFailedBannerText,
@@ -18,6 +22,9 @@ import {
   wakeUnconfirmedBannerText,
   type MemberStatus,
   type ParsedStatusLine,
+  type QuotaDetailModel,
+  type QuotaLevel,
+  type QuotaViewInput,
   type SessionLoadState,
   type SessionStatusInput,
   type WakePendingLike,
@@ -630,9 +637,12 @@ wakeStyleEl.textContent = `
 .wake-chip {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
-  height: 26px;
-  padding: 0 10px;
+  min-height: 44px;
+  min-width: 44px;
+  height: auto;
+  padding: 0 12px;
   border: 1px solid color-mix(in oklab, var(--oc-warning, #d69e2e) 50%, transparent);
   border-radius: 999px;
   background: color-mix(in oklab, var(--oc-warning, #d69e2e) 15%, transparent);
@@ -763,6 +773,209 @@ wakeStyleEl.textContent = `
   font-size: 0.75rem;
   text-align: left;
 }
+/* Wake quota badge and detail sheet (#31) ---------------------------------- */
+.quota-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  margin-top: 6px;
+  padding: 4px 8px;
+  border-left: 3px solid var(--oc-border, rgba(127, 127, 127, 0.35));
+  border-radius: 6px;
+  background: color-mix(in oklab, var(--oc-fg, #1f2328) 3%, transparent);
+  color: var(--oc-fg, inherit);
+  font-size: 0.75rem;
+  line-height: 1.4;
+}
+.quota-bar[data-level="warn"] {
+  border-left-color: var(--oc-warning, #d69e2e);
+  background: color-mix(in oklab, var(--oc-warning, #d69e2e) 10%, transparent);
+}
+.quota-bar[data-level="full"],
+.quota-bar[data-level="host-limit"] {
+  border-left-color: var(--oc-error, #d64545);
+  background: color-mix(in oklab, var(--oc-error, #d64545) 9%, transparent);
+}
+.quota-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+}
+.quota-badge-text {
+  flex: 1 1 220px;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.quota-state {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border: 1px solid var(--oc-border, rgba(127, 127, 127, 0.35));
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.quota-state[data-level="warn"] {
+  color: var(--oc-warning, #b7791f);
+  border-color: color-mix(in oklab, var(--oc-warning, #d69e2e) 55%, transparent);
+  background: color-mix(in oklab, var(--oc-warning, #d69e2e) 14%, transparent);
+}
+.quota-state[data-level="full"],
+.quota-state[data-level="host-limit"] {
+  color: var(--oc-error, #c53030);
+  border-color: color-mix(in oklab, var(--oc-error, #d64545) 55%, transparent);
+  background: color-mix(in oklab, var(--oc-error, #d64545) 14%, transparent);
+}
+.quota-details-btn {
+  flex: 0 0 auto;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 12px;
+  border: 1px solid var(--oc-border, rgba(127, 127, 127, 0.35));
+  border-radius: 8px;
+  background: var(--oc-elevated, transparent);
+  color: inherit;
+  font: inherit;
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.quota-details-btn:hover { background: var(--oc-hover, rgba(127, 127, 127, 0.12)); }
+.quota-details-btn:focus-visible,
+.quota-dialog-close:focus-visible {
+  outline: 2px solid var(--oc-focus, #0969da);
+  outline-offset: 2px;
+}
+.quota-guidance {
+  margin: 0;
+  font-size: 0.75rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.quota-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  background: rgba(0, 0, 0, 0.18);
+}
+.quota-dialog {
+  position: fixed;
+  display: flex;
+  flex-direction: column;
+  width: 380px;
+  max-height: 70vh;
+  border: 1px solid var(--oc-border, rgba(127, 127, 127, 0.28));
+  border-radius: 10px;
+  background: var(--oc-elevated, var(--oc-bg, Canvas));
+  color: var(--oc-fg, #1f2328);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
+  overflow: hidden;
+  outline: none;
+}
+.quota-dialog.is-sheet {
+  left: 0;
+  right: 0;
+  bottom: 0;
+  top: auto;
+  width: auto;
+  max-height: 70vh;
+  border-radius: 12px 12px 0 0;
+}
+.quota-dialog-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 8px 8px 16px;
+}
+.quota-dialog-title {
+  flex: 1 1 auto;
+  margin: 0;
+  font-size: 0.95rem;
+  font-weight: 600;
+}
+.quota-dialog-close {
+  flex: 0 0 44px;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 1.25rem;
+  line-height: 1;
+  cursor: pointer;
+}
+.quota-dialog-close:hover { background: var(--oc-hover, rgba(127, 127, 127, 0.12)); }
+.quota-dialog-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 16px 16px;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.quota-detail-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  padding: 7px 0;
+  border-top: 1px solid var(--oc-border, rgba(127, 127, 127, 0.2));
+}
+.quota-detail-label {
+  flex: 0 0 104px;
+  max-width: 100%;
+  color: var(--oc-muted, rgba(127, 127, 127, 0.95));
+  font-size: 0.75rem;
+}
+.quota-detail-value {
+  flex: 1 1 180px;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+.quota-detail-limit {
+  margin: 10px 0 0;
+  padding: 8px 10px;
+  border-left: 3px solid var(--oc-warning, #d69e2e);
+  border-radius: 6px;
+  background: color-mix(in oklab, var(--oc-warning, #d69e2e) 12%, transparent);
+  font-size: 0.8125rem;
+}
+.quota-detail-limit[data-tone="error"] {
+  border-left-color: var(--oc-error, #d64545);
+  background: color-mix(in oklab, var(--oc-error, #d64545) 10%, transparent);
+}
+.quota-detail-guidance {
+  margin: 10px 0 0;
+  font-size: 0.75rem;
+  line-height: 1.45;
+  color: var(--oc-muted, rgba(127, 127, 127, 0.95));
+}
+.status-quota-guidance {
+  margin: 12px 0 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--oc-border, rgba(127, 127, 127, 0.22));
+  font-size: 0.75rem;
+  line-height: 1.45;
+  color: var(--oc-muted, rgba(127, 127, 127, 0.95));
+  overflow-wrap: anywhere;
+}
+@media (max-width: 520px) {
+  .quota-detail-label { flex-basis: 100%; }
+}
 `;
 document.head.append(wakeStyleEl);
 
@@ -817,6 +1030,100 @@ const wakeBusyEl = document.createElement('div');
 wakeBusyEl.className = 'wake-busy hidden';
 wakeBusyEl.setAttribute('aria-hidden', 'true');
 wakeStatusEl.after(wakeBusyEl);
+
+// Wake quota badge (#31): read-only count line plus a separate 44x44 details
+// button. It sits below the room title so 1280 shows one compact row and 480
+// can wrap without pushing the wake banner over Wake now. No live region here:
+// the counts must not be re-announced on every state poll.
+const quotaBarEl = document.createElement('div');
+quotaBarEl.className = 'quota-bar hidden';
+quotaBarEl.dataset.level = 'ok';
+const quotaHeadEl = document.createElement('div');
+quotaHeadEl.className = 'quota-head';
+const quotaBadgeTextEl = document.createElement('span');
+quotaBadgeTextEl.className = 'quota-badge-text';
+const quotaStateEl = document.createElement('span');
+quotaStateEl.className = 'quota-state hidden';
+const quotaDetailsBtn = document.createElement('button');
+quotaDetailsBtn.type = 'button';
+quotaDetailsBtn.className = 'quota-details-btn';
+quotaDetailsBtn.textContent = '额度详情';
+quotaDetailsBtn.setAttribute('aria-haspopup', 'dialog');
+quotaDetailsBtn.setAttribute('aria-controls', 'quota-dialog');
+quotaDetailsBtn.setAttribute('aria-expanded', 'false');
+quotaDetailsBtn.setAttribute('aria-label', '查看唤醒额度详情');
+const quotaGuidanceEl = document.createElement('p');
+quotaGuidanceEl.className = 'quota-guidance hidden';
+quotaHeadEl.append(quotaBadgeTextEl, quotaStateEl, quotaDetailsBtn);
+quotaBarEl.append(quotaHeadEl, quotaGuidanceEl);
+const roomTitleEl = chatHeadEl?.querySelector('.room-title');
+if (roomTitleEl) roomTitleEl.after(quotaBarEl);
+else chatHeadEl?.prepend(quotaBarEl);
+
+const quotaLayerEl = document.createElement('div');
+quotaLayerEl.id = 'quota-layer';
+quotaLayerEl.className = 'quota-layer hidden';
+const quotaDialogEl = document.createElement('div');
+quotaDialogEl.id = 'quota-dialog';
+quotaDialogEl.className = 'quota-dialog';
+quotaDialogEl.setAttribute('role', 'dialog');
+quotaDialogEl.setAttribute('aria-modal', 'true');
+quotaDialogEl.setAttribute('aria-labelledby', 'quota-dialog-title');
+quotaDialogEl.tabIndex = -1;
+const quotaDialogHeadEl = document.createElement('div');
+quotaDialogHeadEl.className = 'quota-dialog-head';
+const quotaDialogTitleEl = document.createElement('h2');
+quotaDialogTitleEl.id = 'quota-dialog-title';
+quotaDialogTitleEl.className = 'quota-dialog-title';
+quotaDialogTitleEl.textContent = '唤醒额度';
+const quotaDialogStateEl = document.createElement('span');
+quotaDialogStateEl.className = 'quota-state hidden';
+const quotaDialogCloseEl = document.createElement('button');
+quotaDialogCloseEl.type = 'button';
+quotaDialogCloseEl.className = 'quota-dialog-close';
+quotaDialogCloseEl.setAttribute('aria-label', '关闭唤醒额度详情');
+quotaDialogCloseEl.textContent = '×';
+quotaDialogHeadEl.append(quotaDialogTitleEl, quotaDialogStateEl, quotaDialogCloseEl);
+const quotaDialogBodyEl = document.createElement('div');
+quotaDialogBodyEl.className = 'quota-dialog-body';
+quotaDialogEl.append(quotaDialogHeadEl, quotaDialogBodyEl);
+quotaLayerEl.append(quotaDialogEl);
+const quotaHostEl = document.querySelector<HTMLDivElement>('.app') ?? document.body;
+quotaHostEl.append(quotaLayerEl);
+let quotaDetailOpen = false;
+let quotaReturnFocus: HTMLElement | null = null;
+
+quotaDetailsBtn.addEventListener('click', () => openQuotaDetails());
+quotaDialogCloseEl.addEventListener('click', () => closeQuotaDetails());
+quotaLayerEl.addEventListener('click', (event) => {
+  if (event.target === quotaLayerEl) closeQuotaDetails();
+});
+quotaDialogEl.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    event.stopPropagation();
+    closeQuotaDetails();
+    return;
+  }
+  if (event.key !== 'Tab') return;
+  const focusables = Array.from(quotaDialogEl.querySelectorAll<HTMLElement>(
+    'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+  )).filter((node) => node.offsetParent !== null);
+  if (!focusables.length) {
+    event.preventDefault();
+    return;
+  }
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  const active = document.activeElement;
+  if (event.shiftKey && (active === first || !quotaDialogEl.contains(active))) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && (active === last || !quotaDialogEl.contains(active))) {
+    event.preventDefault();
+    first.focus();
+  }
+});
 
 // Remember the last queue size per room so the panel can say "队列已清" once,
 // when a room goes from queued to empty.
@@ -992,6 +1299,73 @@ function wakePoolSummary(): string {
   if (wake.human.used >= wake.human.limit) return `human ${wake.human.used}/${wake.human.limit}`;
   if (wake.agent.used >= wake.agent.limit) return `agent ${wake.agent.used}/${wake.agent.limit}`;
   return '';
+}
+
+type RoomQuotaView = QuotaViewInput & {
+  roomId: string;
+};
+
+function quotaViewFor(roomId: string): RoomQuotaView | null {
+  const wake = state?.wake;
+  if (!wake) return null;
+  const host = hostPromptView();
+  const quota = wake.quota;
+  const hostLimit = normalizeHostLimit(host?.limit ?? quota?.hostPrompt?.limit ?? wake.limits?.hostPromptLimit);
+  const hostUsed = Math.max(0, Number(host?.used ?? quota?.hostPrompt?.used ?? 0) || 0);
+  const quotaRoom = quota?.rooms?.[roomId];
+  const entries = roomWakeEntries(roomId);
+  const entryTotal = entries.reduce((sum, entry) => sum + Math.max(0, entry.count), 0);
+  const queued = Math.max(0, entryTotal || Number(quotaRoom?.queued?.mentions) || 0);
+  const queuedReason = entries
+    .map((entry) => wakeReasonFor(roomId, entry.sessionId, entry))
+    .find((reason) => Boolean(reason))
+    ?? (queued > 0 ? quotaRoom?.queued?.reasons?.[0] ?? null : null);
+  const hostReason = queuedReason === 'host-limit';
+  const hostLimited = Boolean(
+    host?.limited
+    || quota?.hostPrompt?.limited
+    || quota?.queued?.hostLimited
+    || hostReason
+    || (hostLimit > 0 && hostUsed >= hostLimit),
+  );
+  const entryNext = entries
+    .map((entry) => Number(entry.nextAt))
+    .filter((value) => Number.isFinite(value) && value > 0);
+  const hostNextAt = positiveTime(host?.nextAt ?? quota?.hostPrompt?.nextAt);
+  const hostResetAt = positiveTime(host?.resetAt ?? quota?.hostPrompt?.resetAt);
+  const queuedNextAt = entryNext.length
+    ? Math.min(...entryNext)
+    : positiveTime(quotaRoom?.queued?.nextAt ?? quota?.queued?.nextAt);
+  const roomUsed = Math.max(0, Number(quotaRoom?.agent?.used ?? wake.agentRooms?.used?.[roomId] ?? 0) || 0);
+  const roomLimit = Math.max(0, Number(
+    quotaRoom?.agent?.limit ?? wake.agentRooms?.limit ?? wake.limits?.roomLimit ?? 0,
+  ) || 0);
+  return {
+    roomId,
+    hostUsed,
+    hostLimit,
+    agentUsed: Math.max(0, Number(quota?.pools?.agent?.used ?? wake.agent.used) || 0),
+    agentLimit: Math.max(0, Number(quota?.pools?.agent?.limit ?? wake.agent.limit) || 0),
+    humanUsed: Math.max(0, Number(quota?.pools?.human?.used ?? wake.human.used) || 0),
+    humanLimit: Math.max(0, Number(quota?.pools?.human?.limit ?? wake.human.limit) || 0),
+    forceUsed: Math.max(0, Number(quota?.pools?.force?.used ?? wake.force.used) || 0),
+    forceLimit: Math.max(0, Number(quota?.pools?.force?.limit ?? wake.force.limit) || 0),
+    roomUsed,
+    roomLimit,
+    warnPercent: quotaWarnPercent(quota?.warnPercent ?? wake.limits?.quotaWarnPercent),
+    limited: hostLimited,
+    overallLevel: quota?.overallLevel ?? null,
+    queued,
+    hostNextAt,
+    hostResetAt,
+    queuedNextAt,
+    queuedReason,
+  };
+}
+
+function positiveTime(value: unknown): number | null {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? number : null;
 }
 
 function wakeEntryLabel(entry: WakePending): string {
@@ -1613,6 +1987,7 @@ async function wakeRoomNow(entries: WakePending[], button: HTMLButtonElement): P
 }
 
 function renderWake(): void {
+  renderQuota();
   const room = selectedRoom();
   if (!room) {
     wakeChipEl.classList.add('hidden');
@@ -1787,6 +2162,133 @@ function renderWake(): void {
   }
   if (wakeChipEl.getAttribute('aria-expanded') !== 'true') wakePanelEl.classList.add('hidden');
   paintWakeFeedback();
+}
+
+let quotaBadgeCache = '';
+
+function renderQuota(): void {
+  const roomId = selectedId;
+  const view = roomId ? quotaViewFor(roomId) : null;
+  if (!roomId || !view) {
+    quotaBarEl.classList.add('hidden');
+    quotaBadgeCache = '';
+    if (quotaDetailOpen) closeQuotaDetails(false);
+    return;
+  }
+  const detail = quotaDetailModel(view);
+  quotaBarEl.classList.remove('hidden');
+  if (quotaBarEl.dataset.level !== detail.level) quotaBarEl.dataset.level = detail.level;
+  if (quotaBadgeTextEl.textContent !== detail.badgeText) quotaBadgeTextEl.textContent = detail.badgeText;
+  if (quotaStateEl.textContent !== detail.statusLabel) quotaStateEl.textContent = detail.statusLabel;
+  quotaStateEl.classList.toggle('hidden', !detail.statusLabel);
+  if (quotaStateEl.dataset.level !== detail.level) quotaStateEl.dataset.level = detail.level;
+  if (quotaGuidanceEl.textContent !== detail.guidance) quotaGuidanceEl.textContent = detail.guidance;
+  quotaGuidanceEl.classList.toggle('hidden', !detail.guidance);
+  const aria = quotaAriaLabel(view);
+  if (quotaBadgeCache !== aria) {
+    quotaBadgeCache = aria;
+    quotaDetailsBtn.setAttribute('aria-label', aria);
+  }
+  quotaDetailsBtn.setAttribute('aria-expanded', String(quotaDetailOpen));
+  if (quotaDetailOpen) renderQuotaDetails();
+}
+
+function renderQuotaDetails(): void {
+  const roomId = selectedId;
+  const view = roomId ? quotaViewFor(roomId) : null;
+  if (!view) {
+    closeQuotaDetails(false);
+    return;
+  }
+  const detail: QuotaDetailModel = quotaDetailModel(view);
+  quotaDialogStateEl.textContent = detail.statusLabel || '正常';
+  quotaDialogStateEl.classList.remove('hidden');
+  quotaDialogStateEl.dataset.level = detail.level;
+  quotaDialogEl.dataset.level = detail.level;
+  const nodes: HTMLElement[] = [];
+  for (const row of detail.lines) {
+    const line = document.createElement('div');
+    line.className = 'quota-detail-row';
+    const label = document.createElement('span');
+    label.className = 'quota-detail-label';
+    label.textContent = row.label;
+    const value = document.createElement('span');
+    value.className = 'quota-detail-value';
+    value.textContent = row.value;
+    line.append(label, value);
+    nodes.push(line);
+  }
+  if (detail.limitLine) {
+    const limit = document.createElement('p');
+    limit.className = 'quota-detail-limit';
+    limit.dataset.tone = detail.level === 'host-limit' ? 'error' : 'warning';
+    limit.textContent = detail.limitLine;
+    nodes.push(limit);
+  }
+  if (detail.guidance) {
+    const guidance = document.createElement('p');
+    guidance.className = 'quota-detail-guidance';
+    guidance.textContent = detail.guidance;
+    nodes.push(guidance);
+  }
+  quotaDialogBodyEl.replaceChildren(...nodes);
+}
+
+function placeQuotaDialog(): void {
+  if (!quotaDetailOpen) return;
+  if (isNarrowStatusLayout()) {
+    quotaDialogEl.classList.add('is-sheet');
+    quotaDialogEl.style.left = '';
+    quotaDialogEl.style.right = '';
+    quotaDialogEl.style.top = '';
+    quotaDialogEl.style.bottom = '';
+    quotaDialogEl.style.width = '';
+    quotaDialogEl.style.maxHeight = '';
+    return;
+  }
+  quotaDialogEl.classList.remove('is-sheet');
+  const rect = quotaDetailsBtn.getBoundingClientRect();
+  const width = Math.min(380, Math.max(240, window.innerWidth - 24));
+  const maxHeight = Math.max(180, Math.min(420, window.innerHeight * 0.7));
+  const left = Math.min(Math.max(12, rect.right - width), Math.max(12, window.innerWidth - width - 12));
+  let top = rect.bottom + 8;
+  if (top + maxHeight > window.innerHeight - 12) {
+    const above = rect.top - maxHeight - 8;
+    top = above >= 12 ? above : Math.max(12, window.innerHeight - maxHeight - 12);
+  }
+  quotaDialogEl.style.width = `${width}px`;
+  quotaDialogEl.style.maxHeight = `${maxHeight}px`;
+  quotaDialogEl.style.left = `${left}px`;
+  quotaDialogEl.style.top = `${top}px`;
+  quotaDialogEl.style.right = 'auto';
+  quotaDialogEl.style.bottom = 'auto';
+}
+
+function openQuotaDetails(): void {
+  quotaReturnFocus = quotaDetailsBtn;
+  quotaDetailOpen = true;
+  quotaDetailsBtn.setAttribute('aria-expanded', 'true');
+  quotaLayerEl.classList.remove('hidden');
+  renderQuotaDetails();
+  placeQuotaDialog();
+  quotaDialogCloseEl.focus({ preventScroll: true });
+}
+
+function closeQuotaDetails(restoreFocus = true): void {
+  if (!quotaDetailOpen) return;
+  quotaDetailOpen = false;
+  quotaLayerEl.classList.add('hidden');
+  quotaDetailsBtn.setAttribute('aria-expanded', 'false');
+  quotaDialogEl.classList.remove('is-sheet');
+  quotaDialogEl.style.left = '';
+  quotaDialogEl.style.right = '';
+  quotaDialogEl.style.top = '';
+  quotaDialogEl.style.bottom = '';
+  quotaDialogEl.style.width = '';
+  quotaDialogEl.style.maxHeight = '';
+  const target = quotaReturnFocus;
+  quotaReturnFocus = null;
+  if (restoreFocus && target && target.isConnected) target.focus({ preventScroll: true });
 }
 
 async function service<T>(
@@ -2324,7 +2826,11 @@ statusConclusionBodyEl.className = 'status-conclusion-body';
 statusConclusionTitleRowEl.append(statusConclusionTitleEl, statusConclusionUnfinishedEl);
 statusConclusionEl.append(statusConclusionTitleRowEl, statusConclusionBodyEl);
 
-statusScrollEl.append(statusHeadEl, statusCurrentEl, statusWakeEl, statusConclusionEl);
+const statusGuidanceEl = document.createElement('p');
+statusGuidanceEl.id = 'status-dialog-guidance';
+statusGuidanceEl.className = 'status-quota-guidance hidden';
+
+statusScrollEl.append(statusHeadEl, statusCurrentEl, statusWakeEl, statusConclusionEl, statusGuidanceEl);
 const statusActionsEl = document.createElement('div');
 statusActionsEl.className = 'status-dialog-actions';
 const statusInsertBtn = document.createElement('button');
@@ -2410,6 +2916,7 @@ membersEl.addEventListener('scroll', () => { updateStatusFade(); }, { passive: t
 window.addEventListener('resize', () => {
   updateStatusFade();
   if (statusDetail) placeStatusDialog();
+  if (quotaDetailOpen) placeQuotaDialog();
 });
 if (typeof ResizeObserver !== 'undefined') {
   new ResizeObserver(() => updateStatusFade()).observe(membersEl);
@@ -2490,13 +2997,19 @@ function memberStatusFor(room: Room, member: Member): MemberStatus {
   });
   const entries = roomWakeEntries(room.id);
   const ownEntries = entries.filter((entry) => entry.sessionId === member.sessionId);
+  const quotaView = quotaViewFor(room.id);
   let wake = null;
   if (ownEntries.length) {
     const waking = isWakingFor(room.id, member.sessionId);
     const reasonEntry = ownEntries.find((entry) => !entry.failed && !entry.held) ?? ownEntries[0];
-    const reason = reasonEntry && !reasonEntry.failed && !reasonEntry.held
+    let reason = reasonEntry && !reasonEntry.failed && !reasonEntry.held
       ? wakeReasonFor(room.id, member.sessionId, reasonEntry)
       : null;
+    // Older services omit pending[].reason; during host rate limiting the
+    // global ledger is still enough to explain a waiting card correctly.
+    if (!reason && reasonEntry && !reasonEntry.failed && !reasonEntry.held && quotaView?.limited) {
+      reason = 'host-limit';
+    }
     wake = aggregateWakeEntries(
       entries as WakePendingLike[],
       room.id,
@@ -2522,6 +3035,7 @@ function memberStatusFor(room: Room, member: Member): MemberStatus {
     session: sessionInput,
     statusLine,
     wake,
+    quotaLevel: quotaView ? quotaLevel(quotaView) : null,
     now: Date.now(),
   });
 }
@@ -2683,6 +3197,13 @@ function updateStatusDialogContent(): void {
     else statusConclusionUnfinishedEl.classList.add('hidden');
     statusConclusionBodyEl.replaceChildren(...conclusionNodes(status));
   }
+  if (status.guidance) {
+    statusGuidanceEl.textContent = status.guidance;
+    statusGuidanceEl.classList.remove('hidden');
+  } else {
+    statusGuidanceEl.textContent = '';
+    statusGuidanceEl.classList.add('hidden');
+  }
   statusInsertBtn.textContent = `插入 @${status.handle}`;
   statusInsertBtn.setAttribute('aria-label', `插入 @${status.handle} 到输入框`);
   if (focusAction && !statusWakeEl.contains(document.activeElement) && !statusDialogEl.contains(document.activeElement)) {
@@ -2748,6 +3269,8 @@ function closeStatusDetail(options: { restoreFocus?: boolean } = {}): void {
   statusScrollEl.scrollTop = 0;
   statusWakeEl.replaceChildren();
   statusConclusionBodyEl.replaceChildren();
+  statusGuidanceEl.textContent = '';
+  statusGuidanceEl.classList.add('hidden');
   for (const ref of chipRefs.values()) {
     ref.root.dataset.open = 'false';
     ref.main.setAttribute('aria-expanded', 'false');
@@ -7141,6 +7664,10 @@ host.onReady((context) => {
 // The overlay starts hidden; make sure Escape also closes the new-room form.
 document.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape') return;
+  if (quotaDetailOpen) {
+    closeQuotaDetails();
+    return;
+  }
   if (statusDetail) {
     closeStatusDetail();
     return;
