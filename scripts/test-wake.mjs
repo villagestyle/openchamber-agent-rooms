@@ -368,6 +368,71 @@ const writeConfig = async (dataDir, config) => {
   );
 };
 
+const seedPendingApproval = async (dataDir, roomId, { id = 'a_aaaaaaaaaaaa', requester = { sessionId: 'ses_bbbb', handle: 'backend' } } = {}) => {
+  const now = Date.now();
+  await fs.mkdir(path.join(dataDir, 'approvals'), { recursive: true });
+  await fs.writeFile(
+    path.join(dataDir, 'approvals', `${roomId}.json`),
+    JSON.stringify({
+      v: 1,
+      approvals: [{
+        id,
+        roomId,
+        kind: 'approval',
+        status: 'pending',
+        title: 'Ship the system wake events?',
+        body: 'A decision event must wake the requester through force.',
+        options: [
+          { value: 'approve', label: 'Approve' },
+          { value: 'deny', label: 'Deny' },
+        ],
+        requestedBy: requester,
+        assignee: { sessionId: null, handle: 'you' },
+        expiresAt: now + 30 * 60_000,
+        version: 1,
+        events: [{ ts: now, kind: 'created', by: `@${requester.handle}`, text: 'Requested an approval.' }],
+        createdAt: now,
+        updatedAt: now,
+      }],
+    }, null, 2),
+    'utf8',
+  );
+  return id;
+};
+
+const seedTicketStore = async (dataDir, roomId, tickets) => {
+  await fs.mkdir(path.join(dataDir, 'tickets'), { recursive: true });
+  await fs.writeFile(
+    path.join(dataDir, 'tickets', `${roomId}.json`),
+    JSON.stringify({ v: 1, next: tickets.length + 1, tickets }, null, 2),
+    'utf8',
+  );
+};
+
+const readTicketStore = async (dataDir, roomId) => JSON.parse(
+  await fs.readFile(path.join(dataDir, 'tickets', `${roomId}.json`), 'utf8'),
+);
+
+const readWakeState = async (dataDir) => JSON.parse(await fs.readFile(wakeFile(dataDir), 'utf8'));
+
+const appendSystemWakeMessage = async (dataDir, roomId, {
+  id,
+  text,
+  event,
+  mentions = [event.target],
+  wake = 'now',
+  silent,
+}) => appendMessage(dataDir, roomId, {
+  id,
+  ts: Date.now(),
+  author: { kind: 'system', handle: 'rooms' },
+  text,
+  mentions,
+  ...(silent === undefined ? {} : { silent }),
+  ...(wake ? { wake } : {}),
+  ...(event ? { systemWake: event } : {}),
+});
+
 const baseWakeState = (overrides = {}) => ({
   v: 1,
   budget: {
@@ -647,7 +712,10 @@ const main = async () => {
       const notice = noticesIn(await readRoomMessages(dataDir, roomId))
         .find((entry) => entry.text.startsWith('[唤醒排队]'));
       assert.ok(notice, 'force budget must leave a queue notice');
-      assert.ok(notice.text.includes('force 池 10/10'), notice.text);
+      assert.ok(notice.text.includes('force 池 10/10 已满'), notice.text);
+      assert.ok(notice.text.includes('重置后点面板「Wake now」可继续发送'), notice.text);
+      assert.ok(!notice.text.includes('可立即发送') && !notice.text.includes('可立即唤醒'), `force-full notice must not promise an immediate wake: ${notice.text}`);
+      assert.ok(!notice.text.includes('房间头部'), notice.text);
     });
   });
 
@@ -1548,6 +1616,561 @@ const main = async () => {
       await stopPhase(second);
       await fs.rm(dataDir, { recursive: true, force: true });
     }
+  });
+
+  await check('approval decide wakes the requester on force, audits once and never replays after restart', async () => {
+    const dataDir = await makeDataDir('approval-syswake');
+    const roomId = await seedRoom(dataDir, 'approval-syswake');
+    const approvalId = await seedPendingApproval(dataDir, roomId);
+    await writeWakeState(dataDir, baseWakeState({
+      budget: { agent: 100, human: 10, force: 9 },
+    }));
+    const eventId = `approval:${approvalId}`;
+
+    const first = await launch(dataDir);
+    let keep = false;
+    try {
+      const started = Date.now();
+      const decided = await first.api('POST', `/rooms/${roomId}/approvals/${approvalId}/decide`, {
+        body: { value: 'approve', message: 'Ship #20.', decisionId: 'dec_sys_1', expectedVersion: 1 },
+      });
+      assert.equal(decided.status, 200, decided.text);
+      assert.equal(decided.json?.duplicate, false);
+      assert.equal(decided.json?.systemWake?.id, eventId);
+      assert.equal(decided.json?.systemWake?.target, 'backend');
+      assert.equal(decided.json?.systemWake?.pool, 'force');
+      const send = await waitFor(() => sends(first)[0], 5_000, 'the approval system wake');
+      assert.ok(Date.now() - started < 2_000, `a system event must be delivered within 2 s, took ${Date.now() - started} ms`);
+      assert.equal(send.input?.sessionId, 'ses_bbbb');
+      assert.ok(String(send.input?.prompt).includes('审批结果'), send.input?.prompt);
+      assert.ok(String(send.input?.prompt).includes('批准'), send.input?.prompt);
+
+      const state = await waitFor(async () => {
+        const answer = await first.api('GET', '/state');
+        return answer.json.wake.pending.length === 0 ? answer.json : null;
+      }, 5_000, 'the approval wake clearing pending');
+      assert.deepEqual(state.wake.agent, { used: 100, limit: 100 });
+      assert.deepEqual(state.wake.human, { used: 10, limit: 10 });
+      assert.deepEqual(state.wake.force, { used: 10, limit: 10 });
+      assert.deepEqual(state.wake.total, { used: 120, limit: 120 });
+
+      const audit = await waitFor(async () => {
+        const messages = await readRoomMessages(dataDir, roomId);
+        return noticesIn(messages).find((entry) => entry.text.startsWith('[系统优先唤醒]')
+          && entry.text.includes(eventId));
+      }, 5_000, 'the approval system-wake audit line');
+      assert.ok(audit.text.includes('@backend'), audit.text);
+      assert.ok(audit.text.includes('force 10/10'), audit.text);
+      assert.equal(audit.notice, true);
+      assert.equal(audit.silent, true);
+      assert.deepEqual(audit.mentions, []);
+
+      const saved = await waitFor(async () => {
+        const disk = await readWakeState(dataDir);
+        return disk.events?.[eventId]?.state === 'delivered' ? disk : null;
+      }, 5_000, 'the delivered event record');
+      assert.deepEqual(saved.pending, {});
+      assert.ok(saved.events[eventId].deliveredAt > 0);
+
+      const repeated = await first.api('POST', `/rooms/${roomId}/approvals/${approvalId}/decide`, {
+        body: { value: 'approve', message: 'Ship #20.', decisionId: 'dec_sys_2', expectedVersion: 2 },
+      });
+      assert.equal(repeated.status, 200, repeated.text);
+      assert.equal(repeated.json?.duplicate, true);
+      assert.equal(repeated.json?.systemWake, null);
+      await sleep(1_500);
+      assert.equal(sends(first).length, 1, 'a repeated approval decision must not wake again');
+      const outcomeMessages = (await readRoomMessages(dataDir, roomId))
+        .filter((message) => message.approvalId === approvalId && message.text.includes('审批结果'));
+      assert.equal(outcomeMessages.length, 1, 'a repeated decision must not append another outcome');
+    } catch (error) {
+      keep = true;
+      throw error;
+    } finally {
+      await stopPhase(first);
+    }
+
+    const second = await launch(dataDir);
+    try {
+      await sleep(2_200);
+      assert.equal(sends(second).length, 0, 'a restart must not replay a delivered system event');
+      const restarted = await second.api('GET', '/state');
+      assert.deepEqual(restarted.json.wake.force, { used: 10, limit: 10 });
+      const audits = noticesIn(await readRoomMessages(dataDir, roomId))
+        .filter((entry) => entry.text.startsWith('[系统优先唤醒]'));
+      assert.equal(audits.length, 1, 'a restart must not repeat the audit line');
+
+      // Manual Wake now shares the same 10/h force cap: with force at 10/10 it
+      // cannot bypass the hard cap that the system event just filled.
+      await appendAgentMessage(dataDir, roomId, {
+        id: 'm_manual_after_system',
+        text: 'manual force must share the exhausted force pool',
+        mentions: ['frontend'],
+        wake: 'now',
+        authorSessionId: 'ses_bbbb',
+        handle: 'backend',
+      });
+      const skipped = await waitFor(() => second.host.calls.find((call) => (
+        call.method === 'panels.emit'
+        && call.input?.topic === 'wake-skipped'
+        && call.input?.data?.reason === 'force-budget'
+      )), 10_000, 'the shared force-cap refusal');
+      assert.equal(skipped.input.data.kind, 'force');
+      await sleep(800);
+      assert.equal(sends(second).length, 0, 'manual force must not bypass the hard cap');
+      const capped = await second.api('GET', '/state');
+      assert.deepEqual(capped.json.wake.force, { used: 10, limit: 10 });
+      const notice = noticesIn(await readRoomMessages(dataDir, roomId))
+        .find((entry) => entry.text.startsWith('[唤醒排队]') && entry.text.includes('force 池 10/10'));
+      assert.ok(notice, 'a refused manual force wake must still leave its ordinary notice');
+      assert.ok(notice.text.includes('重置后点面板「Wake now」可继续发送'), notice.text);
+      assert.ok(!notice.text.includes('可立即发送') && !notice.text.includes('可立即唤醒'), `force-full notice must not promise an immediate wake: ${notice.text}`);
+    } finally {
+      await stopPhase(second);
+      if (!keep) await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  await check('ticket create, reassign and blocked wake their targets on force while edits stay silent', async () => {
+    const dataDir = await makeDataDir('ticket-syswake');
+    const roomId = await seedRoom(dataDir, 'ticket-syswake');
+    await withPhase(dataDir, async (phase) => {
+      const created = await phase.api('POST', `/rooms/${roomId}/tickets`, {
+        body: { title: 'Ship #20', description: 'system decision events', assignee: 'frontend' },
+      });
+      assert.equal(created.status, 200, created.text);
+      const ticketId = created.json?.ticket?.id;
+      assert.match(ticketId, /^t_[a-z0-9_]+$/);
+      assert.equal(created.json.ticket.version, 1);
+      const assignedV1 = `ticket:${ticketId}:v1:assigned`;
+      assert.equal(created.json?.systemWakes?.[0]?.id, assignedV1);
+      assert.equal(created.json.systemWakes[0].target, 'frontend');
+
+      const firstSend = await waitFor(() => sends(phase)[0], 5_000, 'the ticket assignment wake');
+      assert.equal(firstSend.input?.sessionId, 'ses_aaaa');
+      assert.ok(String(firstSend.input?.prompt).includes('Ship #20'), firstSend.input?.prompt);
+      await waitFor(async () => (await phase.api('GET', '/state')).json.wake.pending.length === 0, 5_000, 'assigned pending clear');
+      let state = await phase.api('GET', '/state');
+      assert.deepEqual(state.json.wake.force, { used: 1, limit: 10 });
+      assert.deepEqual(state.json.wake.agent, { used: 0, limit: 100 });
+      assert.deepEqual(state.json.wake.human, { used: 0, limit: 10 });
+      await waitFor(async () => noticesIn(await readRoomMessages(dataDir, roomId))
+        .some((entry) => entry.text.startsWith('[系统优先唤醒]') && entry.text.includes(assignedV1)
+          && entry.text.includes('@frontend') && entry.text.includes('force 1/10')), 5_000, 'the assignment audit line');
+
+      const reassigned = await phase.api('PATCH', `/rooms/${roomId}/tickets/${ticketId}`, {
+        body: { assignee: 'backend' },
+      });
+      assert.equal(reassigned.status, 200, reassigned.text);
+      assert.equal(reassigned.json.ticket.version, 2);
+      const assignedV2 = `ticket:${ticketId}:v2:assigned`;
+      assert.equal(reassigned.json?.systemWakes?.[0]?.id, assignedV2);
+      const secondSend = await waitFor(() => sends(phase)[1], 5_000, 'the reassignment wake');
+      assert.equal(secondSend.input?.sessionId, 'ses_bbbb');
+      await waitFor(async () => noticesIn(await readRoomMessages(dataDir, roomId))
+        .some((entry) => entry.text.startsWith('[系统优先唤醒]') && entry.text.includes(assignedV2)
+          && entry.text.includes('@backend') && entry.text.includes('force 2/10')), 5_000, 'the reassignment audit line');
+
+      const blocked = await phase.api('PATCH', `/rooms/${roomId}/tickets/${ticketId}`, {
+        body: { status: 'blocked' },
+      });
+      assert.equal(blocked.status, 200, blocked.text);
+      assert.equal(blocked.json.ticket.version, 3);
+      const blockedV3 = `ticket:${ticketId}:v3:blocked`;
+      assert.equal(blocked.json?.systemWakes?.[0]?.id, blockedV3);
+      const thirdSend = await waitFor(() => sends(phase)[2], 5_000, 'the blocked-owner wake');
+      assert.equal(thirdSend.input?.sessionId, 'ses_bbbb');
+      assert.ok(String(thirdSend.input?.prompt).includes('blocked'), thirdSend.input?.prompt);
+      await waitFor(async () => noticesIn(await readRoomMessages(dataDir, roomId))
+        .some((entry) => entry.text.startsWith('[系统优先唤醒]') && entry.text.includes(blockedV3)
+          && entry.text.includes('@backend') && entry.text.includes('force 3/10')), 5_000, 'the blocked audit line');
+      state = await phase.api('GET', '/state');
+      assert.deepEqual(state.json.wake.force, { used: 3, limit: 10 });
+
+      // done → creator; this ticket was created by the panel user (no agent
+      // session), so no session is woken and no system event is registered.
+      const done = await phase.api('PATCH', `/rooms/${roomId}/tickets/${ticketId}`, {
+        body: { status: 'done' },
+      });
+      assert.equal(done.status, 200, done.text);
+      assert.equal(done.json.ticket.version, 4);
+      assert.deepEqual(done.json.systemWakes, []);
+      // Ordinary comment/priority/status edits stay silent too.
+      const comment = await phase.api('PATCH', `/rooms/${roomId}/tickets/${ticketId}`, {
+        body: { priority: 'high', comment: 'ordinary note', status: 'doing' },
+      });
+      assert.equal(comment.status, 200, comment.text);
+      assert.equal(comment.json.ticket.version, 5);
+      assert.deepEqual(comment.json.systemWakes, []);
+      await sleep(1_000);
+      assert.equal(sends(phase).length, 3, 'user-created done and ordinary edits must not wake anyone');
+      state = await phase.api('GET', '/state');
+      assert.deepEqual(state.json.wake.force, { used: 3, limit: 10 });
+      const messages = await readRoomMessages(dataDir, roomId);
+      assert.equal(
+        messages.some((message) => message.systemWake?.id === `ticket:${ticketId}:v4:done`),
+        false,
+        'a user-created ticket has no agent creator to wake on done',
+      );
+    });
+  });
+
+  await check('ticket done wakes its agent creator on force with a versioned event id', async () => {
+    const dataDir = await makeDataDir('ticket-done-creator');
+    const roomId = await seedRoom(dataDir, 'ticket-done-creator');
+    const now = Date.now();
+    const creator = { kind: 'agent', sessionId: 'ses_bbbb', handle: 'backend' };
+    await seedTicketStore(dataDir, roomId, [{
+      id: 't_donewake',
+      roomId,
+      num: 1,
+      title: 'Creator checks the result',
+      description: '',
+      status: 'doing',
+      priority: 'normal',
+      assignee: { sessionId: 'ses_aaaa', handle: 'frontend' },
+      createdBy: creator,
+      createdAt: now,
+      updatedAt: now,
+      version: 1,
+      events: [{ ts: now, kind: 'created', by: creator, text: 'Created the ticket.' }],
+    }]);
+    await withPhase(dataDir, async (phase) => {
+      const done = await phase.api('PATCH', `/rooms/${roomId}/tickets/t_donewake`, {
+        body: { status: 'done' },
+      });
+      assert.equal(done.status, 200, done.text);
+      assert.equal(done.json.ticket.version, 2);
+      const eventId = 'ticket:t_donewake:v2:done';
+      assert.equal(done.json.systemWakes?.[0]?.id, eventId);
+      assert.equal(done.json.systemWakes[0].target, 'backend');
+      const send = await waitFor(() => sends(phase)[0], 5_000, 'the done-creator wake');
+      assert.equal(send.input?.sessionId, 'ses_bbbb');
+      assert.ok(String(send.input?.prompt).includes('is done'), send.input?.prompt);
+      const state = await waitFor(async () => {
+        const answer = await phase.api('GET', '/state');
+        return answer.json.wake.pending.length === 0 ? answer.json : null;
+      }, 5_000, 'done wake clearing pending');
+      assert.deepEqual(state.wake.force, { used: 1, limit: 10 });
+      await waitFor(async () => noticesIn(await readRoomMessages(dataDir, roomId))
+        .some((entry) => entry.text.startsWith('[系统优先唤醒]') && entry.text.includes(eventId)
+          && entry.text.includes('@backend') && entry.text.includes('force 1/10')), 5_000, 'the done audit line');
+    });
+  });
+
+  await check('a plugin-style system event marker wakes on scan and a duplicate event id never sends twice', async () => {
+    const dataDir = await makeDataDir('scan-syswake');
+    const roomId = await seedRoom(dataDir, 'scan-syswake');
+    await withPhase(dataDir, async (phase) => {
+      const event = { id: 'ticket:t_scan1:v1:assigned', label: 'Ticket 指派', target: 'backend' };
+      await appendSystemWakeMessage(dataDir, roomId, {
+        id: 'm_sys_scan1',
+        text: 'Ticket #1 "Plugin marker" (t_scan1) is assigned to @backend.',
+        event,
+        mentions: ['backend'],
+        wake: 'now',
+        silent: false,
+      });
+      const send = await waitFor(() => sends(phase)[0], 8_000, 'the scanned system event wake');
+      assert.equal(send.input?.sessionId, 'ses_bbbb');
+      assert.ok(String(send.input?.prompt).includes('Plugin marker'), send.input?.prompt);
+      await waitFor(async () => noticesIn(await readRoomMessages(dataDir, roomId))
+        .some((entry) => entry.text.startsWith('[系统优先唤醒]') && entry.text.includes(event.id)
+          && entry.text.includes('@backend') && entry.text.includes('force 1/10')), 5_000, 'the scanned event audit line');
+      const first = await phase.api('GET', '/state');
+      assert.deepEqual(first.json.wake.force, { used: 1, limit: 10 });
+      assert.deepEqual(first.json.wake.agent, { used: 0, limit: 100 });
+
+      // The same idempotency key in a second message, plus a silent ticket
+      // comment, must not wake or spend again.
+      await appendSystemWakeMessage(dataDir, roomId, {
+        id: 'm_sys_scan2',
+        text: 'Ticket #1 "Plugin marker" (t_scan1) is assigned to @backend.',
+        event,
+        mentions: ['backend'],
+        wake: 'now',
+        silent: false,
+      });
+      await appendSystemWakeMessage(dataDir, roomId, {
+        id: 'm_sys_comment',
+        text: 'Ticket #1 "Plugin marker" updated: Note: ordinary comment.',
+        event: null,
+        mentions: [],
+        wake: null,
+        silent: true,
+      });
+      await sleep(3_000);
+      assert.equal(sends(phase).length, 1, 'a duplicate event id and an ordinary comment must not send another wake');
+      const second = await phase.api('GET', '/state');
+      assert.deepEqual(second.json.wake.force, { used: 1, limit: 10 });
+      assert.deepEqual(second.json.wake.pending, []);
+      const audits = noticesIn(await readRoomMessages(dataDir, roomId))
+        .filter((entry) => entry.text.startsWith('[系统优先唤醒]') && entry.text.includes(event.id));
+      assert.equal(audits.length, 1, 'one event id gets exactly one audit line');
+      const saved = await waitFor(async () => {
+        const disk = await readWakeState(dataDir);
+        return disk.events?.[event.id]?.state === 'delivered' ? disk : null;
+      }, 4_000, 'the scanned event record');
+      assert.equal(saved.events[event.id].messageId, 'm_sys_scan1');
+    });
+  });
+
+  await check('a force-full system event stays pending with its notice, refuses Wake now, then delivers after restart', async () => {
+    const dataDir = await makeDataDir('system-forcefull');
+    const roomId = await seedRoom(dataDir, 'system-forcefull');
+    await writeWakeState(dataDir, baseWakeState({
+      budget: { agent: 100, human: 10, force: 10 },
+    }));
+    let eventId = '';
+    const first = await launch(dataDir);
+    try {
+      const created = await first.api('POST', `/rooms/${roomId}/tickets`, {
+        body: { title: 'Queued system event', assignee: 'frontend' },
+      });
+      assert.equal(created.status, 200, created.text);
+      eventId = `ticket:${created.json.ticket.id}:v1:assigned`;
+      assert.equal(created.json.systemWakes?.[0]?.id, eventId);
+      assert.equal(created.json.systemWakes?.[0]?.forceFull, true);
+      assert.equal(created.json.systemWakes?.[0]?.queued, true);
+
+      const skipped = await waitFor(() => first.host.calls.find((call) => (
+        call.method === 'panels.emit'
+        && call.input?.topic === 'wake-skipped'
+        && call.input?.data?.eventId === eventId
+      )), 8_000, 'the system-event force-budget refusal');
+      assert.equal(skipped.input.data.kind, 'force');
+      assert.equal(skipped.input.data.reason, 'force-budget');
+      assert.equal(skipped.input.data.resetAt > Date.now(), true);
+      assert.equal(sends(first).length, 0, 'a full force pool must not send');
+
+      const notice = await waitFor(async () => noticesIn(await readRoomMessages(dataDir, roomId))
+        .find((entry) => entry.text.startsWith('[系统优先唤醒排队]') && entry.text.includes(eventId)), 5_000, 'the system-event queue notice');
+      assert.equal(notice.notice, true);
+      assert.equal(notice.silent, true);
+      assert.deepEqual(notice.mentions, []);
+      assert.ok(notice.text.includes('Ticket 指派'), notice.text);
+      assert.ok(notice.text.includes('@frontend'), notice.text);
+      assert.ok(notice.text.includes(`（事件 ${eventId}）待送达：force 池 10/10 已满`), notice.text);
+      assert.ok(!notice.text.includes('） 待送达'), notice.text);
+      assert.ok(notice.text.includes('自动重试'), notice.text);
+      assert.ok(/\d{2}:\d{2}/.test(notice.text), `retry clock missing: ${notice.text}`);
+      assert.ok(notice.text.includes('重置后点面板「Wake now」可继续发送'), notice.text);
+      assert.ok(!notice.text.includes('可立即发送') && !notice.text.includes('可立即唤醒'), `force-full system notice must not promise an immediate send: ${notice.text}`);
+      assert.ok(!notice.text.includes('房间头部'), notice.text);
+
+      const state = await first.api('GET', '/state');
+      assert.deepEqual(state.json.wake.force, { used: 10, limit: 10 });
+      assert.deepEqual(state.json.wake.agent, { used: 100, limit: 100 });
+      assert.deepEqual(state.json.wake.human, { used: 10, limit: 10 });
+      const retryClock = new Date(state.json.wake.resetAt).toLocaleTimeString([], {
+        hour: '2-digit', minute: '2-digit', hour12: false,
+      });
+      assert.ok(notice.text.includes(retryClock), `notice clock must match resetAt ${retryClock}: ${notice.text}`);
+      assert.deepEqual(
+        state.json.wake.pending.map((entry) => [entry.roomId, entry.sessionId, entry.count, entry.system, entry.event, entry.eventId]),
+        [[roomId, 'ses_aaaa', 1, true, 'Ticket 指派', eventId]],
+      );
+      const mark = await waitFor(() => first.host.calls.find((call) => (
+        call.method === 'marks.set'
+        && call.input?.target?.sessionId === 'ses_aaaa'
+        && String(call.input?.mark?.text ?? '').startsWith('1 unread')
+      )), 12_000, 'the unread mark for the system-event notice');
+      assert.ok(mark, 'a system-event notice must count as unread');
+
+      const manual = await first.api('POST', `/rooms/${roomId}/wake`, {
+        body: { sessionId: 'ses_aaaa' },
+      });
+      assert.equal(manual.status, 200, manual.text);
+      assert.equal(manual.json?.delivered, 0);
+      assert.equal(manual.json?.queued, 1);
+      assert.equal(manual.json?.reason, 'force-budget');
+      await sleep(500);
+      assert.equal(sends(first).length, 0, 'manual Wake now cannot bypass a full force pool');
+      assert.equal(
+        noticesIn(await readRoomMessages(dataDir, roomId))
+          .filter((entry) => entry.text.startsWith('[系统优先唤醒排队]') && entry.text.includes(eventId)).length,
+        1,
+        'the system-event notice stays deduped inside its window',
+      );
+    } finally {
+      await stopPhase(first);
+    }
+
+    // Simulate the hourly window reset while keeping the pending event and its
+    // notice record on disk, then restart.
+    const disk = await readWakeState(dataDir);
+    const savedEvent = disk.events?.[eventId];
+    assert.equal(savedEvent?.state, 'pending');
+    await writeWakeState(dataDir, {
+      ...disk,
+      budget: { windowStart: Date.now(), agent: 100, human: 10, force: 0, rooms: {} },
+    });
+
+    const second = await launch(dataDir);
+    try {
+      const send = await waitFor(() => sends(second)[0], 8_000, 'the restored system event after reset');
+      assert.equal(send.input?.sessionId, 'ses_aaaa');
+      const cleared = await waitFor(async () => {
+        const answer = await second.api('GET', '/state');
+        return answer.json.wake.pending.length === 0 ? answer.json : null;
+      }, 5_000, 'the restored system event clearing pending');
+      assert.deepEqual(cleared.wake.force, { used: 1, limit: 10 });
+      assert.deepEqual(cleared.wake.agent, { used: 100, limit: 100 });
+      assert.deepEqual(cleared.wake.human, { used: 10, limit: 10 });
+      await waitFor(async () => noticesIn(await readRoomMessages(dataDir, roomId))
+        .some((entry) => entry.text.startsWith('[系统优先唤醒]') && entry.text.includes(eventId)
+          && entry.text.includes('force 1/10')), 5_000, 'the restored event audit line');
+      const after = await readWakeState(dataDir);
+      assert.equal(after.events[eventId].state, 'delivered');
+      assert.deepEqual(after.pending, {});
+      const queueNotices = noticesIn(await readRoomMessages(dataDir, roomId))
+        .filter((entry) => entry.text.startsWith('[系统优先唤醒排队]') && entry.text.includes(eventId));
+      assert.equal(queueNotices.length, 1, 'restarting the pending event must not repeat its queue notice');
+    } finally {
+      await stopPhase(second);
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  await check('an accepted-but-idle system event is held with force refunded, survives restart and resends only on Wake now', async () => {
+    const dataDir = await makeDataDir('system-held');
+    const roomId = await seedRoom(dataDir, 'system-held');
+    await writeWakeState(dataDir, baseWakeState({
+      budget: { agent: 50, human: 10, force: 4 },
+    }));
+    let eventId = '';
+    const first = await launch(dataDir);
+    try {
+      first.host.state.stallSends = 99;
+      const created = await first.api('POST', `/rooms/${roomId}/tickets`, {
+        body: { title: 'Accepted but idle', assignee: 'frontend' },
+      });
+      assert.equal(created.status, 200, created.text);
+      eventId = `ticket:${created.json.ticket.id}:v1:assigned`;
+
+      const held = await waitFor(() => first.host.calls.find((call) => (
+        call.method === 'panels.emit'
+        && call.input?.topic === 'wake-unconfirmed'
+      )), 10_000, 'the unconfirmed receipt for the system event');
+      assert.equal(held.input.data.queued, 1);
+      await sleep(700);
+      assert.equal(sends(first).length, 1, 'an accepted but idle system event must not be retried automatically');
+      const state = await first.api('GET', '/state');
+      assert.deepEqual(state.json.wake.force, { used: 4, limit: 10 }, 'an unconfirmed system wake must refund force');
+      assert.deepEqual(state.json.wake.pending.map((entry) => ({
+        held: entry.held, failed: entry.failed, system: entry.system, eventId: entry.eventId,
+      })), [{ held: true, failed: false, system: true, eventId }]);
+      const notice = noticesIn(await readRoomMessages(dataDir, roomId))
+        .find((entry) => entry.text.startsWith('[唤醒未确认]'));
+      assert.ok(notice, 'the held system event must leave the #22 unconfirmed notice');
+      assert.ok(notice.text.includes('自动重发已暂停'), notice.text);
+      assert.equal(
+        noticesIn(await readRoomMessages(dataDir, roomId)).filter((entry) => entry.text.startsWith('[系统优先唤醒]')).length,
+        0,
+        'a held system event must not post a delivered audit line yet',
+      );
+      const saved = await waitFor(async () => {
+        const disk = await readWakeState(dataDir);
+        return disk.events?.[eventId]?.state === 'held' ? disk : null;
+      }, 4_000, 'the held event record');
+      assert.equal(saved.pending.ses_aaaa[0].hold, true);
+      assert.equal(saved.pending.ses_aaaa[0].eventId, eventId);
+    } finally {
+      await stopPhase(first);
+    }
+
+    const second = await launch(dataDir);
+    try {
+      await sleep(2_200);
+      assert.equal(sends(second).length, 0, 'a restart must keep a held system event paused');
+      const mid = await second.api('GET', '/state');
+      assert.equal(mid.json.wake.pending.length, 1);
+      assert.equal(mid.json.wake.pending[0].held, true);
+      assert.equal(mid.json.wake.pending[0].system, true);
+      const midDisk = await readWakeState(dataDir);
+      assert.equal(midDisk.events[eventId].state, 'held');
+
+      const manual = await second.api('POST', `/rooms/${roomId}/wake`, {
+        body: { sessionId: 'ses_aaaa' },
+      });
+      assert.equal(manual.status, 200, manual.text);
+      assert.equal(manual.json?.delivered, 1, manual.text);
+      assert.equal(manual.json?.queued, 0, manual.text);
+      assert.equal(sends(second).length, 1, 'Wake now must resend the held system event exactly once');
+      const after = await second.api('GET', '/state');
+      assert.deepEqual(after.json.wake.pending, []);
+      assert.deepEqual(after.json.wake.force, { used: 5, limit: 10 });
+      await waitFor(async () => noticesIn(await readRoomMessages(dataDir, roomId))
+        .some((entry) => entry.text.startsWith('[系统优先唤醒]') && entry.text.includes(eventId)
+          && entry.text.includes('force 5/10')), 5_000, 'the manual system-wake audit line');
+      const finalDisk = await readWakeState(dataDir);
+      assert.equal(finalDisk.events[eventId].state, 'delivered');
+    } finally {
+      await stopPhase(second);
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  await check('a failing system event refunds force, retries five times, leaves its event notice and stays recoverable', async () => {
+    const dataDir = await makeDataDir('system-sendfail');
+    const roomId = await seedRoom(dataDir, 'system-sendfail');
+    await writeWakeState(dataDir, baseWakeState({
+      budget: { agent: 0, human: 0, force: 4 },
+    }));
+    await withPhase(dataDir, async (phase) => {
+      phase.host.state.failNextSend = 6;
+      const created = await phase.api('POST', `/rooms/${roomId}/tickets`, {
+        body: { title: 'Fails five retries', assignee: 'frontend' },
+      });
+      assert.equal(created.status, 200, created.text);
+      const eventId = `ticket:${created.json.ticket.id}:v1:assigned`;
+
+      const finalFailure = await waitFor(() => phase.host.calls.find((call) => (
+        call.method === 'panels.emit'
+        && call.input?.topic === 'wake-failed'
+        && call.input?.data?.retrying === false
+        && call.input?.data?.eventId === eventId
+      )), 20_000, 'the final system-event failure receipt');
+      assert.ok(finalFailure);
+      assert.equal(sends(phase).length, 6, `expected initial send plus 5 retries, got ${sends(phase).length}`);
+      const state = await phase.api('GET', '/state');
+      assert.deepEqual(state.json.wake.force, { used: 4, limit: 10 }, 'every failed system attempt must refund force');
+      assert.deepEqual(state.json.wake.agent, { used: 0, limit: 100 });
+      assert.equal(state.json.wake.pending.length, 1);
+      assert.equal(state.json.wake.pending[0].failed, true);
+      assert.equal(state.json.wake.pending[0].system, true);
+      assert.equal(state.json.wake.pending[0].eventId, eventId);
+
+      const notice = await waitFor(async () => noticesIn(await readRoomMessages(dataDir, roomId))
+        .find((entry) => entry.text.startsWith('[系统优先唤醒排队]') && entry.text.includes(eventId)), 5_000, 'the system-event failure notice');
+      assert.ok(notice.text.includes('@frontend'), notice.text);
+      assert.ok(notice.text.includes('唤醒失败'), notice.text);
+      assert.ok(notice.text.includes('已重试 5 次'), notice.text);
+      assert.ok(notice.text.includes('Wake now'), notice.text);
+      assert.equal(notice.notice, true);
+      assert.deepEqual(notice.mentions, []);
+      const saved = await waitFor(async () => {
+        const disk = await readWakeState(dataDir);
+        return disk.events?.[eventId]?.state === 'failed' ? disk : null;
+      }, 4_000, 'the failed event record');
+      assert.equal(saved.pending.ses_aaaa[0].attempts, 6);
+
+      const before = sends(phase).length;
+      const retry = await phase.api('POST', `/rooms/${roomId}/wake`, {
+        body: { sessionId: 'ses_aaaa' },
+      });
+      assert.equal(retry.status, 200, retry.text);
+      assert.equal(retry.json?.delivered, 1, retry.text);
+      assert.equal(sends(phase).length, before + 1);
+      const after = await phase.api('GET', '/state');
+      assert.deepEqual(after.json.wake.pending, []);
+      assert.deepEqual(after.json.wake.force, { used: 5, limit: 10 });
+      await waitFor(async () => noticesIn(await readRoomMessages(dataDir, roomId))
+        .some((entry) => entry.text.startsWith('[系统优先唤醒]') && entry.text.includes(eventId)
+          && entry.text.includes('force 5/10')), 5_000, 'the recovered system-wake audit line');
+      const finalDisk = await readWakeState(dataDir);
+      assert.equal(finalDisk.events[eventId].state, 'delivered');
+    }, { OPENCHAMBER_AGENT_ROOMS_RETRY_MS: '20' });
   });
 
   console.log('');

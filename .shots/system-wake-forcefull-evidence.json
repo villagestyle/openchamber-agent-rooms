@@ -1,0 +1,358 @@
+{
+  "generatedAt": "2026-12-15T02:35:17.643Z",
+  "flow": "ticket created via HTTP assignee=product at force 10/10",
+  "eventId": "ticket:t_mxo39rk0_fb72fd:v1:assigned",
+  "ticketId": "t_mxo39rk0_fb72fd",
+  "ticketVersion": 1,
+  "noticeText": "[系统优先唤醒排队] Ticket 指派 → @product（事件 ticket:t_mxo39rk0_fb72fd:v1:assigned）待送达：force 池 10/10 已满，11:35 自动重试；重置后点面板「Wake now」可继续发送。",
+  "retryAt": 1797305709506,
+  "retryClock": "11:35",
+  "buttonDisabled": {
+    "banner": true,
+    "queueRow": true
+  },
+  "unreadMark": "1 unread in #agent-rooms",
+  "state": {
+    "force": {
+      "used": 10,
+      "limit": 10
+    },
+    "human": {
+      "used": 0,
+      "limit": 10
+    },
+    "agent": {
+      "used": 0,
+      "limit": 100
+    },
+    "resetAt": 1797305709506,
+    "pending": [
+      {
+        "handle": "product",
+        "count": 1,
+        "attempts": 0,
+        "failed": false,
+        "held": false,
+        "system": true,
+        "event": "Ticket 指派",
+        "eventId": "ticket:t_mxo39rk0_fb72fd:v1:assigned"
+      }
+    ]
+  },
+  "screenshots": {
+    "1280x900": {
+      "png": {
+        "file": "C:\\Users\\Administrator\\work\\ar-020-system-wake\\.shots\\system-wake-forcefull-1280x900.png",
+        "bytes": 59456,
+        "width": 1280,
+        "height": 900
+      },
+      "metrics": {
+        "viewport": {
+          "innerWidth": 1280,
+          "innerHeight": 900,
+          "devicePixelRatio": 1,
+          "scrollWidth": 1280,
+          "scrollHeight": 900
+        },
+        "overflowX": false,
+        "feed": {
+          "scrollTop": 0,
+          "scrollHeight": 480,
+          "clientHeight": 480,
+          "rect": {
+            "left": 0,
+            "top": 310.22,
+            "right": 1280,
+            "bottom": 790.52,
+            "width": 1280,
+            "height": 480.3
+          }
+        },
+        "wakeChip": {
+          "visible": true,
+          "text": "系统事件 1 · 1 queued · 11:35 · force 10/10",
+          "rect": {
+            "left": 1024.41,
+            "top": 80.25,
+            "right": 1270,
+            "bottom": 106.25,
+            "width": 245.59,
+            "height": 26
+          },
+          "inViewport": true,
+          "title": "1 个会话的 1 条提及在队列（含 1 条系统决策事件，直接走 force 池）",
+          "expanded": "true"
+        },
+        "wakeBanner": {
+          "visible": true,
+          "text": "force 10/10 池已满，1 条提及排队到 11:35。11:35 重置后才能 Wake now。（系统决策事件 1 条，force 池）Wake now",
+          "rect": {
+            "left": 0,
+            "top": 252.22,
+            "right": 1280,
+            "bottom": 310.22,
+            "width": 1280,
+            "height": 58
+          },
+          "inViewport": true,
+          "buttonDisabled": true
+        },
+        "wakePanel": {
+          "visible": true,
+          "rect": {
+            "left": 10,
+            "top": 145,
+            "right": 1270,
+            "bottom": 203,
+            "width": 1260,
+            "height": 58
+          },
+          "entries": [
+            {
+              "text": "系统 · Ticket 指派产品 / Product (@product) · 1 条 · 11:35 重试Wake now",
+              "rect": {
+                "left": 17,
+                "top": 152,
+                "right": 1263,
+                "bottom": 196,
+                "width": 1246,
+                "height": 44
+              }
+            }
+          ]
+        },
+        "systemChip": {
+          "visible": true,
+          "text": "系统 · Ticket 指派",
+          "rect": {
+            "left": 17,
+            "top": 165.02,
+            "right": 111.31,
+            "bottom": 182.97,
+            "width": 94.31,
+            "height": 17.95
+          },
+          "inViewport": true,
+          "title": "事件 ticket:t_mxo39rk0_fb72fd:v1:assigned"
+        },
+        "entry": {
+          "text": "系统 · Ticket 指派产品 / Product (@product) · 1 条 · 11:35 重试Wake now",
+          "rect": {
+            "left": 17,
+            "top": 152,
+            "right": 1263,
+            "bottom": 196,
+            "width": 1246,
+            "height": 44
+          }
+        },
+        "wakeButton": {
+          "visible": true,
+          "label": "Wake now",
+          "disabled": true,
+          "ariaLabel": "Wake now for product unavailable: force pool full until 11:35",
+          "title": "force 池 10/10 已满，11:35 重置",
+          "rect": {
+            "left": 1173.55,
+            "top": 152,
+            "right": 1263,
+            "bottom": 196,
+            "width": 89.45,
+            "height": 44
+          }
+        },
+        "notice": {
+          "visible": true,
+          "text": "[系统优先唤醒排队] Ticket 指派 → 产品 / Product (@product)（事件 ticket:t_mxo39rk0_fb72fd:v1:assigned）待送达：force 池 10/10 已满，11:35 自动重试；重置后点面板「Wake now」可继续发送。",
+          "rect": {
+            "left": 10,
+            "top": 452.92,
+            "right": 1270,
+            "bottom": 487.19,
+            "width": 1260,
+            "height": 34.27
+          },
+          "inViewport": true,
+          "count": 1,
+          "className": "msg system notice"
+        },
+        "messages": [
+          {
+            "className": "date-sep",
+            "text": "Today"
+          },
+          {
+            "className": "msg user",
+            "text": "You10:32开始收口 #20：系统决策事件优先唤醒。"
+          },
+          {
+            "className": "msg system",
+            "text": "Ticket #1 \"确认 #20 系统决策事件队列\" (t_mxo39rk0_fb72fd) is assigned to 产品 / Product (@product)."
+          },
+          {
+            "className": "msg system notice",
+            "text": "[系统优先唤醒排队] Ticket 指派 → 产品 / Product (@product)（事件 ticket:t_mxo39rk0_fb72fd:v1:assigned）待送达：force 池 10/10 已满，11:35 自动重试；重置后点面板「Wake now」可继续发送。"
+          }
+        ]
+      }
+    },
+    "480x900": {
+      "png": {
+        "file": "C:\\Users\\Administrator\\work\\ar-020-system-wake\\.shots\\system-wake-forcefull-480x900.png",
+        "bytes": 55552,
+        "width": 480,
+        "height": 900
+      },
+      "metrics": {
+        "viewport": {
+          "innerWidth": 480,
+          "innerHeight": 900,
+          "devicePixelRatio": 1,
+          "scrollWidth": 480,
+          "scrollHeight": 900
+        },
+        "overflowX": false,
+        "feed": {
+          "scrollTop": 0,
+          "scrollHeight": 409,
+          "clientHeight": 409,
+          "rect": {
+            "left": 0,
+            "top": 381.19,
+            "right": 480,
+            "bottom": 790.52,
+            "width": 480,
+            "height": 409.33
+          }
+        },
+        "wakeChip": {
+          "visible": true,
+          "text": "系统事件 1 · 1 queued · 11:35 · force 10/10",
+          "rect": {
+            "left": 10,
+            "top": 111.25,
+            "right": 255.59,
+            "bottom": 137.25,
+            "width": 245.59,
+            "height": 26
+          },
+          "inViewport": true,
+          "title": "1 个会话的 1 条提及在队列（含 1 条系统决策事件，直接走 force 池）",
+          "expanded": "true"
+        },
+        "wakeBanner": {
+          "visible": true,
+          "text": "force 10/10 池已满，1 条提及排队到 11:35。11:35 重置后才能 Wake now。（系统决策事件 1 条，force 池）Wake now",
+          "rect": {
+            "left": 0,
+            "top": 282.22,
+            "right": 480,
+            "bottom": 381.19,
+            "width": 480,
+            "height": 98.97
+          },
+          "inViewport": true,
+          "buttonDisabled": true
+        },
+        "wakePanel": {
+          "visible": true,
+          "rect": {
+            "left": 10,
+            "top": 175,
+            "right": 470,
+            "bottom": 233,
+            "width": 460,
+            "height": 58
+          },
+          "entries": [
+            {
+              "text": "系统 · Ticket 指派产品 / Product (@product) · 1 条 · 11:35 重试Wake now",
+              "rect": {
+                "left": 17,
+                "top": 182,
+                "right": 463,
+                "bottom": 226,
+                "width": 446,
+                "height": 44
+              }
+            }
+          ]
+        },
+        "systemChip": {
+          "visible": true,
+          "text": "系统 · Ticket 指派",
+          "rect": {
+            "left": 17,
+            "top": 195.02,
+            "right": 111.31,
+            "bottom": 212.97,
+            "width": 94.31,
+            "height": 17.95
+          },
+          "inViewport": true,
+          "title": "事件 ticket:t_mxo39rk0_fb72fd:v1:assigned"
+        },
+        "entry": {
+          "text": "系统 · Ticket 指派产品 / Product (@product) · 1 条 · 11:35 重试Wake now",
+          "rect": {
+            "left": 17,
+            "top": 182,
+            "right": 463,
+            "bottom": 226,
+            "width": 446,
+            "height": 44
+          }
+        },
+        "wakeButton": {
+          "visible": true,
+          "label": "Wake now",
+          "disabled": true,
+          "ariaLabel": "Wake now for product unavailable: force pool full until 11:35",
+          "title": "force 池 10/10 已满，11:35 重置",
+          "rect": {
+            "left": 373.55,
+            "top": 182,
+            "right": 463,
+            "bottom": 226,
+            "width": 89.45,
+            "height": 44
+          }
+        },
+        "notice": {
+          "visible": true,
+          "text": "[系统优先唤醒排队] Ticket 指派 → 产品 / Product (@product)（事件 ticket:t_mxo39rk0_fb72fd:v1:assigned）待送达：force 池 10/10 已满，11:35 自动重试；重置后点面板「Wake now」可继续发送。",
+          "rect": {
+            "left": 10,
+            "top": 538.8,
+            "right": 470,
+            "bottom": 605.59,
+            "width": 460,
+            "height": 66.8
+          },
+          "inViewport": true,
+          "count": 1,
+          "className": "msg system notice"
+        },
+        "messages": [
+          {
+            "className": "date-sep",
+            "text": "Today"
+          },
+          {
+            "className": "msg user",
+            "text": "You10:32开始收口 #20：系统决策事件优先唤醒。"
+          },
+          {
+            "className": "msg system",
+            "text": "Ticket #1 \"确认 #20 系统决策事件队列\" (t_mxo39rk0_fb72fd) is assigned to 产品 / Product (@product)."
+          },
+          {
+            "className": "msg system notice",
+            "text": "[系统优先唤醒排队] Ticket 指派 → 产品 / Product (@product)（事件 ticket:t_mxo39rk0_fb72fd:v1:assigned）待送达：force 池 10/10 已满，11:35 自动重试；重置后点面板「Wake now」可继续发送。"
+          }
+        ]
+      }
+    }
+  }
+}

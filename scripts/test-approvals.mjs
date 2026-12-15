@@ -427,12 +427,32 @@ await check('panel approval decides once, writes an audited decision, and wakes 
   assert.ok(outcome, 'a decision message should be in the room log');
   assert.equal(outcome.topic, 'approval');
   assert.ok(outcome.mentions.includes('worker'), 'the requester should be mentioned');
+  assert.deepEqual(outcome.systemWake, {
+    id: `approval:${createdApprovalId}`,
+    label: '审批决定',
+    target: 'worker',
+  });
+  assert.equal(outcome.wake, 'now');
 
   const send = await waitFor(() => sends().find((entry) => entry.input?.sessionId === SESSION.worker), WAKE_WAIT_MS, 'the requester wake');
   assert.ok(String(send.input?.prompt).includes('Deploy 0.3.0'), send.input?.prompt);
   assert.ok(String(send.input?.prompt).includes('批准'), send.input?.prompt);
   await sleep(300);
   assert.equal(sends().length, 1, 'one decision must cause exactly one wake');
+
+  const audit = await waitFor(async () => {
+    const rows = await readMessages();
+    return rows.find((message) => message.notice === true
+      && message.text.startsWith('[系统优先唤醒]')
+      && message.text.includes(`approval:${createdApprovalId}`));
+  }, WAKE_WAIT_MS, 'the approval system-wake audit line');
+  assert.ok(audit.text.includes('@worker'), audit.text);
+  assert.ok(audit.text.includes('force 1/10'), audit.text);
+  assert.equal(audit.notice, true);
+  assert.deepEqual(audit.mentions, []);
+  const state = await api('GET', '/state');
+  assert.deepEqual(state.json.wake.force, { used: 1, limit: 10 });
+  assert.deepEqual(state.json.wake.agent, { used: 0, limit: 100 });
 });
 
 await check('repeating a decision is idempotent and does not wake again or overwrite the result', async () => {

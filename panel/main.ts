@@ -189,6 +189,9 @@ type WakePending = {
   attempts?: number;
   failed?: boolean;
   held?: boolean;
+  system?: boolean;
+  event?: string | null;
+  eventId?: string | null;
 };
 type WakeView = {
   limit: number;
@@ -584,6 +587,17 @@ wakeStyleEl.textContent = `
 .wake-entry { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .wake-entry-info { min-width: 0; font-size: 0.75rem; color: var(--oc-fg, inherit); }
 .wake-entry-info b { font-weight: 600; }
+.wake-event-chip {
+  display: inline-block;
+  margin-right: 5px;
+  padding: 1px 6px;
+  border: 1px solid color-mix(in oklab, var(--oc-info, #2f6fed) 55%, transparent);
+  border-radius: 999px;
+  background: color-mix(in oklab, var(--oc-info, #2f6fed) 14%, transparent);
+  font-size: 0.6875rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
 .wake-now {
   min-height: 44px;
   min-width: 44px;
@@ -1368,6 +1382,9 @@ function renderWake(): void {
   }
   const entries = roomWakeEntries(room.id);
   const total = entries.reduce((sum, entry) => sum + entry.count, 0);
+  const systemCount = entries
+    .filter((entry) => entry.system)
+    .reduce((sum, entry) => sum + entry.count, 0);
   const previous = lastWakeCounts.get(room.id) ?? 0;
   lastWakeCounts.set(room.id, total);
   if (!entries.length) {
@@ -1404,12 +1421,15 @@ function renderWake(): void {
     ? `${pool === forcePoolLabel ? '' : `${forcePoolLabel} 池已满，`}${forceReset} 重置后才能 Wake now。`
     : '';
   wakeChipEl.classList.remove('hidden');
+  const systemPrefix = systemCount > 0 ? `系统事件 ${systemCount} · ` : '';
   wakeChipEl.textContent = failed
-    ? `${total} queued · retry failed`
+    ? `${systemPrefix}${total} queued · retry failed`
     : held
-      ? `${total} queued · 自动重发已暂停`
-      : `${total} queued · ${formatWakeClock(nextAt)}${pool ? ` · ${pool}` : ''}`;
+      ? `${systemPrefix}${total} queued · 自动重发已暂停`
+      : `${systemPrefix}${total} queued · ${formatWakeClock(nextAt)}${pool ? ` · ${pool}` : ''}`;
   wakeChipEl.title = `${entries.length} 个会话的 ${total} 条提及在队列${
+    systemCount > 0 ? `（含 ${systemCount} 条系统决策事件，直接走 force 池）` : ''
+  }${
     failed
       ? '（自动重试已用尽，点 Wake now）'
       : held
@@ -1420,15 +1440,16 @@ function renderWake(): void {
   wakeBannerEl.replaceChildren();
   const bannerText = document.createElement('span');
   bannerText.className = 'wake-banner-text';
+  const systemNote = systemCount > 0 ? `（系统决策事件 ${systemCount} 条，force 池）` : '';
   bannerText.textContent = failed
-    ? `${total} 条提及唤醒失败，仍在队列，点 Wake now 重试。`
+    ? `${total} 条提及唤醒失败，仍在队列，点 Wake now 重试。${systemNote}`
     : held
       // U1: the queue row only names the state. The full explanation lives in
       // the receipt below, so the two rows do not read as a duplicate render.
-      ? `${total} 条提及未确认`
+      ? `${total} 条提及未确认${systemNote}`
       : pool
-        ? `${pool} 池已满，${total} 条提及排队到 ${formatWakeClock(nextAt)}。${forceFullNote}`
-        : `${total} 条提及在唤醒队列，${formatWakeClock(nextAt)} 重试。${forceFullNote}`;
+        ? `${pool} 池已满，${total} 条提及排队到 ${formatWakeClock(nextAt)}。${forceFullNote}${systemNote}`
+        : `${total} 条提及在唤醒队列，${formatWakeClock(nextAt)} 重试。${forceFullNote}${systemNote}`;
   const bannerButton = document.createElement('button');
   bannerButton.type = 'button';
   bannerButton.className = 'wake-now';
@@ -1457,6 +1478,13 @@ function renderWake(): void {
     row.className = 'wake-entry';
     const info = document.createElement('span');
     info.className = 'wake-entry-info';
+    if (entry.system) {
+      const chip = document.createElement('span');
+      chip.className = 'wake-event-chip';
+      chip.textContent = `系统 · ${entry.event ?? '决策事件'}`;
+      if (entry.eventId) chip.title = `事件 ${entry.eventId}`;
+      info.append(chip);
+    }
     const who = document.createElement('b');
     who.textContent = wakeEntryLabel(entry);
     info.append(who);
