@@ -1171,8 +1171,13 @@ function pruneWakeEvents(now = Date.now()): void {
   }
   const remaining = Object.entries(events);
   if (remaining.length > MAX_WAKE_EVENTS) {
-    remaining.sort((a, b) => a[1].at - b[1].at);
-    for (const [id] of remaining.slice(0, remaining.length - MAX_WAKE_EVENTS)) {
+    // Keep every pending/held record: dropping one would let its message be
+    // registered again and woken twice. Only settle the oldest finished ids.
+    const finished = remaining
+      .filter(([, event]) => event.state === 'delivered' || event.state === 'failed')
+      .sort((a, b) => a[1].at - b[1].at);
+    const drop = Math.min(finished.length, remaining.length - MAX_WAKE_EVENTS);
+    for (const [id] of finished.slice(0, drop)) {
       delete events[id];
       changed = true;
     }
@@ -1489,9 +1494,13 @@ function noticeText(input: {
 }): string {
   const who = input.handles.length ? input.handles.join('、') : '有成员';
   if (input.systemEvent) {
+    const prefix = `[系统优先唤醒排队] ${input.systemEvent.label} → @${input.systemEvent.target}（事件 ${input.systemEvent.id}）`;
+    if (input.reason === 'send-failed') {
+      return `${prefix} 唤醒失败（已重试 ${MAX_WAKE_ATTEMPTS} 次）。打开面板房间头部点「Wake now」重试。`;
+    }
     const when = formatNoticeClock(input.retryAt ?? budgetView().resetAt);
     const view = budgetView();
-    return `[系统优先唤醒排队] ${input.systemEvent.label} → @${input.systemEvent.target}（事件 ${input.systemEvent.id}）待送达：force 池 ${view.force.used}/${view.force.limit} 已满，${when} 自动重试；点房间头部「Wake now」可立即发送。`;
+    return `${prefix} 待送达：force 池 ${view.force.used}/${view.force.limit} 已满，${when} 自动重试；点房间头部「Wake now」可立即发送。`;
   }
   if (input.reason === 'recipient-limit') {
     return `[唤醒排队] 超过单条消息 ${MAX_WAKE_TARGETS} 个唤醒目标的上限：${who} 等 ${input.queued} 个提及未排队。请在面板房间头部点「Wake now」，或分别在房间里提及目标。`;
@@ -1519,10 +1528,11 @@ async function queueNotice(input: {
   systemEvent?: SystemWakeEvent;
 }): Promise<{ noticeId: string | null; queued: number }> {
   const now = Date.now();
-  // A system event keeps one notice per event, not one per room and pool: two
-  // decisions in the same ten minutes must both remain explainable.
+  // A system event keeps one notice per event and reason, not one per room and
+  // pool: two decisions in the same ten minutes must both remain explainable,
+  // and a failure after a force-full wait must not be swallowed by that wait.
   const key = input.systemEvent
-    ? `${input.room.id}|event|${input.systemEvent.id}`
+    ? `${input.room.id}|event|${input.systemEvent.id}|${input.reason}`
     : `${input.room.id}|${input.pool}`;
   const queued = input.count !== undefined && input.count > 0
     ? input.count
@@ -1850,6 +1860,18 @@ type WakeDeliveryOutcome = {
 
 type WakeGroup = { room: Room; member: Member; messages: Message[] };
 
+function uniqueSystemEvents(messages: Message[]): SystemWakeEvent[] {
+  const seen = new Set<string>();
+  const events: SystemWakeEvent[] = [];
+  for (const message of messages) {
+    const event = message.systemWake;
+    if (!event || seen.has(event.id)) continue;
+    seen.add(event.id);
+    events.push(event);
+  }
+  return events;
+}
+
 function pendingCountForSession(sessionId: string): number {
   return wakeState.pending?.[sessionId]?.length ?? 0;
 }
@@ -1938,10 +1960,13 @@ async function deliverWake(sessionId: string, options: { force?: boolean; forced
       if (forgetPending(sessionId, messages)) await flushWakeState();
       return { status: 'nothing', delivered: 0, queued: 0, reason: 'nothing-pending', resetAt: budgetView().resetAt };
     }
-    // Batch priority human > force > agent; the pool that pays is the pool of
-    // the most urgent message in the batch. A manual Wake now always pays force.
+    // Batch priority system event / force > human > agent; the pool that pays
+    // is the pool of the most urgent message in the batch. A system decision
+    // event always pays force and never borrows a human or agent slot, even if
+    // it is batched with a pending mention. A manual Wake now always pays force.
     const messageWantsForce = messages.some((message) => message.wake === 'now');
-    const kind: WakeKind = options.force
+    const hasSystemEvent = messages.some((message) => Boolean(message.systemWake));
+    const kind: WakeKind = options.force || hasSystemEvent
       ? 'force'
       : messages.some((message) => message.author.kind === 'user')
         ? 'human'
@@ -1971,17 +1996,30 @@ async function deliverWake(sessionId: string, options: { force?: boolean; forced
       let noticeId: string | null = null;
       let eventId: string | null = null;
       for (const group of groups) {
-        const systemEvent = group.messages.find((message) => message.systemWake)?.systemWake;
+        const systemEvents = uniqueSystemEvents(group.messages);
+        if (systemEvents.length) {
+          for (const systemEvent of systemEvents) {
+            const result = await queueNotice({
+              room: group.room,
+              pool: kind,
+              reason: reasonForPool(kind),
+              handles: [group.member.handle],
+              retryAt: resetAt,
+              systemEvent,
+            });
+            if (result.noticeId) noticeId = result.noticeId;
+            eventId = eventId ?? systemEvent.id;
+          }
+          continue;
+        }
         const result = await queueNotice({
           room: group.room,
           pool: kind,
           reason: reasonForPool(kind),
           handles: [group.member.handle],
           retryAt: resetAt,
-          ...(systemEvent ? { systemEvent } : {}),
         });
         if (result.noticeId) noticeId = result.noticeId;
-        if (systemEvent) eventId = systemEvent.id;
       }
       await emit('wake-skipped', {
         sessionId,
@@ -2084,11 +2122,13 @@ async function deliverWake(sessionId: string, options: { force?: boolean; forced
       const forceMessage = sendMessages.find((message) => message.wake === 'now');
       const who = options.forcedBy ?? (forceMessage?.author.handle || 'an agent');
       for (const group of sendGroups) {
-        const systemEvent = group.messages.find((message) => message.systemWake)?.systemWake;
-        if (systemEvent) {
-          await announceSystemWake(group.room, systemEvent).catch((error) => {
-            console.warn('Agent Rooms: could not write the system-wake audit notice:', error);
-          });
+        const systemEvents = uniqueSystemEvents(group.messages);
+        if (systemEvents.length) {
+          for (const systemEvent of systemEvents) {
+            await announceSystemWake(group.room, systemEvent).catch((error) => {
+              console.warn('Agent Rooms: could not write the system-wake audit notice:', error);
+            });
+          }
         } else {
           await announceForcedWake(group.room, [group.member.handle], who).catch((error) => {
             console.warn('Agent Rooms: could not write the force-wake audit notice:', error);
@@ -2157,6 +2197,7 @@ async function deliverWake(sessionId: string, options: { force?: boolean; forced
     // the same pending ref, so Wake now can still deliver it by hand.
     setWakeEventState(attempted, 'failed');
     let noticeId: string | null = null;
+    let failedEventId: string | null = null;
     try {
       const store = await readStore();
       const rooms = new Set(attempted.map((message) => message.roomId));
@@ -2164,6 +2205,21 @@ async function deliverWake(sessionId: string, options: { force?: boolean; forced
         const room = store.rooms.find((entry) => entry.id === roomId);
         if (!room) continue;
         const member = memberOf(room, sessionId);
+        const systemEvents = uniqueSystemEvents(attempted.filter((message) => message.roomId === roomId));
+        if (systemEvents.length) {
+          for (const systemEvent of systemEvents) {
+            const result = await queueNotice({
+              room,
+              pool: 'force',
+              reason: 'send-failed',
+              handles: member ? [member.handle] : [],
+              systemEvent,
+            });
+            if (result.noticeId) noticeId = result.noticeId;
+            failedEventId = failedEventId ?? systemEvent.id;
+          }
+          continue;
+        }
         const result = await queueNotice({
           room,
           pool: budgetKind,
@@ -2175,7 +2231,13 @@ async function deliverWake(sessionId: string, options: { force?: boolean; forced
     } catch (noticeError) {
       console.warn('Agent Rooms: could not write the failed-wake notice:', noticeError);
     }
-    await emit('wake-failed', { sessionId, message: wakeErrorText(error), retrying: false, noticeId });
+    await emit('wake-failed', {
+      sessionId,
+      message: wakeErrorText(error),
+      retrying: false,
+      noticeId,
+      ...(failedEventId ? { eventId: failedEventId } : {}),
+    });
     recordWakeMetric([...new Set(attempted.map((message) => message.roomId))], sessionId, 'send-failed');
     // A room-quota hold is independent of the failed send: those messages were
     // never attempted and still get their window retry.
@@ -3177,14 +3239,18 @@ async function updateTicket(
     // Edits, priorities and ordinary comments stay silent, exactly as before.
     const queued: { message: Message; event: SystemWakeEvent }[] = [];
     let wroteSpecific = false;
-    if (assignmentChanged && nextAssignee?.sessionId && nextAssignee.sessionId !== actor.sessionId) {
-      const event: SystemWakeEvent = {
-        id: `ticket:${ticket.id}:v${ticket.version}:assigned`,
-        label: 'Ticket 指派',
-        target: nextAssignee.handle,
-      };
-      const message = await appendTicketAssignment(room, ticket, nextAssignee, event);
-      queued.push({ message, event });
+    if (assignmentChanged && nextAssignee && nextAssignee.sessionId !== actor.sessionId) {
+      // Assigning to the user keeps the visible assignment message without a
+      // wake; assigning to an agent session is a system decision event.
+      const event: SystemWakeEvent | null = nextAssignee.sessionId
+        ? {
+          id: `ticket:${ticket.id}:v${ticket.version}:assigned`,
+          label: 'Ticket 指派',
+          target: nextAssignee.handle,
+        }
+        : null;
+      const message = await appendTicketAssignment(room, ticket, nextAssignee, event ?? undefined);
+      if (event) queued.push({ message, event });
       wroteSpecific = true;
     }
     if (statusChangedTo) {
@@ -3627,7 +3693,7 @@ async function decideApproval(
     const systemEvent: SystemWakeEvent | null = requester && requester.sessionId !== actor.sessionId
       ? { id: `approval:${approval.id}`, label: '审批决定', target: requester.handle }
       : null;
-    const message = await appendApprovalMessage(
+    const decisionMessage = await appendApprovalMessage(
       room,
       approval,
       approvalOutcomeText(approval, status, decision),
@@ -3635,7 +3701,7 @@ async function decideApproval(
       false,
       systemEvent ?? undefined,
     );
-    const systemWake = systemEvent ? enqueueSystemWake(room, message, requester) : null;
+    const systemWake = systemEvent ? enqueueSystemWake(room, decisionMessage, requester) : null;
     return { room, approval, duplicate: false, systemWake };
   });
 }
@@ -4406,7 +4472,10 @@ async function route(method: string, url: URL, body: string): Promise<JsonValue>
       const input = parseJson<{ title?: unknown; description?: unknown; priority?: unknown; assignee?: unknown }>(body);
       const result = await createTicket(roomId, input, PANEL_AUTHOR);
       void emit('tickets-changed', { roomId: result.room.id, ticketId: result.ticket.id });
-      return { ticket: ticketDetail(result.ticket) };
+      return {
+        ticket: ticketDetail(result.ticket),
+        systemWakes: result.systemWake ? [result.systemWake] : [],
+      };
     }
     if (ticketId && method === 'GET') return readTicket(roomId, ticketId);
     if (ticketId && method === 'PATCH') {
@@ -4420,7 +4489,7 @@ async function route(method: string, url: URL, body: string): Promise<JsonValue>
       }>(body);
       const result = await updateTicket(roomId, ticketId, input, PANEL_AUTHOR);
       void emit('tickets-changed', { roomId: result.room.id, ticketId: result.ticket.id });
-      return { ticket: ticketDetail(result.ticket) };
+      return { ticket: ticketDetail(result.ticket), systemWakes: result.systemWakes };
     }
     throw new HttpError(404, 'Not found.');
   }

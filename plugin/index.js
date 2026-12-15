@@ -796,9 +796,16 @@ async function readTicketStore(roomId) {
     return {
       v: 1,
       next: Math.max(1, Number(parsed.next) || parsed.tickets.length + 1),
-      tickets: parsed.tickets.filter((ticket) => (
-        ticket && typeof ticket.id === 'string' && TICKET_ID_RE.test(ticket.id) && Array.isArray(ticket.events)
-      )),
+      tickets: parsed.tickets
+        .filter((ticket) => (
+          ticket && typeof ticket.id === 'string' && TICKET_ID_RE.test(ticket.id) && Array.isArray(ticket.events)
+        ))
+        .map((ticket) => ({
+          ...ticket,
+          // Older stores have no revision; the event count keeps the first new
+          // update distinct without rewriting untouched tickets.
+          version: Math.max(1, Number(ticket.version) || ticket.events.length),
+        })),
     };
   } catch (error) {
     if (error?.code === 'ENOENT') return { v: 1, next: 1, tickets: [] };
@@ -910,6 +917,7 @@ function ticketSummary(ticket) {
     createdBy: ticket.createdBy,
     createdAt: ticket.createdAt,
     updatedAt: ticket.updatedAt,
+    version: ticket.version,
     eventCount: ticket.events.length,
     lastEvent: ticket.events[ticket.events.length - 1] ?? null,
   };
@@ -919,17 +927,38 @@ function ticketDetail(ticket) {
   return { ...ticketSummary(ticket), description: ticket.description, events: ticket.events };
 }
 
-async function appendTicketSignal(room, text) {
-  await appendMessage(room.id, messageFor(room, { kind: 'system', handle: 'rooms' }, text, [], true, 'ticket'));
+function ticketSystemWake(ticket, kind, targetHandle) {
+  const labels = { assigned: 'Ticket 指派', blocked: 'Ticket blocked', done: 'Ticket done' };
+  return {
+    id: `ticket:${ticket.id}:v${ticket.version}:${kind}`,
+    label: labels[kind],
+    target: targetHandle,
+  };
 }
 
-async function appendTicketAssignment(room, ticket, assignee) {
-  await appendMessage(room.id, messageFor(
+async function appendTicketSignal(room, text, systemWake) {
+  const message = messageFor(room, { kind: 'system', handle: 'rooms' }, text, [], true, 'ticket');
+  if (systemWake) {
+    message.systemWake = systemWake;
+    message.wake = 'now';
+  }
+  await appendMessage(room.id, message);
+  return message;
+}
+
+async function appendTicketAssignment(room, ticket, assignee, systemWake) {
+  const message = messageFor(
     room,
     { kind: 'system', handle: 'rooms' },
     `Ticket #${ticket.num} "${ticket.title}" (${ticket.id}) is assigned to ${ticketAssigneeLabel(assignee)}.`,
     isUserAssignee(assignee) ? [] : [assignee.handle],
-  ));
+  );
+  if (systemWake) {
+    message.systemWake = systemWake;
+    message.wake = 'now';
+  }
+  await appendMessage(room.id, message);
+  return message;
 }
 
 function ticketAssigneeLabel(assignee) {
@@ -964,6 +993,7 @@ async function createTicketFor(room, member, input) {
     createdBy: actor,
     createdAt: now,
     updatedAt: now,
+    version: 1,
     events: [{
       ts: now,
       kind: 'created',
@@ -975,7 +1005,8 @@ async function createTicketFor(room, member, input) {
   index.next += 1;
   await writeTicketStore(room.id, index);
   if (assignee && assignee.sessionId !== member.sessionId) {
-    await appendTicketAssignment(room, ticket, assignee);
+    const event = assignee.sessionId ? ticketSystemWake(ticket, 'assigned', assignee.handle) : undefined;
+    await appendTicketAssignment(room, ticket, assignee, event);
   } else {
     await appendTicketSignal(room, `Ticket #${ticket.num} "${ticket.title}" created (${ticket.id}).`);
   }
@@ -991,6 +1022,7 @@ async function updateTicketFor(room, member, ticketRef, input) {
   const events = [];
   let assignmentChanged = false;
   let nextAssignee = ticket.assignee;
+  let statusChangedTo = null;
 
   if (input?.title !== undefined) {
     const title = cleanTicketTitle(input.title);
@@ -1028,6 +1060,7 @@ async function updateTicketFor(room, member, ticketRef, input) {
         text: `Status ${TICKET_STATUS_LABEL[ticket.status]} → ${TICKET_STATUS_LABEL[status]}.`,
       });
       ticket.status = status;
+      if (status === 'blocked' || status === 'done') statusChangedTo = status;
     }
   }
   if (input?.assignee !== undefined) {
@@ -1056,10 +1089,34 @@ async function updateTicketFor(room, member, ticketRef, input) {
   }
   ticket.events.push(...events);
   ticket.updatedAt = now;
+  ticket.version += 1;
   await writeTicketStore(room.id, index);
+  let wroteSpecific = false;
   if (assignmentChanged && nextAssignee && nextAssignee.sessionId !== member.sessionId) {
-    await appendTicketAssignment(room, ticket, nextAssignee);
-  } else {
+    const event = nextAssignee.sessionId
+      ? ticketSystemWake(ticket, 'assigned', nextAssignee.handle)
+      : undefined;
+    await appendTicketAssignment(room, ticket, nextAssignee, event);
+    wroteSpecific = true;
+  }
+  if (statusChangedTo) {
+    // blocked → the owner; done → the creator. An agent that is also the
+    // target stays silent, and the service never sees a marker for it.
+    const target = statusChangedTo === 'blocked' ? ticket.assignee : ticket.createdBy;
+    if (
+      target?.sessionId
+      && target.sessionId !== member.sessionId
+      && room.members.some((entry) => entry.sessionId === target.sessionId)
+    ) {
+      const event = ticketSystemWake(ticket, statusChangedTo, target.handle);
+      const detail = statusChangedTo === 'blocked'
+        ? `Ticket #${ticket.num} "${ticket.title}" is blocked (${ticket.id}); ${ticketAssigneeLabel(ticket.assignee)} owns the next step.`
+        : `Ticket #${ticket.num} "${ticket.title}" is done (${ticket.id}); the creator should check the result.`;
+      await appendTicketSignal(room, detail, event);
+      wroteSpecific = true;
+    }
+  }
+  if (!wroteSpecific) {
     const summary = events.map((event) => event.text).join(' ');
     await appendTicketSignal(
       room,

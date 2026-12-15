@@ -578,6 +578,7 @@ await check('room_ticket_create stores an assigned ticket and wakes the assignee
   assert.equal(ticket.assignee.handle, 'lead');
   assert.equal(ticket.assignee.sessionId, SESSION.lead);
   assert.equal(ticket.createdBy.sessionId, SESSION.backend);
+  assert.equal(ticket.version, 1);
   assert.equal(ticket.events.length, 1);
   assert.equal(ticket.events[0].kind, 'created');
 
@@ -585,6 +586,12 @@ await check('room_ticket_create stores an assigned ticket and wakes the assignee
   const last = messages[messages.length - 1];
   assert.equal(last.author.kind, 'system');
   assert.ok(last.mentions.includes('lead'), 'the assignment message should wake the assignee');
+  assert.deepEqual(last.systemWake, {
+    id: `ticket:${ticket.id}:v1:assigned`,
+    label: 'Ticket 指派',
+    target: 'lead',
+  });
+  assert.equal(last.wake, 'now');
 });
 
 await check('room_ticket_list and room_ticket_read expose state, owner and history', async () => {
@@ -635,6 +642,16 @@ await check('room_ticket_update reassigns; room_ticket_list assignee "me" follow
     status: 'blocked',
   }, SESSION.lead);
   assert.ok(content.includes('@backend was woken'), content);
+
+  const { messages } = await readRoomFile(roomId);
+  const assignMarker = messages.find((message) => message.systemWake?.id === `ticket:${ticketId}:v3:assigned`);
+  assert.ok(assignMarker, 'reassigning a ticket must carry a versioned assignment event marker');
+  assert.equal(assignMarker.systemWake.target, 'backend');
+  assert.equal(assignMarker.wake, 'now');
+  const blockedMarker = messages.find((message) => message.systemWake?.id === `ticket:${ticketId}:v3:blocked`);
+  assert.ok(blockedMarker, 'blocking an assigned ticket must carry a versioned blocked event marker');
+  assert.equal(blockedMarker.systemWake.target, 'backend');
+  assert.equal(blockedMarker.wake, 'now');
 
   const mine = await call('room_ticket_list', { room: roomId, assignee: 'me' }, SESSION.backend);
   assert.ok(mine.includes('#1 "Review migration PR"'), mine);
@@ -709,6 +726,78 @@ await check('room_ticket_create can assign to the user without waking anyone', a
 
   const list = await call('room_ticket_list', { room: roomId, assignee: 'user' }, SESSION.backend);
   assert.ok(list.includes('Reply to the API thread'), list);
+});
+
+await check('an agent assigning or completing a ticket for itself does not mark a system wake', async () => {
+  const selfCreated = await call('room_ticket_create', {
+    room: roomId,
+    title: 'Self-owned ticket',
+    assignee: 'me',
+  }, SESSION.backend);
+  assert.ok(selfCreated.includes('Created #3 "Self-owned ticket"'), selfCreated);
+  let { messages } = await readRoomFile(roomId);
+  let last = messages[messages.length - 1];
+  assert.equal(last.systemWake, undefined, 'self-assignment must not mark a system wake');
+  assert.ok(last.silent, 'a self-assigned create stays a silent ticket signal');
+
+  const blocked = await call('room_ticket_update', {
+    room: roomId,
+    ticket: '#3',
+    status: 'blocked',
+  }, SESSION.backend);
+  assert.ok(blocked.includes('Updated #3 "Self-owned ticket"'), blocked);
+  ({ messages } = await readRoomFile(roomId));
+  last = messages[messages.length - 1];
+  assert.equal(last.systemWake, undefined, 'blocking your own ticket must not wake yourself');
+  assert.ok(last.silent);
+
+  const done = await call('room_ticket_update', {
+    room: roomId,
+    ticket: '#3',
+    status: 'done',
+  }, SESSION.backend);
+  assert.ok(done.includes('Updated #3 "Self-owned ticket"'), done);
+  ({ messages } = await readRoomFile(roomId));
+  last = messages[messages.length - 1];
+  assert.equal(last.systemWake, undefined, 'completing your own ticket must not wake the creator (yourself)');
+  assert.ok(last.silent);
+
+  const noted = await call('room_ticket_update', {
+    room: roomId,
+    ticket: '#3',
+    priority: 'low',
+    comment: 'ordinary note',
+  }, SESSION.lead);
+  assert.ok(noted.includes('Updated #3 "Self-owned ticket"'), noted);
+  ({ messages } = await readRoomFile(roomId));
+  last = messages[messages.length - 1];
+  assert.equal(last.systemWake, undefined, 'ordinary edits and comments must not mark a system wake');
+});
+
+await check('done wakes the ticket creator when another agent completes it', async () => {
+  const created = await call('room_ticket_create', {
+    room: roomId,
+    title: 'Creator accepts the result',
+    assignee: 'lead',
+  }, SESSION.backend);
+  assert.ok(created.includes('Created #4 "Creator accepts the result"'), created);
+  const store = JSON.parse(await fs.readFile(path.join(tempDir, 'tickets', `${roomId}.json`), 'utf8'));
+  const ticket = store.tickets.find((entry) => entry.num === 4);
+  assert.ok(ticket, 'ticket #4 should be on disk');
+  assert.equal(ticket.version, 1);
+
+  const done = await call('room_ticket_update', {
+    room: roomId,
+    ticket: '#4',
+    status: 'done',
+  }, SESSION.lead);
+  assert.ok(done.includes('Updated #4 "Creator accepts the result"'), done);
+  const { messages } = await readRoomFile(roomId);
+  const marker = messages.find((message) => message.systemWake?.id === `ticket:${ticket.id}:v2:done`);
+  assert.ok(marker, 'done by another agent must mark a versioned done event');
+  assert.equal(marker.systemWake.target, 'backend');
+  assert.equal(marker.wake, 'now');
+  assert.ok(marker.text.includes('is done'), marker.text);
 });
 
 await check('room_ticket_create rejects a blank title and an unknown priority', async () => {

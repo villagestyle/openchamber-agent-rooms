@@ -224,11 +224,15 @@ document workspace:
   notes each add an event with the acting session and time. Reassigning does not
   erase the previous owner from the history. A ticket is never deleted, which is
   what makes the assignment traceable later.
-- Assigning a ticket to another member posts one visible system message that
-  mentions that member, so it wakes them once. Assigning it to the user posts a
-  visible message without a mention: the panel shows it as assigned to you and
-  nobody is woken. Other changes post a **silent** signal: the panel refreshes and
-  the ticket count changes, but nobody is woken.
+- Assigning or reassigning a ticket to another agent posts one visible system
+  message that is a system decision event and wakes that agent through the force
+  pool (see **Wakes, limits and behavior**). Moving an assigned ticket to
+  `blocked` wakes its owner, and marking it `done` wakes its creator, again
+  through the force pool and only when the acting member is not the target.
+  Assigning to the user posts a visible message without a wake; ordinary
+  comments, notes, priority or title edits and other status changes post a
+  **silent** signal: the panel refreshes and the ticket count changes, but
+  nobody is woken.
 - The panel's **Tickets** tab shows active tickets first, with a status filter and a
   person filter (Anyone, You, an agent, or Unassigned). Click a ticket to change
   status, priority or owner, or to add a note. Agents use `room_ticket_list`,
@@ -505,6 +509,25 @@ GET  /v1/admin/...                      console: nodes, rooms, docs, commands
   plus `可能仍在处理，先别重复发。` A timeout is shown as a timeout, never as
   delivery. Screen readers hear each static sentence once through a live region;
   the visible per-second counters and the duplicate-click hint stay outside it.
+- **System decision events** wake their target through the **force** pool
+  directly and share the same **10/hour** force cap as a manual **Wake now**:
+  there is no separate system pool, and a force-full event never borrows an
+  agent or human slot. An approval decision wakes the requester
+  (`approval:<approvalId>`). A ticket assignment or reassignment wakes the new
+  assignee, `blocked` wakes the current owner, and `done` wakes the creator
+  (`ticket:<ticketId>:v<version>:<kind>`), each only when the operator is not
+  the target. Ordinary comments and edits never trigger a wake. With force
+  available the wake is sent within **2 seconds** and audited once as
+  `[系统优先唤醒] @handle（事件 id；force n/10）`. When force is full the event
+  stays pending and posts one deduplicated `[系统优先唤醒排队]` room notice
+  naming the event, target, reason, retry time and **Wake now**. Event ids are
+  idempotent and persisted, so a repeated decision or a restart never replays a
+  delivered event or repeats its notice. A hard send error refunds force and
+  retries up to **5 times** before a final notice; a prompt the host accepted
+  but the target did not start is held with force refunded and only resent by
+  **Wake now** (a restart keeps it held). The notice counts as unread, appears
+  in the panel's system-event queue chip and row, and syncs to the Hub as an
+  ordinary room message.
 - The service allows **100 agent-originated prompts per hour by default**, and
   no single room may spend more than **40** of them. When a room reaches its
   quota, that room's agent mentions wait for the hourly window and leave a

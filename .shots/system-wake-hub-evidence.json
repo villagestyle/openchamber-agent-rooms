@@ -1,0 +1,78 @@
+{
+  "generatedAt": "2026-12-15T02:14:28.048Z",
+  "flow": "local Hub temp instance + temp data dir + temp node service; node room remote=true, force 10/10",
+  "nodeConfig": {
+    "enableTicketWrites": false,
+    "shareRuntime": false
+  },
+  "hubRoomMessageCount": 3,
+  "hubRoomTicketSync": true,
+  "eventId": "ticket:t_mxo2j0vj_e872b5:v1:assigned",
+  "noticeText": "[系统优先唤醒排队] Ticket 指派 → @product（事件 ticket:t_mxo2j0vj_e872b5:v1:assigned） 待送达：force 池 10/10 已满，11:14 自动重试；点房间头部「Wake now」可立即发送。",
+  "screenshot": {
+    "file": "C:\\Users\\Administrator\\work\\ar-020-system-wake\\.shots\\system-wake-hub-390x844.png",
+    "bytes": 43365,
+    "width": 390,
+    "height": 844
+  },
+  "metrics": {
+    "viewport": {
+      "innerWidth": 390,
+      "innerHeight": 844,
+      "devicePixelRatio": 1,
+      "scrollWidth": 375,
+      "scrollHeight": 902
+    },
+    "overflowX": false,
+    "loginHidden": true,
+    "room": {
+      "open": true,
+      "name": "agent-rooms",
+      "nodePill": "syswake-shots-node",
+      "activeTab": "Messages 3"
+    },
+    "feed": {
+      "scrollTop": 0,
+      "scrollHeight": 228,
+      "clientHeight": 228,
+      "rect": {
+        "left": 13,
+        "top": 238.64,
+        "right": 362,
+        "bottom": 466.94,
+        "width": 349,
+        "height": 228.3
+      }
+    },
+    "notice": {
+      "visible": true,
+      "text": "[系统优先唤醒排队] Ticket 指派 → @product（事件 ticket:t_mxo2j0vj_e872b5:v1:assigned） 待送达：force 池 10/10 已满，11:14 自动重试；点房间头部「Wake now」可立即发送。just now",
+      "rect": {
+        "left": 13,
+        "top": 375.16,
+        "right": 362,
+        "bottom": 466.94,
+        "width": 349,
+        "height": 91.78
+      },
+      "inViewport": true,
+      "className": "msg system",
+      "bubbleClass": "bubble"
+    },
+    "messageCount": 3,
+    "messages": [
+      {
+        "className": "msg user",
+        "text": "YOyou3m ago开始收口 #20：系统决策事件优先唤醒。"
+      },
+      {
+        "className": "msg system",
+        "text": "Ticket #1 \"确认 #20 系统决策事件队列\" (t_mxo2j0vj_e872b5) is assigned to @product.just now"
+      },
+      {
+        "className": "msg system",
+        "text": "[系统优先唤醒排队] Ticket 指派 → @product（事件 ticket:t_mxo2j0vj_e872b5:v1:assigned） 待送达：force 池 10/10 已满，11:14 自动重试；点房间头部「Wake now」可立即发送。just now"
+      }
+    ]
+  }
+}
