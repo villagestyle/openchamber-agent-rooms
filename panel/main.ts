@@ -29,6 +29,7 @@ import {
   type SessionStatusInput,
   type WakePendingLike,
 } from './status';
+import { renderMarkdown } from '../shared/markdown-render';
 import './styles.css';
 
 type Author = { kind: 'agent' | 'user' | 'system'; sessionId?: string; handle: string };
@@ -5092,132 +5093,10 @@ function docAuthorLabel(author: DocAuthor | undefined): string {
   return title ? `${title} (${handleTag(author.handle)})` : handleTag(author.handle);
 }
 
-// Inline Markdown only (`**bold**`, `*italic*`, `` `code` ``); documents never
-// become HTML.
-function renderInlineMarkup(container: HTMLElement, text: string): void {
-  const pattern = /(\*\*[^*\n]+\*\*|\*[^*\n]+\*|`[^`\n]+`)/g;
-  let last = 0;
-  for (const match of text.matchAll(pattern)) {
-    const start = match.index ?? 0;
-    if (start > last) container.append(document.createTextNode(text.slice(last, start)));
-    const token = match[0];
-    if (token.startsWith('**')) {
-      const strong = document.createElement('strong');
-      strong.textContent = token.slice(2, -2);
-      container.append(strong);
-    } else if (token.startsWith('`')) {
-      const code = document.createElement('code');
-      code.textContent = token.slice(1, -1);
-      container.append(code);
-    } else {
-      const em = document.createElement('em');
-      em.textContent = token.slice(1, -1);
-      container.append(em);
-    }
-    last = start + token.length;
-  }
-  if (last < text.length) container.append(document.createTextNode(text.slice(last)));
-}
-
-function isDocBlockStart(line: string): boolean {
-  return /^```/.test(line)
-    || /^#{1,4}\s+/.test(line)
-    || /^>\s?/.test(line)
-    || /^\s*[-*]\s+/.test(line)
-    || /^\s*\d+[.)]\s+/.test(line)
-    || /^\s*(?:---+|\*\*\*+)\s*$/.test(line);
-}
-
-// A small, safe Markdown reader: headings, lists, quotes, code fences and
-// paragraphs. Good enough for specs and reports written by people and agents.
+// Documents use the shared safe Markdown renderer in doc mode: headings shift
+// down one level below the viewer's own title and raw HTML stays literal text.
 function renderDocBody(container: HTMLElement, text: string): void {
-  container.replaceChildren();
-  const lines = text.replace(/\r\n/g, '\n').split('\n');
-  let index = 0;
-  while (index < lines.length) {
-    const line = lines[index]!;
-    if (!line.trim()) {
-      index += 1;
-      continue;
-    }
-    if (/^```/.test(line)) {
-      index += 1;
-      const code: string[] = [];
-      while (index < lines.length && !/^```\s*$/.test(lines[index]!)) {
-        code.push(lines[index]!);
-        index += 1;
-      }
-      index += 1;
-      const pre = document.createElement('pre');
-      const node = document.createElement('code');
-      node.textContent = code.join('\n');
-      pre.append(node);
-      container.append(pre);
-      continue;
-    }
-    const heading = line.match(/^(#{1,4})\s+(.*)$/);
-    if (heading) {
-      const node = document.createElement(`h${Math.min(4, heading[1]!.length)}`);
-      renderInlineMarkup(node, heading[2]!);
-      container.append(node);
-      index += 1;
-      continue;
-    }
-    if (/^\s*(?:---+|\*\*\*+)\s*$/.test(line)) {
-      container.append(document.createElement('hr'));
-      index += 1;
-      continue;
-    }
-    if (/^>\s?/.test(line)) {
-      const quote = document.createElement('blockquote');
-      while (index < lines.length && /^>\s?/.test(lines[index]!)) {
-        if (quote.childNodes.length) quote.append(document.createElement('br'));
-        renderInlineMarkup(quote, lines[index]!.replace(/^>\s?/, ''));
-        index += 1;
-      }
-      container.append(quote);
-      continue;
-    }
-    if (/^\s*[-*]\s+/.test(line)) {
-      const list = document.createElement('ul');
-      while (index < lines.length && /^\s*[-*]\s+/.test(lines[index]!)) {
-        const item = document.createElement('li');
-        renderInlineMarkup(item, lines[index]!.replace(/^\s*[-*]\s+/, ''));
-        list.append(item);
-        index += 1;
-      }
-      container.append(list);
-      continue;
-    }
-    if (/^\s*\d+[.)]\s+/.test(line)) {
-      const list = document.createElement('ol');
-      while (index < lines.length && /^\s*\d+[.)]\s+/.test(lines[index]!)) {
-        const item = document.createElement('li');
-        renderInlineMarkup(item, lines[index]!.replace(/^\s*\d+[.)]\s+/, ''));
-        list.append(item);
-        index += 1;
-      }
-      container.append(list);
-      continue;
-    }
-    const paragraph: string[] = [];
-    while (index < lines.length && lines[index]!.trim() && !isDocBlockStart(lines[index]!)) {
-      paragraph.push(lines[index]!);
-      index += 1;
-    }
-    if (!paragraph.length) {
-      // A line that only looks like a block start but matched no branch above;
-      // keep it as text rather than looping forever.
-      paragraph.push(lines[index]!);
-      index += 1;
-    }
-    const node = document.createElement('p');
-    paragraph.forEach((entry, position) => {
-      if (position) node.append(document.createElement('br'));
-      renderInlineMarkup(node, entry);
-    });
-    container.append(node);
-  }
+  renderMarkdown(container, text, { mode: 'doc' });
 }
 
 function renderDocBadge(): void {

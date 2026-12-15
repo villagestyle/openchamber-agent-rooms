@@ -40,6 +40,7 @@
     "test:approvals": "node scripts/test-approvals.mjs",
     "test:wake": "node scripts/test-wake.mjs",
     "test:status": "node scripts/test-status.mjs",
+    "test:markdown": "node scripts/test-markdown.mjs",
     "test:restore": "node scripts/test-restore.mjs",
     "test:vpn": "node scripts/test-vpn.mjs",
     "test:hub": "node scripts/test-hub.mjs",
