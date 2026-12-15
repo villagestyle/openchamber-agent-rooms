@@ -1447,7 +1447,23 @@ const main = async () => {
         quotaWarnPercent: 80,
       });
       assert.deepEqual(disk.quotaNotices, {});
-      assert.equal('quota' in disk, false, 'T1 must not populate the reserved quota snapshot');
+      const quota = disk.quota;
+      assert.ok(quota && Number.isFinite(quota.asOf), 'T4 must persist the quota snapshot');
+      assert.equal(quota.warnPercent, 80);
+      assert.deepEqual(quota.hostPrompt, {
+        used: 0,
+        limit: 60,
+        windowMs: 3_600_000,
+        remaining: 60,
+        nextAt: null,
+        resetAt: null,
+        limited: false,
+        observedLimitAt: null,
+      });
+      assert.equal(quota.overallLevel, 'ok');
+      assert.deepEqual(quota.queued, { mentions: 0, nextAt: null, hostLimited: false });
+      assert.deepEqual(quota.guidance, { level: 'normal', text: null });
+      assert.ok(quota.rooms && Object.keys(quota.rooms).length === 1, 'the snapshot lists the seeded room');
     });
   });
 
@@ -1697,7 +1713,15 @@ const main = async () => {
       assert.deepEqual(disk.quotaNotices, {
         'host|episode-1': { episode: 'episode-1', warn80: true, full: false, recovered: true },
       });
-      assert.deepEqual(disk.quota, quota);
+      // T4 derives the snapshot fresh from the ledger instead of trusting a
+      // seeded copy: the active probe backoff makes the host prompt limited.
+      assert.equal(disk.quota.hostPrompt.used, 2);
+      assert.equal(disk.quota.hostPrompt.limit, 60);
+      assert.equal(disk.quota.hostPrompt.limited, true);
+      assert.equal(disk.quota.hostPrompt.nextAt, now + 60_000);
+      assert.equal(disk.quota.hostPrompt.observedLimitAt, now - 5_000);
+      assert.equal(disk.quota.overallLevel, 'host-limit');
+      assert.equal(disk.quota.guidance.level, 'limited');
     } finally {
       await stopPhase(first);
     }
@@ -1709,7 +1733,7 @@ const main = async () => {
       assert.equal(state.json.wake.hostPrompt.limited, true);
       const disk = await readWakeState(dataDir);
       assert.equal(disk.hostPrompt.probeStep, 2);
-      assert.equal(disk.quota?.overallLevel, 'ok');
+      assert.equal(disk.quota?.overallLevel, 'host-limit');
       assert.equal(disk.quotaNotices?.['host|episode-1']?.episode, 'episode-1');
     } finally {
       await stopPhase(second);
@@ -3196,6 +3220,208 @@ const main = async () => {
       await stopPhase(phase);
       if (!keep) await fs.rm(dataDir, { recursive: true, force: true });
     }
+  });
+
+  await check('quota snapshot reports host and pool usage, nextAt, and strips session identifiers', async () => {
+    const dataDir = await makeDataDir('quota-snapshot');
+    const roomId = await seedRoom(dataDir, 'quota-snapshot');
+    await writeConfig(dataDir, { wake: { hostPromptLimit: 5, hostPromptWindowMs: 60_000 } });
+    const message = await appendAgentMessage(dataDir, roomId, {
+      id: 'm_quota_secret',
+      text: 'SECRET_MESSAGE_BODY_NEVER_IN_SNAPSHOT',
+    });
+    const events = makeHostEvents(5, 50_000, 1_000);
+    const expectedNextAt = events[0].at + 60_000 + 1_000;
+    await writeWakeState(dataDir, {
+      ...baseWakeState({
+        budget: { windowStart: Date.now(), agent: 80, human: 8, force: 4, rooms: { [roomId]: 10 } },
+        pending: { ses_bbbb: [{ roomId, id: message.id, attempts: 0, reason: 'host-limit' }] },
+      }),
+      hostPrompt: { events },
+    });
+    await withPhase(dataDir, async (phase) => {
+      const state = await waitFor(async () => {
+        const answer = await phase.api('GET', '/state');
+        return answer.json.wake.quota?.hostPrompt?.limited ? answer.json : null;
+      }, 6_000, 'the limited quota snapshot');
+      const quota = state.wake.quota;
+      assert.ok(Number.isFinite(quota.asOf), 'asOf must be a timestamp');
+      assert.equal(quota.warnPercent, 80);
+      assert.deepEqual(quota.hostPrompt, {
+        used: 5,
+        limit: 5,
+        windowMs: 60_000,
+        remaining: 0,
+        nextAt: expectedNextAt,
+        resetAt: events[4].at + 60_000,
+        limited: true,
+        observedLimitAt: null,
+      });
+      assert.deepEqual(quota.pools, {
+        agent: { used: 80, limit: 100, remaining: 20, percent: 80, full: false },
+        human: { used: 8, limit: 10, remaining: 2, percent: 80, full: false },
+        force: { used: 4, limit: 10, remaining: 6, percent: 40, full: false },
+        total: { used: 92, limit: 120 },
+      });
+      assert.deepEqual(quota.rooms[roomId], {
+        roomId,
+        agent: { used: 10, limit: 40, remaining: 30, percent: 25, full: false },
+        queued: { mentions: 1, nextAt: expectedNextAt, reasons: ['host-limit'] },
+        level: 'host-limit',
+      });
+      assert.equal(quota.overallLevel, 'host-limit');
+      assert.deepEqual(quota.queued, { mentions: 1, nextAt: expectedNextAt, hostLimited: true });
+      assert.deepEqual(quota.guidance, {
+        level: 'limited',
+        text: '紧急事项可改为直接私聊对方负责人，非紧急等待自动重试；房间保留工单/文档记录。',
+      });
+      const raw = JSON.stringify(quota);
+      assert.equal(raw.includes('ses_'), false, `snapshot leaked session id: ${raw}`);
+      assert.equal(raw.includes(message.id), false, `snapshot leaked message id: ${raw}`);
+      assert.equal(raw.includes('SECRET_MESSAGE_BODY'), false, `snapshot leaked message text: ${raw}`);
+      assert.equal(raw.includes('quota-snapshot'), false, `snapshot leaked room name: ${raw}`);
+      assert.equal(raw.includes('test-token'), false, `snapshot leaked token: ${raw}`);
+      assert.equal(raw.includes('@'), false, `snapshot must not contain @ literals: ${raw}`);
+      assert.equal(sends(phase).length, 0, 'host-limit preflight must not call the host');
+      const disk = await waitFor(async () => {
+        try {
+          const parsed = await readWakeState(dataDir);
+          return parsed?.quota?.hostPrompt?.limit === 5 ? parsed : null;
+        } catch {
+          return null;
+        }
+      }, 3_000, 'the persisted quota snapshot');
+      assert.equal(disk.quota.hostPrompt.used, 5);
+      assert.equal(disk.quota.rooms?.[roomId]?.queued?.mentions, 1);
+      const sessionCallsBefore = phase.host.calls.filter((call) => call.method?.startsWith('sessions.')).length;
+      const read = await phase.api('GET', '/quota');
+      assert.equal(read.status, 200, read.text);
+      assert.equal(read.json?.hostPrompt?.limit, 5);
+      assert.equal(read.json?.overallLevel, 'host-limit');
+      assert.equal(JSON.stringify(read.json).includes('ses_'), false);
+      assert.equal(sends(phase).length, 0);
+      assert.equal(
+        phase.host.calls.filter((call) => call.method?.startsWith('sessions.')).length,
+        sessionCallsBefore,
+        'GET /quota must not call the host',
+      );
+    });
+  });
+
+  await check('normal quota tail keeps one count line while warn and limited add guidance and earliest retry', async () => {
+    const normalDir = await makeDataDir('quota-tail-normal');
+    const normalRoom = await seedRoom(normalDir, 'quota-tail-normal');
+    await writeConfig(normalDir, { wake: { hostPromptLimit: 30 } });
+    const normalMessage = await appendAgentMessage(normalDir, normalRoom, {
+      id: 'm_tail_normal',
+      text: 'normal wake quota tail',
+    });
+    await writeWakeState(normalDir, baseWakeState({
+      pending: { ses_bbbb: [{ roomId: normalRoom, id: normalMessage.id, attempts: 0 }] },
+    }));
+    await withPhase(normalDir, async (phase) => {
+      const send = await waitFor(() => sends(phase)[0], 6_000, 'the normal quota tail wake');
+      const prompt = String(send.input?.prompt);
+      const index = prompt.lastIndexOf('\n\n唤醒额度：');
+      assert.ok(index >= 0, `missing quota tail: ${prompt}`);
+      const tail = prompt.slice(index + 2).split('\n');
+      assert.deepEqual(tail, ['唤醒额度：宿主 1/30 · agent 1/100 · human 0/10 · force 0/10 · 本房 1/40；排队 0。']);
+      assert.equal(tail.join('\n').includes('私聊'), false, 'normal tail must omit direct-chat guidance');
+      assert.equal(tail.join('\n').includes('@'), false, `quota tail must not contain @: ${tail.join('\n')}`);
+      assert.equal(tail.join('\n').includes('ses_'), false, `quota tail must not contain session ids: ${tail.join('\n')}`);
+      const state = await waitFor(async () => {
+        const answer = await phase.api('GET', '/state');
+        return answer.json.wake.pending.length === 0 ? answer.json : null;
+      }, 5_000, 'the cleared normal quota wake');
+      assert.equal(state.wake.quota.overallLevel, 'ok');
+      assert.equal(state.wake.quota.guidance.level, 'normal');
+      assert.equal(state.wake.quota.guidance.text, null);
+      assert.equal(state.wake.quota.hostPrompt.limit, 30);
+      assert.equal(state.wake.quota.hostPrompt.used, 1);
+      assert.equal(state.wake.quota.queued.mentions, 0);
+    });
+
+    const warnDir = await makeDataDir('quota-tail-warn');
+    const warnRoom = await seedRoom(warnDir, 'quota-tail-warn');
+    await writeConfig(warnDir, { wake: { hostPromptLimit: 30 } });
+    const warnMessage = await appendAgentMessage(warnDir, warnRoom, {
+      id: 'm_tail_warn',
+      text: 'warning wake quota tail',
+    });
+    await writeWakeState(warnDir, baseWakeState({
+      budget: { windowStart: Date.now(), agent: 80, human: 0, force: 0, rooms: {} },
+      pending: { ses_bbbb: [{ roomId: warnRoom, id: warnMessage.id, attempts: 0 }] },
+    }));
+    await withPhase(warnDir, async (phase) => {
+      const send = await waitFor(() => sends(phase)[0], 6_000, 'the warning quota tail wake');
+      const prompt = String(send.input?.prompt);
+      const index = prompt.lastIndexOf('\n\n唤醒额度：');
+      assert.ok(index >= 0, `missing warning quota tail: ${prompt}`);
+      const tail = prompt.slice(index + 2).split('\n');
+      assert.equal(tail.length, 2);
+      assert.equal(tail[0], '唤醒额度：宿主 1/30 · agent 81/100 · human 0/10 · force 0/10 · 本房 1/40；排队 0。');
+      assert.equal(tail[1], '紧急事项可改为直接私聊对方负责人，非紧急等待自动重试；房间保留工单/文档记录。');
+      assert.equal(tail[0].includes('最早'), false, 'a near-limit tail must not pretend the host window is limited');
+      const state = await waitFor(async () => {
+        const answer = await phase.api('GET', '/state');
+        return answer.json.wake.pending.length === 0 ? answer.json : null;
+      }, 5_000, 'the cleared warning quota wake');
+      assert.equal(state.wake.quota.overallLevel, 'warn');
+      assert.equal(state.wake.quota.guidance.level, 'near-limit');
+      assert.ok(state.wake.quota.guidance.text?.includes('直接私聊对方负责人'));
+    });
+  });
+
+  await check('composeWake truncates the body before appending a limited quota tail without shrinking it', async () => {
+    const dataDir = await makeDataDir('quota-tail-trunc');
+    const roomId = await seedRoom(dataDir, 'quota-tail-trunc');
+    const secondRoom = 'r_quota_trunc2';
+    const thirdRoom = 'r_quota_trunc3';
+    await addRoom(dataDir, secondRoom, 'quota-tail-trunc-2');
+    await addRoom(dataDir, thirdRoom, 'quota-tail-trunc-3');
+    await writeConfig(dataDir, { wake: { hostPromptLimit: 1, hostPromptWindowMs: 60_000 } });
+    const refs = [];
+    for (const room of [roomId, secondRoom, thirdRoom]) {
+      for (let index = 0; index < 5; index += 1) {
+        const message = await appendAgentMessage(dataDir, room, {
+          id: `m_trunc_${room}_${index}`,
+          text: `${room}-${index} ${'x'.repeat(1200)}`,
+        });
+        refs.push({ roomId: room, id: message.id, attempts: 0 });
+      }
+    }
+    await writeWakeState(dataDir, baseWakeState({
+      pending: { ses_bbbb: refs },
+    }));
+    await withPhase(dataDir, async (phase) => {
+      const send = await waitFor(() => sends(phase)[0], 8_000, 'the truncated quota tail wake');
+      const prompt = String(send.input?.prompt);
+      const index = prompt.lastIndexOf('\n\n唤醒额度：');
+      assert.ok(index >= 0, `missing quota tail: ${prompt}`);
+      assert.equal(index, 6_000, 'the body must keep all 6000 characters before the quota tail is appended');
+      const tail = prompt.slice(index + 2).split('\n');
+      assert.equal(tail.length, 2);
+      assert.match(
+        tail[0],
+        /^唤醒额度：宿主 1\/1（最早 \d{2}:\d{2} 自动重试） · agent 1\/100 · human 0\/10 · force 0\/10 · 本房 1\/40；排队 0。$/,
+      );
+      assert.equal(tail[1], '紧急事项可改为直接私聊对方负责人，非紧急等待自动重试；房间保留工单/文档记录。');
+      assert.equal(tail.join('\n').includes('@'), false, `quota tail must not contain @: ${tail.join('\n')}`);
+      assert.equal(tail.join('\n').includes('ses_'), false, `quota tail must not contain session ids: ${tail.join('\n')}`);
+      const state = await waitFor(async () => {
+        const answer = await phase.api('GET', '/state');
+        return answer.json.wake.pending.length === 0 ? answer.json : null;
+      }, 5_000, 'the cleared truncated quota wake');
+      assert.equal(state.wake.quota.overallLevel, 'host-limit');
+      assert.equal(state.wake.quota.hostPrompt.limit, 1);
+      assert.equal(state.wake.quota.hostPrompt.limited, true);
+      const scoped = await phase.api('GET', `/quota?room=${encodeURIComponent(roomId)}`);
+      assert.equal(scoped.status, 200, scoped.text);
+      assert.deepEqual(Object.keys(scoped.json?.rooms ?? {}), [roomId]);
+      const raw = JSON.stringify(scoped.json);
+      assert.equal(raw.includes(secondRoom) || raw.includes(thirdRoom), false, `scoped quota leaked another room id: ${raw}`);
+      assert.equal(raw.includes('quota-tail-trunc-2') || raw.includes('quota-tail-trunc-3'), false, `scoped quota leaked another room name: ${raw}`);
+    });
   });
 
   console.log('');
