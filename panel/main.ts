@@ -1,13 +1,30 @@
 import { connectHost, type GuestSessionRecord } from '@openchamber/sdk';
 import { applyHostReady } from '@openchamber/sdk/ui';
 import {
+  HOST_LIMIT_SETTLE_NEXT,
   aggregateWakeEntries,
   findLatestStatusLine,
+  hostLimitBannerText,
+  hostLimitReasonText,
+  hostLimitSettleText,
+  normalizeHostLimit,
+  quotaAriaLabel,
+  quotaDetailModel,
+  quotaLevel,
+  quotaWarnPercent,
   resolveMemberStatus,
   wakeBannerText,
+  wakeFailedBannerText,
   wakeRetryLabel,
+  wakeSkippedPoolBudgetText,
+  wakeSkippedRecipientLimitText,
+  wakeSkippedRoomBudgetText,
+  wakeUnconfirmedBannerText,
   type MemberStatus,
   type ParsedStatusLine,
+  type QuotaDetailModel,
+  type QuotaLevel,
+  type QuotaViewInput,
   type SessionLoadState,
   type SessionStatusInput,
   type WakePendingLike,
@@ -204,6 +221,47 @@ type WakePending = {
   system?: boolean;
   event?: string | null;
   eventId?: string | null;
+  // Persisted by the service since T2; older builds omit it and the panel
+  // falls back to the live wake-skipped cache.
+  reason?: string | null;
+  queuedAt?: number | null;
+};
+type HostPromptView = {
+  used: number;
+  limit: number;
+  windowMs?: number;
+  nextAt?: number | null;
+  resetAt?: number | null;
+  limited?: boolean;
+  observedLimitAt?: number | null;
+};
+type QuotaPool = { used: number; limit: number; remaining?: number; percent?: number; full?: boolean };
+type QuotaSnapshot = {
+  asOf?: number;
+  warnPercent?: number;
+  hostPrompt?: HostPromptView;
+  pools?: {
+    agent?: QuotaPool;
+    human?: QuotaPool;
+    force?: QuotaPool;
+    total?: { used: number; limit: number };
+  };
+  rooms?: Record<string, {
+    roomId?: string;
+    agent?: QuotaPool;
+    queued?: { mentions?: number; nextAt?: number | null; reasons?: string[] };
+    level?: 'ok' | 'warn' | 'full' | 'host-limit';
+  }>;
+  overallLevel?: 'ok' | 'warn' | 'full' | 'host-limit';
+  queued?: { mentions?: number; nextAt?: number | null; hostLimited?: boolean };
+  guidance?: { level?: string; text?: string | null };
+};
+type WakeLimitsView = {
+  agentLimit?: number;
+  roomLimit?: number;
+  hostPromptLimit?: number;
+  hostPromptWindowMs?: number;
+  quotaWarnPercent?: number;
 };
 type WakeView = {
   limit: number;
@@ -215,6 +273,10 @@ type WakeView = {
   force: { used: number; limit: number };
   total: { used: number; limit: number };
   pending: WakePending[];
+  hostPrompt?: HostPromptView | null;
+  quota?: QuotaSnapshot | null;
+  limits?: WakeLimitsView | null;
+  agentRooms?: { limit: number; used: Record<string, number> } | null;
 };
 type StateAnswer = {
   rooms: Room[];
@@ -575,9 +637,12 @@ wakeStyleEl.textContent = `
 .wake-chip {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 6px;
-  height: 26px;
-  padding: 0 10px;
+  min-height: 44px;
+  min-width: 44px;
+  height: auto;
+  padding: 0 12px;
   border: 1px solid color-mix(in oklab, var(--oc-warning, #d69e2e) 50%, transparent);
   border-radius: 999px;
   background: color-mix(in oklab, var(--oc-warning, #d69e2e) 15%, transparent);
@@ -708,6 +773,209 @@ wakeStyleEl.textContent = `
   font-size: 0.75rem;
   text-align: left;
 }
+/* Wake quota badge and detail sheet (#31) ---------------------------------- */
+.quota-bar {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  box-sizing: border-box;
+  width: 100%;
+  min-width: 0;
+  margin-top: 6px;
+  padding: 4px 8px;
+  border-left: 3px solid var(--oc-border, rgba(127, 127, 127, 0.35));
+  border-radius: 6px;
+  background: color-mix(in oklab, var(--oc-fg, #1f2328) 3%, transparent);
+  color: var(--oc-fg, inherit);
+  font-size: 0.75rem;
+  line-height: 1.4;
+}
+.quota-bar[data-level="warn"] {
+  border-left-color: var(--oc-warning, #d69e2e);
+  background: color-mix(in oklab, var(--oc-warning, #d69e2e) 10%, transparent);
+}
+.quota-bar[data-level="full"],
+.quota-bar[data-level="host-limit"] {
+  border-left-color: var(--oc-error, #d64545);
+  background: color-mix(in oklab, var(--oc-error, #d64545) 9%, transparent);
+}
+.quota-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 8px;
+  min-width: 0;
+}
+.quota-badge-text {
+  flex: 1 1 220px;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.quota-state {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border: 1px solid var(--oc-border, rgba(127, 127, 127, 0.35));
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.quota-state[data-level="warn"] {
+  color: var(--oc-warning, #b7791f);
+  border-color: color-mix(in oklab, var(--oc-warning, #d69e2e) 55%, transparent);
+  background: color-mix(in oklab, var(--oc-warning, #d69e2e) 14%, transparent);
+}
+.quota-state[data-level="full"],
+.quota-state[data-level="host-limit"] {
+  color: var(--oc-error, #c53030);
+  border-color: color-mix(in oklab, var(--oc-error, #d64545) 55%, transparent);
+  background: color-mix(in oklab, var(--oc-error, #d64545) 14%, transparent);
+}
+.quota-details-btn {
+  flex: 0 0 auto;
+  min-height: 44px;
+  min-width: 44px;
+  padding: 0 12px;
+  border: 1px solid var(--oc-border, rgba(127, 127, 127, 0.35));
+  border-radius: 8px;
+  background: var(--oc-elevated, transparent);
+  color: inherit;
+  font: inherit;
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.quota-details-btn:hover { background: var(--oc-hover, rgba(127, 127, 127, 0.12)); }
+.quota-details-btn:focus-visible,
+.quota-dialog-close:focus-visible {
+  outline: 2px solid var(--oc-focus, #0969da);
+  outline-offset: 2px;
+}
+.quota-guidance {
+  margin: 0;
+  font-size: 0.75rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+.quota-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  background: rgba(0, 0, 0, 0.18);
+}
+.quota-dialog {
+  position: fixed;
+  display: flex;
+  flex-direction: column;
+  width: 380px;
+  max-height: 70vh;
+  border: 1px solid var(--oc-border, rgba(127, 127, 127, 0.28));
+  border-radius: 10px;
+  background: var(--oc-elevated, var(--oc-bg, Canvas));
+  color: var(--oc-fg, #1f2328);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
+  overflow: hidden;
+  outline: none;
+}
+.quota-dialog.is-sheet {
+  left: 0;
+  right: 0;
+  bottom: 0;
+  top: auto;
+  width: auto;
+  max-height: 70vh;
+  border-radius: 12px 12px 0 0;
+}
+.quota-dialog-head {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 8px 8px 16px;
+}
+.quota-dialog-title {
+  flex: 1 1 auto;
+  margin: 0;
+  font-size: 0.95rem;
+  font-weight: 600;
+}
+.quota-dialog-close {
+  flex: 0 0 44px;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  border: 1px solid transparent;
+  border-radius: 8px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 1.25rem;
+  line-height: 1;
+  cursor: pointer;
+}
+.quota-dialog-close:hover { background: var(--oc-hover, rgba(127, 127, 127, 0.12)); }
+.quota-dialog-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 0 16px 16px;
+  font-size: 0.8125rem;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+.quota-detail-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  padding: 7px 0;
+  border-top: 1px solid var(--oc-border, rgba(127, 127, 127, 0.2));
+}
+.quota-detail-label {
+  flex: 0 0 104px;
+  max-width: 100%;
+  color: var(--oc-muted, rgba(127, 127, 127, 0.95));
+  font-size: 0.75rem;
+}
+.quota-detail-value {
+  flex: 1 1 180px;
+  min-width: 0;
+  font-variant-numeric: tabular-nums;
+}
+.quota-detail-limit {
+  margin: 10px 0 0;
+  padding: 8px 10px;
+  border-left: 3px solid var(--oc-warning, #d69e2e);
+  border-radius: 6px;
+  background: color-mix(in oklab, var(--oc-warning, #d69e2e) 12%, transparent);
+  font-size: 0.8125rem;
+}
+.quota-detail-limit[data-tone="error"] {
+  border-left-color: var(--oc-error, #d64545);
+  background: color-mix(in oklab, var(--oc-error, #d64545) 10%, transparent);
+}
+.quota-detail-guidance {
+  margin: 10px 0 0;
+  font-size: 0.75rem;
+  line-height: 1.45;
+  color: var(--oc-muted, rgba(127, 127, 127, 0.95));
+}
+.status-quota-guidance {
+  margin: 12px 0 0;
+  padding-top: 8px;
+  border-top: 1px solid var(--oc-border, rgba(127, 127, 127, 0.22));
+  font-size: 0.75rem;
+  line-height: 1.45;
+  color: var(--oc-muted, rgba(127, 127, 127, 0.95));
+  overflow-wrap: anywhere;
+}
+@media (max-width: 520px) {
+  .quota-detail-label { flex-basis: 100%; }
+}
 `;
 document.head.append(wakeStyleEl);
 
@@ -763,6 +1031,100 @@ wakeBusyEl.className = 'wake-busy hidden';
 wakeBusyEl.setAttribute('aria-hidden', 'true');
 wakeStatusEl.after(wakeBusyEl);
 
+// Wake quota badge (#31): read-only count line plus a separate 44x44 details
+// button. It sits below the room title so 1280 shows one compact row and 480
+// can wrap without pushing the wake banner over Wake now. No live region here:
+// the counts must not be re-announced on every state poll.
+const quotaBarEl = document.createElement('div');
+quotaBarEl.className = 'quota-bar hidden';
+quotaBarEl.dataset.level = 'ok';
+const quotaHeadEl = document.createElement('div');
+quotaHeadEl.className = 'quota-head';
+const quotaBadgeTextEl = document.createElement('span');
+quotaBadgeTextEl.className = 'quota-badge-text';
+const quotaStateEl = document.createElement('span');
+quotaStateEl.className = 'quota-state hidden';
+const quotaDetailsBtn = document.createElement('button');
+quotaDetailsBtn.type = 'button';
+quotaDetailsBtn.className = 'quota-details-btn';
+quotaDetailsBtn.textContent = '额度详情';
+quotaDetailsBtn.setAttribute('aria-haspopup', 'dialog');
+quotaDetailsBtn.setAttribute('aria-controls', 'quota-dialog');
+quotaDetailsBtn.setAttribute('aria-expanded', 'false');
+quotaDetailsBtn.setAttribute('aria-label', '查看唤醒额度详情');
+const quotaGuidanceEl = document.createElement('p');
+quotaGuidanceEl.className = 'quota-guidance hidden';
+quotaHeadEl.append(quotaBadgeTextEl, quotaStateEl, quotaDetailsBtn);
+quotaBarEl.append(quotaHeadEl, quotaGuidanceEl);
+const roomTitleEl = chatHeadEl?.querySelector('.room-title');
+if (roomTitleEl) roomTitleEl.after(quotaBarEl);
+else chatHeadEl?.prepend(quotaBarEl);
+
+const quotaLayerEl = document.createElement('div');
+quotaLayerEl.id = 'quota-layer';
+quotaLayerEl.className = 'quota-layer hidden';
+const quotaDialogEl = document.createElement('div');
+quotaDialogEl.id = 'quota-dialog';
+quotaDialogEl.className = 'quota-dialog';
+quotaDialogEl.setAttribute('role', 'dialog');
+quotaDialogEl.setAttribute('aria-modal', 'true');
+quotaDialogEl.setAttribute('aria-labelledby', 'quota-dialog-title');
+quotaDialogEl.tabIndex = -1;
+const quotaDialogHeadEl = document.createElement('div');
+quotaDialogHeadEl.className = 'quota-dialog-head';
+const quotaDialogTitleEl = document.createElement('h2');
+quotaDialogTitleEl.id = 'quota-dialog-title';
+quotaDialogTitleEl.className = 'quota-dialog-title';
+quotaDialogTitleEl.textContent = '唤醒额度';
+const quotaDialogStateEl = document.createElement('span');
+quotaDialogStateEl.className = 'quota-state hidden';
+const quotaDialogCloseEl = document.createElement('button');
+quotaDialogCloseEl.type = 'button';
+quotaDialogCloseEl.className = 'quota-dialog-close';
+quotaDialogCloseEl.setAttribute('aria-label', '关闭唤醒额度详情');
+quotaDialogCloseEl.textContent = '×';
+quotaDialogHeadEl.append(quotaDialogTitleEl, quotaDialogStateEl, quotaDialogCloseEl);
+const quotaDialogBodyEl = document.createElement('div');
+quotaDialogBodyEl.className = 'quota-dialog-body';
+quotaDialogEl.append(quotaDialogHeadEl, quotaDialogBodyEl);
+quotaLayerEl.append(quotaDialogEl);
+const quotaHostEl = document.querySelector<HTMLDivElement>('.app') ?? document.body;
+quotaHostEl.append(quotaLayerEl);
+let quotaDetailOpen = false;
+let quotaReturnFocus: HTMLElement | null = null;
+
+quotaDetailsBtn.addEventListener('click', () => openQuotaDetails());
+quotaDialogCloseEl.addEventListener('click', () => closeQuotaDetails());
+quotaLayerEl.addEventListener('click', (event) => {
+  if (event.target === quotaLayerEl) closeQuotaDetails();
+});
+quotaDialogEl.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    event.stopPropagation();
+    closeQuotaDetails();
+    return;
+  }
+  if (event.key !== 'Tab') return;
+  const focusables = Array.from(quotaDialogEl.querySelectorAll<HTMLElement>(
+    'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+  )).filter((node) => node.offsetParent !== null);
+  if (!focusables.length) {
+    event.preventDefault();
+    return;
+  }
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  const active = document.activeElement;
+  if (event.shiftKey && (active === first || !quotaDialogEl.contains(active))) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && (active === last || !quotaDialogEl.contains(active))) {
+    event.preventDefault();
+    first.focus();
+  }
+});
+
 // Remember the last queue size per room so the panel can say "队列已清" once,
 // when a room goes from queued to empty.
 const lastWakeCounts = new Map<string, number>();
@@ -781,7 +1143,7 @@ const WAKE_NOW_TIMEOUT_MS = 20_000;
 const WAKE_RECEIPT_TIMEOUT_S = 12;
 const WAKE_SUCCESS_TTL_MS = 10_000;
 const WAKE_FEEDBACK_TTL_MS = 45_000;
-const WAKE_FAILURE_NEXT = '点右上「Wake now」重试；连续失败请联系服务管理员检查 rooms 服务日志。';
+const WAKE_FAILURE_NEXT = '点唤醒条的 Wake now 重试；若仍失败请联系服务管理员检查 rooms 服务日志。';
 
 class WakeNowTimeoutError extends Error {
   readonly code = 'WAKE_UI_TIMEOUT';
@@ -852,10 +1214,32 @@ function pruneWakeReasons(): void {
   }
 }
 
-function wakeReasonFor(roomId: string, sessionId: string, _entry: WakePending): string | null {
-  // /state wake.pending has no reason field. We only know why the service
-  // queued a mention from its live wake-skipped event; after a reload the
-  // reason is unknown and the card says "其他" instead of guessing.
+function hostPromptView(): HostPromptView | null {
+  const wake = state?.wake;
+  if (!wake) return null;
+  const quota = wake.quota?.hostPrompt;
+  const live = wake.hostPrompt;
+  const limit = normalizeHostLimit(quota?.limit ?? live?.limit ?? wake.limits?.hostPromptLimit);
+  const rawUsed = Number(quota?.used ?? live?.used ?? 0);
+  return {
+    used: Number.isFinite(rawUsed) && rawUsed > 0 ? rawUsed : 0,
+    limit,
+    windowMs: quota?.windowMs ?? live?.windowMs,
+    nextAt: quota?.nextAt ?? live?.nextAt ?? null,
+    resetAt: quota?.resetAt ?? live?.resetAt ?? null,
+    limited: quota?.limited ?? live?.limited ?? false,
+    observedLimitAt: quota?.observedLimitAt ?? live?.observedLimitAt ?? null,
+  };
+}
+
+function hostPromptLimit(): number {
+  return hostPromptView()?.limit ?? normalizeHostLimit(0);
+}
+
+function wakeReasonFor(roomId: string, sessionId: string, entry: WakePending): string | null {
+  // T2 persists the reason on each pending row; for older state files the live
+  // wake-skipped event cache is the only source. Never guess.
+  if (typeof entry?.reason === 'string' && entry.reason) return entry.reason;
   const cached = wakeReasonByKey.get(`${roomId}|${sessionId}`);
   if (cached && Date.now() - cached.at < WAKE_REASON_TTL_MS) return cached.reason;
   return null;
@@ -865,6 +1249,7 @@ function recordWakeReason(payload: {
   reason?: unknown;
   kind?: unknown;
   resetAt?: unknown;
+  nextAt?: unknown;
   rooms?: unknown;
   sessions?: unknown;
   roomId?: unknown;
@@ -872,7 +1257,7 @@ function recordWakeReason(payload: {
 } | null): void {
   const reason = typeof payload?.reason === 'string' ? payload.reason : '';
   if (!reason) return;
-  const resetAt = Number(payload?.resetAt);
+  const resetAt = Number(payload?.nextAt ?? payload?.resetAt);
   const rooms = Array.isArray(payload?.rooms)
     ? payload.rooms.filter((value): value is string => typeof value === 'string' && Boolean(value))
     : typeof payload?.roomId === 'string' && payload.roomId
@@ -916,6 +1301,73 @@ function wakePoolSummary(): string {
   return '';
 }
 
+type RoomQuotaView = QuotaViewInput & {
+  roomId: string;
+};
+
+function quotaViewFor(roomId: string): RoomQuotaView | null {
+  const wake = state?.wake;
+  if (!wake) return null;
+  const host = hostPromptView();
+  const quota = wake.quota;
+  const hostLimit = normalizeHostLimit(host?.limit ?? quota?.hostPrompt?.limit ?? wake.limits?.hostPromptLimit);
+  const hostUsed = Math.max(0, Number(host?.used ?? quota?.hostPrompt?.used ?? 0) || 0);
+  const quotaRoom = quota?.rooms?.[roomId];
+  const entries = roomWakeEntries(roomId);
+  const entryTotal = entries.reduce((sum, entry) => sum + Math.max(0, entry.count), 0);
+  const queued = Math.max(0, entryTotal || Number(quotaRoom?.queued?.mentions) || 0);
+  const queuedReason = entries
+    .map((entry) => wakeReasonFor(roomId, entry.sessionId, entry))
+    .find((reason) => Boolean(reason))
+    ?? (queued > 0 ? quotaRoom?.queued?.reasons?.[0] ?? null : null);
+  const hostReason = queuedReason === 'host-limit';
+  const hostLimited = Boolean(
+    host?.limited
+    || quota?.hostPrompt?.limited
+    || quota?.queued?.hostLimited
+    || hostReason
+    || (hostLimit > 0 && hostUsed >= hostLimit),
+  );
+  const entryNext = entries
+    .map((entry) => Number(entry.nextAt))
+    .filter((value) => Number.isFinite(value) && value > 0);
+  const hostNextAt = positiveTime(host?.nextAt ?? quota?.hostPrompt?.nextAt);
+  const hostResetAt = positiveTime(host?.resetAt ?? quota?.hostPrompt?.resetAt);
+  const queuedNextAt = entryNext.length
+    ? Math.min(...entryNext)
+    : positiveTime(quotaRoom?.queued?.nextAt ?? quota?.queued?.nextAt);
+  const roomUsed = Math.max(0, Number(quotaRoom?.agent?.used ?? wake.agentRooms?.used?.[roomId] ?? 0) || 0);
+  const roomLimit = Math.max(0, Number(
+    quotaRoom?.agent?.limit ?? wake.agentRooms?.limit ?? wake.limits?.roomLimit ?? 0,
+  ) || 0);
+  return {
+    roomId,
+    hostUsed,
+    hostLimit,
+    agentUsed: Math.max(0, Number(quota?.pools?.agent?.used ?? wake.agent.used) || 0),
+    agentLimit: Math.max(0, Number(quota?.pools?.agent?.limit ?? wake.agent.limit) || 0),
+    humanUsed: Math.max(0, Number(quota?.pools?.human?.used ?? wake.human.used) || 0),
+    humanLimit: Math.max(0, Number(quota?.pools?.human?.limit ?? wake.human.limit) || 0),
+    forceUsed: Math.max(0, Number(quota?.pools?.force?.used ?? wake.force.used) || 0),
+    forceLimit: Math.max(0, Number(quota?.pools?.force?.limit ?? wake.force.limit) || 0),
+    roomUsed,
+    roomLimit,
+    warnPercent: quotaWarnPercent(quota?.warnPercent ?? wake.limits?.quotaWarnPercent),
+    limited: hostLimited,
+    overallLevel: quota?.overallLevel ?? null,
+    queued,
+    hostNextAt,
+    hostResetAt,
+    queuedNextAt,
+    queuedReason,
+  };
+}
+
+function positiveTime(value: unknown): number | null {
+  const number = Number(value);
+  return Number.isFinite(number) && number > 0 ? number : null;
+}
+
 function wakeEntryLabel(entry: WakePending): string {
   const title = sessionTitle(entry.sessionId);
   return title ? `${title} (@${entry.handle})` : `@${entry.handle}`;
@@ -923,11 +1375,13 @@ function wakeEntryLabel(entry: WakePending): string {
 
 function wakeReasonText(reason?: string | null): string {
   switch (reason) {
+    case 'host-limit': return hostLimitReasonText(hostPromptLimit());
     case 'agent-budget': return 'agent 唤醒池已满';
     case 'human-budget': return 'human 唤醒池已满';
     case 'force-budget': return 'force 唤醒池已满';
+    case 'room-budget': return '本房额度已满';
     case 'recipient-limit': return '目标的待唤醒提及超过上限';
-    case 'send-failed': return '宿主拒绝或未能投递唤醒提示';
+    case 'send-failed': return '宿主未接受或未能投递唤醒提示';
     case 'in-flight': return '该会话已有一条唤醒提示正在发送';
     case 'unconfirmed': return `宿主已接受提示，但目标 ${WAKE_RECEIPT_TIMEOUT_S} 秒内没有启动`;
     case 'nothing-pending': return '没有待唤醒的提及';
@@ -970,7 +1424,7 @@ function wakeFailureCategory(error: unknown): string {
   const status = Number((error as { status?: unknown } | null)?.status);
   if (Number.isFinite(status) && status >= 400) return String(status);
   if (code === 'WAKE_UI_TIMEOUT' || code === 'HOST_TIMEOUT') return '超时';
-  if (typeof code === 'string' && code) return '宿主拒绝';
+  if (typeof code === 'string' && code) return '宿主未接受';
   return '';
 }
 
@@ -1172,8 +1626,26 @@ type WakeNowAnswer = {
   queued?: number;
   reason?: string | null;
   resetAt?: number;
+  nextAt?: number | null;
+  hostPrompt?: { used?: number; limit?: number } | null;
   message?: string | null;
 };
+
+function hostLimitAnswerNumbers(answer?: WakeNowAnswer | null): { used: number; limit: number; nextAt: number | null } {
+  const current = hostPromptView();
+  const answerHost = answer?.hostPrompt;
+  const rawUsed = Number(answerHost?.used ?? current?.used ?? 0);
+  const rawLimit = Number(answerHost?.limit ?? current?.limit ?? 0);
+  const answerNext = Number(answer?.nextAt ?? answer?.resetAt);
+  const nextAt = Number.isFinite(answerNext) && answerNext > 0
+    ? answerNext
+    : (current?.nextAt ?? current?.resetAt ?? null);
+  return {
+    used: Number.isFinite(rawUsed) && rawUsed > 0 ? rawUsed : 0,
+    limit: Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 0,
+    nextAt: typeof nextAt === 'number' && Number.isFinite(nextAt) && nextAt > 0 ? nextAt : null,
+  };
+}
 
 function settleWakeAnswer(
   roomId: string,
@@ -1200,6 +1672,24 @@ function settleWakeAnswer(
   }
   if (queued > 0) {
     const reason = answer.reason ?? null;
+    if (reason === 'host-limit') {
+      // Host rate limiting is a queue wait, not a delivery failure (M4 #13).
+      // The service already refunded the force slot and kept the pending rows.
+      const host = hostLimitAnswerNumbers(answer);
+      const when = host.nextAt ? formatWakeClock(host.nextAt) : '稍后';
+      recordWakeReason({ reason: 'host-limit', resetAt: host.nextAt ?? undefined, rooms: [roomId], sessions: [sessionId] });
+      setWakeFeedback({
+        roomId,
+        sessionId,
+        label,
+        phase: 'queued',
+        count: queued,
+        startedAt: Date.now(),
+        text: hostLimitSettleText(label, queued, host.used, host.limit, when),
+        next: HOST_LIMIT_SETTLE_NEXT,
+      });
+      return;
+    }
     if (reason === 'send-failed') {
       suppressWakeClearBanner.delete(roomId);
       const raw = [answer.reason, answer.message].filter((part) => part).join(' · ');
@@ -1210,9 +1700,22 @@ function settleWakeAnswer(
         phase: 'failed',
         count: queued,
         startedAt: Date.now(),
-        text: wakeFailureText(queued, '宿主拒绝'),
+        text: wakeFailureText(queued, '宿主未接受'),
         detail: raw ? sanitizeWakeDetail(raw) : undefined,
         next: WAKE_FAILURE_NEXT,
+      });
+      return;
+    }
+    if (reason === 'recipient-limit') {
+      setWakeFeedback({
+        roomId,
+        sessionId,
+        label,
+        phase: 'queued',
+        count: queued,
+        startedAt: Date.now(),
+        text: `超过单条消息的目标上限，${queued} 个提及未排队；请拆分消息或分别提及后重发。`,
+        next: '这不是已送达。',
       });
       return;
     }
@@ -1235,8 +1738,8 @@ function settleWakeAnswer(
         phase: 'queued',
         count: queued,
         startedAt: Date.now(),
-        text: `${label} 的 ${queued} 条提及仍在队列：${wakeReasonText(reason)}${reset ? `，${reset} 自动重试` : ''}。`,
-        next: '这不是已送达；稍后刷新再看，或再点一次 Wake now。',
+        text: `${label} 的 ${queued} 条提及仍在队列：${wakeReasonText(reason)}${reset ? `，最早 ${reset} 自动重试` : ''}。`,
+        next: '这不是已送达；稍后刷新队列查看结果。',
       });
     }
     return;
@@ -1361,6 +1864,7 @@ async function wakeRoomNow(entries: WakePending[], button: HTMLButtonElement): P
   let delivered = 0;
   let queued = 0;
   let unconfirmed = false;
+  let hostLimited: { used: number; limit: number; nextAt: number | null } | null = null;
   const failures: unknown[] = [];
   try {
     for (const entry of entries) {
@@ -1376,6 +1880,10 @@ async function wakeRoomNow(entries: WakePending[], button: HTMLButtonElement): P
         // A held-but-accepted prompt is not a failure. Keep it in its own
         // branch so the screen never mixes "失败" with "尚未确认".
         if (answer.reason === 'unconfirmed') unconfirmed = true;
+        if (answer.reason === 'host-limit') {
+          hostLimited = hostLimitAnswerNumbers(answer);
+          recordWakeReason({ reason: 'host-limit', resetAt: hostLimited.nextAt ?? undefined, rooms: [entry.roomId], sessions: [entry.sessionId] });
+        }
         // The route answers 200 with a reason when the host refused the send;
         // that is a failure, not a normal queue wait.
         if (answer.reason === 'send-failed') {
@@ -1396,9 +1904,21 @@ async function wakeRoomNow(entries: WakePending[], button: HTMLButtonElement): P
         phase: 'failed',
         count: total,
         startedAt: Date.now(),
-        text: wakeFailureText(queued, wakeFailureCategory(failures[0]) || '宿主拒绝'),
+        text: wakeFailureText(queued, wakeFailureCategory(failures[0]) || '宿主未接受'),
         detail: wakeErrorDetail(failures[0]),
         next: WAKE_FAILURE_NEXT,
+      });
+    } else if (hostLimited && queued > 0) {
+      const when = hostLimited.nextAt ? formatWakeClock(hostLimited.nextAt) : '稍后';
+      setWakeFeedback({
+        roomId,
+        sessionId: '*',
+        label,
+        phase: 'queued',
+        count: total,
+        startedAt: Date.now(),
+        text: hostLimitSettleText('', queued, hostLimited.used, hostLimited.limit, when).replace(/^ 的 /, ''),
+        next: HOST_LIMIT_SETTLE_NEXT,
       });
     } else if (unconfirmed && queued > 0) {
       setWakeFeedback({
@@ -1431,7 +1951,7 @@ async function wakeRoomNow(entries: WakePending[], button: HTMLButtonElement): P
         count: total,
         startedAt: Date.now(),
         text: `唤醒结束：${delivered} 条提及已送达，${queued} 条仍在队列（不是已送达）。`,
-        next: '稍后刷新队列，或再点一次 Wake now。',
+        next: '这不是已送达；稍后刷新队列查看结果。',
       });
     } else {
       setWakeFeedback({
@@ -1467,6 +1987,7 @@ async function wakeRoomNow(entries: WakePending[], button: HTMLButtonElement): P
 }
 
 function renderWake(): void {
+  renderQuota();
   const room = selectedRoom();
   if (!room) {
     wakeChipEl.classList.add('hidden');
@@ -1501,8 +2022,19 @@ function renderWake(): void {
   const runningHere = wakeAction?.roomId === room.id
     || wakeFeedback.get(room.id)?.phase === 'running';
   if (!runningHere) suppressWakeClearBanner.delete(room.id);
+  const hostPrompt = hostPromptView();
+  const entryReasons = entries.map((entry) => wakeReasonFor(room.id, entry.sessionId, entry));
+  const hostReason = entryReasons.includes('host-limit')
+    || (!entryReasons.some(Boolean) && Boolean(hostPrompt && hostPrompt.limited));
+  const primaryReason = hostReason
+    ? 'host-limit'
+    : entryReasons.find((reason) => reason === 'room-budget')
+      ?? entryReasons.find((reason) => reason && reason.endsWith('-budget'))
+      ?? entryReasons.find(Boolean)
+      ?? null;
+  const hostNext = hostPrompt?.nextAt ?? hostPrompt?.resetAt ?? 0;
   const nextAt = Math.min(...entries.map((entry) => (
-    entry.nextAt > 0 ? entry.nextAt : state?.wake.resetAt ?? Date.now()
+    entry.nextAt > 0 ? entry.nextAt : (hostReason && hostNext > 0 ? hostNext : state?.wake.resetAt ?? Date.now())
   )));
   const failed = entries.some((entry) => entry.failed);
   const held = entries.some((entry) => entry.held);
@@ -1518,11 +2050,12 @@ function renderWake(): void {
   wakeChipEl.classList.remove('hidden');
   const systemPrefix = systemCount > 0 ? `系统事件 ${systemCount} · ` : '';
   const retryLabel = wakeRetryLabel(held);
+  const reasonChip = primaryReason === 'host-limit' ? ' · 额度已满' : '';
   wakeChipEl.textContent = failed
     ? `${systemPrefix}${total} queued · retry failed`
     : held
       ? `${systemPrefix}${total} queued · 自动重发已暂停`
-      : `${systemPrefix}${total} queued · ${formatWakeClock(nextAt)}${pool ? ` · ${pool}` : ''}`;
+      : `${systemPrefix}${total} queued${reasonChip} · ${formatWakeClock(nextAt)}${pool ? ` · ${pool}` : ''}`;
   wakeChipEl.title = `${entries.length} 个会话的 ${total} 条提及在队列${
     systemCount > 0 ? `（含 ${systemCount} 条系统决策事件，直接走 force 池）` : ''
   }${
@@ -1532,7 +2065,9 @@ function renderWake(): void {
         : `（自动重试已用尽，点 ${retryLabel}）`
       : held
         ? '（宿主已接受上一次提示但目标未启动，自动重发已暂停；点再试（Wake now）重试）'
-        : ''
+        : primaryReason === 'host-limit'
+          ? '（唤醒额度已满（限流），排队不是已送达）'
+          : ''
   }`;
 
   wakeBannerEl.replaceChildren();
@@ -1547,6 +2082,10 @@ function renderWake(): void {
     pool,
     nextClock: formatWakeClock(nextAt),
     forceFullNote,
+    reason: primaryReason,
+    hostPrompt: primaryReason === 'host-limit' && hostPrompt
+      ? { used: hostPrompt.used, limit: hostPrompt.limit }
+      : null,
   })}${systemNote}`;
   const bannerButton = document.createElement('button');
   bannerButton.type = 'button';
@@ -1586,11 +2125,17 @@ function renderWake(): void {
     const who = document.createElement('b');
     who.textContent = wakeEntryLabel(entry);
     info.append(who);
+    const entryReason = wakeReasonFor(room.id, entry.sessionId, entry);
+    const queueNote = entryReason === 'host-limit'
+      ? `唤醒额度已满（限流） · 最早 ${formatWakeClock(entry.nextAt)} 自动重试`
+      : entry.nextAt > 0
+        ? `最早 ${formatWakeClock(entry.nextAt)} 自动重试`
+        : '等待自动重试';
     const detail = entry.failed
       ? ` · ${entry.count} 条 · 自动重试已用尽`
       : entry.held
         ? ` · ${entry.count} 条 · 自动重发已暂停`
-        : ` · ${entry.count} 条 · ${formatWakeClock(entry.nextAt)} 重试`;
+        : ` · ${entry.count} 条 · ${queueNote}`;
     info.append(document.createTextNode(detail));
     const button = document.createElement('button');
     button.type = 'button';
@@ -1617,6 +2162,133 @@ function renderWake(): void {
   }
   if (wakeChipEl.getAttribute('aria-expanded') !== 'true') wakePanelEl.classList.add('hidden');
   paintWakeFeedback();
+}
+
+let quotaBadgeCache = '';
+
+function renderQuota(): void {
+  const roomId = selectedId;
+  const view = roomId ? quotaViewFor(roomId) : null;
+  if (!roomId || !view) {
+    quotaBarEl.classList.add('hidden');
+    quotaBadgeCache = '';
+    if (quotaDetailOpen) closeQuotaDetails(false);
+    return;
+  }
+  const detail = quotaDetailModel(view);
+  quotaBarEl.classList.remove('hidden');
+  if (quotaBarEl.dataset.level !== detail.level) quotaBarEl.dataset.level = detail.level;
+  if (quotaBadgeTextEl.textContent !== detail.badgeText) quotaBadgeTextEl.textContent = detail.badgeText;
+  if (quotaStateEl.textContent !== detail.statusLabel) quotaStateEl.textContent = detail.statusLabel;
+  quotaStateEl.classList.toggle('hidden', !detail.statusLabel);
+  if (quotaStateEl.dataset.level !== detail.level) quotaStateEl.dataset.level = detail.level;
+  if (quotaGuidanceEl.textContent !== detail.guidance) quotaGuidanceEl.textContent = detail.guidance;
+  quotaGuidanceEl.classList.toggle('hidden', !detail.guidance);
+  const aria = quotaAriaLabel(view);
+  if (quotaBadgeCache !== aria) {
+    quotaBadgeCache = aria;
+    quotaDetailsBtn.setAttribute('aria-label', aria);
+  }
+  quotaDetailsBtn.setAttribute('aria-expanded', String(quotaDetailOpen));
+  if (quotaDetailOpen) renderQuotaDetails();
+}
+
+function renderQuotaDetails(): void {
+  const roomId = selectedId;
+  const view = roomId ? quotaViewFor(roomId) : null;
+  if (!view) {
+    closeQuotaDetails(false);
+    return;
+  }
+  const detail: QuotaDetailModel = quotaDetailModel(view);
+  quotaDialogStateEl.textContent = detail.statusLabel || '正常';
+  quotaDialogStateEl.classList.remove('hidden');
+  quotaDialogStateEl.dataset.level = detail.level;
+  quotaDialogEl.dataset.level = detail.level;
+  const nodes: HTMLElement[] = [];
+  for (const row of detail.lines) {
+    const line = document.createElement('div');
+    line.className = 'quota-detail-row';
+    const label = document.createElement('span');
+    label.className = 'quota-detail-label';
+    label.textContent = row.label;
+    const value = document.createElement('span');
+    value.className = 'quota-detail-value';
+    value.textContent = row.value;
+    line.append(label, value);
+    nodes.push(line);
+  }
+  if (detail.limitLine) {
+    const limit = document.createElement('p');
+    limit.className = 'quota-detail-limit';
+    limit.dataset.tone = detail.level === 'host-limit' ? 'error' : 'warning';
+    limit.textContent = detail.limitLine;
+    nodes.push(limit);
+  }
+  if (detail.guidance) {
+    const guidance = document.createElement('p');
+    guidance.className = 'quota-detail-guidance';
+    guidance.textContent = detail.guidance;
+    nodes.push(guidance);
+  }
+  quotaDialogBodyEl.replaceChildren(...nodes);
+}
+
+function placeQuotaDialog(): void {
+  if (!quotaDetailOpen) return;
+  if (isNarrowStatusLayout()) {
+    quotaDialogEl.classList.add('is-sheet');
+    quotaDialogEl.style.left = '';
+    quotaDialogEl.style.right = '';
+    quotaDialogEl.style.top = '';
+    quotaDialogEl.style.bottom = '';
+    quotaDialogEl.style.width = '';
+    quotaDialogEl.style.maxHeight = '';
+    return;
+  }
+  quotaDialogEl.classList.remove('is-sheet');
+  const rect = quotaDetailsBtn.getBoundingClientRect();
+  const width = Math.min(380, Math.max(240, window.innerWidth - 24));
+  const maxHeight = Math.max(180, Math.min(420, window.innerHeight * 0.7));
+  const left = Math.min(Math.max(12, rect.right - width), Math.max(12, window.innerWidth - width - 12));
+  let top = rect.bottom + 8;
+  if (top + maxHeight > window.innerHeight - 12) {
+    const above = rect.top - maxHeight - 8;
+    top = above >= 12 ? above : Math.max(12, window.innerHeight - maxHeight - 12);
+  }
+  quotaDialogEl.style.width = `${width}px`;
+  quotaDialogEl.style.maxHeight = `${maxHeight}px`;
+  quotaDialogEl.style.left = `${left}px`;
+  quotaDialogEl.style.top = `${top}px`;
+  quotaDialogEl.style.right = 'auto';
+  quotaDialogEl.style.bottom = 'auto';
+}
+
+function openQuotaDetails(): void {
+  quotaReturnFocus = quotaDetailsBtn;
+  quotaDetailOpen = true;
+  quotaDetailsBtn.setAttribute('aria-expanded', 'true');
+  quotaLayerEl.classList.remove('hidden');
+  renderQuotaDetails();
+  placeQuotaDialog();
+  quotaDialogCloseEl.focus({ preventScroll: true });
+}
+
+function closeQuotaDetails(restoreFocus = true): void {
+  if (!quotaDetailOpen) return;
+  quotaDetailOpen = false;
+  quotaLayerEl.classList.add('hidden');
+  quotaDetailsBtn.setAttribute('aria-expanded', 'false');
+  quotaDialogEl.classList.remove('is-sheet');
+  quotaDialogEl.style.left = '';
+  quotaDialogEl.style.right = '';
+  quotaDialogEl.style.top = '';
+  quotaDialogEl.style.bottom = '';
+  quotaDialogEl.style.width = '';
+  quotaDialogEl.style.maxHeight = '';
+  const target = quotaReturnFocus;
+  quotaReturnFocus = null;
+  if (restoreFocus && target && target.isConnected) target.focus({ preventScroll: true });
 }
 
 async function service<T>(
@@ -2154,7 +2826,11 @@ statusConclusionBodyEl.className = 'status-conclusion-body';
 statusConclusionTitleRowEl.append(statusConclusionTitleEl, statusConclusionUnfinishedEl);
 statusConclusionEl.append(statusConclusionTitleRowEl, statusConclusionBodyEl);
 
-statusScrollEl.append(statusHeadEl, statusCurrentEl, statusWakeEl, statusConclusionEl);
+const statusGuidanceEl = document.createElement('p');
+statusGuidanceEl.id = 'status-dialog-guidance';
+statusGuidanceEl.className = 'status-quota-guidance hidden';
+
+statusScrollEl.append(statusHeadEl, statusCurrentEl, statusWakeEl, statusConclusionEl, statusGuidanceEl);
 const statusActionsEl = document.createElement('div');
 statusActionsEl.className = 'status-dialog-actions';
 const statusInsertBtn = document.createElement('button');
@@ -2240,6 +2916,7 @@ membersEl.addEventListener('scroll', () => { updateStatusFade(); }, { passive: t
 window.addEventListener('resize', () => {
   updateStatusFade();
   if (statusDetail) placeStatusDialog();
+  if (quotaDetailOpen) placeQuotaDialog();
 });
 if (typeof ResizeObserver !== 'undefined') {
   new ResizeObserver(() => updateStatusFade()).observe(membersEl);
@@ -2320,13 +2997,19 @@ function memberStatusFor(room: Room, member: Member): MemberStatus {
   });
   const entries = roomWakeEntries(room.id);
   const ownEntries = entries.filter((entry) => entry.sessionId === member.sessionId);
+  const quotaView = quotaViewFor(room.id);
   let wake = null;
   if (ownEntries.length) {
     const waking = isWakingFor(room.id, member.sessionId);
     const reasonEntry = ownEntries.find((entry) => !entry.failed && !entry.held) ?? ownEntries[0];
-    const reason = reasonEntry && !reasonEntry.failed && !reasonEntry.held
+    let reason = reasonEntry && !reasonEntry.failed && !reasonEntry.held
       ? wakeReasonFor(room.id, member.sessionId, reasonEntry)
       : null;
+    // Older services omit pending[].reason; during host rate limiting the
+    // global ledger is still enough to explain a waiting card correctly.
+    if (!reason && reasonEntry && !reasonEntry.failed && !reasonEntry.held && quotaView?.limited) {
+      reason = 'host-limit';
+    }
     wake = aggregateWakeEntries(
       entries as WakePendingLike[],
       room.id,
@@ -2352,6 +3035,7 @@ function memberStatusFor(room: Room, member: Member): MemberStatus {
     session: sessionInput,
     statusLine,
     wake,
+    quotaLevel: quotaView ? quotaLevel(quotaView) : null,
     now: Date.now(),
   });
 }
@@ -2513,6 +3197,13 @@ function updateStatusDialogContent(): void {
     else statusConclusionUnfinishedEl.classList.add('hidden');
     statusConclusionBodyEl.replaceChildren(...conclusionNodes(status));
   }
+  if (status.guidance) {
+    statusGuidanceEl.textContent = status.guidance;
+    statusGuidanceEl.classList.remove('hidden');
+  } else {
+    statusGuidanceEl.textContent = '';
+    statusGuidanceEl.classList.add('hidden');
+  }
   statusInsertBtn.textContent = `插入 @${status.handle}`;
   statusInsertBtn.setAttribute('aria-label', `插入 @${status.handle} 到输入框`);
   if (focusAction && !statusWakeEl.contains(document.activeElement) && !statusDialogEl.contains(document.activeElement)) {
@@ -2578,6 +3269,8 @@ function closeStatusDetail(options: { restoreFocus?: boolean } = {}): void {
   statusScrollEl.scrollTop = 0;
   statusWakeEl.replaceChildren();
   statusConclusionBodyEl.replaceChildren();
+  statusGuidanceEl.textContent = '';
+  statusGuidanceEl.classList.add('hidden');
   for (const ref of chipRefs.values()) {
     ref.root.dataset.open = 'false';
     ref.main.setAttribute('aria-expanded', 'false');
@@ -6909,6 +7602,8 @@ host.onServiceEvent(({ topic, data }) => {
       reason?: unknown;
       kind?: unknown;
       resetAt?: unknown;
+      nextAt?: unknown;
+      hostPrompt?: { used?: unknown; limit?: unknown } | null;
       queued?: unknown;
       rooms?: unknown;
       sessions?: unknown;
@@ -6916,14 +7611,25 @@ host.onServiceEvent(({ topic, data }) => {
       sessionId?: unknown;
     } | null;
     recordWakeReason(payload);
-    const resetAt = Number(payload?.resetAt);
-    const when = Number.isFinite(resetAt) ? formatWakeClock(resetAt) : '';
+    const rawReset = Number(payload?.nextAt ?? payload?.resetAt);
+    const resetAt = Number.isFinite(rawReset) && rawReset > 0 ? formatWakeClock(rawReset) : '';
+    const when = resetAt || '稍后';
     const queued = Number(payload?.queued) || 0;
-    if (payload?.reason === 'recipient-limit') {
-      showBanner(`这条消息的可唤醒目标超过 ${12} 个，${queued} 个目标未排队；房间 notice 已记录。`, 'warning');
+    const reason = typeof payload?.reason === 'string' ? payload.reason : '';
+    const pool = payload?.kind === 'human' ? 'human' : payload?.kind === 'force' ? 'force' : 'agent';
+    if (reason === 'host-limit') {
+      const live = hostPromptView();
+      const used = Number(payload?.hostPrompt?.used ?? live?.used ?? 0) || 0;
+      const limit = Number(payload?.hostPrompt?.limit ?? live?.limit ?? 0) || hostPromptLimit();
+      showBanner(hostLimitBannerText(queued, used, limit, when), 'warning');
+    } else if (reason === 'room-budget') {
+      showBanner(wakeSkippedRoomBudgetText(queued, when), 'warning');
+    } else if (reason === 'agent-budget' || reason === 'human-budget' || reason === 'force-budget') {
+      showBanner(wakeSkippedPoolBudgetText(pool, queued, when), 'warning');
+    } else if (reason === 'recipient-limit') {
+      showBanner(wakeSkippedRecipientLimitText(12, queued), 'warning');
     } else {
-      const pool = payload?.kind === 'human' ? 'human' : payload?.kind === 'force' ? 'force' : 'agent';
-      showBanner(`${pool} 池已满，${queued} 条提及已排队${when ? `到 ${when}` : ''}，不是已送达。`, 'warning');
+      showBanner(`${pool} 池已满，${queued} 条提及已排队${resetAt ? `到 ${resetAt}` : ''}，不是已送达。`, 'warning');
     }
     scheduleSync();
     return;
@@ -6931,25 +7637,19 @@ host.onServiceEvent(({ topic, data }) => {
   if (topic === 'wake-unconfirmed') {
     const payload = data as { queued?: unknown } | null;
     const queued = Number(payload?.queued) || 0;
-    showBanner(
-      `宿主已接受唤醒提示，但目标会话 ${WAKE_RECEIPT_TIMEOUT_S} 秒内没有启动；${queued} 条提及仍在队列，自动重发已暂停。房间 notice 已记录，点房间头部 Wake now 重试。`,
-      'warning',
-    );
+    showBanner(wakeUnconfirmedBannerText(queued, WAKE_RECEIPT_TIMEOUT_S), 'warning');
     scheduleSync();
     return;
   }
   if (topic === 'wake-failed') {
-    const payload = data as { message?: unknown; retrying?: unknown; manual?: unknown } | null;
+    const payload = data as { message?: unknown; retrying?: unknown; manual?: unknown; reason?: unknown } | null;
     if (payload?.manual === true) {
       // The click that asked for this wake already shows the failure inline.
       scheduleSync();
       return;
     }
-    const reason = payload?.message ? String(payload.message) : 'the session could not be reached';
-    const suffix = payload?.retrying === true
-      ? 'Retrying shortly; the message is still queued.'
-      : 'The message stays queued; open the wake chip and press Wake now.';
-    showBanner(`Could not wake an agent: ${reason}. ${suffix}`, 'warning');
+    const reason = payload?.message ? String(payload.message) : '目标会话未能连接';
+    showBanner(wakeFailedBannerText(reason, payload?.retrying === true), 'warning');
     scheduleSync();
   }
 });
@@ -6964,6 +7664,10 @@ host.onReady((context) => {
 // The overlay starts hidden; make sure Escape also closes the new-room form.
 document.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape') return;
+  if (quotaDetailOpen) {
+    closeQuotaDetails();
+    return;
+  }
   if (statusDetail) {
     closeStatusDetail();
     return;
