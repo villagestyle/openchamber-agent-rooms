@@ -4,6 +4,8 @@ import {
   aggregateWakeEntries,
   findLatestStatusLine,
   resolveMemberStatus,
+  wakeBannerText,
+  wakeRetryLabel,
   type MemberStatus,
   type ParsedStatusLine,
   type SessionLoadState,
@@ -1515,6 +1517,7 @@ function renderWake(): void {
     : '';
   wakeChipEl.classList.remove('hidden');
   const systemPrefix = systemCount > 0 ? `系统事件 ${systemCount} · ` : '';
+  const retryLabel = wakeRetryLabel(held);
   wakeChipEl.textContent = failed
     ? `${systemPrefix}${total} queued · retry failed`
     : held
@@ -1524,7 +1527,9 @@ function renderWake(): void {
     systemCount > 0 ? `（含 ${systemCount} 条系统决策事件，直接走 force 池）` : ''
   }${
     failed
-      ? '（自动重试已用尽，点 Wake now）'
+      ? held
+        ? `（自动重试已用尽，且上一次提示未确认；点${retryLabel}重试）`
+        : `（自动重试已用尽，点 ${retryLabel}）`
       : held
         ? '（宿主已接受上一次提示但目标未启动，自动重发已暂停；点再试（Wake now）重试）'
         : ''
@@ -1534,19 +1539,19 @@ function renderWake(): void {
   const bannerText = document.createElement('span');
   bannerText.className = 'wake-banner-text';
   const systemNote = systemCount > 0 ? `（系统决策事件 ${systemCount} 条，force 池）` : '';
-  bannerText.textContent = failed
-    ? `${total} 条提及唤醒失败，仍在队列，点 Wake now 重试。${systemNote}`
-    : held
-      // U1: the queue row only names the state. The full explanation lives in
-      // the receipt below, so the two rows do not read as a duplicate render.
-      ? `${total} 条提及未确认${systemNote}`
-      : pool
-        ? `${pool} 池已满，${total} 条提及排队到 ${formatWakeClock(nextAt)}。${forceFullNote}${systemNote}`
-        : `${total} 条提及在唤醒队列，${formatWakeClock(nextAt)} 重试。${forceFullNote}${systemNote}`;
+  bannerText.textContent = `${wakeBannerText({
+    total,
+    failed,
+    held,
+    retryLabel,
+    pool,
+    nextClock: formatWakeClock(nextAt),
+    forceFullNote,
+  })}${systemNote}`;
   const bannerButton = document.createElement('button');
   bannerButton.type = 'button';
   bannerButton.className = 'wake-now';
-  bannerButton.textContent = held ? '再试' : 'Wake now';
+  bannerButton.textContent = retryLabel;
   bannerButton.dataset.wakeRoom = room.id;
   bannerButton.disabled = forceFull;
   if (forceFull) {
@@ -1590,7 +1595,7 @@ function renderWake(): void {
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'wake-now';
-    button.textContent = entry.held ? '再试' : 'Wake now';
+    button.textContent = wakeRetryLabel(entry.held);
     button.dataset.wakeRoom = room.id;
     button.dataset.wakeSession = entry.sessionId;
     button.disabled = forceFull;
