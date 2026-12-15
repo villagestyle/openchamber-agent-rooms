@@ -19,6 +19,22 @@ const PACKAGE_VERSION = JSON.parse(await fs.readFile(path.join(ROOT, 'package.js
 const TEST_CA = await fs.readFile(path.join(ROOT, 'scripts/fixtures/tls/hub-test-cert.pem'));
 const ADMIN = 'hub-test-admin-token-0123456789abcdef-abcdefghijklmnopqrstuvwxyz';
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const quotaOk = {
+  asOf: 100,
+  warnPercent: 80,
+  level: 'ok',
+  overallLevel: 'ok',
+  hostPrompt: { used: 1, limit: 60, windowMs: 3_600_000, nextAt: null, resetAt: null, limited: false },
+  pools: {
+    agent: { used: 0, limit: 100 },
+    human: { used: 0, limit: 10 },
+    force: { used: 0, limit: 10 },
+    total: { used: 0, limit: 120 },
+  },
+  room: { agent: { used: 0, limit: 40 }, queued: { mentions: 0, nextAt: null, hostLimited: false } },
+  queued: { mentions: 0, nextAt: null, hostLimited: false },
+};
+const leaderReported = { handle: 'alpha', state: 'reported', kind: 'done', label: '完成', at: 4 };
 
 const listen = (server, port = 0) => new Promise((resolve, reject) => {
   server.once('error', reject);
@@ -350,7 +366,13 @@ const main = async () => {
       assert.equal(answer.status, 200);
       assert.match(answer.headers.get('content-type') || '', /text\/html/);
       assert.equal(answer.headers.get('access-control-allow-origin'), null);
-      assert.match(await answer.text(), /Remote room console/);
+      const html = await answer.text();
+      assert.match(html, /Remote room console/);
+      assert.match(html, /id="room-signals"/);
+      assert.match(html, /id="messages-truncated"/);
+      assert.match(html, /notice-label/);
+      assert.match(html, /quota-signal/);
+      assert.match(html, /leader-signal/);
     });
 
     await check('one-time registration creates a node secret', async () => {
@@ -377,6 +399,13 @@ const main = async () => {
     });
 
     await check('a room snapshot, message, runtime, doc and ticket sync', async () => {
+      const quota = {
+        ...quotaOk,
+        level: 'warn',
+        overallLevel: 'warn',
+        room: { agent: { used: 32, limit: 40 }, queued: { mentions: 1, nextAt: 1200, hostLimited: false } },
+        queued: { mentions: 1, nextAt: 1200, hostLimited: false },
+      };
       const room = {
         roomId: 'r_test',
         name: 'Test room',
@@ -385,11 +414,28 @@ const main = async () => {
         owner: 'you',
         leadHandle: 'alpha',
         members: [{ handle: 'alpha', joinedAt: 2, runtime: 'waiting', runtimeAt: 3 }],
-        messageCount: 1,
+        messageCount: 2,
         docCount: 1,
         ticketCount: 1,
-        lastMessage: { id: 'm1', ts: 4, author: { kind: 'user', handle: 'you' }, text: 'hello', mentions: [] },
-        updatedAt: 4,
+        lastMessage: {
+          id: 'm_notice',
+          ts: 4.5,
+          author: { kind: 'system', handle: 'rooms' },
+          text: '[唤醒排队] 1 条提及排队',
+          mentions: [],
+          notice: true,
+        },
+        quota,
+        leaderStatus: leaderReported,
+        updatedAt: 4.5,
+      };
+      const noticeMessage = {
+        id: 'm_notice',
+        ts: 4.5,
+        author: { kind: 'system', handle: 'rooms' },
+        text: '[唤醒排队] 1 条提及排队',
+        mentions: [],
+        notice: true,
       };
       const answer = await request(base, 'POST', '/v1/node/sync', {
         token: secret,
@@ -398,19 +444,21 @@ const main = async () => {
           events: [
             { eventId: 'event-room', seq: 1, event: { type: 'room.upsert', room } },
             { eventId: 'event-message', seq: 2, event: { type: 'message.append', roomId: 'r_test', message: { id: 'm1', ts: 4, author: { kind: 'user', handle: 'you' }, text: 'hello', mentions: [] } } },
-            { eventId: 'event-runtime', seq: 3, event: { type: 'runtime.update', roomId: 'r_test', members: [{ handle: 'alpha', status: 'waiting', at: 5 }] } },
-            { eventId: 'event-doc', seq: 4, event: { type: 'doc.upsert', roomId: 'r_test', doc: { id: 'd_one', title: 'Spec', format: 'markdown', summary: 'Spec', rev: 1, bytes: 5, updatedAt: 6, author: { kind: 'user', handle: 'you' }, updatedBy: { kind: 'user', handle: 'you' }, content: '# Hi\n' } } },
-            { eventId: 'event-ticket', seq: 5, event: { type: 'ticket.upsert', roomId: 'r_test', ticket: { id: 't_one', num: 1, title: 'Fix it', description: '', status: 'open', priority: 'normal', assignee: null, createdBy: { kind: 'user', handle: 'you' }, createdAt: 7, updatedAt: 7, events: [{ ts: 7, kind: 'created', by: { kind: 'user', handle: 'you' }, text: 'Created.' }] } } },
+            { eventId: 'event-message-notice', seq: 3, event: { type: 'message.append', roomId: 'r_test', message: noticeMessage } },
+            { eventId: 'event-runtime', seq: 4, event: { type: 'runtime.update', roomId: 'r_test', members: [{ handle: 'alpha', status: 'waiting', at: 5 }] } },
+            { eventId: 'event-doc', seq: 5, event: { type: 'doc.upsert', roomId: 'r_test', doc: { id: 'd_one', title: 'Spec', format: 'markdown', summary: 'Spec', rev: 1, bytes: 5, updatedAt: 6, author: { kind: 'user', handle: 'you' }, updatedBy: { kind: 'user', handle: 'you' }, content: '# Hi\n' } } },
+            { eventId: 'event-ticket', seq: 6, event: { type: 'ticket.upsert', roomId: 'r_test', ticket: { id: 't_one', num: 1, title: 'Fix it', description: '', status: 'open', priority: 'normal', assignee: null, createdBy: { kind: 'user', handle: 'you' }, createdAt: 7, updatedAt: 7, events: [{ ts: 7, kind: 'created', by: { kind: 'user', handle: 'you' }, text: 'Created.' }] } } },
           ],
         },
       });
       assert.equal(answer.status, 200, answer.text);
-      assert.equal(answer.data.accepted, 5);
+      assert.equal(answer.data.accepted, 6);
       assert.equal(answer.data.duplicates, 0);
       const duplicate = await request(base, 'POST', '/v1/node/sync', {
         token: secret,
         body: { batchId: 'batch-1', events: [{ eventId: 'event-room', seq: 1, event: { type: 'room.upsert', room } }] },
       });
+      assert.equal(duplicate.status, 200, duplicate.text);
       assert.equal(duplicate.data.duplicates, 1);
     });
 
@@ -423,12 +471,25 @@ const main = async () => {
       assert.equal(rooms.status, 200);
       assert.equal(rooms.data.rooms.length, 1);
       assert.equal(rooms.data.rooms[0].members[0].runtime, 'waiting');
-      assert.equal(rooms.data.rooms[0].messageCount, 1);
+      assert.equal(rooms.data.rooms[0].messageCount, 2);
+      assert.equal(rooms.data.rooms[0].quota.level, 'warn');
+      assert.equal(rooms.data.rooms[0].quota.room.queued.mentions, 1);
+      assert.equal(rooms.data.rooms[0].leaderStatus.kind, 'done');
+      assert.equal(rooms.data.rooms[0].leaderStatus.label, '完成');
+      assert.equal(rooms.data.rooms[0].lastMessage.notice, true);
       const detail = await admin('GET', `/v1/admin/rooms/${nodeId}/r_test`);
       assert.equal(detail.status, 200);
       assert.equal(detail.data.messages[0].text, 'hello');
+      assert.equal(detail.data.messages[0].notice, undefined);
+      assert.equal(detail.data.messages[1].notice, true);
+      assert.equal(detail.data.room.quota.level, 'warn');
       assert.equal(detail.data.docs[0].title, 'Spec');
       assert.equal(detail.data.tickets[0].title, 'Fix it');
+      const limited = await admin('GET', `/v1/admin/rooms/${nodeId}/r_test?limit=1`);
+      assert.equal(limited.status, 200);
+      assert.equal(limited.data.messages.length, 1);
+      assert.equal(limited.data.messages[0].id, 'm_notice');
+      assert.equal(limited.data.room.messageCount, 2);
       const doc = await admin('GET', `/v1/admin/rooms/${nodeId}/r_test/docs/d_one`);
       assert.equal(doc.data.content, '# Hi\n');
     });
@@ -479,6 +540,111 @@ const main = async () => {
         body: { batchId: 'b', events: [] },
       });
       assert.equal(wrongNode.status, 401);
+    });
+
+    await check('new optional fields validate strictly while legacy snapshots stay compatible', async () => {
+      const syncOne = (eventId, seq, event) => request(base, 'POST', '/v1/node/sync', {
+        token: secret,
+        body: { batchId: `validate-${eventId}`, events: [{ eventId, seq, event }] },
+      });
+      const legacyRoom = (roomId) => ({
+        roomId,
+        name: 'Legacy-shaped room',
+        createdAt: 10,
+        notify: 'mentions',
+        owner: 'you',
+        leadHandle: 'alpha',
+        members: [{ handle: 'alpha', joinedAt: 11, runtime: 'unknown', runtimeAt: 11 }],
+        messageCount: 0,
+        docCount: 0,
+        ticketCount: 0,
+        lastMessage: null,
+        updatedAt: 12,
+        legacyExtra: { keep: true },
+      });
+
+      const badQuotaExtra = await syncOne('bad-quota-extra', 20, {
+        type: 'room.upsert',
+        room: { ...legacyRoom('r_bad'), quota: { ...quotaOk, guidance: 'private text' } },
+      });
+      assert.equal(badQuotaExtra.status, 400, badQuotaExtra.text);
+      assert.match(String(badQuotaExtra.data?.error), /quota summary is invalid/i);
+      const badQuotaShape = await syncOne('bad-quota-shape', 21, {
+        type: 'room.upsert',
+        room: { ...legacyRoom('r_bad'), quota: { ...quotaOk, level: 'almost-full' } },
+      });
+      assert.equal(badQuotaShape.status, 400, badQuotaShape.text);
+
+      const badLeaderExtra = await syncOne('bad-leader-extra', 22, {
+        type: 'room.upsert',
+        room: { ...legacyRoom('r_bad'), leaderStatus: { ...leaderReported, sessionId: 'ses_secret' } },
+      });
+      assert.equal(badLeaderExtra.status, 400, badLeaderExtra.text);
+      assert.match(String(badLeaderExtra.data?.error), /leader status is invalid/i);
+      const badLeaderUnknown = await syncOne('bad-leader-unknown', 23, {
+        type: 'room.upsert',
+        room: {
+          ...legacyRoom('r_bad'),
+          leaderStatus: { handle: 'alpha', state: 'unknown', kind: 'unknown', label: '完成', at: null },
+        },
+      });
+      assert.equal(badLeaderUnknown.status, 400, badLeaderUnknown.text);
+      const badLastNotice = await syncOne('bad-last-notice', 24, {
+        type: 'room.upsert',
+        room: {
+          ...legacyRoom('r_bad'),
+          lastMessage: { id: 'm_bad', ts: 1, author: { kind: 'system', handle: 'rooms' }, text: 'x', mentions: [], notice: 'yes' },
+        },
+      });
+      assert.equal(badLastNotice.status, 400, badLastNotice.text);
+      const badMessageNotice = await syncOne('bad-message-notice', 25, {
+        type: 'message.append',
+        roomId: 'r_bad',
+        message: { id: 'm_bad', ts: 1, author: { kind: 'system', handle: 'rooms' }, text: 'x', mentions: [], notice: 'yes' },
+      });
+      assert.equal(badMessageNotice.status, 400, badMessageNotice.text);
+
+      const legacy = await syncOne('legacy-room', 26, { type: 'room.upsert', room: legacyRoom('r_legacy') });
+      assert.equal(legacy.status, 200, legacy.text);
+      const legacyRoomView = (await admin('GET', '/v1/admin/rooms')).data.rooms.find((entry) => entry.roomId === 'r_legacy');
+      assert.ok(legacyRoomView, 'legacy room was not stored');
+      assert.equal(legacyRoomView.quota, undefined);
+      assert.equal(legacyRoomView.leaderStatus, undefined);
+      assert.equal(legacyRoomView.lastMessage, null);
+      const legacyDetail = await admin('GET', `/v1/admin/rooms/${nodeId}/r_legacy`);
+      assert.equal(legacyDetail.status, 200);
+      assert.equal(legacyDetail.data.room.quota, undefined);
+      await syncOne('legacy-pause', 28, { type: 'room.pause', roomId: 'r_legacy' });
+      const legacyPurge = await admin('POST', `/v1/admin/rooms/${nodeId}/r_legacy/purge`, { confirm: 'r_legacy' });
+      assert.equal(legacyPurge.status, 200, legacyPurge.text);
+
+      const hostLimit = {
+        ...quotaOk,
+        level: 'host-limit',
+        overallLevel: 'host-limit',
+        hostPrompt: { ...quotaOk.hostPrompt, used: 60, limited: true, nextAt: 2000 },
+        queued: { mentions: 2, nextAt: 2000, hostLimited: true },
+      };
+      const abnormal = await syncOne('limits-room', 27, {
+        type: 'room.upsert',
+        room: {
+          ...legacyRoom('r_limits'),
+          quota: hostLimit,
+          leaderStatus: { handle: 'alpha', state: 'unknown', kind: 'unknown', label: '', at: null },
+        },
+      });
+      assert.equal(abnormal.status, 200, abnormal.text);
+      const limitsView = (await admin('GET', '/v1/admin/rooms')).data.rooms.find((entry) => entry.roomId === 'r_limits');
+      assert.ok(limitsView, 'abnormal-state room was not stored');
+      assert.equal(limitsView.quota.level, 'host-limit');
+      assert.equal(limitsView.quota.queued.mentions, 2);
+      assert.equal(limitsView.leaderStatus.state, 'unknown');
+      assert.equal(limitsView.leaderStatus.label, '');
+      await syncOne('limits-pause', 29, { type: 'room.pause', roomId: 'r_limits' });
+      const limitsPurge = await admin('POST', `/v1/admin/rooms/${nodeId}/r_limits/purge`, { confirm: 'r_limits' });
+      assert.equal(limitsPurge.status, 200, limitsPurge.text);
+      const remaining = await admin('GET', '/v1/admin/rooms');
+      assert.deepEqual(remaining.data.rooms.map((entry) => entry.roomId), ['r_test']);
     });
 
     await check('the node receives a second command after its first result', async () => {

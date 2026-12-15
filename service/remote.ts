@@ -24,11 +24,15 @@ import {
   MAX_SYNC_EVENTS_PER_BATCH,
   REMOTE_PROTOCOL_VERSION,
   isCommandInput,
+  isLeaderStatusView,
+  isRoomQuotaSummary,
   type AuthorView,
   type CommandInput,
   type CommandView,
   type DocSnapshot,
+  type LeaderStatusView,
   type MessageView,
+  type RoomQuotaSummary,
   type RoomSnapshot,
   type SyncEvent,
   type SyncEventEnvelope,
@@ -105,6 +109,7 @@ type LocalRoom = {
     author: { kind: 'agent' | 'user' | 'system'; sessionId?: string; handle: string };
     text: string;
     mentions: string[];
+    notice?: boolean;
   } | null;
 };
 
@@ -120,6 +125,7 @@ type LocalMessagePage = {
     docRefs?: Array<{ id: string; title: string; rev: number; bytes: number }>;
     topic?: string;
     approvalId?: string;
+    notice?: boolean;
   }>;
   lastId: string;
   remaining: number;
@@ -501,7 +507,12 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
     }
   };
 
-  const roomSnapshot = (room: LocalRoom, runtime: Record<string, string>): RoomSnapshot => {
+  const roomSnapshot = (
+    room: LocalRoom,
+    runtime: Record<string, string>,
+    quota?: RoomQuotaSummary,
+    leaderStatus?: LeaderStatusView,
+  ): RoomSnapshot => {
     const members = room.members.map((member) => ({
       handle: member.handle,
       joinedAt: member.joinedAt,
@@ -518,6 +529,7 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
         author: authorOf(room.lastMessage.author),
         text: room.lastMessage.text,
         mentions: room.lastMessage.mentions,
+        ...(room.lastMessage.notice === true ? { notice: true } : {}),
       }
       : null;
     return {
@@ -535,7 +547,15 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
       ...(typeof room.pendingApprovals === 'number' ? { pendingApprovals: room.pendingApprovals } : {}),
       lastMessage: last,
       updatedAt: Math.max(room.createdAt, last?.ts ?? 0),
+      ...(quota ? { quota } : {}),
+      ...(leaderStatus ? { leaderStatus } : {}),
     };
+  };
+
+  const quotaFingerprint = (quota: RoomQuotaSummary | undefined): unknown => {
+    if (!quota) return null;
+    const { asOf: _asOf, ...rest } = quota;
+    return rest;
   };
 
   const fingerprintOf = (snapshot: RoomSnapshot): string => JSON.stringify({
@@ -551,11 +571,32 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
     pendingApprovals: snapshot.pendingApprovals ?? 0,
     last: snapshot.lastMessage?.id ?? null,
     createdAt: snapshot.createdAt,
+    // asOf ticks every sync; only a real quota change should re-upsert.
+    quota: quotaFingerprint(snapshot.quota),
+    leaderStatus: snapshot.leaderStatus ?? null,
   });
 
   const runtimeOf = async (roomId: string): Promise<RuntimeRow[]> => {
     const answer = await local('GET', `/sync/rooms/${encodeURIComponent(roomId)}/runtime`);
     return Array.isArray(answer?.members) ? answer.members as RuntimeRow[] : [];
+  };
+
+  const quotaOf = async (roomId: string): Promise<RoomQuotaSummary | undefined> => {
+    try {
+      const answer = await local('GET', `/sync/rooms/${encodeURIComponent(roomId)}/quota`);
+      return isRoomQuotaSummary(answer) ? answer : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const leaderStatusOf = async (roomId: string): Promise<LeaderStatusView | undefined> => {
+    try {
+      const answer = await local('GET', `/sync/rooms/${encodeURIComponent(roomId)}/leader-status`);
+      return isLeaderStatusView(answer) ? answer : undefined;
+    } catch {
+      return undefined;
+    }
   };
 
   const syncText = async (current: HubState, room: LocalRoom, known: KnownRoom): Promise<void> => {
@@ -576,6 +617,7 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
           ...(Array.isArray(message.docRefs) && message.docRefs.length ? { docRefs: message.docRefs } : {}),
           ...(message.topic ? { topic: message.topic } : {}),
           ...(message.approvalId ? { approvalId: message.approvalId } : {}),
+          ...(message.notice === true ? { notice: true } : {}),
         };
         enqueue(current, { type: 'message.append', roomId: room.id, message: view });
       }
@@ -698,7 +740,12 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
 
       for (const room of rooms) {
         const runtime = lastRuntime[room.id] ?? {};
-        const snapshot = roomSnapshot(room, runtime);
+        const quota = await quotaOf(room.id);
+        // Leader work-status (status line) is an opt-in exposure guarded by the
+        // existing shareRuntime flag; the default stays off and older nodes
+        // simply omit the field.
+        const leaderStatus = config.shareRuntime === true ? await leaderStatusOf(room.id) : undefined;
+        const snapshot = roomSnapshot(room, runtime, quota, leaderStatus);
         const fingerprint = fingerprintOf(snapshot);
         let known = current.rooms[room.id];
         if (!known) {

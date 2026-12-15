@@ -563,6 +563,55 @@ function isAuthorView(value) {
   if (value.kind !== "agent" && value.kind !== "user" && value.kind !== "system") return false;
   return typeof value.handle === "string" && value.handle.length > 0 && value.handle.length <= 32;
 }
+function isQuotaLevel(value) {
+  return value === "ok" || value === "warn" || value === "full" || value === "host-limit";
+}
+function isFiniteNonNegative(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+function isNullableFinite(value) {
+  return value === null || typeof value === "number" && Number.isFinite(value);
+}
+function isQuotaPool(value) {
+  return isRecord(value) && isFiniteNonNegative(value.used) && isFiniteNonNegative(value.limit) && Object.keys(value).every((key) => key === "used" || key === "limit");
+}
+function isRoomQuotaSummary(value) {
+  if (!isRecord(value)) return false;
+  if (!isFiniteNonNegative(value.asOf) || !isFiniteNonNegative(value.warnPercent)) return false;
+  if (!isQuotaLevel(value.level) || !isQuotaLevel(value.overallLevel)) return false;
+  const host2 = value.hostPrompt;
+  if (!isRecord(host2) || !isFiniteNonNegative(host2.used) || !isFiniteNonNegative(host2.limit) || !isFiniteNonNegative(host2.windowMs) || !isNullableFinite(host2.nextAt) || !isNullableFinite(host2.resetAt) || typeof host2.limited !== "boolean") return false;
+  const pools = value.pools;
+  if (!isRecord(pools) || !isQuotaPool(pools.agent) || !isQuotaPool(pools.human) || !isQuotaPool(pools.force) || !isQuotaPool(pools.total)) return false;
+  const room = value.room;
+  if (!isRecord(room) || !isQuotaPool(room.agent) || !isRecord(room.queued) || !isFiniteNonNegative(room.queued.mentions) || !isNullableFinite(room.queued.nextAt) || typeof room.queued.hostLimited !== "boolean") return false;
+  const queued = value.queued;
+  if (!isRecord(queued) || !isFiniteNonNegative(queued.mentions) || !isNullableFinite(queued.nextAt) || typeof queued.hostLimited !== "boolean") return false;
+  const allowedTop = /* @__PURE__ */ new Set(["asOf", "warnPercent", "level", "overallLevel", "hostPrompt", "pools", "room", "queued"]);
+  if (!Object.keys(value).every((key) => allowedTop.has(key))) return false;
+  const allowedHost = /* @__PURE__ */ new Set(["used", "limit", "windowMs", "nextAt", "resetAt", "limited"]);
+  if (!Object.keys(host2).every((key) => allowedHost.has(key))) return false;
+  const allowedQueued = /* @__PURE__ */ new Set(["mentions", "nextAt", "hostLimited"]);
+  if (!Object.keys(queued).every((key) => allowedQueued.has(key))) return false;
+  if (!Object.keys(room.queued).every((key) => allowedQueued.has(key))) return false;
+  if (!Object.keys(pools).every((key) => key === "agent" || key === "human" || key === "force" || key === "total")) return false;
+  if (!Object.keys(room).every((key) => key === "agent" || key === "queued")) return false;
+  return true;
+}
+function isLeaderStatusKind(value) {
+  return value === "done" || value === "waiting" || value === "needs-decision" || value === "blocked" || value === "failed" || value === "other" || value === "unknown";
+}
+function isLeaderStatusView(value) {
+  if (!isRecord(value)) return false;
+  if (!isHandle(value.handle)) return false;
+  if (value.state !== "reported" && value.state !== "unknown") return false;
+  if (!isLeaderStatusKind(value.kind)) return false;
+  if (typeof value.label !== "string" || value.label.length > 40) return false;
+  if (!isNullableFinite(value.at)) return false;
+  if (value.state === "unknown" && (value.kind !== "unknown" || value.label !== "" || value.at !== null)) return false;
+  if (value.state === "reported" && (value.kind === "unknown" || !value.label.trim())) return false;
+  return Object.keys(value).every((key) => key === "handle" || key === "state" || key === "kind" || key === "label" || key === "at");
+}
 function isMessageView(value) {
   if (!isRecord(value)) return false;
   if (typeof value.id !== "string" || !value.id) return false;
@@ -578,6 +627,7 @@ function isMessageView(value) {
   }
   if (value.topic !== void 0 && (typeof value.topic !== "string" || value.topic.length > 40)) return false;
   if (value.approvalId !== void 0 && (typeof value.approvalId !== "string" || value.approvalId.length > 64)) return false;
+  if (value.notice !== void 0 && typeof value.notice !== "boolean") return false;
   return true;
 }
 
@@ -679,6 +729,8 @@ db.exec(`
     doc_count INTEGER NOT NULL DEFAULT 0,
     ticket_count INTEGER NOT NULL DEFAULT 0,
     last_message_json TEXT,
+    quota_json TEXT,
+    leader_status_json TEXT,
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (node_id, room_id)
   );
@@ -702,6 +754,7 @@ db.exec(`
     text TEXT NOT NULL,
     mentions_json TEXT NOT NULL,
     doc_refs_json TEXT,
+    notice INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (node_id, room_id, message_id)
   );
   CREATE INDEX IF NOT EXISTS messages_room_ts ON messages(node_id, room_id, ts);
@@ -798,6 +851,15 @@ db.exec(`
 if (!db.prepare("PRAGMA table_info(rooms)").all().some((column) => column.name === "sync_enabled")) {
   db.exec("ALTER TABLE rooms ADD COLUMN sync_enabled INTEGER NOT NULL DEFAULT 1");
 }
+if (!db.prepare("PRAGMA table_info(messages)").all().some((column) => column.name === "notice")) {
+  db.exec("ALTER TABLE messages ADD COLUMN notice INTEGER NOT NULL DEFAULT 0");
+}
+if (!db.prepare("PRAGMA table_info(rooms)").all().some((column) => column.name === "quota_json")) {
+  db.exec("ALTER TABLE rooms ADD COLUMN quota_json TEXT");
+}
+if (!db.prepare("PRAGMA table_info(rooms)").all().some((column) => column.name === "leader_status_json")) {
+  db.exec("ALTER TABLE rooms ADD COLUMN leader_status_json TEXT");
+}
 var HttpError = class extends Error {
   status;
   constructor(status, message) {
@@ -868,8 +930,18 @@ function roomMembers(nodeId, roomId) {
     runtimeAt: row.runtime_at
   }));
 }
+function parseStoredJson(value) {
+  if (!value) return null;
+  try {
+    return JSON.parse(value);
+  } catch {
+    return null;
+  }
+}
 function publicRoom(row) {
   const lastMessage = row.last_message_json ? JSON.parse(row.last_message_json) : null;
+  const quota = parseStoredJson(row.quota_json);
+  const leaderStatus = parseStoredJson(row.leader_status_json);
   return {
     nodeId: row.node_id,
     syncEnabled: row.sync_enabled === 1,
@@ -884,7 +956,9 @@ function publicRoom(row) {
     docCount: row.doc_count,
     ticketCount: row.ticket_count,
     lastMessage,
-    updatedAt: row.updated_at
+    updatedAt: row.updated_at,
+    ...quota && isRoomQuotaSummary(quota) ? { quota } : {},
+    ...leaderStatus && isLeaderStatusView(leaderStatus) ? { leaderStatus } : {}
   };
 }
 function publicMessage(row) {
@@ -894,7 +968,8 @@ function publicMessage(row) {
     author: JSON.parse(row.author_json),
     text: row.text,
     mentions: JSON.parse(row.mentions_json),
-    ...row.doc_refs_json ? { docRefs: JSON.parse(row.doc_refs_json) } : {}
+    ...row.doc_refs_json ? { docRefs: JSON.parse(row.doc_refs_json) } : {},
+    ...row.notice === 1 ? { notice: true } : {}
   };
 }
 function publicDoc(row) {
@@ -1010,7 +1085,7 @@ function validateRoom(value) {
   const members = Array.isArray(value.members) ? value.members.map(validateMember) : [];
   const last = value.lastMessage;
   const lastMessage = last === null || last === void 0 ? null : (() => {
-    if (!isRecord(last) || typeof last.id !== "string" || typeof last.ts !== "number" || !isAuthorView(last.author) || typeof last.text !== "string" || !Array.isArray(last.mentions)) {
+    if (!isRecord(last) || typeof last.id !== "string" || typeof last.ts !== "number" || !isAuthorView(last.author) || typeof last.text !== "string" || !Array.isArray(last.mentions) || last.notice !== void 0 && typeof last.notice !== "boolean") {
       throw new HttpError(400, "lastMessage is invalid.");
     }
     return {
@@ -1018,8 +1093,17 @@ function validateRoom(value) {
       ts: last.ts,
       author: last.author,
       text: last.text,
-      mentions: last.mentions.filter((entry) => typeof entry === "string")
+      mentions: last.mentions.filter((entry) => typeof entry === "string"),
+      ...last.notice === true ? { notice: true } : {}
     };
+  })();
+  const quota = value.quota === void 0 || value.quota === null ? void 0 : (() => {
+    if (!isRoomQuotaSummary(value.quota)) throw new HttpError(400, "The room quota summary is invalid.");
+    return value.quota;
+  })();
+  const leaderStatus = value.leaderStatus === void 0 || value.leaderStatus === null ? void 0 : (() => {
+    if (!isLeaderStatusView(value.leaderStatus)) throw new HttpError(400, "The room leader status is invalid.");
+    return value.leaderStatus;
   })();
   return {
     roomId,
@@ -1033,7 +1117,9 @@ function validateRoom(value) {
     docCount: typeof value.docCount === "number" ? value.docCount : 0,
     ticketCount: typeof value.ticketCount === "number" ? value.ticketCount : 0,
     lastMessage,
-    updatedAt: typeof value.updatedAt === "number" ? value.updatedAt : Date.now()
+    updatedAt: typeof value.updatedAt === "number" ? value.updatedAt : Date.now(),
+    ...quota ? { quota } : {},
+    ...leaderStatus ? { leaderStatus } : {}
   };
 }
 function validateDoc(value) {
@@ -1147,7 +1233,8 @@ function applyEvent(nodeId, event, pushJobs = []) {
       ensureRoom(nodeId, room.roomId);
       db.prepare(`
         UPDATE rooms SET name = ?, created_at = ?, notify = ?, owner = ?, lead_handle = ?,
-          message_count = ?, doc_count = ?, ticket_count = ?, last_message_json = ?, updated_at = ?
+          message_count = ?, doc_count = ?, ticket_count = ?, last_message_json = ?,
+          quota_json = ?, leader_status_json = ?, updated_at = ?
         WHERE node_id = ? AND room_id = ?
       `).run(
         room.name,
@@ -1159,6 +1246,8 @@ function applyEvent(nodeId, event, pushJobs = []) {
         room.docCount,
         room.ticketCount,
         room.lastMessage ? JSON.stringify(room.lastMessage) : null,
+        room.quota ? JSON.stringify(room.quota) : null,
+        room.leaderStatus ? JSON.stringify(room.leaderStatus) : null,
         room.updatedAt,
         nodeId,
         room.roomId
@@ -1186,11 +1275,12 @@ function applyEvent(nodeId, event, pushJobs = []) {
       ensureRoom(nodeId, event.roomId);
       const message = event.message;
       db.prepare(`
-        INSERT INTO messages (node_id, room_id, message_id, ts, author_json, text, mentions_json, doc_refs_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO messages (node_id, room_id, message_id, ts, author_json, text, mentions_json, doc_refs_json, notice)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(node_id, room_id, message_id) DO UPDATE SET
           ts = excluded.ts, author_json = excluded.author_json, text = excluded.text,
-          mentions_json = excluded.mentions_json, doc_refs_json = excluded.doc_refs_json
+          mentions_json = excluded.mentions_json, doc_refs_json = excluded.doc_refs_json,
+          notice = excluded.notice
       `).run(
         nodeId,
         event.roomId,
@@ -1199,7 +1289,8 @@ function applyEvent(nodeId, event, pushJobs = []) {
         JSON.stringify(message.author),
         message.text,
         JSON.stringify(message.mentions),
-        message.docRefs ? JSON.stringify(message.docRefs) : null
+        message.docRefs ? JSON.stringify(message.docRefs) : null,
+        message.notice === true ? 1 : 0
       );
       refreshMessageStats(nodeId, event.roomId);
       return;

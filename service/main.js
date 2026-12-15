@@ -546,8 +546,12 @@ var MAX_MESSAGE_TEXT = 6e3;
 var MAX_TICKET_TITLE = 160;
 var MAX_TICKET_DESCRIPTION = 2e4;
 var MAX_TICKET_COMMENT = 2e3;
+var HANDLE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 function isRecord(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+function isHandle(value) {
+  return typeof value === "string" && HANDLE_RE.test(value);
 }
 function isTicketStatus(value) {
   return value === "open" || value === "doing" || value === "blocked" || value === "done" || value === "cancelled";
@@ -593,6 +597,55 @@ function isCommandInput(value) {
   if (value.type === "ticket.update") return isTicketUpdatePayload(value.payload);
   if (value.type === "approval.decide") return isApprovalDecidePayload(value.payload);
   return false;
+}
+function isQuotaLevel(value) {
+  return value === "ok" || value === "warn" || value === "full" || value === "host-limit";
+}
+function isFiniteNonNegative(value) {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+function isNullableFinite(value) {
+  return value === null || typeof value === "number" && Number.isFinite(value);
+}
+function isQuotaPool(value) {
+  return isRecord(value) && isFiniteNonNegative(value.used) && isFiniteNonNegative(value.limit) && Object.keys(value).every((key) => key === "used" || key === "limit");
+}
+function isRoomQuotaSummary(value) {
+  if (!isRecord(value)) return false;
+  if (!isFiniteNonNegative(value.asOf) || !isFiniteNonNegative(value.warnPercent)) return false;
+  if (!isQuotaLevel(value.level) || !isQuotaLevel(value.overallLevel)) return false;
+  const host2 = value.hostPrompt;
+  if (!isRecord(host2) || !isFiniteNonNegative(host2.used) || !isFiniteNonNegative(host2.limit) || !isFiniteNonNegative(host2.windowMs) || !isNullableFinite(host2.nextAt) || !isNullableFinite(host2.resetAt) || typeof host2.limited !== "boolean") return false;
+  const pools = value.pools;
+  if (!isRecord(pools) || !isQuotaPool(pools.agent) || !isQuotaPool(pools.human) || !isQuotaPool(pools.force) || !isQuotaPool(pools.total)) return false;
+  const room = value.room;
+  if (!isRecord(room) || !isQuotaPool(room.agent) || !isRecord(room.queued) || !isFiniteNonNegative(room.queued.mentions) || !isNullableFinite(room.queued.nextAt) || typeof room.queued.hostLimited !== "boolean") return false;
+  const queued = value.queued;
+  if (!isRecord(queued) || !isFiniteNonNegative(queued.mentions) || !isNullableFinite(queued.nextAt) || typeof queued.hostLimited !== "boolean") return false;
+  const allowedTop = /* @__PURE__ */ new Set(["asOf", "warnPercent", "level", "overallLevel", "hostPrompt", "pools", "room", "queued"]);
+  if (!Object.keys(value).every((key) => allowedTop.has(key))) return false;
+  const allowedHost = /* @__PURE__ */ new Set(["used", "limit", "windowMs", "nextAt", "resetAt", "limited"]);
+  if (!Object.keys(host2).every((key) => allowedHost.has(key))) return false;
+  const allowedQueued = /* @__PURE__ */ new Set(["mentions", "nextAt", "hostLimited"]);
+  if (!Object.keys(queued).every((key) => allowedQueued.has(key))) return false;
+  if (!Object.keys(room.queued).every((key) => allowedQueued.has(key))) return false;
+  if (!Object.keys(pools).every((key) => key === "agent" || key === "human" || key === "force" || key === "total")) return false;
+  if (!Object.keys(room).every((key) => key === "agent" || key === "queued")) return false;
+  return true;
+}
+function isLeaderStatusKind(value) {
+  return value === "done" || value === "waiting" || value === "needs-decision" || value === "blocked" || value === "failed" || value === "other" || value === "unknown";
+}
+function isLeaderStatusView(value) {
+  if (!isRecord(value)) return false;
+  if (!isHandle(value.handle)) return false;
+  if (value.state !== "reported" && value.state !== "unknown") return false;
+  if (!isLeaderStatusKind(value.kind)) return false;
+  if (typeof value.label !== "string" || value.label.length > 40) return false;
+  if (!isNullableFinite(value.at)) return false;
+  if (value.state === "unknown" && (value.kind !== "unknown" || value.label !== "" || value.at !== null)) return false;
+  if (value.state === "reported" && (value.kind === "unknown" || !value.label.trim())) return false;
+  return Object.keys(value).every((key) => key === "handle" || key === "state" || key === "kind" || key === "label" || key === "at");
 }
 
 // service/remote.ts
@@ -912,7 +965,7 @@ async function startRemote(options) {
       await persist();
     }
   };
-  const roomSnapshot = (room, runtime) => {
+  const roomSnapshot = (room, runtime, quota, leaderStatus) => {
     const members = room.members.map((member) => ({
       handle: member.handle,
       joinedAt: member.joinedAt,
@@ -925,7 +978,8 @@ async function startRemote(options) {
       ts: room.lastMessage.ts,
       author: authorOf(room.lastMessage.author),
       text: room.lastMessage.text,
-      mentions: room.lastMessage.mentions
+      mentions: room.lastMessage.mentions,
+      ...room.lastMessage.notice === true ? { notice: true } : {}
     } : null;
     return {
       roomId: room.id,
@@ -941,8 +995,15 @@ async function startRemote(options) {
       ...typeof room.approvalCount === "number" ? { approvalCount: room.approvalCount } : {},
       ...typeof room.pendingApprovals === "number" ? { pendingApprovals: room.pendingApprovals } : {},
       lastMessage: last,
-      updatedAt: Math.max(room.createdAt, last?.ts ?? 0)
+      updatedAt: Math.max(room.createdAt, last?.ts ?? 0),
+      ...quota ? { quota } : {},
+      ...leaderStatus ? { leaderStatus } : {}
     };
+  };
+  const quotaFingerprint = (quota) => {
+    if (!quota) return null;
+    const { asOf: _asOf, ...rest } = quota;
+    return rest;
   };
   const fingerprintOf = (snapshot) => JSON.stringify({
     name: snapshot.name,
@@ -956,11 +1017,30 @@ async function startRemote(options) {
     approvalCount: snapshot.approvalCount ?? 0,
     pendingApprovals: snapshot.pendingApprovals ?? 0,
     last: snapshot.lastMessage?.id ?? null,
-    createdAt: snapshot.createdAt
+    createdAt: snapshot.createdAt,
+    // asOf ticks every sync; only a real quota change should re-upsert.
+    quota: quotaFingerprint(snapshot.quota),
+    leaderStatus: snapshot.leaderStatus ?? null
   });
   const runtimeOf = async (roomId) => {
     const answer = await local("GET", `/sync/rooms/${encodeURIComponent(roomId)}/runtime`);
     return Array.isArray(answer?.members) ? answer.members : [];
+  };
+  const quotaOf = async (roomId) => {
+    try {
+      const answer = await local("GET", `/sync/rooms/${encodeURIComponent(roomId)}/quota`);
+      return isRoomQuotaSummary(answer) ? answer : void 0;
+    } catch {
+      return void 0;
+    }
+  };
+  const leaderStatusOf = async (roomId) => {
+    try {
+      const answer = await local("GET", `/sync/rooms/${encodeURIComponent(roomId)}/leader-status`);
+      return isLeaderStatusView(answer) ? answer : void 0;
+    } catch {
+      return void 0;
+    }
   };
   const syncText = async (current, room, known) => {
     let after = known.cursor;
@@ -979,7 +1059,8 @@ async function startRemote(options) {
           mentions: Array.isArray(message.mentions) ? message.mentions : [],
           ...Array.isArray(message.docRefs) && message.docRefs.length ? { docRefs: message.docRefs } : {},
           ...message.topic ? { topic: message.topic } : {},
-          ...message.approvalId ? { approvalId: message.approvalId } : {}
+          ...message.approvalId ? { approvalId: message.approvalId } : {},
+          ...message.notice === true ? { notice: true } : {}
         };
         enqueue(current, { type: "message.append", roomId: room.id, message: view });
       }
@@ -1091,7 +1172,9 @@ async function startRemote(options) {
       }
       for (const room of rooms) {
         const runtime = lastRuntime[room.id] ?? {};
-        const snapshot = roomSnapshot(room, runtime);
+        const quota = await quotaOf(room.id);
+        const leaderStatus = config.shareRuntime === true ? await leaderStatusOf(room.id) : void 0;
+        const snapshot = roomSnapshot(room, runtime, quota, leaderStatus);
         const fingerprint = fingerprintOf(snapshot);
         let known = current.rooms[room.id];
         if (!known) {
@@ -1440,6 +1523,118 @@ async function startRemote(options) {
       stopped = true;
     }
   };
+}
+
+// panel/status.ts
+var KNOWN_LABELS = {
+  "\u5B8C\u6210": { kind: "done", tone: "success" },
+  "\u7B49\u5F85": { kind: "waiting", tone: "info" },
+  "\u9700\u51B3\u7B56": { kind: "needs-decision", tone: "warning" },
+  "\u963B\u585E": { kind: "blocked", tone: "error" },
+  "\u5931\u8D25": { kind: "failed", tone: "error" }
+};
+function stripOuterEmphasis(value) {
+  let text = value.trim();
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const marker of ["**", "__", "*", "_"]) {
+      if (text.length > marker.length * 2 && text.startsWith(marker) && text.endsWith(marker)) {
+        text = text.slice(marker.length, -marker.length).trim();
+        changed = true;
+        break;
+      }
+    }
+  }
+  return text;
+}
+function cleanSegment(value) {
+  let text = stripOuterEmphasis(value);
+  text = text.replace(/^[*_]+/, "").replace(/[*_]+$/, "");
+  return text.trim();
+}
+function splitLabel(segment) {
+  const seg = cleanSegment(segment);
+  const openFull = seg.indexOf("\uFF08");
+  const openHalf = seg.indexOf("(");
+  let open = -1;
+  if (openFull >= 0 && (openHalf < 0 || openFull < openHalf)) open = openFull;
+  else if (openHalf >= 0) open = openHalf;
+  if (open >= 0) {
+    const label = cleanSegment(seg.slice(0, open));
+    const rest = seg.slice(open + 1);
+    const close = Math.max(rest.lastIndexOf("\uFF09"), rest.lastIndexOf(")"));
+    const inside = close >= 0 ? rest.slice(0, close) : rest;
+    const tail = close >= 0 ? rest.slice(close + 1).trim() : "";
+    let supplement = inside.trim();
+    if (tail) supplement = supplement ? `${supplement} ${tail}` : tail;
+    return { label, supplement };
+  }
+  const match = /^([^\s]+)(?:\s+([\s\S]*))?$/.exec(seg);
+  if (!match) return { label: seg, supplement: "" };
+  return { label: cleanSegment(match[1]), supplement: (match[2] ?? "").trim() };
+}
+function parseStatusLine(text) {
+  const lines = String(text ?? "").replace(/\r\n?/g, "\n").split("\n");
+  let parsed = null;
+  for (const line of lines) {
+    const body = parseStatusLineSegment(line);
+    if (body) parsed = body;
+  }
+  return parsed;
+}
+function parseStatusLineSegment(line) {
+  const trimmed = line.trim();
+  if (!trimmed) return null;
+  const unwrapped = stripOuterEmphasis(trimmed);
+  const prefix = /^[*_]{0,3}\s*状态\s*[:：]\s*/.exec(unwrapped);
+  if (!prefix) return null;
+  const rest = unwrapped.slice(prefix[0].length);
+  const parts = rest.split(/[|｜]/);
+  const first = parts[0] ?? "";
+  if (!cleanSegment(first)) return null;
+  const { label, supplement } = splitLabel(first);
+  if (!label) return null;
+  const known = KNOWN_LABELS[label];
+  const progressParts = [];
+  const nextParts = [];
+  for (const raw of parts.slice(1)) {
+    const segment = cleanSegment(raw);
+    if (!segment) continue;
+    const nextMatch = /^下一步\s*[:：]\s*([\s\S]*)$/.exec(segment);
+    if (nextMatch) {
+      const value = stripOuterEmphasis(nextMatch[1].trim());
+      if (value) nextParts.push(value);
+      continue;
+    }
+    const progressMatch = /^进展\s*[:：]\s*([\s\S]*)$/.exec(segment);
+    if (progressMatch) {
+      const value = stripOuterEmphasis(progressMatch[1].trim());
+      if (value) progressParts.push(value);
+      continue;
+    }
+    progressParts.push(segment);
+  }
+  return {
+    label,
+    kind: known ? known.kind : "other",
+    tone: known ? known.tone : "neutral",
+    supplement,
+    progress: progressParts.join(" \xB7 "),
+    next: nextParts.join(" \xB7 ")
+  };
+}
+function findLatestStatusLine(messages, member) {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (!message || message.notice) continue;
+    if (message.author?.kind !== "agent") continue;
+    if (message.author.handle !== member.handle) continue;
+    if (message.author.sessionId && member.sessionId && message.author.sessionId !== member.sessionId) continue;
+    const body = parseStatusLine(message.text);
+    if (body) return { ...body, messageId: message.id, ts: message.ts };
+  }
+  return null;
 }
 
 // service/hub-admin.ts
@@ -1991,7 +2186,7 @@ if (!port || !token) {
   process.exit(1);
 }
 var host = createServiceHost({ env: process.env });
-var HANDLE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+var HANDLE_RE2 = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 var HUMAN_ALIASES = /* @__PURE__ */ new Set(["user", "you", "human"]);
 var sleep2 = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 var normalize = (value) => String(value ?? "").trim().toLowerCase();
@@ -2305,7 +2500,7 @@ async function leadSnapshot() {
 }
 function uniqueHandle(room, desired, sessionId) {
   const wanted = normalize(desired).replace(/^@/, "");
-  const base = (HANDLE_RE.test(wanted) ? wanted : `agent-${sessionId.slice(-4)}`).slice(0, 28);
+  const base = (HANDLE_RE2.test(wanted) ? wanted : `agent-${sessionId.slice(-4)}`).slice(0, 28);
   let candidate = base;
   let suffix = 2;
   while (room.members.some((member) => member.sessionId !== sessionId && member.handle === candidate)) {
@@ -2361,7 +2556,7 @@ function humanMentionHandle(room) {
 }
 function canonicalMention(value, room) {
   const handle = normalize(value).replace(/^@/, "");
-  if (!HANDLE_RE.test(handle)) return null;
+  if (!HANDLE_RE2.test(handle)) return null;
   if (HUMAN_ALIASES.has(handle) && !room.members.some((member) => member.handle === handle)) {
     return humanMentionHandle(room) ?? handle;
   }
@@ -3609,7 +3804,7 @@ function noticeText(input) {
     const target = String(input.systemEvent.target ?? "").replace(/^@+/, "");
     const prefix = `[\u7CFB\u7EDF\u4F18\u5148\u5524\u9192\u6392\u961F] ${input.systemEvent.label} \u2192 ${target}\uFF08\u4E8B\u4EF6 ${input.systemEvent.id}\uFF09`;
     if (input.reason === "send-failed") {
-      return `${prefix} \u5524\u9192\u5931\u8D25\uFF08\u5DF2\u91CD\u8BD5 ${MAX_WAKE_ATTEMPTS} \u6B21\uFF09\u3002\u70B9\u9762\u677F\u300CWake now\u300D\u4F1A\u91CD\u8BD5\uFF08force \u6C60\u6EE1\u6216\u5524\u9192\u989D\u5EA6\u6EE1\u65F6\u4ECD\u4F1A\u6392\u961F\uFF09\uFF0C\u4E0D\u4FDD\u8BC1\u7ACB\u5373\u53D1\u9001\uFF1B\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\u3002`;
+      return `${prefix} \u5524\u9192\u5931\u8D25\uFF08\u5DF2\u91CD\u8BD5 ${MAX_WAKE_ATTEMPTS} \u6B21\uFF09\u3002\u5728\u62E5\u6709\u8BE5\u623F\u95F4\u7684\u7535\u8111\u9762\u677F\u70B9\u300CWake now\u300D\u4F1A\u91CD\u8BD5\uFF08force \u6C60\u6EE1\u6216\u5524\u9192\u989D\u5EA6\u6EE1\u65F6\u4ECD\u4F1A\u6392\u961F\uFF09\uFF0C\u4E0D\u4FDD\u8BC1\u7ACB\u5373\u53D1\u9001\uFF1B\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\u3002`;
     }
     if (input.reason === "host-limit") {
       const when3 = formatNoticeClock(input.retryAt ?? hostPromptRetryAt(Date.now()) ?? Date.now());
@@ -3617,13 +3812,13 @@ function noticeText(input) {
     }
     const when2 = formatNoticeClock(input.retryAt ?? budgetView().resetAt);
     const view2 = budgetView();
-    return `${prefix}\u5F85\u9001\u8FBE\uFF1Aforce \u6C60 ${view2.force.used}/${view2.force.limit} \u5DF2\u6EE1\uFF0C${when2} \u81EA\u52A8\u91CD\u8BD5\uFF1B\u91CD\u7F6E\u540E\u70B9\u9762\u677F\u300CWake now\u300D\u53EF\u7EE7\u7EED\u53D1\u9001\u3002`;
+    return `${prefix}\u5F85\u9001\u8FBE\uFF1Aforce \u6C60 ${view2.force.used}/${view2.force.limit} \u5DF2\u6EE1\uFF0C${when2} \u81EA\u52A8\u91CD\u8BD5\uFF1B\u91CD\u7F6E\u540E\u5728\u62E5\u6709\u8BE5\u623F\u95F4\u7684\u7535\u8111\u9762\u677F\u70B9\u300CWake now\u300D\u53EF\u7EE7\u7EED\u53D1\u9001\u3002`;
   }
   if (input.reason === "recipient-limit") {
     return `[\u5524\u9192\u6392\u961F] \u8D85\u8FC7\u5355\u6761\u6D88\u606F ${MAX_WAKE_TARGETS} \u4E2A\u5524\u9192\u76EE\u6807\u7684\u4E0A\u9650\uFF1A${who} \u7B49 ${input.queued} \u4E2A\u63D0\u53CA\u672A\u6392\u961F\uFF1B\u8BF7\u62C6\u5206\u6D88\u606F\u6216\u5206\u522B\u63D0\u53CA\u540E\u91CD\u53D1\u3002`;
   }
   if (input.reason === "send-failed") {
-    return `[\u5524\u9192\u6392\u961F] ${who} \u7684 ${input.queued} \u6761\u63D0\u53CA\u5524\u9192\u5931\u8D25\uFF08\u5DF2\u91CD\u8BD5 ${MAX_WAKE_ATTEMPTS} \u6B21\uFF09\u3002\u70B9\u9762\u677F\u300CWake now\u300D\u4F1A\u91CD\u8BD5\uFF08force \u6C60\u6EE1\u6216\u5524\u9192\u989D\u5EA6\u6EE1\u65F6\u4ECD\u4F1A\u6392\u961F\uFF09\uFF0C\u4E0D\u4FDD\u8BC1\u7ACB\u5373\u53D1\u9001\uFF1B\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\u3002`;
+    return `[\u5524\u9192\u6392\u961F] ${who} \u7684 ${input.queued} \u6761\u63D0\u53CA\u5524\u9192\u5931\u8D25\uFF08\u5DF2\u91CD\u8BD5 ${MAX_WAKE_ATTEMPTS} \u6B21\uFF09\u3002\u5728\u62E5\u6709\u8BE5\u623F\u95F4\u7684\u7535\u8111\u9762\u677F\u70B9\u300CWake now\u300D\u4F1A\u91CD\u8BD5\uFF08force \u6C60\u6EE1\u6216\u5524\u9192\u989D\u5EA6\u6EE1\u65F6\u4ECD\u4F1A\u6392\u961F\uFF09\uFF0C\u4E0D\u4FDD\u8BC1\u7ACB\u5373\u53D1\u9001\uFF1B\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\u3002`;
   }
   const when = formatNoticeClock(input.retryAt ?? budgetView().resetAt);
   if (input.reason === "host-limit") {
@@ -3633,14 +3828,14 @@ function noticeText(input) {
   if (input.reason === "room-budget") {
     const used = roomAgentUsed(input.room.id);
     const view2 = budgetView();
-    return `[\u5524\u9192\u6392\u961F] ${who} \u6709 ${input.queued} \u6761\u63D0\u53CA\u6392\u961F\uFF1A\u672C\u623F\u989D\u5EA6\u5DF2\u6EE1\uFF08\u672C\u623F agent ${used}/${WAKE_ROOM_LIMIT}\uFF0C\u5168\u5C40 agent ${view2.agent.used}/${WAKE_AGENT_LIMIT}\uFF09\uFF0C\u6700\u65E9 ${when} \u81EA\u52A8\u91CD\u8BD5\u3002\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\uFF1B\u70B9\u9762\u677F\u300CWake now\u300D\u4F1A\u6539\u7528 force \u6C60\u5C1D\u8BD5\uFF08force \u6C60\u6EE1\u6216\u5524\u9192\u989D\u5EA6\u6EE1\u65F6\u4ECD\u4F1A\u6392\u961F\uFF0C\u4E0D\u662F\u5DF2\u9001\u8FBE\uFF09\u3002\u7D27\u6025\u4E8B\u9879\u53EF\u6539\u4E3A\u76F4\u63A5\u79C1\u804A\u5BF9\u65B9\u8D1F\u8D23\u4EBA\uFF0C\u975E\u7D27\u6025\u7B49\u5F85\u81EA\u52A8\u91CD\u8BD5\u3002`;
+    return `[\u5524\u9192\u6392\u961F] ${who} \u6709 ${input.queued} \u6761\u63D0\u53CA\u6392\u961F\uFF1A\u672C\u623F\u989D\u5EA6\u5DF2\u6EE1\uFF08\u672C\u623F agent ${used}/${WAKE_ROOM_LIMIT}\uFF0C\u5168\u5C40 agent ${view2.agent.used}/${WAKE_AGENT_LIMIT}\uFF09\uFF0C\u6700\u65E9 ${when} \u81EA\u52A8\u91CD\u8BD5\u3002\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\uFF1B\u5728\u62E5\u6709\u8BE5\u623F\u95F4\u7684\u7535\u8111\u9762\u677F\u70B9\u300CWake now\u300D\u4F1A\u6539\u7528 force \u6C60\u5C1D\u8BD5\uFF08force \u6C60\u6EE1\u6216\u5524\u9192\u989D\u5EA6\u6EE1\u65F6\u4ECD\u4F1A\u6392\u961F\uFF0C\u4E0D\u662F\u5DF2\u9001\u8FBE\uFF09\u3002\u7D27\u6025\u4E8B\u9879\u53EF\u6539\u4E3A\u76F4\u63A5\u79C1\u804A\u5BF9\u65B9\u8D1F\u8D23\u4EBA\uFF0C\u975E\u7D27\u6025\u7B49\u5F85\u81EA\u52A8\u91CD\u8BD5\u3002`;
   }
   const view = budgetView();
   const pool = view[input.pool];
   if (input.reason === "force-budget") {
-    return `[\u5524\u9192\u6392\u961F] ${who} \u6709 ${input.queued} \u6761\u63D0\u53CA\u6392\u961F\uFF1A\u5168\u5C40\u5524\u9192\u6C60\u5DF2\u6EE1\uFF08force \u6C60 ${pool.used}/${pool.limit} \u5DF2\u6EE1\uFF09\uFF0C\u6700\u65E9 ${when} \u81EA\u52A8\u91CD\u8BD5\u3002\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\uFF1B\u91CD\u7F6E\u540E\u70B9\u9762\u677F\u300CWake now\u300D\u53EF\u7EE7\u7EED\u53D1\u9001\u3002\u7D27\u6025\u4E8B\u9879\u53EF\u6539\u4E3A\u76F4\u63A5\u79C1\u804A\u5BF9\u65B9\u8D1F\u8D23\u4EBA\uFF0C\u975E\u7D27\u6025\u7B49\u5F85\u81EA\u52A8\u91CD\u8BD5\u3002`;
+    return `[\u5524\u9192\u6392\u961F] ${who} \u6709 ${input.queued} \u6761\u63D0\u53CA\u6392\u961F\uFF1A\u5168\u5C40\u5524\u9192\u6C60\u5DF2\u6EE1\uFF08force \u6C60 ${pool.used}/${pool.limit} \u5DF2\u6EE1\uFF09\uFF0C\u6700\u65E9 ${when} \u81EA\u52A8\u91CD\u8BD5\u3002\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\uFF1B\u91CD\u7F6E\u540E\u5728\u62E5\u6709\u8BE5\u623F\u95F4\u7684\u7535\u8111\u9762\u677F\u70B9\u300CWake now\u300D\u53EF\u7EE7\u7EED\u53D1\u9001\u3002\u7D27\u6025\u4E8B\u9879\u53EF\u6539\u4E3A\u76F4\u63A5\u79C1\u804A\u5BF9\u65B9\u8D1F\u8D23\u4EBA\uFF0C\u975E\u7D27\u6025\u7B49\u5F85\u81EA\u52A8\u91CD\u8BD5\u3002`;
   }
-  return `[\u5524\u9192\u6392\u961F] ${who} \u6709 ${input.queued} \u6761\u63D0\u53CA\u6392\u961F\uFF1A\u5168\u5C40\u5524\u9192\u6C60\u5DF2\u6EE1\uFF08${POOL_LABEL[input.pool]} \u6C60 ${pool.used}/${pool.limit}\uFF09\uFF0C\u6700\u65E9 ${when} \u81EA\u52A8\u91CD\u8BD5\u3002\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\uFF1B\u70B9\u9762\u677F\u300CWake now\u300D\u4F1A\u6539\u7528 force \u6C60\u5C1D\u8BD5\uFF08force \u6C60\u6EE1\u6216\u5524\u9192\u989D\u5EA6\u6EE1\u65F6\u4ECD\u4F1A\u6392\u961F\uFF0C\u4E0D\u662F\u5DF2\u9001\u8FBE\uFF09\u3002\u7D27\u6025\u4E8B\u9879\u53EF\u6539\u4E3A\u76F4\u63A5\u79C1\u804A\u5BF9\u65B9\u8D1F\u8D23\u4EBA\uFF0C\u975E\u7D27\u6025\u7B49\u5F85\u81EA\u52A8\u91CD\u8BD5\u3002`;
+  return `[\u5524\u9192\u6392\u961F] ${who} \u6709 ${input.queued} \u6761\u63D0\u53CA\u6392\u961F\uFF1A\u5168\u5C40\u5524\u9192\u6C60\u5DF2\u6EE1\uFF08${POOL_LABEL[input.pool]} \u6C60 ${pool.used}/${pool.limit}\uFF09\uFF0C\u6700\u65E9 ${when} \u81EA\u52A8\u91CD\u8BD5\u3002\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\uFF1B\u5728\u62E5\u6709\u8BE5\u623F\u95F4\u7684\u7535\u8111\u9762\u677F\u70B9\u300CWake now\u300D\u4F1A\u6539\u7528 force \u6C60\u5C1D\u8BD5\uFF08force \u6C60\u6EE1\u6216\u5524\u9192\u989D\u5EA6\u6EE1\u65F6\u4ECD\u4F1A\u6392\u961F\uFF0C\u4E0D\u662F\u5DF2\u9001\u8FBE\uFF09\u3002\u7D27\u6025\u4E8B\u9879\u53EF\u6539\u4E3A\u76F4\u63A5\u79C1\u804A\u5BF9\u65B9\u8D1F\u8D23\u4EBA\uFF0C\u975E\u7D27\u6025\u7B49\u5F85\u81EA\u52A8\u91CD\u8BD5\u3002`;
 }
 async function queueNotice(input) {
   const now = Date.now();
@@ -3685,7 +3880,7 @@ async function unconfirmedNotice(input) {
     scheduleSave();
     return null;
   }
-  const text = `[\u5524\u9192\u672A\u786E\u8BA4] ${input.count} \u6761\u63D0\u53CA\u5DF2\u7531\u5BBF\u4E3B\u63A5\u53D7\uFF0C\u4F46\u76EE\u6807 ${WAKE_RECEIPT_COPY_S} \u79D2\u5185\u672A\u542F\u52A8\u3002\u81EA\u52A8\u91CD\u53D1\u5DF2\u6682\u505C\uFF0C\u907F\u514D\u91CD\u590D\uFF1B\u70B9\u961F\u5217\u884C\u300E\u518D\u8BD5\u300F\u3002`;
+  const text = `[\u5524\u9192\u672A\u786E\u8BA4] ${input.count} \u6761\u63D0\u53CA\u5DF2\u7531\u5BBF\u4E3B\u63A5\u53D7\uFF0C\u4F46\u76EE\u6807 ${WAKE_RECEIPT_COPY_S} \u79D2\u5185\u672A\u542F\u52A8\u3002\u81EA\u52A8\u91CD\u53D1\u5DF2\u6682\u505C\uFF0C\u907F\u514D\u91CD\u590D\uFF1B\u8BF7\u5728\u62E5\u6709\u8BE5\u623F\u95F4\u7684\u7535\u8111\u9762\u677F\u70B9\u961F\u5217\u884C\u300E\u518D\u8BD5\u300F\u3002`;
   const message = messageFor(
     input.room,
     { kind: "system", handle: "rooms" },
@@ -4725,7 +4920,8 @@ function roomView(room, last, messageCount) {
       ts: last.ts,
       author: last.author,
       text: last.text,
-      mentions: last.mentions
+      mentions: last.mentions,
+      ...last.notice === true ? { notice: true } : {}
     } : null
   };
 }
@@ -6003,6 +6199,84 @@ async function syncRoomRuntime(roomId) {
   }));
   return { roomId: room.id, members };
 }
+function sanitizedRoomQuota(roomId) {
+  const snapshot = quotaSnapshotFor({ roomIds: [roomId], now: Date.now() });
+  const entry = snapshot.rooms?.[roomId];
+  const roomPool = entry?.agent ?? makeQuotaPool(roomAgentUsed(roomId), WAKE_ROOM_LIMIT);
+  const roomQueued = entry?.queued ?? { mentions: 0, nextAt: null, reasons: [] };
+  const pool = (value) => ({ used: value.used, limit: value.limit });
+  const roomHostLimited = roomQueued.reasons.includes("host-limit") || entry?.level === "host-limit";
+  return {
+    asOf: snapshot.asOf,
+    warnPercent: snapshot.warnPercent,
+    level: entry?.level ?? "ok",
+    overallLevel: snapshot.overallLevel,
+    hostPrompt: {
+      used: snapshot.hostPrompt.used,
+      limit: snapshot.hostPrompt.limit,
+      windowMs: snapshot.hostPrompt.windowMs,
+      nextAt: snapshot.hostPrompt.nextAt,
+      resetAt: snapshot.hostPrompt.resetAt,
+      limited: snapshot.hostPrompt.limited
+    },
+    pools: {
+      agent: pool(snapshot.pools.agent),
+      human: pool(snapshot.pools.human),
+      force: pool(snapshot.pools.force),
+      total: { used: snapshot.pools.total.used, limit: snapshot.pools.total.limit }
+    },
+    room: {
+      agent: pool(roomPool),
+      queued: {
+        mentions: roomQueued.mentions,
+        nextAt: roomQueued.nextAt,
+        hostLimited: roomHostLimited
+      }
+    },
+    queued: {
+      mentions: snapshot.queued.mentions,
+      nextAt: snapshot.queued.nextAt,
+      hostLimited: snapshot.queued.hostLimited
+    }
+  };
+}
+async function syncRoomQuota(roomId) {
+  const store = await readStore();
+  const room = findRoom(store, roomId);
+  if (!room) throw new HttpError(404, "Room not found.");
+  if (room.remote !== true) throw new HttpError(403, "This room is not shared to the remote Hub.");
+  return sanitizedRoomQuota(room.id);
+}
+function sanitizedLeaderLabel(label, kind) {
+  if (kind !== "other" && kind !== "unknown") {
+    const known = String(label ?? "").trim().slice(0, 40);
+    return known || "\u72B6\u6001";
+  }
+  const text = String(label ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
+  if (!text || text.length > 40) return "\u5176\u4ED6";
+  if (/[\\/]/.test(text) || /(?:^|[^a-z0-9])ses_[a-z0-9]/i.test(text) || /https?:\/\//i.test(text)) return "\u5176\u4ED6";
+  return text;
+}
+async function syncRoomLeaderStatus(roomId) {
+  const store = await readStore();
+  const room = findRoom(store, roomId);
+  if (!room) throw new HttpError(404, "Room not found.");
+  if (room.remote !== true) throw new HttpError(403, "This room is not shared to the remote Hub.");
+  const leader = leadMemberOf(room);
+  if (!leader) return null;
+  const messages = await readMessages(room.id);
+  const line = findLatestStatusLine(messages, { handle: leader.handle, sessionId: leader.sessionId });
+  if (!line) {
+    return { handle: leader.handle, state: "unknown", kind: "unknown", label: "", at: null };
+  }
+  return {
+    handle: leader.handle,
+    state: "reported",
+    kind: line.kind,
+    label: sanitizedLeaderLabel(line.label, line.kind),
+    at: line.ts
+  };
+}
 var HttpError = class extends Error {
   status;
   details;
@@ -6166,7 +6440,7 @@ async function route(method, url, body) {
     }
     return postAsUser(decodeURIComponent(remoteMessage[1]), input, { id: input.commandId, expiresAt: input.expiresAt });
   }
-  const syncMatch = pathname.match(/^\/sync\/rooms\/([^/]+)\/(messages|docs|tickets|approvals|runtime)$/);
+  const syncMatch = pathname.match(/^\/sync\/rooms\/([^/]+)\/(messages|docs|tickets|approvals|runtime|quota|leader-status)$/);
   if (syncMatch) {
     if (method !== "GET") throw new HttpError(404, "Not found.");
     let roomId2;
@@ -6179,6 +6453,8 @@ async function route(method, url, body) {
     if (syncMatch[2] === "docs") return syncRoomDocs(roomId2);
     if (syncMatch[2] === "tickets") return syncRoomTickets(roomId2);
     if (syncMatch[2] === "approvals") return syncRoomApprovals(roomId2);
+    if (syncMatch[2] === "quota") return syncRoomQuota(roomId2);
+    if (syncMatch[2] === "leader-status") return syncRoomLeaderStatus(roomId2);
     return syncRoomRuntime(roomId2);
   }
   if (pathname === "/rooms" && method === "POST") {

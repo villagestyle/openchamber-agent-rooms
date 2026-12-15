@@ -201,6 +201,23 @@
   .node-pill { background: var(--panel); border: 1px solid var(--line); border-radius: 999px; padding: 2px 8px; }
   .room-head h1 { margin: 7px 0 4px; font-size: clamp(20px, 3vw, 28px); letter-spacing: -.02em; }
   .room-meta { color: var(--muted); font-size: 12.5px; display: flex; flex-wrap: wrap; gap: 6px 12px; }
+  .room-signals { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
+  .room-signals:empty { display: none; }
+  .signal-chip {
+    display: inline-flex; align-items: center; flex-wrap: wrap; gap: 4px 5px; max-width: 100%;
+    border: 1px solid var(--line); border-radius: 999px; padding: 4px 10px;
+    background: var(--panel); color: var(--muted); font-size: 11.5px; line-height: 1.35;
+    overflow-wrap: anywhere;
+  }
+  .signal-chip strong { color: var(--text); font-weight: 700; }
+  .signal-chip[data-tone="ok"] { background: var(--ok-soft); color: var(--ok); border-color: transparent; }
+  .signal-chip[data-tone="warn"] { background: var(--warning-soft); color: var(--warning); border-color: transparent; }
+  .signal-chip[data-tone="error"] { background: var(--danger-soft); color: var(--danger); border-color: transparent; }
+  .signal-chip[data-tone="info"] { background: var(--info-soft); color: var(--info); border-color: transparent; }
+  .signal-chip[data-tone="ok"] strong,
+  .signal-chip[data-tone="warn"] strong,
+  .signal-chip[data-tone="error"] strong,
+  .signal-chip[data-tone="info"] strong { color: inherit; }
   .members { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 11px; }
   .member {
     display: inline-flex; align-items: center; gap: 6px; background: var(--panel);
@@ -257,6 +274,19 @@
   .msg.user .bubble { background: var(--accent-soft); border-color: transparent; }
   .msg.system { justify-content: center; }
   .msg.system .bubble { background: transparent; border: 0; color: var(--muted); font-size: 12px; text-align: center; padding: 2px 8px; }
+  .msg.system.notice { justify-content: flex-start; }
+  .msg.system.notice .bubble {
+    background: var(--warning-soft); border: 1px solid color-mix(in srgb, var(--warning) 32%, transparent);
+    color: var(--warning); border-radius: 4px 12px 12px 12px; padding: 7px 10px;
+    text-align: left; display: inline-flex; flex-direction: column; align-items: flex-start; gap: 2px;
+    max-width: 100%;
+  }
+  .msg.system.notice .notice-label { font-size: 10px; font-weight: 800; letter-spacing: .05em; text-transform: uppercase; opacity: .85; }
+  .msg.system.notice .bubble .msg-top { color: var(--muted); }
+  .truncated-hint {
+    border: 1px dashed var(--line); border-radius: 9px; padding: 7px 10px;
+    color: var(--muted); font-size: 12px; text-align: center; background: var(--panel);
+  }
   .mention { color: var(--accent); font-weight: 650; }
   .docref { display: inline-flex; gap: 5px; align-items: center; margin: 5px 5px 0 0; padding: 2px 7px; border: 1px solid var(--line); border-radius: 999px; font-size: 11px; background: var(--panel-2); }
   .docref b { font-weight: 600; }
@@ -827,6 +857,7 @@
           <div class="room-kicker"><span class="node-pill" id="node-pill"></span><span id="room-id"></span></div>
           <h1 id="room-name"></h1>
           <div class="room-meta" id="room-meta"></div>
+          <div class="room-signals" id="room-signals"></div>
           <div class="members" id="members"></div>
           <button class="room-approvals-badge hidden" id="room-approvals-badge" type="button">待批 <b id="room-approvals-count">0</b></button>
           <div class="cmd-status hidden" id="cmd-status"></div>
@@ -1629,6 +1660,63 @@ var AgentRoomsMarkdown=(()=>{var x=Object.defineProperty;var A=Object.getOwnProp
       room.syncEnabled === false ? 'sharing paused · copy retained' : 'sharing active',
       room.leadHandle ? 'lead @' + esc(room.leadHandle) : '',
     ].filter(Boolean).join('<span>·</span>');
+    const signals = [];
+    const quota = room.quota;
+    if (quota && typeof quota === 'object') {
+      const roomQueued = Number(quota.room?.queued?.mentions) || 0;
+      const totalQueued = Number(quota.queued?.mentions) || 0;
+      let quotaState = 'ok';
+      if (quota.hostPrompt?.limited || quota.overallLevel === 'host-limit' || quota.level === 'host-limit') quotaState = 'host-limit';
+      else if (quota.level === 'full' || quota.overallLevel === 'full') quotaState = 'full';
+      else if (roomQueued > 0 || totalQueued > 0) quotaState = 'queued';
+      else if (quota.level === 'warn' || quota.overallLevel === 'warn') quotaState = 'warn';
+      const quotaTone = quotaState === 'ok' ? 'ok'
+        : quotaState === 'full' || quotaState === 'host-limit' ? 'error'
+          : quotaState === 'unknown' ? 'neutral' : 'warn';
+      const stateLabel = {
+        ok: '正常',
+        warn: '预警',
+        full: '已满',
+        'host-limit': '唤醒额度已满（限流）',
+        queued: (roomQueued || totalQueued) + ' 条排队',
+      }[quotaState] || '正常';
+      const host = quota.hostPrompt || {};
+      const pools = quota.pools || {};
+      const roomAgent = quota.room?.agent || {};
+      const detail = '宿主 ' + (Number(host.used) || 0) + '/' + (Number(host.limit) || 0)
+        + ' · 本房 ' + (Number(roomAgent.used) || 0) + '/' + (Number(roomAgent.limit) || 0)
+        + ' · 全局 agent ' + (Number(pools.agent?.used) || 0) + '/' + (Number(pools.agent?.limit) || 0)
+        + ((roomQueued || totalQueued) ? ' · 排队 ' + (roomQueued || totalQueued) : '');
+      signals.push(
+        '<span class="signal-chip quota-signal" data-signal="quota" data-state="' + esc(quotaState) + '" data-tone="' + quotaTone + '" role="status"'
+        + ' title="只读唤醒额度摘要，来自所属机器同步">'
+        + '<strong>唤醒额度</strong> ' + esc(stateLabel) + ' · ' + esc(detail) + '</span>'
+      );
+    } else {
+      signals.push(
+        '<span class="signal-chip quota-signal" data-signal="quota" data-state="unknown" data-tone="neutral" role="status"'
+        + ' title="该机器尚未同步唤醒额度摘要（旧节点或同步暂停）">'
+        + '<strong>唤醒额度</strong> 未同步</span>'
+      );
+    }
+    const leader = room.leaderStatus && typeof room.leaderStatus === 'object'
+      ? room.leaderStatus
+      : (room.leadHandle ? { handle: room.leadHandle, state: 'unknown', kind: 'unknown', label: '', at: null } : null);
+    if (leader) {
+      const reported = leader.state === 'reported';
+      const kind = reported ? leader.kind : 'unknown';
+      const leaderTone = kind === 'done' ? 'ok'
+        : kind === 'waiting' ? 'info'
+          : kind === 'needs-decision' ? 'warn'
+            : kind === 'blocked' || kind === 'failed' ? 'error' : 'neutral';
+      const leaderText = reported ? leader.label : '状态未知';
+      signals.push(
+        '<span class="signal-chip leader-signal" data-signal="leader" data-state="' + (reported ? 'reported' : 'unknown') + '" data-kind="' + esc(kind) + '" data-tone="' + leaderTone + '" role="status"'
+        + ' title="只读负责人工作状态摘要（#25 状态行）' + (reported && leader.at ? ' · ' + esc(fmtTime(leader.at)) : '') + '">'
+        + '<strong>负责人</strong> @' + esc(leader.handle || '') + ' · ' + esc(leaderText) + '</span>'
+      );
+    }
+    $('#room-signals').innerHTML = signals.join('');
     $('#members').innerHTML = room.members.map((member) =>
       '<span class="member" title="' + esc(runtimeLabel(member.runtime)) + '"><span class="avatar">' + esc(initials(member.handle)) + '</span>@' + esc(member.handle) +
        (member.runtime !== 'unknown' ? ' <span class="runtime ' + runtimeClass(member.runtime) + '">' + esc(runtimeLabel(member.runtime)) + '</span>' : '') + '</span>'
@@ -1694,17 +1782,29 @@ var AgentRoomsMarkdown=(()=>{var x=Object.defineProperty;var A=Object.getOwnProp
     if (!room) return;
     const host = $('#messages');
     const messages = state.detail?.messages || [];
+    const totalMessages = Math.max(0, Number(room.messageCount) || 0);
+    const truncated = totalMessages > messages.length && messages.length > 0;
+    const truncatedHint = truncated
+      ? '<div class="truncated-hint" id="messages-truncated" role="status">Showing the latest ' + messages.length + ' of ' + totalMessages + ' messages. Earlier messages stay on the owning machine.</div>'
+      : '';
     const atBottom = host.scrollHeight - host.scrollTop - host.clientHeight < 120;
     if (!messages.length) {
-      host.innerHTML = '<div class="empty-pane">No messages yet. Start the conversation, or mention an agent with @handle.</div>';
+      host.innerHTML = truncatedHint + '<div class="empty-pane">No messages yet. Start the conversation, or mention an agent with @handle.</div>';
       return;
     }
     const nodes = messages.map((message) => {
       if (message.author?.kind === 'system') {
+        const notice = message.notice === true;
         const node = document.createElement('div');
-        node.className = 'msg system';
+        node.className = 'msg system' + (notice ? ' notice' : '');
         const bubble = document.createElement('div');
         bubble.className = 'bubble';
+        if (notice) {
+          const label = document.createElement('span');
+          label.className = 'notice-label';
+          label.textContent = 'Notice';
+          bubble.append(label);
+        }
         renderText(bubble, message.text);
         const approvalRequest = /^审批请求[:：]/.test(message.text) || Boolean(message.approvalId);
         if (approvalRequest) {
@@ -1721,14 +1821,13 @@ var AgentRoomsMarkdown=(()=>{var x=Object.defineProperty;var A=Object.getOwnProp
         }
         const top = document.createElement('div');
         top.className = 'msg-top';
-        top.style.justifyContent = 'center';
+        if (!notice) top.style.justifyContent = 'center';
         const time = document.createElement('time');
         time.textContent = fmtTime(message.ts);
         top.append(time);
         bubble.append(top);
         node.append(bubble);
         return node;
-      }
       const mine = message.author?.kind === 'user';
       const node = document.createElement('div');
       node.className = 'msg ' + (mine ? 'user' : 'agent');
@@ -1761,6 +1860,14 @@ var AgentRoomsMarkdown=(()=>{var x=Object.defineProperty;var A=Object.getOwnProp
       node.append(avatar, body);
       return node;
     });
+    if (truncated) {
+      const hint = document.createElement('div');
+      hint.className = 'truncated-hint';
+      hint.id = 'messages-truncated';
+      hint.setAttribute('role', 'status');
+      hint.textContent = 'Showing the latest ' + messages.length + ' of ' + totalMessages + ' messages. Earlier messages stay on the owning machine.';
+      nodes.unshift(hint);
+    }
     host.replaceChildren(...nodes);
     if (atBottom) host.scrollTop = host.scrollHeight;
   };

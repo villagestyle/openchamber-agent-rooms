@@ -23,6 +23,8 @@ import {
   MAX_APPROVAL_TITLE,
 } from '../shared/approval-protocol.ts';
 import { startRemote } from './remote.ts';
+import { findLatestStatusLine } from '../panel/status.ts';
+import type { LeaderStatusKind, LeaderStatusView, RoomQuotaSummary } from '../shared/remote-protocol.ts';
 import {
   HubAdminError,
   hubAdminApprovalDetail,
@@ -2635,7 +2637,7 @@ function noticeText(input: {
     const target = String(input.systemEvent.target ?? '').replace(/^@+/, '');
     const prefix = `[系统优先唤醒排队] ${input.systemEvent.label} → ${target}（事件 ${input.systemEvent.id}）`;
     if (input.reason === 'send-failed') {
-      return `${prefix} 唤醒失败（已重试 ${MAX_WAKE_ATTEMPTS} 次）。点面板「Wake now」会重试（force 池满或唤醒额度满时仍会排队），不保证立即发送；这不是已送达。`;
+      return `${prefix} 唤醒失败（已重试 ${MAX_WAKE_ATTEMPTS} 次）。在拥有该房间的电脑面板点「Wake now」会重试（force 池满或唤醒额度满时仍会排队），不保证立即发送；这不是已送达。`;
     }
     if (input.reason === 'host-limit') {
       const when = formatNoticeClock(input.retryAt ?? hostPromptRetryAt(Date.now()) ?? Date.now());
@@ -2643,13 +2645,13 @@ function noticeText(input: {
     }
     const when = formatNoticeClock(input.retryAt ?? budgetView().resetAt);
     const view = budgetView();
-    return `${prefix}待送达：force 池 ${view.force.used}/${view.force.limit} 已满，${when} 自动重试；重置后点面板「Wake now」可继续发送。`;
+    return `${prefix}待送达：force 池 ${view.force.used}/${view.force.limit} 已满，${when} 自动重试；重置后在拥有该房间的电脑面板点「Wake now」可继续发送。`;
   }
   if (input.reason === 'recipient-limit') {
     return `[唤醒排队] 超过单条消息 ${MAX_WAKE_TARGETS} 个唤醒目标的上限：${who} 等 ${input.queued} 个提及未排队；请拆分消息或分别提及后重发。`;
   }
   if (input.reason === 'send-failed') {
-    return `[唤醒排队] ${who} 的 ${input.queued} 条提及唤醒失败（已重试 ${MAX_WAKE_ATTEMPTS} 次）。点面板「Wake now」会重试（force 池满或唤醒额度满时仍会排队），不保证立即发送；这不是已送达。`;
+    return `[唤醒排队] ${who} 的 ${input.queued} 条提及唤醒失败（已重试 ${MAX_WAKE_ATTEMPTS} 次）。在拥有该房间的电脑面板点「Wake now」会重试（force 池满或唤醒额度满时仍会排队），不保证立即发送；这不是已送达。`;
   }
   const when = formatNoticeClock(input.retryAt ?? budgetView().resetAt);
   if (input.reason === 'host-limit') {
@@ -2659,14 +2661,14 @@ function noticeText(input: {
   if (input.reason === 'room-budget') {
     const used = roomAgentUsed(input.room.id);
     const view = budgetView();
-    return `[唤醒排队] ${who} 有 ${input.queued} 条提及排队：本房额度已满（本房 agent ${used}/${WAKE_ROOM_LIMIT}，全局 agent ${view.agent.used}/${WAKE_AGENT_LIMIT}），最早 ${when} 自动重试。这不是已送达；点面板「Wake now」会改用 force 池尝试（force 池满或唤醒额度满时仍会排队，不是已送达）。紧急事项可改为直接私聊对方负责人，非紧急等待自动重试。`;
+    return `[唤醒排队] ${who} 有 ${input.queued} 条提及排队：本房额度已满（本房 agent ${used}/${WAKE_ROOM_LIMIT}，全局 agent ${view.agent.used}/${WAKE_AGENT_LIMIT}），最早 ${when} 自动重试。这不是已送达；在拥有该房间的电脑面板点「Wake now」会改用 force 池尝试（force 池满或唤醒额度满时仍会排队，不是已送达）。紧急事项可改为直接私聊对方负责人，非紧急等待自动重试。`;
   }
   const view = budgetView();
   const pool = view[input.pool];
   if (input.reason === 'force-budget') {
-    return `[唤醒排队] ${who} 有 ${input.queued} 条提及排队：全局唤醒池已满（force 池 ${pool.used}/${pool.limit} 已满），最早 ${when} 自动重试。这不是已送达；重置后点面板「Wake now」可继续发送。紧急事项可改为直接私聊对方负责人，非紧急等待自动重试。`;
+    return `[唤醒排队] ${who} 有 ${input.queued} 条提及排队：全局唤醒池已满（force 池 ${pool.used}/${pool.limit} 已满），最早 ${when} 自动重试。这不是已送达；重置后在拥有该房间的电脑面板点「Wake now」可继续发送。紧急事项可改为直接私聊对方负责人，非紧急等待自动重试。`;
   }
-  return `[唤醒排队] ${who} 有 ${input.queued} 条提及排队：全局唤醒池已满（${POOL_LABEL[input.pool]} 池 ${pool.used}/${pool.limit}），最早 ${when} 自动重试。这不是已送达；点面板「Wake now」会改用 force 池尝试（force 池满或唤醒额度满时仍会排队，不是已送达）。紧急事项可改为直接私聊对方负责人，非紧急等待自动重试。`;
+  return `[唤醒排队] ${who} 有 ${input.queued} 条提及排队：全局唤醒池已满（${POOL_LABEL[input.pool]} 池 ${pool.used}/${pool.limit}），最早 ${when} 自动重试。这不是已送达；在拥有该房间的电脑面板点「Wake now」会改用 force 池尝试（force 池满或唤醒额度满时仍会排队，不是已送达）。紧急事项可改为直接私聊对方负责人，非紧急等待自动重试。`;
 }
 
 async function queueNotice(input: {
@@ -2741,7 +2743,7 @@ async function unconfirmedNotice(input: {
     scheduleSave();
     return null;
   }
-  const text = `[唤醒未确认] ${input.count} 条提及已由宿主接受，但目标 ${WAKE_RECEIPT_COPY_S} 秒内未启动。自动重发已暂停，避免重复；点队列行『再试』。`;
+  const text = `[唤醒未确认] ${input.count} 条提及已由宿主接受，但目标 ${WAKE_RECEIPT_COPY_S} 秒内未启动。自动重发已暂停，避免重复；请在拥有该房间的电脑面板点队列行『再试』。`;
   const message = messageFor(
     input.room,
     { kind: 'system', handle: 'rooms' },
@@ -4016,6 +4018,7 @@ function roomView(room: Room, last: Message | null, messageCount: number) {
         author: last.author,
         text: last.text,
         mentions: last.mentions,
+        ...(last.notice === true ? { notice: true } : {}),
       }
       : null,
   };
@@ -5547,6 +5550,96 @@ async function syncRoomRuntime(roomId: string) {
   return { roomId: room.id, members };
 }
 
+// Read-only wake-quota summary for one shared room. Built from the same
+// desensitized quotaSnapshotFor() the panel reads, then reduced again to the
+// wire allow-list: counts, times and state enums only.
+function sanitizedRoomQuota(roomId: string): RoomQuotaSummary {
+  const snapshot = quotaSnapshotFor({ roomIds: [roomId], now: Date.now() });
+  const entry = snapshot.rooms?.[roomId];
+  const roomPool = entry?.agent ?? makeQuotaPool(roomAgentUsed(roomId), WAKE_ROOM_LIMIT);
+  const roomQueued = entry?.queued ?? { mentions: 0, nextAt: null, reasons: [] as string[] };
+  const pool = (value: QuotaPool) => ({ used: value.used, limit: value.limit });
+  const roomHostLimited = roomQueued.reasons.includes('host-limit') || entry?.level === 'host-limit';
+  return {
+    asOf: snapshot.asOf,
+    warnPercent: snapshot.warnPercent,
+    level: entry?.level ?? 'ok',
+    overallLevel: snapshot.overallLevel,
+    hostPrompt: {
+      used: snapshot.hostPrompt.used,
+      limit: snapshot.hostPrompt.limit,
+      windowMs: snapshot.hostPrompt.windowMs,
+      nextAt: snapshot.hostPrompt.nextAt,
+      resetAt: snapshot.hostPrompt.resetAt,
+      limited: snapshot.hostPrompt.limited,
+    },
+    pools: {
+      agent: pool(snapshot.pools.agent),
+      human: pool(snapshot.pools.human),
+      force: pool(snapshot.pools.force),
+      total: { used: snapshot.pools.total.used, limit: snapshot.pools.total.limit },
+    },
+    room: {
+      agent: pool(roomPool),
+      queued: {
+        mentions: roomQueued.mentions,
+        nextAt: roomQueued.nextAt,
+        hostLimited: roomHostLimited,
+      },
+    },
+    queued: {
+      mentions: snapshot.queued.mentions,
+      nextAt: snapshot.queued.nextAt,
+      hostLimited: snapshot.queued.hostLimited,
+    },
+  };
+}
+
+async function syncRoomQuota(roomId: string): Promise<RoomQuotaSummary> {
+  const store = await readStore();
+  const room = findRoom(store, roomId);
+  if (!room) throw new HttpError(404, 'Room not found.');
+  if (room.remote !== true) throw new HttpError(403, 'This room is not shared to the remote Hub.');
+  return sanitizedRoomQuota(room.id);
+}
+
+// Only the status-line kind, a bounded/sanitized label and its timestamp leave
+// the machine. Progress/next free text, session ids and paths stay local.
+function sanitizedLeaderLabel(label: string, kind: LeaderStatusKind): string {
+  if (kind !== 'other' && kind !== 'unknown') {
+    const known = String(label ?? '').trim().slice(0, 40);
+    return known || '状态';
+  }
+  const text = String(label ?? '')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text || text.length > 40) return '其他';
+  if (/[\\/]/.test(text) || /(?:^|[^a-z0-9])ses_[a-z0-9]/i.test(text) || /https?:\/\//i.test(text)) return '其他';
+  return text;
+}
+
+async function syncRoomLeaderStatus(roomId: string): Promise<LeaderStatusView | null> {
+  const store = await readStore();
+  const room = findRoom(store, roomId);
+  if (!room) throw new HttpError(404, 'Room not found.');
+  if (room.remote !== true) throw new HttpError(403, 'This room is not shared to the remote Hub.');
+  const leader = leadMemberOf(room);
+  if (!leader) return null;
+  const messages = await readMessages(room.id);
+  const line = findLatestStatusLine(messages, { handle: leader.handle, sessionId: leader.sessionId });
+  if (!line) {
+    return { handle: leader.handle, state: 'unknown', kind: 'unknown', label: '', at: null };
+  }
+  return {
+    handle: leader.handle,
+    state: 'reported',
+    kind: line.kind,
+    label: sanitizedLeaderLabel(line.label, line.kind),
+    at: line.ts,
+  };
+}
+
 class HttpError extends Error {
   status: number;
   details?: Record<string, unknown>;
@@ -5739,7 +5832,7 @@ async function route(method: string, url: URL, body: string): Promise<JsonValue>
     return postAsUser(decodeURIComponent(remoteMessage[1]!), input, { id: input.commandId, expiresAt: input.expiresAt });
   }
 
-  const syncMatch = pathname.match(/^\/sync\/rooms\/([^/]+)\/(messages|docs|tickets|approvals|runtime)$/);
+  const syncMatch = pathname.match(/^\/sync\/rooms\/([^/]+)\/(messages|docs|tickets|approvals|runtime|quota|leader-status)$/);
   if (syncMatch) {
     if (method !== 'GET') throw new HttpError(404, 'Not found.');
     let roomId: string;
@@ -5752,6 +5845,8 @@ async function route(method: string, url: URL, body: string): Promise<JsonValue>
     if (syncMatch[2] === 'docs') return syncRoomDocs(roomId);
     if (syncMatch[2] === 'tickets') return syncRoomTickets(roomId);
     if (syncMatch[2] === 'approvals') return syncRoomApprovals(roomId);
+    if (syncMatch[2] === 'quota') return syncRoomQuota(roomId);
+    if (syncMatch[2] === 'leader-status') return syncRoomLeaderStatus(roomId);
     return syncRoomRuntime(roomId);
   }
 

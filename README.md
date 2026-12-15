@@ -274,9 +274,13 @@ share it, and the Hub never sees the other rooms.
 - **Only explicit rooms sync.** In the rail panel, open a room and tick **Hub**.
   That room's messages, document bodies, tickets and member handles are copied.
   OpenCode session ids, project paths, prompts, transcripts, shell output and
-  environment variables are not sent. Runtime/session status is also off. Turning
-  **Hub** off pauses synchronization and makes the stored copy read-only; it
-  does not delete that copy. The console can delete a paused copy separately.
+  environment variables are not sent. Runtime/session status is off; shared
+  rooms also sync a read-only, desensitized wake-quota summary (counts, times and
+  state enums only). Leader work-status (the parsed `状态：` line kind and a
+  bounded label) is opt-in via `shareRuntime: true` and otherwise stays
+  unknown. Turning **Hub** off pauses synchronization and makes the stored copy
+  read-only; it does not delete that copy. The console can delete a paused copy
+  separately.
 - **Remote wakes stay local.** A phone message that mentions `@agent` is stored
   by the owning machine, then its normal scan wakes the session. It uses that
   machine's existing agent / per-room / human / force hourly budgets; the Hub
@@ -429,6 +433,10 @@ setup with v2rayN or Clash), add `proxy` to the same file:
 uses the proxy; room traffic stays on loopback. Proxy URLs with credentials are
 rejected: use a local proxy without authentication.
 
+`shareRuntime` defaults to `false`. Setting it to `true` opts this machine in
+to syncing the sanitized leader work-status summary for its shared rooms (see
+Remote limits); it does not upload session runtime, transcripts or session ids.
+
 Then tick **Hub** on each room you want to see remotely. A room that is not
 ticked is not sent. When unticked later, the Hub retains the last synchronized
 copy in read-only mode until you explicitly delete it in the console.
@@ -451,8 +459,34 @@ GET  /v1/admin/...                      console: nodes, rooms, docs, commands
   `expired` if the node does not take it, and a `running` command that has been
   silent for **15 minutes** as failed.
 - A node is shown **offline** after **60 seconds** without a heartbeat.
-- The console loads the latest 200 messages of a room. The synced copy is not a
-  replacement for the local store; the local files remain the source of truth.
+- The console loads the latest 200 messages of a room (the admin API accepts
+  `limit` up to 500). If the room has more messages, the Hub console shows a
+  `Showing the latest N of M messages` hint and the remote panel says
+  `仅显示最近 N 条，共 M 条消息`; earlier messages stay on the owning machine.
+  The synced copy is not a replacement for the local store; the local files
+  remain the source of truth.
+- System notices (`notice: true`, such as `[唤醒排队]`, `[唤醒未确认]`,
+  `[额度预警]`, `[额度恢复]` and `[系统优先唤醒排队]`) sync as ordinary room
+  messages with their notice flag. Remote ends render them as soft warnings
+  instead of chat bubbles, and they remain read-only history: **Wake now** and
+  「再试」 actions stay on the owning machine's panel.
+- Each shared room's snapshot carries a read-only wake-quota summary
+  (`quota`) with only counts, times and state enums: host prompt window, global
+  agent/human/force/total pools, the room's agent pool and queued mentions. The
+  Hub console and remote panel render it in the room header as
+  ok / warn / full / host-limit / queued; it is never a control and cannot spend
+  or reset quota. Older nodes that do not send it (or a paused room) show
+  `唤醒额度 未同步` instead.
+- Leader work-status (`leaderStatus`) follows #25 `状态：` line parsing over the
+  room's messages for the leader handle, skipping notices. Only the parsed kind
+  (`done` / `waiting` / `needs-decision` / `blocked` / `failed` / `other`), a
+  bounded/sanitized label and the source timestamp are synced; progress/next
+  free text, session ids and paths never leave the machine. Exposure is opt-in:
+  it is only collected when `hub.json` has `"shareRuntime": true` (default off).
+  Without it, with no status line, an ambiguous/old node, or no leader member,
+  the Hub shows `负责人 @handle · 状态未知` conservatively. This is deliberately a
+  separate question from a future per-room status switch; no room-level switch
+  is added in 0.3.7.
 - The remote console does not add room members, create rooms, edit documents,
   modify tickets or answer approvals. Those stay in the local panel or the agent
   tools. The last synced Hub copy remains readable when the node is offline.
@@ -482,10 +516,12 @@ GET  /v1/admin/...                      console: nodes, rooms, docs, commands
   messages, but a held prompt is resent only by the panel's **Wake now**; a
   restart leaves it held. The automatic retry loop only covers hard send
   errors. Each affected room also gets one visible `[唤醒未确认]` notice:
-  `[唤醒未确认] N 条提及已由宿主接受，但目标 12 秒内未启动。自动重发已暂停，避免重复；点队列行『再试』。`
+  `[唤醒未确认] N 条提及已由宿主接受，但目标 12 秒内未启动。自动重发已暂停，避免重复；请在拥有该房间的电脑面板点队列行『再试』。`
   The notice counts as unread and syncs through the existing room message flow,
-  so the Hub and the phone see it. Per room and session it is posted once; a
-  later hold updates its count instead of posting another notice, and
+  so the Hub and the phone see it as a soft-styled read-only notice. Because
+  remote ends have no wake controls, wake notices name the owning machine's
+  panel for **Wake now** / 『再试』 actions. Per room and session it is posted
+  once; a later hold updates its count instead of posting another notice, and
   **Wake now** clears the record when that room's queue empties.
 - The panel's **Wake now** button shows its receipt inline next to the queue: it
   changes to 唤醒中… with `aria-busy`, waits at most **20 seconds** for an

@@ -165,6 +165,25 @@ type RemoteNode = {
   lastSeq?: number;
 };
 type RemoteMember = { handle: string; joinedAt: number; runtime: string; runtimeAt?: number };
+type RemoteQuotaLevel = 'ok' | 'warn' | 'full' | 'host-limit';
+type RemoteQuotaPool = { used: number; limit: number };
+type RemoteQuotaSummary = {
+  asOf: number;
+  warnPercent: number;
+  level: RemoteQuotaLevel;
+  overallLevel: RemoteQuotaLevel;
+  hostPrompt: { used: number; limit: number; windowMs: number; nextAt: number | null; resetAt: number | null; limited: boolean };
+  pools: { agent: RemoteQuotaPool; human: RemoteQuotaPool; force: RemoteQuotaPool; total: RemoteQuotaPool };
+  room: { agent: RemoteQuotaPool; queued: { mentions: number; nextAt: number | null; hostLimited: boolean } };
+  queued: { mentions: number; nextAt: number | null; hostLimited: boolean };
+};
+type RemoteLeaderStatus = {
+  handle: string;
+  state: 'reported' | 'unknown';
+  kind: 'done' | 'waiting' | 'needs-decision' | 'blocked' | 'failed' | 'other' | 'unknown';
+  label: string;
+  at: number | null;
+};
 type RemoteRoom = {
   nodeId: string;
   syncEnabled: boolean;
@@ -180,6 +199,8 @@ type RemoteRoom = {
   ticketCount: number;
   lastMessage: RoomMessage | null;
   updatedAt: number;
+  quota?: RemoteQuotaSummary;
+  leaderStatus?: RemoteLeaderStatus;
 };
 type RemoteDoc = {
   id: string;
@@ -431,6 +452,7 @@ const remoteRoomPaneEl = $<HTMLDivElement>('#remote-room-panel');
 const remoteBackBtn = $<HTMLButtonElement>('#remote-back');
 const remoteRoomNameEl = $<HTMLSpanElement>('#remote-room-name');
 const remoteRoomMetaEl = $<HTMLSpanElement>('#remote-room-meta');
+const remoteRoomSignalsEl = $<HTMLDivElement>('#remote-room-signals');
 const remoteRoomRefreshBtn = $<HTMLButtonElement>('#remote-room-refresh');
 const remoteRoomPurgeBtn = $<HTMLButtonElement>('#remote-room-purge');
 const remoteReceiptEl = $<HTMLDivElement>('#remote-receipt');
@@ -6555,6 +6577,7 @@ function renderRemoteRoom(): void {
   const room = detail.room;
   remoteRoomNameEl.textContent = `#${room.name}`;
   remoteRoomMetaEl.textContent = `${remotePlaceLabel(room)} · ${room.members.length} 成员 · ${room.syncEnabled ? '可写' : '只读'}`;
+  renderRemoteSignals(room);
   remoteTicketCountEl.textContent = room.ticketCount ? String(room.ticketCount) : '';
   remoteDocCountEl.textContent = room.docCount ? String(room.docCount) : '';
   remoteApprovalCountEl.textContent = String(remoteApprovals.filter((entry) => entry.status === 'pending').length || '');
@@ -6575,14 +6598,85 @@ function renderRemoteRoom(): void {
   renderRemoteApprovals();
 }
 
+function remoteSignalChip(label: string, text: string, tone: string): HTMLSpanElement {
+  const chip = document.createElement('span');
+  chip.className = 'remote-signal';
+  chip.dataset.tone = tone;
+  chip.setAttribute('role', 'status');
+  const strong = document.createElement('strong');
+  strong.textContent = label;
+  chip.append(strong, document.createTextNode(` ${text}`));
+  return chip;
+}
+
+function renderRemoteSignals(room: RemoteRoom): void {
+  const nodes: HTMLElement[] = [];
+  const quota = room.quota;
+  if (quota && typeof quota === 'object') {
+    const roomQueued = Number(quota.room?.queued?.mentions) || 0;
+    const totalQueued = Number(quota.queued?.mentions) || 0;
+    let state = 'ok';
+    if (quota.hostPrompt?.limited || quota.overallLevel === 'host-limit' || quota.level === 'host-limit') state = 'host-limit';
+    else if (quota.level === 'full' || quota.overallLevel === 'full') state = 'full';
+    else if (roomQueued > 0 || totalQueued > 0) state = 'queued';
+    else if (quota.level === 'warn' || quota.overallLevel === 'warn') state = 'warn';
+    const tone = state === 'ok' ? 'ok' : state === 'full' || state === 'host-limit' ? 'error' : 'warn';
+    const stateLabel = state === 'ok' ? '正常'
+      : state === 'warn' ? '预警'
+        : state === 'full' ? '已满'
+          : state === 'host-limit' ? '唤醒额度已满（限流）'
+            : `${roomQueued || totalQueued} 条排队`;
+    const host = quota.hostPrompt;
+    const roomAgent = quota.room?.agent;
+    const agent = quota.pools?.agent;
+    const detail = `宿主 ${Number(host?.used) || 0}/${Number(host?.limit) || 0}`
+      + ` · 本房 ${Number(roomAgent?.used) || 0}/${Number(roomAgent?.limit) || 0}`
+      + ` · 全局 agent ${Number(agent?.used) || 0}/${Number(agent?.limit) || 0}`
+      + ((roomQueued || totalQueued) ? ` · 排队 ${roomQueued || totalQueued}` : '');
+    const chip = remoteSignalChip('唤醒额度', `${stateLabel} · ${detail}`, tone);
+    chip.classList.add('quota-signal');
+    chip.dataset.signal = 'quota';
+    chip.dataset.state = state;
+    chip.title = '只读唤醒额度摘要，来自所属机器同步';
+    nodes.push(chip);
+  } else {
+    const chip = remoteSignalChip('唤醒额度', '未同步', 'neutral');
+    chip.classList.add('quota-signal');
+    chip.dataset.signal = 'quota';
+    chip.dataset.state = 'unknown';
+    chip.title = '该机器尚未同步唤醒额度摘要（旧节点或同步暂停）';
+    nodes.push(chip);
+  }
+  const leader = room.leaderStatus && typeof room.leaderStatus === 'object'
+    ? room.leaderStatus
+    : (room.leadHandle ? { handle: room.leadHandle, state: 'unknown', kind: 'unknown', label: '', at: null } : null);
+  if (leader) {
+    const reported = leader.state === 'reported';
+    const kind = reported ? leader.kind : 'unknown';
+    const tone = kind === 'done' ? 'ok'
+      : kind === 'waiting' ? 'info'
+        : kind === 'needs-decision' ? 'warn'
+          : kind === 'blocked' || kind === 'failed' ? 'error' : 'neutral';
+    const chip = remoteSignalChip('负责人', `@${leader.handle || ''} · ${reported ? leader.label : '状态未知'}`, tone);
+    chip.classList.add('leader-signal');
+    chip.dataset.signal = 'leader';
+    chip.dataset.state = reported ? 'reported' : 'unknown';
+    chip.dataset.kind = kind;
+    chip.title = `只读负责人工作状态摘要（#25 状态行）${reported && leader.at ? ` · ${formatWhen(leader.at)}` : ''}`;
+    nodes.push(chip);
+  }
+  remoteRoomSignalsEl.replaceChildren(...nodes);
+}
+
 function remoteMessageRow(message: RoomMessage): HTMLElement {
   const row = document.createElement('div');
-  row.className = 'remote-message';
+  const isNotice = message.author.kind === 'system' && message.notice === true;
+  row.className = isNotice ? 'remote-message notice' : 'remote-message';
   const head = document.createElement('div');
   head.className = 'remote-message-head';
   const author = document.createElement('span');
   author.className = 'remote-message-author';
-  author.textContent = message.author.kind === 'system' ? 'system' : `@${message.author.handle}`;
+  author.textContent = isNotice ? '系统通知' : (message.author.kind === 'system' ? 'system' : `@${message.author.handle}`);
   const time = document.createElement('span');
   time.textContent = formatWhen(message.ts);
   head.append(author, time);
@@ -6622,14 +6716,26 @@ function remoteMessageRow(message: RoomMessage): HTMLElement {
 function renderRemoteMessages(): void {
   const detail = remoteDetail;
   if (!detail) return;
-  const nodes = detail.messages.slice(-200).map(remoteMessageRow);
-  if (!nodes.length) {
+  const messages = detail.messages.slice(-200);
+  const total = Math.max(0, Number(detail.room.messageCount) || 0);
+  const nodes: HTMLElement[] = [];
+  if (total > messages.length) {
+    const hint = document.createElement('div');
+    hint.className = 'remote-truncated-hint';
+    hint.id = 'remote-messages-truncated';
+    hint.setAttribute('role', 'status');
+    hint.textContent = `仅显示最近 ${messages.length} 条，共 ${total} 条消息；更早的消息保留在所属机器上。`;
+    nodes.push(hint);
+  }
+  if (!messages.length) {
     const empty = document.createElement('div');
     empty.className = 'remote-empty';
     empty.textContent = 'Hub 上还没有这个房间的消息。';
-    remoteMessagesEl.replaceChildren(empty);
+    nodes.push(empty);
+    remoteMessagesEl.replaceChildren(...nodes);
     return;
   }
+  nodes.push(...messages.map(remoteMessageRow));
   remoteMessagesEl.replaceChildren(...nodes);
   remoteMessagesEl.scrollTop = remoteMessagesEl.scrollHeight;
 }
