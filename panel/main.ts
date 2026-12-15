@@ -1,11 +1,21 @@
 import { connectHost, type GuestSessionRecord } from '@openchamber/sdk';
 import { applyHostReady } from '@openchamber/sdk/ui';
 import {
+  HOST_LIMIT_SETTLE_NEXT,
   aggregateWakeEntries,
   findLatestStatusLine,
+  hostLimitBannerText,
+  hostLimitReasonText,
+  hostLimitSettleText,
+  normalizeHostLimit,
   resolveMemberStatus,
   wakeBannerText,
+  wakeFailedBannerText,
   wakeRetryLabel,
+  wakeSkippedPoolBudgetText,
+  wakeSkippedRecipientLimitText,
+  wakeSkippedRoomBudgetText,
+  wakeUnconfirmedBannerText,
   type MemberStatus,
   type ParsedStatusLine,
   type SessionLoadState,
@@ -204,6 +214,47 @@ type WakePending = {
   system?: boolean;
   event?: string | null;
   eventId?: string | null;
+  // Persisted by the service since T2; older builds omit it and the panel
+  // falls back to the live wake-skipped cache.
+  reason?: string | null;
+  queuedAt?: number | null;
+};
+type HostPromptView = {
+  used: number;
+  limit: number;
+  windowMs?: number;
+  nextAt?: number | null;
+  resetAt?: number | null;
+  limited?: boolean;
+  observedLimitAt?: number | null;
+};
+type QuotaPool = { used: number; limit: number; remaining?: number; percent?: number; full?: boolean };
+type QuotaSnapshot = {
+  asOf?: number;
+  warnPercent?: number;
+  hostPrompt?: HostPromptView;
+  pools?: {
+    agent?: QuotaPool;
+    human?: QuotaPool;
+    force?: QuotaPool;
+    total?: { used: number; limit: number };
+  };
+  rooms?: Record<string, {
+    roomId?: string;
+    agent?: QuotaPool;
+    queued?: { mentions?: number; nextAt?: number | null; reasons?: string[] };
+    level?: 'ok' | 'warn' | 'full' | 'host-limit';
+  }>;
+  overallLevel?: 'ok' | 'warn' | 'full' | 'host-limit';
+  queued?: { mentions?: number; nextAt?: number | null; hostLimited?: boolean };
+  guidance?: { level?: string; text?: string | null };
+};
+type WakeLimitsView = {
+  agentLimit?: number;
+  roomLimit?: number;
+  hostPromptLimit?: number;
+  hostPromptWindowMs?: number;
+  quotaWarnPercent?: number;
 };
 type WakeView = {
   limit: number;
@@ -215,6 +266,10 @@ type WakeView = {
   force: { used: number; limit: number };
   total: { used: number; limit: number };
   pending: WakePending[];
+  hostPrompt?: HostPromptView | null;
+  quota?: QuotaSnapshot | null;
+  limits?: WakeLimitsView | null;
+  agentRooms?: { limit: number; used: Record<string, number> } | null;
 };
 type StateAnswer = {
   rooms: Room[];
@@ -781,7 +836,7 @@ const WAKE_NOW_TIMEOUT_MS = 20_000;
 const WAKE_RECEIPT_TIMEOUT_S = 12;
 const WAKE_SUCCESS_TTL_MS = 10_000;
 const WAKE_FEEDBACK_TTL_MS = 45_000;
-const WAKE_FAILURE_NEXT = '点右上「Wake now」重试；连续失败请联系服务管理员检查 rooms 服务日志。';
+const WAKE_FAILURE_NEXT = '点唤醒条的 Wake now 重试；若仍失败请联系服务管理员检查 rooms 服务日志。';
 
 class WakeNowTimeoutError extends Error {
   readonly code = 'WAKE_UI_TIMEOUT';
@@ -852,10 +907,32 @@ function pruneWakeReasons(): void {
   }
 }
 
-function wakeReasonFor(roomId: string, sessionId: string, _entry: WakePending): string | null {
-  // /state wake.pending has no reason field. We only know why the service
-  // queued a mention from its live wake-skipped event; after a reload the
-  // reason is unknown and the card says "其他" instead of guessing.
+function hostPromptView(): HostPromptView | null {
+  const wake = state?.wake;
+  if (!wake) return null;
+  const quota = wake.quota?.hostPrompt;
+  const live = wake.hostPrompt;
+  const limit = normalizeHostLimit(quota?.limit ?? live?.limit ?? wake.limits?.hostPromptLimit);
+  const rawUsed = Number(quota?.used ?? live?.used ?? 0);
+  return {
+    used: Number.isFinite(rawUsed) && rawUsed > 0 ? rawUsed : 0,
+    limit,
+    windowMs: quota?.windowMs ?? live?.windowMs,
+    nextAt: quota?.nextAt ?? live?.nextAt ?? null,
+    resetAt: quota?.resetAt ?? live?.resetAt ?? null,
+    limited: quota?.limited ?? live?.limited ?? false,
+    observedLimitAt: quota?.observedLimitAt ?? live?.observedLimitAt ?? null,
+  };
+}
+
+function hostPromptLimit(): number {
+  return hostPromptView()?.limit ?? normalizeHostLimit(0);
+}
+
+function wakeReasonFor(roomId: string, sessionId: string, entry: WakePending): string | null {
+  // T2 persists the reason on each pending row; for older state files the live
+  // wake-skipped event cache is the only source. Never guess.
+  if (typeof entry?.reason === 'string' && entry.reason) return entry.reason;
   const cached = wakeReasonByKey.get(`${roomId}|${sessionId}`);
   if (cached && Date.now() - cached.at < WAKE_REASON_TTL_MS) return cached.reason;
   return null;
@@ -865,6 +942,7 @@ function recordWakeReason(payload: {
   reason?: unknown;
   kind?: unknown;
   resetAt?: unknown;
+  nextAt?: unknown;
   rooms?: unknown;
   sessions?: unknown;
   roomId?: unknown;
@@ -872,7 +950,7 @@ function recordWakeReason(payload: {
 } | null): void {
   const reason = typeof payload?.reason === 'string' ? payload.reason : '';
   if (!reason) return;
-  const resetAt = Number(payload?.resetAt);
+  const resetAt = Number(payload?.nextAt ?? payload?.resetAt);
   const rooms = Array.isArray(payload?.rooms)
     ? payload.rooms.filter((value): value is string => typeof value === 'string' && Boolean(value))
     : typeof payload?.roomId === 'string' && payload.roomId
@@ -923,11 +1001,13 @@ function wakeEntryLabel(entry: WakePending): string {
 
 function wakeReasonText(reason?: string | null): string {
   switch (reason) {
+    case 'host-limit': return hostLimitReasonText(hostPromptLimit());
     case 'agent-budget': return 'agent 唤醒池已满';
     case 'human-budget': return 'human 唤醒池已满';
     case 'force-budget': return 'force 唤醒池已满';
+    case 'room-budget': return '本房额度已满';
     case 'recipient-limit': return '目标的待唤醒提及超过上限';
-    case 'send-failed': return '宿主拒绝或未能投递唤醒提示';
+    case 'send-failed': return '宿主未接受或未能投递唤醒提示';
     case 'in-flight': return '该会话已有一条唤醒提示正在发送';
     case 'unconfirmed': return `宿主已接受提示，但目标 ${WAKE_RECEIPT_TIMEOUT_S} 秒内没有启动`;
     case 'nothing-pending': return '没有待唤醒的提及';
@@ -970,7 +1050,7 @@ function wakeFailureCategory(error: unknown): string {
   const status = Number((error as { status?: unknown } | null)?.status);
   if (Number.isFinite(status) && status >= 400) return String(status);
   if (code === 'WAKE_UI_TIMEOUT' || code === 'HOST_TIMEOUT') return '超时';
-  if (typeof code === 'string' && code) return '宿主拒绝';
+  if (typeof code === 'string' && code) return '宿主未接受';
   return '';
 }
 
@@ -1172,8 +1252,26 @@ type WakeNowAnswer = {
   queued?: number;
   reason?: string | null;
   resetAt?: number;
+  nextAt?: number | null;
+  hostPrompt?: { used?: number; limit?: number } | null;
   message?: string | null;
 };
+
+function hostLimitAnswerNumbers(answer?: WakeNowAnswer | null): { used: number; limit: number; nextAt: number | null } {
+  const current = hostPromptView();
+  const answerHost = answer?.hostPrompt;
+  const rawUsed = Number(answerHost?.used ?? current?.used ?? 0);
+  const rawLimit = Number(answerHost?.limit ?? current?.limit ?? 0);
+  const answerNext = Number(answer?.nextAt ?? answer?.resetAt);
+  const nextAt = Number.isFinite(answerNext) && answerNext > 0
+    ? answerNext
+    : (current?.nextAt ?? current?.resetAt ?? null);
+  return {
+    used: Number.isFinite(rawUsed) && rawUsed > 0 ? rawUsed : 0,
+    limit: Number.isFinite(rawLimit) && rawLimit > 0 ? rawLimit : 0,
+    nextAt: typeof nextAt === 'number' && Number.isFinite(nextAt) && nextAt > 0 ? nextAt : null,
+  };
+}
 
 function settleWakeAnswer(
   roomId: string,
@@ -1200,6 +1298,24 @@ function settleWakeAnswer(
   }
   if (queued > 0) {
     const reason = answer.reason ?? null;
+    if (reason === 'host-limit') {
+      // Host rate limiting is a queue wait, not a delivery failure (M4 #13).
+      // The service already refunded the force slot and kept the pending rows.
+      const host = hostLimitAnswerNumbers(answer);
+      const when = host.nextAt ? formatWakeClock(host.nextAt) : '稍后';
+      recordWakeReason({ reason: 'host-limit', resetAt: host.nextAt ?? undefined, rooms: [roomId], sessions: [sessionId] });
+      setWakeFeedback({
+        roomId,
+        sessionId,
+        label,
+        phase: 'queued',
+        count: queued,
+        startedAt: Date.now(),
+        text: hostLimitSettleText(label, queued, host.used, host.limit, when),
+        next: HOST_LIMIT_SETTLE_NEXT,
+      });
+      return;
+    }
     if (reason === 'send-failed') {
       suppressWakeClearBanner.delete(roomId);
       const raw = [answer.reason, answer.message].filter((part) => part).join(' · ');
@@ -1210,9 +1326,22 @@ function settleWakeAnswer(
         phase: 'failed',
         count: queued,
         startedAt: Date.now(),
-        text: wakeFailureText(queued, '宿主拒绝'),
+        text: wakeFailureText(queued, '宿主未接受'),
         detail: raw ? sanitizeWakeDetail(raw) : undefined,
         next: WAKE_FAILURE_NEXT,
+      });
+      return;
+    }
+    if (reason === 'recipient-limit') {
+      setWakeFeedback({
+        roomId,
+        sessionId,
+        label,
+        phase: 'queued',
+        count: queued,
+        startedAt: Date.now(),
+        text: `超过单条消息的目标上限，${queued} 个提及未排队；请拆分消息或分别提及后重发。`,
+        next: '这不是已送达。',
       });
       return;
     }
@@ -1235,8 +1364,8 @@ function settleWakeAnswer(
         phase: 'queued',
         count: queued,
         startedAt: Date.now(),
-        text: `${label} 的 ${queued} 条提及仍在队列：${wakeReasonText(reason)}${reset ? `，${reset} 自动重试` : ''}。`,
-        next: '这不是已送达；稍后刷新再看，或再点一次 Wake now。',
+        text: `${label} 的 ${queued} 条提及仍在队列：${wakeReasonText(reason)}${reset ? `，最早 ${reset} 自动重试` : ''}。`,
+        next: '这不是已送达；稍后刷新队列查看结果。',
       });
     }
     return;
@@ -1361,6 +1490,7 @@ async function wakeRoomNow(entries: WakePending[], button: HTMLButtonElement): P
   let delivered = 0;
   let queued = 0;
   let unconfirmed = false;
+  let hostLimited: { used: number; limit: number; nextAt: number | null } | null = null;
   const failures: unknown[] = [];
   try {
     for (const entry of entries) {
@@ -1376,6 +1506,10 @@ async function wakeRoomNow(entries: WakePending[], button: HTMLButtonElement): P
         // A held-but-accepted prompt is not a failure. Keep it in its own
         // branch so the screen never mixes "失败" with "尚未确认".
         if (answer.reason === 'unconfirmed') unconfirmed = true;
+        if (answer.reason === 'host-limit') {
+          hostLimited = hostLimitAnswerNumbers(answer);
+          recordWakeReason({ reason: 'host-limit', resetAt: hostLimited.nextAt ?? undefined, rooms: [entry.roomId], sessions: [entry.sessionId] });
+        }
         // The route answers 200 with a reason when the host refused the send;
         // that is a failure, not a normal queue wait.
         if (answer.reason === 'send-failed') {
@@ -1396,9 +1530,21 @@ async function wakeRoomNow(entries: WakePending[], button: HTMLButtonElement): P
         phase: 'failed',
         count: total,
         startedAt: Date.now(),
-        text: wakeFailureText(queued, wakeFailureCategory(failures[0]) || '宿主拒绝'),
+        text: wakeFailureText(queued, wakeFailureCategory(failures[0]) || '宿主未接受'),
         detail: wakeErrorDetail(failures[0]),
         next: WAKE_FAILURE_NEXT,
+      });
+    } else if (hostLimited && queued > 0) {
+      const when = hostLimited.nextAt ? formatWakeClock(hostLimited.nextAt) : '稍后';
+      setWakeFeedback({
+        roomId,
+        sessionId: '*',
+        label,
+        phase: 'queued',
+        count: total,
+        startedAt: Date.now(),
+        text: hostLimitSettleText('', queued, hostLimited.used, hostLimited.limit, when).replace(/^ 的 /, ''),
+        next: HOST_LIMIT_SETTLE_NEXT,
       });
     } else if (unconfirmed && queued > 0) {
       setWakeFeedback({
@@ -1431,7 +1577,7 @@ async function wakeRoomNow(entries: WakePending[], button: HTMLButtonElement): P
         count: total,
         startedAt: Date.now(),
         text: `唤醒结束：${delivered} 条提及已送达，${queued} 条仍在队列（不是已送达）。`,
-        next: '稍后刷新队列，或再点一次 Wake now。',
+        next: '这不是已送达；稍后刷新队列查看结果。',
       });
     } else {
       setWakeFeedback({
@@ -1501,8 +1647,19 @@ function renderWake(): void {
   const runningHere = wakeAction?.roomId === room.id
     || wakeFeedback.get(room.id)?.phase === 'running';
   if (!runningHere) suppressWakeClearBanner.delete(room.id);
+  const hostPrompt = hostPromptView();
+  const entryReasons = entries.map((entry) => wakeReasonFor(room.id, entry.sessionId, entry));
+  const hostReason = entryReasons.includes('host-limit')
+    || (!entryReasons.some(Boolean) && Boolean(hostPrompt && hostPrompt.limited));
+  const primaryReason = hostReason
+    ? 'host-limit'
+    : entryReasons.find((reason) => reason === 'room-budget')
+      ?? entryReasons.find((reason) => reason && reason.endsWith('-budget'))
+      ?? entryReasons.find(Boolean)
+      ?? null;
+  const hostNext = hostPrompt?.nextAt ?? hostPrompt?.resetAt ?? 0;
   const nextAt = Math.min(...entries.map((entry) => (
-    entry.nextAt > 0 ? entry.nextAt : state?.wake.resetAt ?? Date.now()
+    entry.nextAt > 0 ? entry.nextAt : (hostReason && hostNext > 0 ? hostNext : state?.wake.resetAt ?? Date.now())
   )));
   const failed = entries.some((entry) => entry.failed);
   const held = entries.some((entry) => entry.held);
@@ -1518,11 +1675,12 @@ function renderWake(): void {
   wakeChipEl.classList.remove('hidden');
   const systemPrefix = systemCount > 0 ? `系统事件 ${systemCount} · ` : '';
   const retryLabel = wakeRetryLabel(held);
+  const reasonChip = primaryReason === 'host-limit' ? ' · 额度已满' : '';
   wakeChipEl.textContent = failed
     ? `${systemPrefix}${total} queued · retry failed`
     : held
       ? `${systemPrefix}${total} queued · 自动重发已暂停`
-      : `${systemPrefix}${total} queued · ${formatWakeClock(nextAt)}${pool ? ` · ${pool}` : ''}`;
+      : `${systemPrefix}${total} queued${reasonChip} · ${formatWakeClock(nextAt)}${pool ? ` · ${pool}` : ''}`;
   wakeChipEl.title = `${entries.length} 个会话的 ${total} 条提及在队列${
     systemCount > 0 ? `（含 ${systemCount} 条系统决策事件，直接走 force 池）` : ''
   }${
@@ -1532,7 +1690,9 @@ function renderWake(): void {
         : `（自动重试已用尽，点 ${retryLabel}）`
       : held
         ? '（宿主已接受上一次提示但目标未启动，自动重发已暂停；点再试（Wake now）重试）'
-        : ''
+        : primaryReason === 'host-limit'
+          ? '（唤醒额度已满（限流），排队不是已送达）'
+          : ''
   }`;
 
   wakeBannerEl.replaceChildren();
@@ -1547,6 +1707,10 @@ function renderWake(): void {
     pool,
     nextClock: formatWakeClock(nextAt),
     forceFullNote,
+    reason: primaryReason,
+    hostPrompt: primaryReason === 'host-limit' && hostPrompt
+      ? { used: hostPrompt.used, limit: hostPrompt.limit }
+      : null,
   })}${systemNote}`;
   const bannerButton = document.createElement('button');
   bannerButton.type = 'button';
@@ -1586,11 +1750,17 @@ function renderWake(): void {
     const who = document.createElement('b');
     who.textContent = wakeEntryLabel(entry);
     info.append(who);
+    const entryReason = wakeReasonFor(room.id, entry.sessionId, entry);
+    const queueNote = entryReason === 'host-limit'
+      ? `唤醒额度已满（限流） · 最早 ${formatWakeClock(entry.nextAt)} 自动重试`
+      : entry.nextAt > 0
+        ? `最早 ${formatWakeClock(entry.nextAt)} 自动重试`
+        : '等待自动重试';
     const detail = entry.failed
       ? ` · ${entry.count} 条 · 自动重试已用尽`
       : entry.held
         ? ` · ${entry.count} 条 · 自动重发已暂停`
-        : ` · ${entry.count} 条 · ${formatWakeClock(entry.nextAt)} 重试`;
+        : ` · ${entry.count} 条 · ${queueNote}`;
     info.append(document.createTextNode(detail));
     const button = document.createElement('button');
     button.type = 'button';
@@ -6909,6 +7079,8 @@ host.onServiceEvent(({ topic, data }) => {
       reason?: unknown;
       kind?: unknown;
       resetAt?: unknown;
+      nextAt?: unknown;
+      hostPrompt?: { used?: unknown; limit?: unknown } | null;
       queued?: unknown;
       rooms?: unknown;
       sessions?: unknown;
@@ -6916,14 +7088,25 @@ host.onServiceEvent(({ topic, data }) => {
       sessionId?: unknown;
     } | null;
     recordWakeReason(payload);
-    const resetAt = Number(payload?.resetAt);
-    const when = Number.isFinite(resetAt) ? formatWakeClock(resetAt) : '';
+    const rawReset = Number(payload?.nextAt ?? payload?.resetAt);
+    const resetAt = Number.isFinite(rawReset) && rawReset > 0 ? formatWakeClock(rawReset) : '';
+    const when = resetAt || '稍后';
     const queued = Number(payload?.queued) || 0;
-    if (payload?.reason === 'recipient-limit') {
-      showBanner(`这条消息的可唤醒目标超过 ${12} 个，${queued} 个目标未排队；房间 notice 已记录。`, 'warning');
+    const reason = typeof payload?.reason === 'string' ? payload.reason : '';
+    const pool = payload?.kind === 'human' ? 'human' : payload?.kind === 'force' ? 'force' : 'agent';
+    if (reason === 'host-limit') {
+      const live = hostPromptView();
+      const used = Number(payload?.hostPrompt?.used ?? live?.used ?? 0) || 0;
+      const limit = Number(payload?.hostPrompt?.limit ?? live?.limit ?? 0) || hostPromptLimit();
+      showBanner(hostLimitBannerText(queued, used, limit, when), 'warning');
+    } else if (reason === 'room-budget') {
+      showBanner(wakeSkippedRoomBudgetText(queued, when), 'warning');
+    } else if (reason === 'agent-budget' || reason === 'human-budget' || reason === 'force-budget') {
+      showBanner(wakeSkippedPoolBudgetText(pool, queued, when), 'warning');
+    } else if (reason === 'recipient-limit') {
+      showBanner(wakeSkippedRecipientLimitText(12, queued), 'warning');
     } else {
-      const pool = payload?.kind === 'human' ? 'human' : payload?.kind === 'force' ? 'force' : 'agent';
-      showBanner(`${pool} 池已满，${queued} 条提及已排队${when ? `到 ${when}` : ''}，不是已送达。`, 'warning');
+      showBanner(`${pool} 池已满，${queued} 条提及已排队${resetAt ? `到 ${resetAt}` : ''}，不是已送达。`, 'warning');
     }
     scheduleSync();
     return;
@@ -6931,25 +7114,19 @@ host.onServiceEvent(({ topic, data }) => {
   if (topic === 'wake-unconfirmed') {
     const payload = data as { queued?: unknown } | null;
     const queued = Number(payload?.queued) || 0;
-    showBanner(
-      `宿主已接受唤醒提示，但目标会话 ${WAKE_RECEIPT_TIMEOUT_S} 秒内没有启动；${queued} 条提及仍在队列，自动重发已暂停。房间 notice 已记录，点房间头部 Wake now 重试。`,
-      'warning',
-    );
+    showBanner(wakeUnconfirmedBannerText(queued, WAKE_RECEIPT_TIMEOUT_S), 'warning');
     scheduleSync();
     return;
   }
   if (topic === 'wake-failed') {
-    const payload = data as { message?: unknown; retrying?: unknown; manual?: unknown } | null;
+    const payload = data as { message?: unknown; retrying?: unknown; manual?: unknown; reason?: unknown } | null;
     if (payload?.manual === true) {
       // The click that asked for this wake already shows the failure inline.
       scheduleSync();
       return;
     }
-    const reason = payload?.message ? String(payload.message) : 'the session could not be reached';
-    const suffix = payload?.retrying === true
-      ? 'Retrying shortly; the message is still queued.'
-      : 'The message stays queued; open the wake chip and press Wake now.';
-    showBanner(`Could not wake an agent: ${reason}. ${suffix}`, 'warning');
+    const reason = payload?.message ? String(payload.message) : '目标会话未能连接';
+    showBanner(wakeFailedBannerText(reason, payload?.retrying === true), 'warning');
     scheduleSync();
   }
 });

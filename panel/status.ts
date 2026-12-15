@@ -76,6 +76,7 @@ export type WakePendingLike = {
   attempts?: number;
   failed?: boolean;
   held?: boolean;
+  reason?: string | null;
 };
 
 export type WakeStatusInput = {
@@ -322,11 +323,67 @@ export function normalizeActivity(activity: string | null | undefined): Activity
 }
 
 export function queueReasonLabel(reason?: string | null): string {
-  if (reason === 'room-budget') return '房间额度已满';
+  if (reason === 'host-limit') return '唤醒额度已满（限流）';
+  if (reason === 'room-budget') return '本房额度已满';
   if (reason === 'agent-budget' || reason === 'human-budget' || reason === 'force-budget') {
     return '全局唤醒池已满';
   }
   return '其他';
+}
+
+// Conservative fallback only when the service has not exposed its effective
+// limit yet. All copy takes the configured number as an argument so a limit of
+// 30 renders 30 everywhere instead of a hardcoded 60.
+export const FALLBACK_HOST_PROMPT_LIMIT = 60;
+
+export function normalizeHostLimit(hostLimit?: number | null): number {
+  const value = Number(hostLimit);
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : FALLBACK_HOST_PROMPT_LIMIT;
+}
+
+export function hostLimitReasonText(hostLimit: number): string {
+  return `唤醒额度已满（OpenChamber 每小时共享上限 ${normalizeHostLimit(hostLimit)} 次）`;
+}
+
+export function hostLimitBannerText(total: number, hostUsed: number, hostLimit: number, nextClock: string): string {
+  const limit = normalizeHostLimit(hostLimit);
+  const used = Math.max(0, Number(hostUsed) || 0);
+  return `唤醒额度 ${used}/${limit}（OpenChamber 每小时共享上限），${total} 条提及排队到 ${nextClock}，不是已送达。紧急事项可改为直接私聊对方负责人；非紧急等待自动重试。`;
+}
+
+export function hostLimitSettleText(
+  label: string,
+  queued: number,
+  hostUsed: number,
+  hostLimit: number,
+  whenClock: string,
+): string {
+  const limit = normalizeHostLimit(hostLimit);
+  const used = Math.max(0, Number(hostUsed) || 0);
+  const prefix = label ? `${label} 的 ` : '';
+  return `${prefix}${queued} 条提及仍在队列：唤醒额度已满（${used}/${limit}），最早 ${whenClock} 自动重试。`;
+}
+
+export const HOST_LIMIT_SETTLE_NEXT = '这不是已送达；紧急事项请改为直接私聊对方负责人，非紧急等待自动重试。';
+
+export function wakeFailedBannerText(reason: string, retrying: boolean): string {
+  return `唤醒未完成：${reason}。${retrying ? '稍后自动重试；提及仍在队列。' : '提及仍在队列；点唤醒条的 Wake now 重试。'}`;
+}
+
+export function wakeUnconfirmedBannerText(queued: number, timeoutS: number): string {
+  return `宿主已接受唤醒提示，但目标会话 ${timeoutS} 秒内没有启动；${queued} 条提及仍在队列，自动重发已暂停。房间 notice 已记录，点唤醒条的 Wake now 重试。`;
+}
+
+export function wakeSkippedRoomBudgetText(total: number, nextClock: string): string {
+  return `本房额度已满，${total} 条提及排队到 ${nextClock}，不是已送达。`;
+}
+
+export function wakeSkippedPoolBudgetText(pool: string, total: number, nextClock: string): string {
+  return `全局唤醒池已满（${pool} 池），${total} 条提及排队到 ${nextClock}，不是已送达。`;
+}
+
+export function wakeSkippedRecipientLimitText(totalTargets: number, queued: number): string {
+  return `这条消息的可唤醒目标超过 ${totalTargets} 个，${queued} 个目标未排队；房间 notice 已记录。`;
 }
 
 // The room wake banner has one retry action. Its button and any mention of it
@@ -341,6 +398,8 @@ export type WakeBannerInput = {
   pool?: string | null;
   nextClock?: string;
   forceFullNote?: string;
+  reason?: string | null;
+  hostPrompt?: { used: number; limit: number } | null;
 };
 
 export function wakeRetryLabel(held: boolean): '再试' | 'Wake now' {
@@ -354,8 +413,19 @@ export function wakeBannerText(input: WakeBannerInput): string {
     return `${input.total} 条提及唤醒失败，仍在队列，点 ${input.retryLabel} 重试。`;
   }
   if (input.held) return `${input.total} 条提及未确认`;
+  if (input.reason === 'host-limit' || input.hostPrompt) {
+    const host = input.hostPrompt;
+    return `${hostLimitBannerText(input.total, host?.used ?? 0, host?.limit ?? 0, input.nextClock ?? '稍后')}${forced}`;
+  }
+  if (input.reason === 'room-budget') {
+    return `${wakeSkippedRoomBudgetText(input.total, input.nextClock ?? '稍后')}${forced}`;
+  }
+  if (input.reason === 'agent-budget' || input.reason === 'human-budget' || input.reason === 'force-budget') {
+    const pool = input.pool || input.reason.replace(/-budget$/, '');
+    return `${wakeSkippedPoolBudgetText(pool, input.total, input.nextClock ?? '稍后')}${forced}`;
+  }
   if (input.pool) return `${input.pool} 池已满，${input.total} 条提及排队到 ${input.nextClock}。${forced}`;
-  return `${input.total} 条提及在唤醒队列，${input.nextClock} 重试。${forced}`;
+  return `${input.total} 条提及在唤醒队列，最早 ${input.nextClock} 自动重试。${forced}`;
 }
 
 export function aggregateWakeEntries(
@@ -570,11 +640,15 @@ export function resolveMemberStatus(input: MemberStatusInput): MemberStatus {
       };
     } else {
       wakeState = 'queued';
-      secondLine = joinRelative(`排队 ${wake.count}`, wake.oldestAt, input.now);
+      secondLine = joinRelative(
+        wake.reason === 'host-limit' ? '额度已满' : `排队 ${wake.count}`,
+        wake.oldestAt,
+        input.now,
+      );
       secondTone = 'warning';
       highlight = 'none';
       const retryText = wake.nextAt > 0
-        ? `预计 ${formatClock(wake.nextAt)} 自动重试`
+        ? `最早 ${formatClock(wake.nextAt)} 自动重试`
         : '等待自动重试';
       wakeBlock = {
         state: 'queued',

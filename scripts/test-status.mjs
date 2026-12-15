@@ -1,17 +1,26 @@
 import assert from 'node:assert/strict';
 
 import {
+  HOST_LIMIT_SETTLE_NEXT,
   aggregateWakeEntries,
   findLatestStatusLine,
   formatAbsolute,
   formatClock,
   formatRelativeTime,
+  hostLimitBannerText,
+  hostLimitReasonText,
+  hostLimitSettleText,
   normalizeActivity,
   parseStatusLine,
   queueReasonLabel,
   resolveMemberStatus,
   wakeBannerText,
+  wakeFailedBannerText,
   wakeRetryLabel,
+  wakeSkippedPoolBudgetText,
+  wakeSkippedRecipientLimitText,
+  wakeSkippedRoomBudgetText,
+  wakeUnconfirmedBannerText,
 } from '../panel/status.ts';
 
 let passed = 0;
@@ -412,7 +421,7 @@ test('held, queued and waking wake states have the specified copy and highlight'
   assert.equal(queued.secondTone, 'warning');
   assert.equal(queued.highlight, 'none');
   assert.equal(queued.wakeBlock.title, '唤醒排队 · 2 条提及');
-  assert.equal(queued.wakeBlock.detail, '房间额度已满 · 预计 12:30 自动重试');
+  assert.equal(queued.wakeBlock.detail, '本房额度已满 · 最早 12:30 自动重试');
   assert.equal(queued.wakeBlock.action, null);
 
   const queuedNoTime = status({
@@ -432,13 +441,17 @@ test('held, queued and waking wake states have the specified copy and highlight'
 });
 
 test('queueReasonLabel maps service wake-skipped reasons to zh-CN labels', () => {
-  assert.equal(queueReasonLabel('room-budget'), '房间额度已满');
+  assert.equal(queueReasonLabel('host-limit'), '唤醒额度已满（限流）');
+  assert.equal(queueReasonLabel('room-budget'), '本房额度已满');
   assert.equal(queueReasonLabel('agent-budget'), '全局唤醒池已满');
   assert.equal(queueReasonLabel('human-budget'), '全局唤醒池已满');
   assert.equal(queueReasonLabel('force-budget'), '全局唤醒池已满');
   assert.equal(queueReasonLabel('recipient-limit'), '其他');
   assert.equal(queueReasonLabel(null), '其他');
   assert.equal(queueReasonLabel('something-new'), '其他');
+  // The three queue causes must stay distinguishable, never all "池已满".
+  assert.notEqual(queueReasonLabel('host-limit'), queueReasonLabel('room-budget'));
+  assert.notEqual(queueReasonLabel('room-budget'), queueReasonLabel('agent-budget'));
 });
 
 test('wake banner retry label matches the button in failed, held, mixed and queued states', () => {
@@ -494,7 +507,146 @@ test('wake banner retry label matches the button in failed, held, mixed and queu
     nextClock: '12:30',
     forceFullNote: '',
   });
-  assert.equal(plainQueued, '1 条提及在唤醒队列，12:30 重试。');
+  assert.equal(plainQueued, '1 条提及在唤醒队列，最早 12:30 自动重试。');
+});
+
+test('host-limit banner, settle, skipped and failed copy follow the product copy table', () => {
+  assert.equal(
+    hostLimitReasonText(60),
+    '唤醒额度已满（OpenChamber 每小时共享上限 60 次）',
+  );
+  assert.equal(
+    hostLimitReasonText(30),
+    '唤醒额度已满（OpenChamber 每小时共享上限 30 次）',
+  );
+  assert.equal(
+    hostLimitBannerText(3, 57, 60, '12:30'),
+    '唤醒额度 57/60（OpenChamber 每小时共享上限），3 条提及排队到 12:30，不是已送达。紧急事项可改为直接私聊对方负责人；非紧急等待自动重试。',
+  );
+  assert.equal(
+    hostLimitBannerText(2, 28, 30, '13:05'),
+    '唤醒额度 28/30（OpenChamber 每小时共享上限），2 条提及排队到 13:05，不是已送达。紧急事项可改为直接私聊对方负责人；非紧急等待自动重试。',
+  );
+  assert.equal(
+    hostLimitSettleText('Dev', 2, 57, 60, '12:30'),
+    'Dev 的 2 条提及仍在队列：唤醒额度已满（57/60），最早 12:30 自动重试。',
+  );
+  assert.equal(
+    HOST_LIMIT_SETTLE_NEXT,
+    '这不是已送达；紧急事项请改为直接私聊对方负责人，非紧急等待自动重试。',
+  );
+  assert.equal(
+    wakeSkippedRoomBudgetText(4, '12:30'),
+    '本房额度已满，4 条提及排队到 12:30，不是已送达。',
+  );
+  assert.equal(
+    wakeSkippedPoolBudgetText('agent', 4, '12:30'),
+    '全局唤醒池已满（agent 池），4 条提及排队到 12:30，不是已送达。',
+  );
+  assert.equal(
+    wakeSkippedRecipientLimitText(12, 3),
+    '这条消息的可唤醒目标超过 12 个，3 个目标未排队；房间 notice 已记录。',
+  );
+  assert.equal(
+    wakeUnconfirmedBannerText(2, 12),
+    '宿主已接受唤醒提示，但目标会话 12 秒内没有启动；2 条提及仍在队列，自动重发已暂停。房间 notice 已记录，点唤醒条的 Wake now 重试。',
+  );
+  assert.equal(
+    wakeFailedBannerText('超时', true),
+    '唤醒未完成：超时。稍后自动重试；提及仍在队列。',
+  );
+  assert.equal(
+    wakeFailedBannerText('超时', false),
+    '唤醒未完成：超时。提及仍在队列；点唤醒条的 Wake now 重试。',
+  );
+
+  // Complement wording for the skipped banner branches in wakeBannerText.
+  assert.equal(
+    wakeBannerText({
+      total: 3,
+      failed: false,
+      held: false,
+      retryLabel: 'Wake now',
+      reason: 'host-limit',
+      hostPrompt: { used: 57, limit: 60 },
+      nextClock: '12:30',
+    }),
+    '唤醒额度 57/60（OpenChamber 每小时共享上限），3 条提及排队到 12:30，不是已送达。紧急事项可改为直接私聊对方负责人；非紧急等待自动重试。',
+  );
+  assert.equal(
+    wakeBannerText({
+      total: 2,
+      failed: false,
+      held: false,
+      retryLabel: 'Wake now',
+      reason: 'room-budget',
+      nextClock: '12:30',
+    }),
+    '本房额度已满，2 条提及排队到 12:30，不是已送达。',
+  );
+  assert.equal(
+    wakeBannerText({
+      total: 2,
+      failed: false,
+      held: false,
+      retryLabel: 'Wake now',
+      reason: 'agent-budget',
+      pool: 'agent 8/10',
+      nextClock: '12:30',
+    }),
+    '全局唤醒池已满（agent 8/10 池），2 条提及排队到 12:30，不是已送达。',
+  );
+});
+
+test('host-limit copy never contains banned wording, @handle or session ids and renders configured limits', () => {
+  const texts = [
+    hostLimitReasonText(30),
+    hostLimitBannerText(3, 28, 30, '12:30'),
+    hostLimitSettleText('Dev', 2, 28, 30, '12:30'),
+    HOST_LIMIT_SETTLE_NEXT,
+    wakeSkippedRoomBudgetText(2, '12:30'),
+    wakeSkippedPoolBudgetText('agent', 2, '12:30'),
+    wakeUnconfirmedBannerText(2, 12),
+    wakeFailedBannerText('超时', true),
+    wakeFailedBannerText('超时', false),
+  ];
+  const joined = texts.join('\n');
+  for (const banned of ['宿主拒绝', '重试 5 次', '唤醒失败（已重试 5 次）', '房间头部', '可立即唤醒', '可立即发送']) {
+    assert.equal(joined.includes(banned), false, `banned phrase present: ${banned}`);
+  }
+  assert.equal(texts[0].includes('30'), true);
+  assert.equal(texts[0].includes('60'), false);
+  assert.equal(texts[1].includes('28/30'), true);
+  assert.equal(texts[1].includes('60'), false);
+  assert.equal(texts[2].includes('28/30'), true);
+  assert.equal(joined.includes('ses_'), false);
+  // No parseable @handle / @额度 literals in new copy.
+  assert.equal(/@[a-zA-Z0-9]/.test(joined), false);
+});
+
+test('member card queued host-limit detail names the limit reason and next retry without failure tone', () => {
+  const queuedAt = new Date(2026, 11, 15, 12, 30, 0).getTime();
+  const result = status({
+    wake: {
+      count: 2,
+      oldestAt: NOW - 2 * 60_000,
+      nextAt: queuedAt,
+      failed: false,
+      held: false,
+      waking: false,
+      reason: 'host-limit',
+    },
+  });
+  assert.equal(result.wakeState, 'queued');
+  assert.equal(result.wakeBlock.state, 'queued');
+  assert.equal(result.wakeBlock.tone, 'warning');
+  assert.equal(result.wakeBlock.action, null);
+  assert.equal(result.wakeBlock.detail, '唤醒额度已满（限流） · 最早 12:30 自动重试');
+  assert.equal(result.secondLine.startsWith('额度已满'), true);
+  const card = `${result.secondLine} ${result.wakeBlock.title} ${result.wakeBlock.detail}`;
+  assert.equal(card.includes('失败'), false);
+  assert.equal(card.includes('宿主拒绝'), false);
+  assert.equal(card.includes('ses_'), false);
 });
 
 test('a notice message mentioning a wake count/完成 never becomes the live wake badge or conclusion', () => {
