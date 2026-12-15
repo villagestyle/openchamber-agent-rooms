@@ -4824,8 +4824,10 @@ function setupMentionAutocomplete(options: MentionAutocompleteOptions): MentionA
     if (!candidates.length) {
       listbox.classList.add('hidden');
       emptyEl.classList.remove('hidden');
+      emptyEl.textContent = '没有匹配的成员';
       listbox.setAttribute('aria-label', '成员候选，无匹配');
       textarea.setAttribute('aria-expanded', 'true');
+      textarea.setAttribute('aria-describedby', emptyEl.id);
       popup.classList.remove('hidden');
       updateActiveUi();
       positionPopup();
@@ -4833,6 +4835,7 @@ function setupMentionAutocomplete(options: MentionAutocompleteOptions): MentionA
     }
     listbox.classList.remove('hidden');
     emptyEl.classList.add('hidden');
+    textarea.removeAttribute('aria-describedby');
     candidates.forEach((candidate, index) => {
       const option = document.createElement('div');
       option.className = 'mention-option';
@@ -4896,6 +4899,7 @@ function setupMentionAutocomplete(options: MentionAutocompleteOptions): MentionA
     countEl.textContent = '';
     textarea.setAttribute('aria-expanded', 'false');
     textarea.removeAttribute('aria-activedescendant');
+    textarea.removeAttribute('aria-describedby');
   }
 
   function refresh(): void {

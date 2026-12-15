@@ -536,6 +536,8 @@ test('#44 UI wiring and CSS: combobox/listbox ARIA, 44px options, composition gu
   assert.match(main, /compositionend/);
   assert.match(main, /isComposing/);
   assert.match(main, /没有匹配的成员/);
+  assert.match(main, /setAttribute\('aria-describedby', emptyEl\.id\)/);
+  assert.match(main, /removeAttribute\('aria-describedby'\)/);
   assert.match(css, /\.mention-option\s*\{[^}]*min-height:\s*44px/s);
   assert.match(css, /\.mention-popup\s*\{[^}]*position:\s*fixed/s);
 });
