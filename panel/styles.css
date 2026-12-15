@@ -280,7 +280,21 @@ input:focus-visible {
   scrollbar-width: none;
   -ms-overflow-style: none;
   touch-action: pan-x;
+  overscroll-behavior-x: contain;
   -webkit-overflow-scrolling: touch;
+  cursor: grab;
+}
+
+.members.is-dragging {
+  cursor: grabbing;
+  scroll-snap-type: none;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.members.is-dragging .status-chip-main,
+.members.is-dragging .status-chip-at {
+  cursor: grabbing;
 }
 
 .members::-webkit-scrollbar {

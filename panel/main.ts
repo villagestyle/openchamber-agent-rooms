@@ -30,6 +30,7 @@ import {
   type WakePendingLike,
 } from './status';
 import { renderMarkdown } from '../shared/markdown-render';
+import { attachMemberStripPan } from './member-strip';
 import './styles.css';
 
 type Author = { kind: 'agent' | 'user' | 'system'; sessionId?: string; handle: string };
@@ -2735,7 +2736,6 @@ type StatusDetailState = { roomId: string; handle: string; sessionId: string };
 
 const chipRefs = new Map<string, ChipRef>();
 let statusDetail: StatusDetailState | null = null;
-let stripPointer: { x: number; y: number; scrollLeft: number } | null = null;
 let stripRoomId = '';
 
 const statusAppEl = $<HTMLDivElement>('.app');
@@ -2891,25 +2891,9 @@ statusDialogEl.addEventListener('keydown', (event) => {
   }
 });
 
-membersEl.addEventListener('pointerdown', (event) => {
-  stripPointer = { x: event.clientX, y: event.clientY, scrollLeft: membersEl.scrollLeft };
-}, true);
-membersEl.addEventListener('pointerup', () => {
-  window.setTimeout(() => { stripPointer = null; }, 0);
-}, true);
-membersEl.addEventListener('pointercancel', () => { stripPointer = null; }, true);
-membersEl.addEventListener('click', (event) => {
-  if (!stripPointer) return;
-  const pointer = stripPointer;
-  stripPointer = null;
-  const moved = Math.abs(event.clientX - pointer.x) > 8
-    || Math.abs(event.clientY - pointer.y) > 8
-    || Math.abs(membersEl.scrollLeft - pointer.scrollLeft) > 4;
-  if (moved) {
-    event.preventDefault();
-    event.stopPropagation();
-  }
-}, true);
+// Wheel-to-horizontal panning, mouse/pen drag panning (click suppression),
+// native touch pan-x and Tab focus reveal all live in one shared helper (#43).
+attachMemberStripPan(membersEl, { onScroll: updateStatusFade });
 membersEl.addEventListener('scroll', () => { updateStatusFade(); }, { passive: true });
 window.addEventListener('resize', () => {
   updateStatusFade();
