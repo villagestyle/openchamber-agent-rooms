@@ -577,12 +577,21 @@ try {
   const noticeMessage = await waitFor(async () => (await readRoomMessages(panelData))
     .find((message) => message.notice === true && message.text.startsWith('[系统优先唤醒排队]')
       && message.text.includes(eventId)), 8_000, 'the force-full system-event notice');
+  const retryClock = new Date(pendingState.wake.resetAt).toLocaleTimeString([], {
+    hour: '2-digit', minute: '2-digit', hour12: false,
+  });
   assert.ok(noticeMessage.text.includes('@product'), noticeMessage.text);
   assert.ok(noticeMessage.text.includes('Ticket 指派'), noticeMessage.text);
-  assert.ok(noticeMessage.text.includes('force 池 10/10 已满'), noticeMessage.text);
+  assert.ok(
+    noticeMessage.text.includes(`（事件 ${eventId}）待送达：force 池 10/10 已满，${retryClock} 自动重试；重置后点面板「Wake now」可继续发送。`),
+    noticeMessage.text,
+  );
+  assert.ok(!noticeMessage.text.includes('） 待送达'), noticeMessage.text);
   assert.ok(noticeMessage.text.includes('自动重试'), noticeMessage.text);
   assert.ok(/\d{2}:\d{2}/.test(noticeMessage.text), noticeMessage.text);
   assert.ok(noticeMessage.text.includes('Wake now'), noticeMessage.text);
+  assert.ok(!noticeMessage.text.includes('可立即发送') && !noticeMessage.text.includes('可立即唤醒'), noticeMessage.text);
+  assert.ok(!noticeMessage.text.includes('房间头部'), noticeMessage.text);
   assert.equal(noticeMessage.notice, true);
   assert.equal(noticeMessage.silent, true);
   assert.deepEqual(noticeMessage.mentions, []);
@@ -628,6 +637,9 @@ try {
     ticketId: ticket.id,
     ticketVersion: ticket.version,
     noticeText: noticeMessage.text,
+    retryAt: pendingState.wake.resetAt,
+    retryClock,
+    buttonDisabled: null,
     unreadMark: unreadMark.input.mark.text,
     state: wakeSummary(pendingState.wake),
     screenshots: {},
@@ -649,6 +661,7 @@ try {
     assert.equal(view.wakeBanner.visible, true, `wake banner hidden at ${width}`);
     assert.ok(view.wakeBanner.inViewport, `wake banner outside viewport at ${width}`);
     assert.ok(view.wakeBanner.text.includes('force 10/10 池已满'), view.wakeBanner.text);
+    assert.ok(view.wakeBanner.text.includes('重置后才能 Wake now'), view.wakeBanner.text);
     assert.ok(view.wakeBanner.text.includes('系统决策事件 1 条'), view.wakeBanner.text);
     assert.equal(view.wakeBanner.buttonDisabled, true, `banner Wake now must be disabled at force 10/10 (${width})`);
     assert.equal(view.wakePanel.visible, true, `wake panel hidden at ${width}`);
@@ -664,8 +677,20 @@ try {
     assert.ok(view.notice.text.startsWith('[系统优先唤醒排队]'), view.notice.text);
     assert.ok(view.notice.text.includes('@product'), view.notice.text);
     assert.ok(view.notice.text.includes(eventId), view.notice.text);
-    assert.ok(view.notice.text.includes('force 池 10/10 已满'), view.notice.text);
+    assert.ok(
+      view.notice.text.includes(`待送达：force 池 10/10 已满，${retryClock} 自动重试；重置后点面板「Wake now」可继续发送。`),
+      view.notice.text,
+    );
+    assert.ok(!view.notice.text.includes('） 待送达'), view.notice.text);
     assert.ok(view.notice.text.includes('Wake now'), view.notice.text);
+    assert.ok(!view.notice.text.includes('可立即发送') && !view.notice.text.includes('可立即唤醒'), view.notice.text);
+    assert.ok(!view.notice.text.includes('房间头部'), view.notice.text);
+    panelEvidence.buttonDisabled = {
+      banner: view.wakeBanner.buttonDisabled === true,
+      queueRow: view.wakeButton?.disabled === true,
+    };
+    assert.equal(panelEvidence.buttonDisabled.banner, true, `banner button state at ${width}`);
+    assert.equal(panelEvidence.buttonDisabled.queueRow, true, `queue row button state at ${width}`);
 
     const png = await shot(panelCdp, `system-wake-forcefull-${width}x900.png`);
     assert.deepEqual([png.width, png.height], [width, 900], `${width} PNG size`);
@@ -732,6 +757,18 @@ try {
     .find((message) => message.notice === true && message.text.startsWith('[系统优先唤醒排队]')
       && message.text.includes(hubEventId)), 8_000, 'the node force-full notice');
   assert.ok(nodeNotice.text.includes('@product'), nodeNotice.text);
+  const hubStateBefore = await serviceFetch(HUB_SERVICE_PORT, 'GET', '/state');
+  const hubRetryAt = hubStateBefore.json?.wake?.resetAt;
+  assert.ok(Number.isFinite(hubRetryAt), 'hub node state must expose retryAt/resetAt');
+  const hubRetryClock = new Date(hubRetryAt).toLocaleTimeString([], {
+    hour: '2-digit', minute: '2-digit', hour12: false,
+  });
+  assert.ok(
+    nodeNotice.text.includes(`（事件 ${hubEventId}）待送达：force 池 10/10 已满，${hubRetryClock} 自动重试；重置后点面板「Wake now」可继续发送。`),
+    nodeNotice.text,
+  );
+  assert.ok(!nodeNotice.text.includes('可立即发送') && !nodeNotice.text.includes('可立即唤醒'), nodeNotice.text);
+  assert.ok(!nodeNotice.text.includes('房间头部'), nodeNotice.text);
 
   const hubDetail = await waitFor(async () => {
     const answer = await hubAdmin('GET', `/v1/admin/rooms/${encodeURIComponent(nodeId)}/${encodeURIComponent(ROOM_ID)}`);
@@ -859,8 +896,13 @@ try {
   assert.ok(hubMetrics.notice.text.startsWith('[系统优先唤醒排队]'), hubMetrics.notice.text);
   assert.ok(hubMetrics.notice.text.includes('@product'), hubMetrics.notice.text);
   assert.ok(hubMetrics.notice.text.includes(hubEventId), hubMetrics.notice.text);
-  assert.ok(hubMetrics.notice.text.includes('force 池 10/10 已满'), hubMetrics.notice.text);
+  assert.ok(
+    hubMetrics.notice.text.includes(`待送达：force 池 10/10 已满，${hubRetryClock} 自动重试；重置后点面板「Wake now」可继续发送。`),
+    hubMetrics.notice.text,
+  );
   assert.ok(hubMetrics.notice.text.includes('Wake now'), hubMetrics.notice.text);
+  assert.ok(!hubMetrics.notice.text.includes('可立即发送') && !hubMetrics.notice.text.includes('可立即唤醒'), hubMetrics.notice.text);
+  assert.ok(!hubMetrics.notice.text.includes('房间头部'), hubMetrics.notice.text);
 
   const hubPng = await shot(hubCdp, 'system-wake-hub-390x844.png');
   assert.deepEqual([hubPng.width, hubPng.height], [390, 844], 'Hub PNG size');
@@ -872,6 +914,8 @@ try {
     hubRoomMessageCount: hubDetail.messages.length,
     hubRoomTicketSync: Boolean(hubDetail.room),
     eventId: hubEventId,
+    retryAt: hubRetryAt,
+    retryClock: hubRetryClock,
     noticeText: nodeNotice.text,
     screenshot: hubPng,
     metrics: hubMetrics,

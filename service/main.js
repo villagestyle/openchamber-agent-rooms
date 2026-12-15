@@ -2721,7 +2721,7 @@ function noticeText(input) {
     }
     const when2 = formatNoticeClock(input.retryAt ?? budgetView().resetAt);
     const view2 = budgetView();
-    return `${prefix} \u5F85\u9001\u8FBE\uFF1Aforce \u6C60 ${view2.force.used}/${view2.force.limit} \u5DF2\u6EE1\uFF0C${when2} \u81EA\u52A8\u91CD\u8BD5\uFF1B\u70B9\u623F\u95F4\u5934\u90E8\u300CWake now\u300D\u53EF\u7ACB\u5373\u53D1\u9001\u3002`;
+    return `${prefix}\u5F85\u9001\u8FBE\uFF1Aforce \u6C60 ${view2.force.used}/${view2.force.limit} \u5DF2\u6EE1\uFF0C${when2} \u81EA\u52A8\u91CD\u8BD5\uFF1B\u91CD\u7F6E\u540E\u70B9\u9762\u677F\u300CWake now\u300D\u53EF\u7EE7\u7EED\u53D1\u9001\u3002`;
   }
   if (input.reason === "recipient-limit") {
     return `[\u5524\u9192\u6392\u961F] \u8D85\u8FC7\u5355\u6761\u6D88\u606F ${MAX_WAKE_TARGETS} \u4E2A\u5524\u9192\u76EE\u6807\u7684\u4E0A\u9650\uFF1A${who} \u7B49 ${input.queued} \u4E2A\u63D0\u53CA\u672A\u6392\u961F\u3002\u8BF7\u5728\u9762\u677F\u623F\u95F4\u5934\u90E8\u70B9\u300CWake now\u300D\uFF0C\u6216\u5206\u522B\u5728\u623F\u95F4\u91CC\u63D0\u53CA\u76EE\u6807\u3002`;
@@ -2736,7 +2736,7 @@ function noticeText(input) {
   }
   const view = budgetView();
   const pool = view[input.pool];
-  return `[\u5524\u9192\u6392\u961F] ${who} \u6709 ${input.queued} \u6761\u63D0\u53CA\u6392\u961F\uFF1A${POOL_LABEL[input.pool]} \u6C60 ${pool.used}/${pool.limit} \u5DF2\u6EE1\uFF0C${when} \u81EA\u52A8\u91CD\u8BD5\u3002\u6253\u5F00\u9762\u677F\u623F\u95F4\u5934\u90E8\u70B9\u300CWake now\u300D\u53EF\u7ACB\u5373\u5524\u9192\u3002`;
+  return `[\u5524\u9192\u6392\u961F] ${who} \u6709 ${input.queued} \u6761\u63D0\u53CA\u6392\u961F\uFF1A${POOL_LABEL[input.pool]} \u6C60 ${pool.used}/${pool.limit} \u5DF2\u6EE1\uFF0C${when} \u81EA\u52A8\u91CD\u8BD5\u3002${input.pool === "force" ? "\u91CD\u7F6E\u540E\u70B9\u9762\u677F\u300CWake now\u300D\u53EF\u7EE7\u7EED\u53D1\u9001\u3002" : "\u6253\u5F00\u9762\u677F\u623F\u95F4\u5934\u90E8\u70B9\u300CWake now\u300D\u53EF\u7ACB\u5373\u5524\u9192\u3002"}`;
 }
 async function queueNotice(input) {
   const now = Date.now();

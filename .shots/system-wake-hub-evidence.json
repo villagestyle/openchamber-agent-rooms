@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-15T02:14:28.048Z",
+  "generatedAt": "2026-12-15T02:35:26.531Z",
   "flow": "local Hub temp instance + temp data dir + temp node service; node room remote=true, force 10/10",
   "nodeConfig": {
     "enableTicketWrites": false,
@@ -7,11 +7,13 @@
   },
   "hubRoomMessageCount": 3,
   "hubRoomTicketSync": true,
-  "eventId": "ticket:t_mxo2j0vj_e872b5:v1:assigned",
-  "noticeText": "[系统优先唤醒排队] Ticket 指派 → @product（事件 ticket:t_mxo2j0vj_e872b5:v1:assigned） 待送达：force 池 10/10 已满，11:14 自动重试；点房间头部「Wake now」可立即发送。",
+  "eventId": "ticket:t_mxo39zut_8afe32:v1:assigned",
+  "retryAt": 1797305720006,
+  "retryClock": "11:35",
+  "noticeText": "[系统优先唤醒排队] Ticket 指派 → @product（事件 ticket:t_mxo39zut_8afe32:v1:assigned）待送达：force 池 10/10 已满，11:35 自动重试；重置后点面板「Wake now」可继续发送。",
   "screenshot": {
     "file": "C:\\Users\\Administrator\\work\\ar-020-system-wake\\.shots\\system-wake-hub-390x844.png",
-    "bytes": 43365,
+    "bytes": 43498,
     "width": 390,
     "height": 844
   },
@@ -46,7 +48,7 @@
     },
     "notice": {
       "visible": true,
-      "text": "[系统优先唤醒排队] Ticket 指派 → @product（事件 ticket:t_mxo2j0vj_e872b5:v1:assigned） 待送达：force 池 10/10 已满，11:14 自动重试；点房间头部「Wake now」可立即发送。just now",
+      "text": "[系统优先唤醒排队] Ticket 指派 → @product（事件 ticket:t_mxo39zut_8afe32:v1:assigned）待送达：force 池 10/10 已满，11:35 自动重试；重置后点面板「Wake now」可继续发送。just now",
       "rect": {
         "left": 13,
         "top": 375.16,
@@ -67,11 +69,11 @@
       },
       {
         "className": "msg system",
-        "text": "Ticket #1 \"确认 #20 系统决策事件队列\" (t_mxo2j0vj_e872b5) is assigned to @product.just now"
+        "text": "Ticket #1 \"确认 #20 系统决策事件队列\" (t_mxo39zut_8afe32) is assigned to @product.just now"
       },
       {
         "className": "msg system",
-        "text": "[系统优先唤醒排队] Ticket 指派 → @product（事件 ticket:t_mxo2j0vj_e872b5:v1:assigned） 待送达：force 池 10/10 已满，11:14 自动重试；点房间头部「Wake now」可立即发送。just now"
+        "text": "[系统优先唤醒排队] Ticket 指派 → @product（事件 ticket:t_mxo39zut_8afe32:v1:assigned）待送达：force 池 10/10 已满，11:35 自动重试；重置后点面板「Wake now」可继续发送。just now"
       }
     ]
   }

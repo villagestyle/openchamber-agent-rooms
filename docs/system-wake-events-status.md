@@ -13,7 +13,7 @@
   - ticket 状态 `blocked` 唤醒负责人、`done` 唤醒创建者，事件 id `ticket:<ticketId>:v<version>:blocked|done`。
   - 普通评论、备注、优先级/标题等编辑不触发；用户创建或目标为 user 不唤醒。
 - **支付与投递**：系统事件直接走 force 池，不占 agent/human；与手动 Wake now 共享 10/h force 上限，硬顶不绕过；force 有额时 2 秒内投递（投递批次按 system event/force > human > agent 排序）。
-- **force 满**：事件保持 pending，房间发 `[系统优先唤醒排队]` notice（事件 label/id、目标、force 用量与原因、retryAt、Wake now），按事件 id+reason 去重；不回退 agent 池、不静默。
+- **force 满**：事件保持 pending，房间发 `[系统优先唤醒排队]` notice（事件 label/id、目标、force 用量与原因、retryAt、Wake now），文案为 `（事件 id）待送达：force 池 x/10 已满，HH:MM 自动重试；重置后点面板「Wake now」可继续发送。`，按事件 id+reason 去重；不回退 agent 池、不静默，也不承诺重置前可立即发送。
 - **可靠性**：
   - `WakeState.events` 持久化幂等登记；重复事件或已送达事件重启不重放、不重复审计。
   - 成功写 `delivered` 并清 pending；成功审计一行 `[系统优先唤醒] @handle（事件 id；force n/10）`。
@@ -54,10 +54,17 @@
 
 - 面板 1280×900：`.shots/system-wake-forcefull-1280x900.png`
 - 面板 480×900：`.shots/system-wake-forcefull-480x900.png`
-- 面板证据：`.shots/system-wake-forcefull-evidence.json`（viewport 1280/480×900、`overflowX:false`、wakeChip/wakeBanner/wakePanel/systemChip/notice rect 与 inViewport、eventId、noticeText、unreadMark、state）
+- 面板证据：`.shots/system-wake-forcefull-evidence.json`（viewport 1280/480×900、`overflowX:false`、wakeChip/wakeBanner/wakePanel/systemChip/notice rect 与 inViewport、eventId、noticeText、retryAt、retryClock、buttonDisabled、unreadMark、state）
 - Hub 390×844：`.shots/system-wake-hub-390x844.png`
-- Hub 证据：`.shots/system-wake-hub-evidence.json`（本地临时 Hub 实例 + 临时数据 + 临时 node service，viewport 390×844、notice 为 `msg system` 房间消息、rect/inViewport、消息文本与 Hub 同步消息数）
+- Hub 证据：`.shots/system-wake-hub-evidence.json`（本地临时 Hub 实例 + 临时数据 + 临时 node service，viewport 390×844、notice 为 `msg system` 房间消息、rect/inViewport、noticeText、retryAt、retryClock、消息文本与 Hub 同步消息数）
 - 场景：ticket 指派 `@product` 时 force 池 10/10，触发系统事件 pending 与 `[系统优先唤醒排队]` notice；面板展开队列行显示系统事件 chip，Hub 显示同一条 notice 房间消息。
+
+## 验收修复（2026-12-15 10:25）
+
+- P1：force 满 notice 原写「…点房间头部「Wake now」可立即发送」，与同屏 banner「重置后才能 Wake now」和 disabled 按钮矛盾。
+- 修复：系统事件 force 满 notice 改为「…（事件 id）待送达：force 池 10/10 已满，HH:MM 自动重试；重置后点面板「Wake now」可继续发送。」；同时去掉 `） 待送达` 的多余空格。通用 `[唤醒排队]` 的 force-budget 分支同样改为「重置后点面板「Wake now」可继续发送」，不再承诺立即唤醒。
+- 单测：force 满上屏文案断言改为新文案，并覆盖系统事件 / 通用 force-budget 两个分支，断言不得出现「可立即发送」「可立即唤醒」或「房间头部」；系统事件断言核对 notice 时间与 `resetAt` 一致。
+- 重新构建并重拍 480×900 / 1280×900 面板图与 390×844 Hub 图，evidence 新增 `retryAt` / `retryClock` / `buttonDisabled` 字段。
 
 ## 已知限制 / 风险
 

@@ -1500,7 +1500,7 @@ function noticeText(input: {
     }
     const when = formatNoticeClock(input.retryAt ?? budgetView().resetAt);
     const view = budgetView();
-    return `${prefix} 待送达：force 池 ${view.force.used}/${view.force.limit} 已满，${when} 自动重试；点房间头部「Wake now」可立即发送。`;
+    return `${prefix}待送达：force 池 ${view.force.used}/${view.force.limit} 已满，${when} 自动重试；重置后点面板「Wake now」可继续发送。`;
   }
   if (input.reason === 'recipient-limit') {
     return `[唤醒排队] 超过单条消息 ${MAX_WAKE_TARGETS} 个唤醒目标的上限：${who} 等 ${input.queued} 个提及未排队。请在面板房间头部点「Wake now」，或分别在房间里提及目标。`;
@@ -1515,7 +1515,11 @@ function noticeText(input: {
   }
   const view = budgetView();
   const pool = view[input.pool];
-  return `[唤醒排队] ${who} 有 ${input.queued} 条提及排队：${POOL_LABEL[input.pool]} 池 ${pool.used}/${pool.limit} 已满，${when} 自动重试。打开面板房间头部点「Wake now」可立即唤醒。`;
+  return `[唤醒排队] ${who} 有 ${input.queued} 条提及排队：${POOL_LABEL[input.pool]} 池 ${pool.used}/${pool.limit} 已满，${when} 自动重试。${
+    input.pool === 'force'
+      ? '重置后点面板「Wake now」可继续发送。'
+      : '打开面板房间头部点「Wake now」可立即唤醒。'
+  }`;
 }
 
 async function queueNotice(input: {

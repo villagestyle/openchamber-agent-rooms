@@ -1,10 +1,16 @@
 {
-  "generatedAt": "2026-12-15T02:14:19.259Z",
+  "generatedAt": "2026-12-15T02:35:17.643Z",
   "flow": "ticket created via HTTP assignee=product at force 10/10",
-  "eventId": "ticket:t_mxo2ism3_c183d7:v1:assigned",
-  "ticketId": "t_mxo2ism3_c183d7",
+  "eventId": "ticket:t_mxo39rk0_fb72fd:v1:assigned",
+  "ticketId": "t_mxo39rk0_fb72fd",
   "ticketVersion": 1,
-  "noticeText": "[系统优先唤醒排队] Ticket 指派 → @product（事件 ticket:t_mxo2ism3_c183d7:v1:assigned） 待送达：force 池 10/10 已满，11:14 自动重试；点房间头部「Wake now」可立即发送。",
+  "noticeText": "[系统优先唤醒排队] Ticket 指派 → @product（事件 ticket:t_mxo39rk0_fb72fd:v1:assigned）待送达：force 池 10/10 已满，11:35 自动重试；重置后点面板「Wake now」可继续发送。",
+  "retryAt": 1797305709506,
+  "retryClock": "11:35",
+  "buttonDisabled": {
+    "banner": true,
+    "queueRow": true
+  },
   "unreadMark": "1 unread in #agent-rooms",
   "state": {
     "force": {
@@ -19,7 +25,7 @@
       "used": 0,
       "limit": 100
     },
-    "resetAt": 1797304451187,
+    "resetAt": 1797305709506,
     "pending": [
       {
         "handle": "product",
@@ -29,7 +35,7 @@
         "held": false,
         "system": true,
         "event": "Ticket 指派",
-        "eventId": "ticket:t_mxo2ism3_c183d7:v1:assigned"
+        "eventId": "ticket:t_mxo39rk0_fb72fd:v1:assigned"
       }
     ]
   },
@@ -37,7 +43,7 @@
     "1280x900": {
       "png": {
         "file": "C:\\Users\\Administrator\\work\\ar-020-system-wake\\.shots\\system-wake-forcefull-1280x900.png",
-        "bytes": 58817,
+        "bytes": 59456,
         "width": 1280,
         "height": 900
       },
@@ -65,7 +71,7 @@
         },
         "wakeChip": {
           "visible": true,
-          "text": "系统事件 1 · 1 queued · 11:14 · force 10/10",
+          "text": "系统事件 1 · 1 queued · 11:35 · force 10/10",
           "rect": {
             "left": 1024.41,
             "top": 80.25,
@@ -80,7 +86,7 @@
         },
         "wakeBanner": {
           "visible": true,
-          "text": "force 10/10 池已满，1 条提及排队到 11:14。11:14 重置后才能 Wake now。（系统决策事件 1 条，force 池）Wake now",
+          "text": "force 10/10 池已满，1 条提及排队到 11:35。11:35 重置后才能 Wake now。（系统决策事件 1 条，force 池）Wake now",
           "rect": {
             "left": 0,
             "top": 252.22,
@@ -104,7 +110,7 @@
           },
           "entries": [
             {
-              "text": "系统 · Ticket 指派产品 / Product (@product) · 1 条 · 11:14 重试Wake now",
+              "text": "系统 · Ticket 指派产品 / Product (@product) · 1 条 · 11:35 重试Wake now",
               "rect": {
                 "left": 17,
                 "top": 152,
@@ -128,10 +134,10 @@
             "height": 17.95
           },
           "inViewport": true,
-          "title": "事件 ticket:t_mxo2ism3_c183d7:v1:assigned"
+          "title": "事件 ticket:t_mxo39rk0_fb72fd:v1:assigned"
         },
         "entry": {
-          "text": "系统 · Ticket 指派产品 / Product (@product) · 1 条 · 11:14 重试Wake now",
+          "text": "系统 · Ticket 指派产品 / Product (@product) · 1 条 · 11:35 重试Wake now",
           "rect": {
             "left": 17,
             "top": 152,
@@ -145,8 +151,8 @@
           "visible": true,
           "label": "Wake now",
           "disabled": true,
-          "ariaLabel": "Wake now for product unavailable: force pool full until 11:14",
-          "title": "force 池 10/10 已满，11:14 重置",
+          "ariaLabel": "Wake now for product unavailable: force pool full until 11:35",
+          "title": "force 池 10/10 已满，11:35 重置",
           "rect": {
             "left": 1173.55,
             "top": 152,
@@ -158,7 +164,7 @@
         },
         "notice": {
           "visible": true,
-          "text": "[系统优先唤醒排队] Ticket 指派 → 产品 / Product (@product)（事件 ticket:t_mxo2ism3_c183d7:v1:assigned） 待送达：force 池 10/10 已满，11:14 自动重试；点房间头部「Wake now」可立即发送。",
+          "text": "[系统优先唤醒排队] Ticket 指派 → 产品 / Product (@product)（事件 ticket:t_mxo39rk0_fb72fd:v1:assigned）待送达：force 池 10/10 已满，11:35 自动重试；重置后点面板「Wake now」可继续发送。",
           "rect": {
             "left": 10,
             "top": 452.92,
@@ -178,15 +184,15 @@
           },
           {
             "className": "msg user",
-            "text": "You10:11开始收口 #20：系统决策事件优先唤醒。"
+            "text": "You10:32开始收口 #20：系统决策事件优先唤醒。"
           },
           {
             "className": "msg system",
-            "text": "Ticket #1 \"确认 #20 系统决策事件队列\" (t_mxo2ism3_c183d7) is assigned to 产品 / Product (@product)."
+            "text": "Ticket #1 \"确认 #20 系统决策事件队列\" (t_mxo39rk0_fb72fd) is assigned to 产品 / Product (@product)."
           },
           {
             "className": "msg system notice",
-            "text": "[系统优先唤醒排队] Ticket 指派 → 产品 / Product (@product)（事件 ticket:t_mxo2ism3_c183d7:v1:assigned） 待送达：force 池 10/10 已满，11:14 自动重试；点房间头部「Wake now」可立即发送。"
+            "text": "[系统优先唤醒排队] Ticket 指派 → 产品 / Product (@product)（事件 ticket:t_mxo39rk0_fb72fd:v1:assigned）待送达：force 池 10/10 已满，11:35 自动重试；重置后点面板「Wake now」可继续发送。"
           }
         ]
       }
@@ -194,7 +200,7 @@
     "480x900": {
       "png": {
         "file": "C:\\Users\\Administrator\\work\\ar-020-system-wake\\.shots\\system-wake-forcefull-480x900.png",
-        "bytes": 54838,
+        "bytes": 55552,
         "width": 480,
         "height": 900
       },
@@ -222,7 +228,7 @@
         },
         "wakeChip": {
           "visible": true,
-          "text": "系统事件 1 · 1 queued · 11:14 · force 10/10",
+          "text": "系统事件 1 · 1 queued · 11:35 · force 10/10",
           "rect": {
             "left": 10,
             "top": 111.25,
@@ -237,7 +243,7 @@
         },
         "wakeBanner": {
           "visible": true,
-          "text": "force 10/10 池已满，1 条提及排队到 11:14。11:14 重置后才能 Wake now。（系统决策事件 1 条，force 池）Wake now",
+          "text": "force 10/10 池已满，1 条提及排队到 11:35。11:35 重置后才能 Wake now。（系统决策事件 1 条，force 池）Wake now",
           "rect": {
             "left": 0,
             "top": 282.22,
@@ -261,7 +267,7 @@
           },
           "entries": [
             {
-              "text": "系统 · Ticket 指派产品 / Product (@product) · 1 条 · 11:14 重试Wake now",
+              "text": "系统 · Ticket 指派产品 / Product (@product) · 1 条 · 11:35 重试Wake now",
               "rect": {
                 "left": 17,
                 "top": 182,
@@ -285,10 +291,10 @@
             "height": 17.95
           },
           "inViewport": true,
-          "title": "事件 ticket:t_mxo2ism3_c183d7:v1:assigned"
+          "title": "事件 ticket:t_mxo39rk0_fb72fd:v1:assigned"
         },
         "entry": {
-          "text": "系统 · Ticket 指派产品 / Product (@product) · 1 条 · 11:14 重试Wake now",
+          "text": "系统 · Ticket 指派产品 / Product (@product) · 1 条 · 11:35 重试Wake now",
           "rect": {
             "left": 17,
             "top": 182,
@@ -302,8 +308,8 @@
           "visible": true,
           "label": "Wake now",
           "disabled": true,
-          "ariaLabel": "Wake now for product unavailable: force pool full until 11:14",
-          "title": "force 池 10/10 已满，11:14 重置",
+          "ariaLabel": "Wake now for product unavailable: force pool full until 11:35",
+          "title": "force 池 10/10 已满，11:35 重置",
           "rect": {
             "left": 373.55,
             "top": 182,
@@ -315,7 +321,7 @@
         },
         "notice": {
           "visible": true,
-          "text": "[系统优先唤醒排队] Ticket 指派 → 产品 / Product (@product)（事件 ticket:t_mxo2ism3_c183d7:v1:assigned） 待送达：force 池 10/10 已满，11:14 自动重试；点房间头部「Wake now」可立即发送。",
+          "text": "[系统优先唤醒排队] Ticket 指派 → 产品 / Product (@product)（事件 ticket:t_mxo39rk0_fb72fd:v1:assigned）待送达：force 池 10/10 已满，11:35 自动重试；重置后点面板「Wake now」可继续发送。",
           "rect": {
             "left": 10,
             "top": 538.8,
@@ -335,15 +341,15 @@
           },
           {
             "className": "msg user",
-            "text": "You10:11开始收口 #20：系统决策事件优先唤醒。"
+            "text": "You10:32开始收口 #20：系统决策事件优先唤醒。"
           },
           {
             "className": "msg system",
-            "text": "Ticket #1 \"确认 #20 系统决策事件队列\" (t_mxo2ism3_c183d7) is assigned to 产品 / Product (@product)."
+            "text": "Ticket #1 \"确认 #20 系统决策事件队列\" (t_mxo39rk0_fb72fd) is assigned to 产品 / Product (@product)."
           },
           {
             "className": "msg system notice",
-            "text": "[系统优先唤醒排队] Ticket 指派 → 产品 / Product (@product)（事件 ticket:t_mxo2ism3_c183d7:v1:assigned） 待送达：force 池 10/10 已满，11:14 自动重试；点房间头部「Wake now」可立即发送。"
+            "text": "[系统优先唤醒排队] Ticket 指派 → 产品 / Product (@product)（事件 ticket:t_mxo39rk0_fb72fd:v1:assigned）待送达：force 池 10/10 已满，11:35 自动重试；重置后点面板「Wake now」可继续发送。"
           }
         ]
       }

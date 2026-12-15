@@ -520,10 +520,12 @@ GET  /v1/admin/...                      console: nodes, rooms, docs, commands
   available the wake is sent within **2 seconds** and audited once as
   `[系统优先唤醒] @handle（事件 id；force n/10）`. When force is full the event
   stays pending and posts one deduplicated `[系统优先唤醒排队]` room notice
-  naming the event, target, reason, retry time and **Wake now**. Event ids are
-  idempotent and persisted, so a repeated decision or a restart never replays a
-  delivered event or repeats its notice. A hard send error refunds force and
-  retries up to **5 times** before a final notice; a prompt the host accepted
+  naming the event, target, force usage, retry time, and that **Wake now** is
+  available after the reset. It never promises that a full force pool can send
+  immediately. Event ids are idempotent and persisted, so a repeated decision or
+  a restart never replays a delivered event or repeats its notice. A hard send
+  error refunds force and retries up to **5 times** before a final notice; a
+  prompt the host accepted
   but the target did not start is held with force refunded and only resent by
   **Wake now** (a restart keeps it held). The notice counts as unread, appears
   in the panel's system-event queue chip and row, and syncs to the Hub as an

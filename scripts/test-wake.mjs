@@ -712,7 +712,10 @@ const main = async () => {
       const notice = noticesIn(await readRoomMessages(dataDir, roomId))
         .find((entry) => entry.text.startsWith('[唤醒排队]'));
       assert.ok(notice, 'force budget must leave a queue notice');
-      assert.ok(notice.text.includes('force 池 10/10'), notice.text);
+      assert.ok(notice.text.includes('force 池 10/10 已满'), notice.text);
+      assert.ok(notice.text.includes('重置后点面板「Wake now」可继续发送'), notice.text);
+      assert.ok(!notice.text.includes('可立即发送') && !notice.text.includes('可立即唤醒'), `force-full notice must not promise an immediate wake: ${notice.text}`);
+      assert.ok(!notice.text.includes('房间头部'), notice.text);
     });
   });
 
@@ -1720,6 +1723,8 @@ const main = async () => {
       const notice = noticesIn(await readRoomMessages(dataDir, roomId))
         .find((entry) => entry.text.startsWith('[唤醒排队]') && entry.text.includes('force 池 10/10'));
       assert.ok(notice, 'a refused manual force wake must still leave its ordinary notice');
+      assert.ok(notice.text.includes('重置后点面板「Wake now」可继续发送'), notice.text);
+      assert.ok(!notice.text.includes('可立即发送') && !notice.text.includes('可立即唤醒'), `force-full notice must not promise an immediate wake: ${notice.text}`);
     } finally {
       await stopPhase(second);
       if (!keep) await fs.rm(dataDir, { recursive: true, force: true });
@@ -1945,15 +1950,22 @@ const main = async () => {
       assert.deepEqual(notice.mentions, []);
       assert.ok(notice.text.includes('Ticket 指派'), notice.text);
       assert.ok(notice.text.includes('@frontend'), notice.text);
-      assert.ok(notice.text.includes('force 池 10/10 已满'), notice.text);
+      assert.ok(notice.text.includes(`（事件 ${eventId}）待送达：force 池 10/10 已满`), notice.text);
+      assert.ok(!notice.text.includes('） 待送达'), notice.text);
       assert.ok(notice.text.includes('自动重试'), notice.text);
       assert.ok(/\d{2}:\d{2}/.test(notice.text), `retry clock missing: ${notice.text}`);
-      assert.ok(notice.text.includes('Wake now'), notice.text);
+      assert.ok(notice.text.includes('重置后点面板「Wake now」可继续发送'), notice.text);
+      assert.ok(!notice.text.includes('可立即发送') && !notice.text.includes('可立即唤醒'), `force-full system notice must not promise an immediate send: ${notice.text}`);
+      assert.ok(!notice.text.includes('房间头部'), notice.text);
 
       const state = await first.api('GET', '/state');
       assert.deepEqual(state.json.wake.force, { used: 10, limit: 10 });
       assert.deepEqual(state.json.wake.agent, { used: 100, limit: 100 });
       assert.deepEqual(state.json.wake.human, { used: 10, limit: 10 });
+      const retryClock = new Date(state.json.wake.resetAt).toLocaleTimeString([], {
+        hour: '2-digit', minute: '2-digit', hour12: false,
+      });
+      assert.ok(notice.text.includes(retryClock), `notice clock must match resetAt ${retryClock}: ${notice.text}`);
       assert.deepEqual(
         state.json.wake.pending.map((entry) => [entry.roomId, entry.sessionId, entry.count, entry.system, entry.event, entry.eventId]),
         [[roomId, 'ses_aaaa', 1, true, 'Ticket 指派', eventId]],
