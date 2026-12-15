@@ -1025,7 +1025,10 @@ const main = async () => {
         r_unshared: [],
       };
       let tempService = null;
+      const tempHost = startDummyHost();
       try {
+        const tempHostPort = await listen(tempHost.server);
+        const tempCallbackUrl = `http://127.0.0.1:${tempHostPort}`;
         await fs.mkdir(path.join(syncDir, 'messages'), { recursive: true });
         await fs.writeFile(path.join(syncDir, 'rooms.json'), JSON.stringify({ v: 1, rooms }, null, 2), 'utf8');
         for (const roomId of roomIds) {
@@ -1034,9 +1037,9 @@ const main = async () => {
         }
         const startTemp = async () => {
           const port = await freePort();
-          const child = startService({ port, callbackUrl, dataDir: syncDir });
+          const { child, logs, state } = startService({ port, callbackUrl: tempCallbackUrl, dataDir: syncDir });
           const client = createClient(`http://127.0.0.1:${port}`);
-          await waitForHealth(client, child);
+          await waitForHealth(client, { child, logs, state });
           return { child, client };
         };
         const stopTemp = async () => {
@@ -1052,7 +1055,15 @@ const main = async () => {
         };
 
         tempService = await startTemp();
-        const beforeCalls = dummy.calls.length;
+        // Wait for the temp service's startup scan to finish its one-time host
+        // mark/emit callbacks so the read-only assertion below only measures
+        // the sync summary requests.
+        const startupDeadline = Date.now() + 2_000;
+        while (!tempHost.calls.some((call) => call.method === 'marks.set') && Date.now() < startupDeadline) {
+          await sleep(20);
+        }
+        await sleep(30);
+        const beforeCalls = tempHost.calls.length;
         const ok = await tempService.client('GET', '/sync/rooms/r_sync/quota');
         assertStatus(ok, 200);
         assert.equal(ok.json?.level, 'ok');
@@ -1096,7 +1107,7 @@ const main = async () => {
         assertStatus(await tempService.client('GET', '/sync/rooms/r_missing/leader-status'), 404);
         assertStatus(await tempService.client('POST', '/sync/rooms/r_sync/leader-status', { body: {} }), 404);
         assertStatus(await tempService.client('GET', '/sync/rooms/r_sync/quota', { auth: false }), 401);
-        assert.equal(dummy.calls.length, beforeCalls, 'leader/quota sync summaries must be read-only');
+        assert.equal(tempHost.calls.length, beforeCalls, `leader/quota sync summaries must be read-only: ${JSON.stringify(tempHost.calls)}`);
         await stopTemp();
 
         const abnormal = [
@@ -1168,6 +1179,8 @@ const main = async () => {
         }
       } finally {
         await stopChild(tempService?.child);
+        tempService = null;
+        await closeServer(tempHost.server).catch(() => undefined);
         await fs.rm(syncDir, { recursive: true, force: true }).catch(() => undefined);
       }
     });
