@@ -437,6 +437,20 @@ rejected: use a local proxy without authentication.
 to syncing the sanitized leader work-status summary for its shared rooms (see
 Remote limits); it does not upload session runtime, transcripts or session ids.
 
+Boss-side checklist to enable leader work-status on a machine:
+
+1. Edit `hub.json` and set `"shareRuntime": true` (machine-level opt-in; default
+   is `false`, so no status leaves the machine until this is set).
+2. Restart the Agent Rooms service (restart OpenChamber, or toggle the
+   extension off and on) so the new setting is loaded.
+3. Do not paste any token or secret into rooms/status messages; only the
+   sanitized `leaderStatus` summary is synced, and `hub.json` tokens stay in the
+   node's local config.
+4. With `shareRuntime` off, missing, or an older node, the Hub/panel keep
+   showing `负责人 @handle · 状态未知` and continue syncing everything else.
+5. A per-room status switch is not part of 0.3.7 (future optional); the
+   accepted behavior is this machine-level opt-in with default `false`.
+
 Then tick **Hub** on each room you want to see remotely. A room that is not
 ticked is not sent. When unticked later, the Hub retains the last synchronized
 copy in read-only mode until you explicitly delete it in the console.
@@ -472,21 +486,38 @@ GET  /v1/admin/...                      console: nodes, rooms, docs, commands
   「再试」 actions stay on the owning machine's panel.
 - Each shared room's snapshot carries a read-only wake-quota summary
   (`quota`) with only counts, times and state enums: host prompt window, global
-  agent/human/force/total pools, the room's agent pool and queued mentions. The
-  Hub console and remote panel render it in the room header as
-  ok / warn / full / host-limit / queued; it is never a control and cannot spend
-  or reset quota. Older nodes that do not send it (or a paused room) show
+  agent/human/force/total pools, the room's agent pool and queued mentions, plus
+  an optional sanitized queue-reason enum (`host-limit` / `room-budget` /
+  `pool-budget` / `recipient-limit` / `send-failed`; never free text, room
+  names or ids). The Hub console and remote panel render it in the room header
+  as ok / warn / full / host-limit / queued; when queued they show the reason
+  and the earliest auto-retry time (`最早 HH:MM 自动重试`, computed client-side
+  from the earliest `hostPrompt.nextAt` / queue `nextAt` candidate, in the
+  viewer's local time), with `自动重试时间未同步` when an old node sends no
+  candidate time. In warn/full/host-limit/queued states both surfaces also show
+  read-only direct-chat guidance (the T6 wording: urgent items can switch to a
+  direct chat with the owner; non-urgent items wait for automatic retry; the
+  room keeps ticket/doc records); it is hidden in the normal state and has no
+  buttons or write controls. The summary is never a control and cannot spend or
+  reset quota. Older nodes that do not send it (or a paused room) show
   `唤醒额度 未同步` instead.
 - Leader work-status (`leaderStatus`) follows #25 `状态：` line parsing over the
   room's messages for the leader handle, skipping notices. Only the parsed kind
   (`done` / `waiting` / `needs-decision` / `blocked` / `failed` / `other`), a
-  bounded/sanitized label and the source timestamp are synced; progress/next
-  free text, session ids and paths never leave the machine. Exposure is opt-in:
-  it is only collected when `hub.json` has `"shareRuntime": true` (default off).
+  bounded/sanitized label and optional bounded/sanitized `supplement`,
+  `progress` and `next` snippets plus the source timestamp are synced. The same
+  sanitization rules reject paths, URLs, session ids (`ses_...`) and credential
+  patterns, and fields are capped at 120 characters; raw message text, session
+  ids and local paths never leave the machine. The Hub shows the status and
+  visible last-activity time (`最近活动 HH:MM`, local time) plus the optional
+  details block, wrapping within 390×844 and 1280×800. Exposure is opt-in: it is
+  only collected when `hub.json` has `"shareRuntime": true` (default off).
   Without it, with no status line, an ambiguous/old node, or no leader member,
-  the Hub shows `负责人 @handle · 状态未知` conservatively. This is deliberately a
-  separate question from a future per-room status switch; no room-level switch
-  is added in 0.3.7.
+  the Hub shows `负责人 @handle · 状态未知` conservatively. This summary is
+  message-based, not a real-time session-state feed; `doneSuggested` and live
+  session runtime/state still stay local and are a documented follow-up. A
+  per-room status switch is a future optional item, not part of 0.3.7; product
+  accepts the machine-level opt-in default `false`.
 - The remote console does not add room members, create rooms, edit documents,
   modify tickets or answer approvals. Those stay in the local panel or the agent
   tools. The last synced Hub copy remains readable when the node is offline.

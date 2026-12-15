@@ -13,6 +13,7 @@ import {
   type ApprovalDecidePayload,
   type ApprovalView,
 } from './approval-protocol.ts';
+import { LEADER_STATUS_TEXT_MAX } from './leader-status.ts';
 
 export type {
   ApprovalDecidePayload,
@@ -100,6 +101,9 @@ export type MemberView = {
 // only counts, times and state enums: no room names, session ids, messages,
 // project paths or guidance text naming a member.
 export type RoomQuotaLevel = 'ok' | 'warn' | 'full' | 'host-limit';
+// Sanitized queue-reason enum: never free text, room names, session ids or
+// arbitrary pending-row reasons. Optional for compatibility with older nodes.
+export type RoomQuotaQueueReason = 'host-limit' | 'room-budget' | 'pool-budget' | 'recipient-limit' | 'send-failed';
 
 export type RoomQuotaPool = {
   used: number;
@@ -131,18 +135,21 @@ export type RoomQuotaSummary = {
       mentions: number;
       nextAt: number | null;
       hostLimited: boolean;
+      reason?: RoomQuotaQueueReason | null;
     };
   };
   queued: {
     mentions: number;
     nextAt: number | null;
     hostLimited: boolean;
+    reason?: RoomQuotaQueueReason | null;
   };
 };
 
 // A read-only leader work-status summary (#25 状态行 semantics). Only the
-// parsed kind, a bounded/sanitized label and the source timestamp cross the
-// wire; free-form progress/next text, session ids and paths never do.
+// parsed kind, a bounded/sanitized label, bounded/sanitized supplement/progress/
+// next snippets and the source timestamp cross the wire; session ids, paths,
+// URLs and credentials never do.
 export type LeaderStatusKind = 'done' | 'waiting' | 'needs-decision' | 'blocked' | 'failed' | 'other' | 'unknown';
 
 export type LeaderStatusView = {
@@ -151,6 +158,9 @@ export type LeaderStatusView = {
   kind: LeaderStatusKind;
   label: string;
   at: number | null;
+  supplement?: string;
+  progress?: string;
+  next?: string;
 };
 
 export type RoomSnapshot = {
@@ -427,6 +437,15 @@ export function isQuotaLevel(value: unknown): value is RoomQuotaLevel {
   return value === 'ok' || value === 'warn' || value === 'full' || value === 'host-limit';
 }
 
+export function isRoomQuotaQueueReason(value: unknown): value is RoomQuotaQueueReason {
+  return value === 'host-limit' || value === 'room-budget' || value === 'pool-budget'
+    || value === 'recipient-limit' || value === 'send-failed';
+}
+
+function isOptionalQueueReason(value: unknown): boolean {
+  return value === undefined || value === null || isRoomQuotaQueueReason(value);
+}
+
 function isFiniteNonNegative(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
 }
@@ -460,19 +479,21 @@ export function isRoomQuotaSummary(value: unknown): value is RoomQuotaSummary {
   if (!isRecord(room) || !isQuotaPool(room.agent) || !isRecord(room.queued)
     || !isFiniteNonNegative(room.queued.mentions)
     || !isNullableFinite(room.queued.nextAt)
-    || typeof room.queued.hostLimited !== 'boolean') return false;
+    || typeof room.queued.hostLimited !== 'boolean'
+    || !isOptionalQueueReason(room.queued.reason)) return false;
   const queued = value.queued;
   if (!isRecord(queued)
     || !isFiniteNonNegative(queued.mentions)
     || !isNullableFinite(queued.nextAt)
-    || typeof queued.hostLimited !== 'boolean') return false;
+    || typeof queued.hostLimited !== 'boolean'
+    || !isOptionalQueueReason(queued.reason)) return false;
   // Reject extra keys so a leaked field (room name, session id, guidance
   // text) can never be smuggled through a valid-looking summary.
   const allowedTop = new Set(['asOf', 'warnPercent', 'level', 'overallLevel', 'hostPrompt', 'pools', 'room', 'queued']);
   if (!Object.keys(value).every((key) => allowedTop.has(key))) return false;
   const allowedHost = new Set(['used', 'limit', 'windowMs', 'nextAt', 'resetAt', 'limited']);
   if (!Object.keys(host).every((key) => allowedHost.has(key))) return false;
-  const allowedQueued = new Set(['mentions', 'nextAt', 'hostLimited']);
+  const allowedQueued = new Set(['mentions', 'nextAt', 'hostLimited', 'reason']);
   if (!Object.keys(queued).every((key) => allowedQueued.has(key))) return false;
   if (!Object.keys(room.queued).every((key) => allowedQueued.has(key))) return false;
   if (!Object.keys(pools).every((key) => key === 'agent' || key === 'human' || key === 'force' || key === 'total')) return false;
@@ -492,9 +513,17 @@ export function isLeaderStatusView(value: unknown): value is LeaderStatusView {
   if (!isLeaderStatusKind(value.kind)) return false;
   if (typeof value.label !== 'string' || value.label.length > 40) return false;
   if (!isNullableFinite(value.at)) return false;
-  if (value.state === 'unknown' && (value.kind !== 'unknown' || value.label !== '' || value.at !== null)) return false;
+  for (const key of ['supplement', 'progress', 'next'] as const) {
+    const field = value[key];
+    if (field === undefined) continue;
+    if (typeof field !== 'string' || field.length > LEADER_STATUS_TEXT_MAX) return false;
+    if (/[\u0000-\u001f\u007f]/.test(field)) return false;
+  }
+  if (value.state === 'unknown' && (value.kind !== 'unknown' || value.label !== '' || value.at !== null
+    || value.supplement !== undefined || value.progress !== undefined || value.next !== undefined)) return false;
   if (value.state === 'reported' && (value.kind === 'unknown' || !value.label.trim())) return false;
-  return Object.keys(value).every((key) => key === 'handle' || key === 'state' || key === 'kind' || key === 'label' || key === 'at');
+  return Object.keys(value).every((key) => key === 'handle' || key === 'state' || key === 'kind'
+    || key === 'label' || key === 'at' || key === 'supplement' || key === 'progress' || key === 'next');
 }
 
 export function isMessageView(value: unknown): value is MessageView {

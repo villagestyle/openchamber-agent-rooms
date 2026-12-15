@@ -968,6 +968,8 @@ const main = async () => {
       assert.equal(q.room.agent.limit, 40);
       assert.equal(typeof q.queued.mentions, 'number');
       assert.equal(typeof q.room.queued.mentions, 'number');
+      assert.equal(q.queued.reason, null);
+      assert.equal(q.room.queued.reason, null);
       const quotaText = JSON.stringify(q);
       for (const forbidden of ['ses_', TOKEN, 'build-2', 'guidance', 'reasons', 'roomId']) {
         assert.equal(quotaText.includes(forbidden), false, `quota leaked ${forbidden}`);
@@ -1013,7 +1015,7 @@ const main = async () => {
         r_sync: [
           { v: 1, id: 'm_old', roomId: 'r_sync', ts: base + 10_000, author: { kind: 'agent', sessionId: 'ses_lead', handle: 'alpha' }, text: '状态：/Users/private/secret ses_deadbeef | 进展：旧路径', mentions: [] },
           { v: 1, id: 'm_notice', roomId: 'r_sync', ts: base + 20_000, author: { kind: 'system', handle: 'rooms' }, text: '状态：失败 | 进展：notice 不应采用', mentions: [], notice: true, silent: true },
-          { v: 1, id: 'm_done', roomId: 'r_sync', ts: statusTs, author: { kind: 'agent', sessionId: 'ses_lead', handle: 'alpha' }, text: '**状态：完成（rev2 就绪） | 进展：内部路径 /Users/private/secret 会话 ses_deadbeef | 下一步：明天复验**', mentions: [] },
+          { v: 1, id: 'm_done', roomId: 'r_sync', ts: statusTs, author: { kind: 'agent', sessionId: 'ses_lead', handle: 'alpha' }, text: '**状态：完成（rev2 就绪） | 进展：内部路径 /Users/private/secret 会话 ses_deadbeef | 下一步：等待产品验收**', mentions: [] },
           { v: 1, id: 'm_other', roomId: 'r_sync', ts: base + 40_000, author: { kind: 'agent', sessionId: 'ses_other', handle: 'beta' }, text: '状态：阻塞 | 进展：别人的', mentions: [] },
         ],
         r_unknown: [
@@ -1025,7 +1027,10 @@ const main = async () => {
         r_unshared: [],
       };
       let tempService = null;
+      const tempHost = startDummyHost();
       try {
+        const tempHostPort = await listen(tempHost.server);
+        const tempCallbackUrl = `http://127.0.0.1:${tempHostPort}`;
         await fs.mkdir(path.join(syncDir, 'messages'), { recursive: true });
         await fs.writeFile(path.join(syncDir, 'rooms.json'), JSON.stringify({ v: 1, rooms }, null, 2), 'utf8');
         for (const roomId of roomIds) {
@@ -1034,9 +1039,9 @@ const main = async () => {
         }
         const startTemp = async () => {
           const port = await freePort();
-          const child = startService({ port, callbackUrl, dataDir: syncDir });
+          const { child, logs, state } = startService({ port, callbackUrl: tempCallbackUrl, dataDir: syncDir });
           const client = createClient(`http://127.0.0.1:${port}`);
-          await waitForHealth(client, child);
+          await waitForHealth(client, { child, logs, state });
           return { child, client };
         };
         const stopTemp = async () => {
@@ -1046,19 +1051,29 @@ const main = async () => {
         };
         const assertSanitized = (value) => {
           const text = JSON.stringify(value);
-          for (const forbidden of ['ses_', '/Users', '内部路径', '明天复验', 'Fixture', TOKEN, 'guidance', 'reasons', 'roomId']) {
+          for (const forbidden of ['ses_', '/Users', '内部路径', '明天复验', 'Fixture', TOKEN, 'guidance', 'reasons', 'roomId', 'Bearer ', 'token=']) {
             assert.equal(text.includes(forbidden), false, `sync summary leaked ${forbidden}: ${text}`);
           }
         };
 
         tempService = await startTemp();
-        const beforeCalls = dummy.calls.length;
+        // Wait for the temp service's startup scan to finish its one-time host
+        // mark/emit callbacks so the read-only assertion below only measures
+        // the sync summary requests.
+        const startupDeadline = Date.now() + 2_000;
+        while (!tempHost.calls.some((call) => call.method === 'marks.set') && Date.now() < startupDeadline) {
+          await sleep(20);
+        }
+        await sleep(30);
+        const beforeCalls = tempHost.calls.length;
         const ok = await tempService.client('GET', '/sync/rooms/r_sync/quota');
         assertStatus(ok, 200);
         assert.equal(ok.json?.level, 'ok');
         assert.equal(ok.json?.overallLevel, 'ok');
         assert.equal(ok.json?.hostPrompt?.used, 0);
         assert.equal(ok.json?.queued?.mentions, 0);
+        assert.equal(ok.json?.queued?.reason, null);
+        assert.equal(ok.json?.room?.queued?.reason, null);
         assertSanitized(ok.json);
 
         const leader = await tempService.client('GET', '/sync/rooms/r_sync/leader-status');
@@ -1069,6 +1084,8 @@ const main = async () => {
           kind: 'done',
           label: '完成',
           at: statusTs,
+          supplement: 'rev2 就绪',
+          next: '等待产品验收',
         });
         assertSanitized(leader.json);
 
@@ -1096,7 +1113,7 @@ const main = async () => {
         assertStatus(await tempService.client('GET', '/sync/rooms/r_missing/leader-status'), 404);
         assertStatus(await tempService.client('POST', '/sync/rooms/r_sync/leader-status', { body: {} }), 404);
         assertStatus(await tempService.client('GET', '/sync/rooms/r_sync/quota', { auth: false }), 401);
-        assert.equal(dummy.calls.length, beforeCalls, 'leader/quota sync summaries must be read-only');
+        assert.equal(tempHost.calls.length, beforeCalls, `leader/quota sync summaries must be read-only: ${JSON.stringify(tempHost.calls)}`);
         await stopTemp();
 
         const abnormal = [
@@ -1136,6 +1153,23 @@ const main = async () => {
               assert.equal(q.room.queued.mentions, 1);
               assert.equal(q.room.queued.hostLimited, false);
               assert.equal(q.queued.hostLimited, false);
+              assert.equal(q.room.queued.reason, 'pool-budget');
+              assert.equal(q.queued.reason, 'pool-budget');
+            },
+          },
+          {
+            name: 'room-budget',
+            wake: {
+              v: 1,
+              budget: { windowStart: now, agent: 0, human: 0, force: 0, rooms: {} },
+              pending: {
+                ses_lead: [{ roomId: 'r_sync', id: 'm_hold_room', attempts: 0, queuedAt: now - 1_000, hold: true, reason: 'room-budget' }],
+              },
+            },
+            expect: (q) => {
+              assert.equal(q.queued.mentions, 1);
+              assert.equal(q.room.queued.reason, 'room-budget');
+              assert.equal(q.queued.reason, 'room-budget');
             },
           },
           {
@@ -1154,6 +1188,8 @@ const main = async () => {
               assert.equal(q.room.queued.mentions, 1);
               assert.equal(q.room.queued.hostLimited, true);
               assert.equal(q.queued.hostLimited, true);
+              assert.equal(q.room.queued.reason, 'host-limit');
+              assert.equal(q.queued.reason, 'host-limit');
             },
           },
         ];
@@ -1168,6 +1204,8 @@ const main = async () => {
         }
       } finally {
         await stopChild(tempService?.child);
+        tempService = null;
+        await closeServer(tempHost.server).catch(() => undefined);
         await fs.rm(syncDir, { recursive: true, force: true }).catch(() => undefined);
       }
     });

@@ -13,6 +13,7 @@ import {
   normalizeActivity,
   parseStatusLine,
   QUOTA_GUIDANCE_TEXT,
+  earliestQuotaRetryAt,
   queueReasonLabel,
   quotaAriaLabel,
   quotaBadgeText,
@@ -20,7 +21,9 @@ import {
   quotaGuidanceFor,
   quotaLevel,
   quotaLimitDetailText,
+  quotaQueueReasonLabel,
   resolveMemberStatus,
+  shouldShowTruncatedHint,
   wakeBannerText,
   wakeFailedBannerText,
   wakeRetryLabel,
@@ -29,6 +32,11 @@ import {
   wakeSkippedRoomBudgetText,
   wakeUnconfirmedBannerText,
 } from '../panel/status.ts';
+import {
+  LEADER_STATUS_TEXT_MAX,
+  sanitizeLeaderStatusLabel,
+  sanitizeLeaderStatusText,
+} from '../shared/leader-status.ts';
 
 let passed = 0;
 let failed = 0;
@@ -894,6 +902,66 @@ test('card strings never contain the session id', () => {
   assert.equal(haystack.includes('ses_secret_123'), false);
   assert.equal(result.tooltipTitle.includes('最后活动'), true);
   assert.equal(result.ariaLabel, '查看 @dev 的状态与最近结论，空闲，空闲 · 1 分钟前');
+});
+
+// ---------------------------------------------------------------------------
+// H2 remote quota helpers / H3 sanitized leader fields / H1 truncation guard
+// ---------------------------------------------------------------------------
+
+test('quota queue reason helper maps only the sanitized enum and leaves unknown/legacy blank', () => {
+  assert.equal(quotaQueueReasonLabel('host-limit'), '唤醒额度已满（限流）');
+  assert.equal(quotaQueueReasonLabel('room-budget'), '本房额度已满');
+  assert.equal(quotaQueueReasonLabel('pool-budget'), '全局唤醒池已满');
+  assert.equal(quotaQueueReasonLabel('recipient-limit'), '接收方达到上限');
+  assert.equal(quotaQueueReasonLabel('send-failed'), '发送失败待重试');
+  assert.equal(quotaQueueReasonLabel(null), '');
+  assert.equal(quotaQueueReasonLabel(undefined), '');
+  assert.equal(quotaQueueReasonLabel('free text secret'), '');
+});
+
+test('earliestQuotaRetryAt picks the earliest positive candidate and degrades to null', () => {
+  assert.equal(earliestQuotaRetryAt({
+    hostPrompt: { nextAt: 5000 },
+    room: { queued: { nextAt: 3000 } },
+    queued: { nextAt: 4000 },
+  }), 3000);
+  assert.equal(earliestQuotaRetryAt({
+    hostPrompt: { nextAt: null },
+    room: { queued: { nextAt: 7000 } },
+    queued: { nextAt: 9000 },
+  }), 7000);
+  assert.equal(earliestQuotaRetryAt({ hostPrompt: { nextAt: null }, room: { queued: { nextAt: null } }, queued: { nextAt: null } }), null);
+  assert.equal(earliestQuotaRetryAt({ hostPrompt: { nextAt: 0 }, queued: { nextAt: -5 } }), null);
+  assert.equal(earliestQuotaRetryAt(null), null);
+  assert.equal(earliestQuotaRetryAt(undefined), null);
+});
+
+test('H3 leader status sanitizer keeps safe bounded snippets and rejects paths/ids/secrets', () => {
+  assert.equal(sanitizeLeaderStatusText('  已通过\t12 项检查  '), '已通过 12 项检查');
+  assert.equal(sanitizeLeaderStatusText(''), '');
+  assert.equal(sanitizeLeaderStatusText(null), '');
+  assert.equal(sanitizeLeaderStatusText('看 /Users/private/secret'), '');
+  assert.equal(sanitizeLeaderStatusText('C:\\Users\\private'), '');
+  assert.equal(sanitizeLeaderStatusText('会话 ses_deadbeef'), '');
+  assert.equal(sanitizeLeaderStatusText('见 https://example.com/x'), '');
+  assert.equal(sanitizeLeaderStatusText('Authorization: Bearer abc123'), '');
+  assert.equal(sanitizeLeaderStatusText('token=abc123'), '');
+  assert.equal(sanitizeLeaderStatusText('sk-abcdefghijklmnop'), '');
+  assert.equal(sanitizeLeaderStatusText('ok '.repeat(100)).length, LEADER_STATUS_TEXT_MAX);
+  assert.equal(sanitizeLeaderStatusLabel('完成', 'done'), '完成');
+  assert.equal(sanitizeLeaderStatusLabel('', 'done'), '状态');
+  assert.equal(sanitizeLeaderStatusLabel('进行中', 'other'), '进行中');
+  assert.equal(sanitizeLeaderStatusLabel('ses_deadbeef', 'other'), '其他');
+  assert.equal(sanitizeLeaderStatusLabel('x'.repeat(41), 'other'), '其他');
+  assert.equal(sanitizeLeaderStatusLabel('/Users/private', 'other'), '其他');
+});
+
+test('H1 truncation hint is hidden when zero messages were loaded', () => {
+  assert.equal(shouldShowTruncatedHint(0, 0), false);
+  assert.equal(shouldShowTruncatedHint(0, 212), false);
+  assert.equal(shouldShowTruncatedHint(200, 200), false);
+  assert.equal(shouldShowTruncatedHint(200, 212), true);
+  assert.equal(shouldShowTruncatedHint(1, 2), true);
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

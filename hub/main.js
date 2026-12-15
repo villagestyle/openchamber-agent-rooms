@@ -486,6 +486,9 @@ async function sendWebPush(subscription, payload, keys) {
   }
 }
 
+// shared/leader-status.ts
+var LEADER_STATUS_TEXT_MAX = 120;
+
 // shared/remote-protocol.ts
 var REMOTE_PROTOCOL_VERSION = 1;
 var MAX_SYNC_EVENTS_PER_BATCH = 200;
@@ -566,6 +569,12 @@ function isAuthorView(value) {
 function isQuotaLevel(value) {
   return value === "ok" || value === "warn" || value === "full" || value === "host-limit";
 }
+function isRoomQuotaQueueReason(value) {
+  return value === "host-limit" || value === "room-budget" || value === "pool-budget" || value === "recipient-limit" || value === "send-failed";
+}
+function isOptionalQueueReason(value) {
+  return value === void 0 || value === null || isRoomQuotaQueueReason(value);
+}
 function isFiniteNonNegative(value) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
@@ -584,14 +593,14 @@ function isRoomQuotaSummary(value) {
   const pools = value.pools;
   if (!isRecord(pools) || !isQuotaPool(pools.agent) || !isQuotaPool(pools.human) || !isQuotaPool(pools.force) || !isQuotaPool(pools.total)) return false;
   const room = value.room;
-  if (!isRecord(room) || !isQuotaPool(room.agent) || !isRecord(room.queued) || !isFiniteNonNegative(room.queued.mentions) || !isNullableFinite(room.queued.nextAt) || typeof room.queued.hostLimited !== "boolean") return false;
+  if (!isRecord(room) || !isQuotaPool(room.agent) || !isRecord(room.queued) || !isFiniteNonNegative(room.queued.mentions) || !isNullableFinite(room.queued.nextAt) || typeof room.queued.hostLimited !== "boolean" || !isOptionalQueueReason(room.queued.reason)) return false;
   const queued = value.queued;
-  if (!isRecord(queued) || !isFiniteNonNegative(queued.mentions) || !isNullableFinite(queued.nextAt) || typeof queued.hostLimited !== "boolean") return false;
+  if (!isRecord(queued) || !isFiniteNonNegative(queued.mentions) || !isNullableFinite(queued.nextAt) || typeof queued.hostLimited !== "boolean" || !isOptionalQueueReason(queued.reason)) return false;
   const allowedTop = /* @__PURE__ */ new Set(["asOf", "warnPercent", "level", "overallLevel", "hostPrompt", "pools", "room", "queued"]);
   if (!Object.keys(value).every((key) => allowedTop.has(key))) return false;
   const allowedHost = /* @__PURE__ */ new Set(["used", "limit", "windowMs", "nextAt", "resetAt", "limited"]);
   if (!Object.keys(host2).every((key) => allowedHost.has(key))) return false;
-  const allowedQueued = /* @__PURE__ */ new Set(["mentions", "nextAt", "hostLimited"]);
+  const allowedQueued = /* @__PURE__ */ new Set(["mentions", "nextAt", "hostLimited", "reason"]);
   if (!Object.keys(queued).every((key) => allowedQueued.has(key))) return false;
   if (!Object.keys(room.queued).every((key) => allowedQueued.has(key))) return false;
   if (!Object.keys(pools).every((key) => key === "agent" || key === "human" || key === "force" || key === "total")) return false;
@@ -608,9 +617,15 @@ function isLeaderStatusView(value) {
   if (!isLeaderStatusKind(value.kind)) return false;
   if (typeof value.label !== "string" || value.label.length > 40) return false;
   if (!isNullableFinite(value.at)) return false;
-  if (value.state === "unknown" && (value.kind !== "unknown" || value.label !== "" || value.at !== null)) return false;
+  for (const key of ["supplement", "progress", "next"]) {
+    const field = value[key];
+    if (field === void 0) continue;
+    if (typeof field !== "string" || field.length > LEADER_STATUS_TEXT_MAX) return false;
+    if (/[\u0000-\u001f\u007f]/.test(field)) return false;
+  }
+  if (value.state === "unknown" && (value.kind !== "unknown" || value.label !== "" || value.at !== null || value.supplement !== void 0 || value.progress !== void 0 || value.next !== void 0)) return false;
   if (value.state === "reported" && (value.kind === "unknown" || !value.label.trim())) return false;
-  return Object.keys(value).every((key) => key === "handle" || key === "state" || key === "kind" || key === "label" || key === "at");
+  return Object.keys(value).every((key) => key === "handle" || key === "state" || key === "kind" || key === "label" || key === "at" || key === "supplement" || key === "progress" || key === "next");
 }
 function isMessageView(value) {
   if (!isRecord(value)) return false;

@@ -34,7 +34,16 @@ const quotaOk = {
   room: { agent: { used: 0, limit: 40 }, queued: { mentions: 0, nextAt: null, hostLimited: false } },
   queued: { mentions: 0, nextAt: null, hostLimited: false },
 };
-const leaderReported = { handle: 'alpha', state: 'reported', kind: 'done', label: '完成', at: 4 };
+const leaderReported = {
+  handle: 'alpha',
+  state: 'reported',
+  kind: 'done',
+  label: '完成',
+  at: 4,
+  supplement: 'rev2 就绪',
+  progress: '已通过 12 项检查',
+  next: '等待验收',
+};
 
 const listen = (server, port = 0) => new Promise((resolve, reject) => {
   server.once('error', reject);
@@ -373,6 +382,11 @@ const main = async () => {
       assert.match(html, /notice-label/);
       assert.match(html, /quota-signal/);
       assert.match(html, /leader-signal/);
+      assert.match(html, /room-quota-guidance/);
+      assert.match(html, /room-leader-detail/);
+      assert.match(html, /最近活动/);
+      assert.match(html, /最早/);
+      assert.match(html, /非紧急等待自动重试/);
     });
 
     await check('one-time registration creates a node secret', async () => {
@@ -403,8 +417,8 @@ const main = async () => {
         ...quotaOk,
         level: 'warn',
         overallLevel: 'warn',
-        room: { agent: { used: 32, limit: 40 }, queued: { mentions: 1, nextAt: 1200, hostLimited: false } },
-        queued: { mentions: 1, nextAt: 1200, hostLimited: false },
+        room: { agent: { used: 32, limit: 40 }, queued: { mentions: 1, nextAt: 1200, hostLimited: false, reason: 'room-budget' } },
+        queued: { mentions: 1, nextAt: 1200, hostLimited: false, reason: 'room-budget' },
       };
       const room = {
         roomId: 'r_test',
@@ -474,8 +488,13 @@ const main = async () => {
       assert.equal(rooms.data.rooms[0].messageCount, 2);
       assert.equal(rooms.data.rooms[0].quota.level, 'warn');
       assert.equal(rooms.data.rooms[0].quota.room.queued.mentions, 1);
+      assert.equal(rooms.data.rooms[0].quota.room.queued.reason, 'room-budget');
+      assert.equal(rooms.data.rooms[0].quota.queued.reason, 'room-budget');
       assert.equal(rooms.data.rooms[0].leaderStatus.kind, 'done');
       assert.equal(rooms.data.rooms[0].leaderStatus.label, '完成');
+      assert.equal(rooms.data.rooms[0].leaderStatus.supplement, 'rev2 就绪');
+      assert.equal(rooms.data.rooms[0].leaderStatus.progress, '已通过 12 项检查');
+      assert.equal(rooms.data.rooms[0].leaderStatus.next, '等待验收');
       assert.equal(rooms.data.rooms[0].lastMessage.notice, true);
       const detail = await admin('GET', `/v1/admin/rooms/${nodeId}/r_test`);
       assert.equal(detail.status, 200);
@@ -574,6 +593,15 @@ const main = async () => {
         room: { ...legacyRoom('r_bad'), quota: { ...quotaOk, level: 'almost-full' } },
       });
       assert.equal(badQuotaShape.status, 400, badQuotaShape.text);
+      const badQuotaReason = await syncOne('bad-quota-reason', 21, {
+        type: 'room.upsert',
+        room: {
+          ...legacyRoom('r_bad'),
+          quota: { ...quotaOk, queued: { ...quotaOk.queued, reason: 'free text secret' } },
+        },
+      });
+      assert.equal(badQuotaReason.status, 400, badQuotaReason.text);
+      assert.match(String(badQuotaReason.data?.error), /quota summary is invalid/i);
 
       const badLeaderExtra = await syncOne('bad-leader-extra', 22, {
         type: 'room.upsert',
@@ -589,6 +617,33 @@ const main = async () => {
         },
       });
       assert.equal(badLeaderUnknown.status, 400, badLeaderUnknown.text);
+      const badLeaderText = await syncOne('bad-leader-text', 23, {
+        type: 'room.upsert',
+        room: { ...legacyRoom('r_bad'), leaderStatus: { ...leaderReported, progress: 'x'.repeat(121) } },
+      });
+      assert.equal(badLeaderText.status, 400, badLeaderText.text);
+      const badLeaderUnknownExtra = await syncOne('bad-leader-unknown-extra', 23, {
+        type: 'room.upsert',
+        room: {
+          ...legacyRoom('r_bad'),
+          leaderStatus: { handle: 'alpha', state: 'unknown', kind: 'unknown', label: '', at: null, progress: '旧状态' },
+        },
+      });
+      assert.equal(badLeaderUnknownExtra.status, 400, badLeaderUnknownExtra.text);
+      const legacyLeader = await syncOne('legacy-leader', 30, {
+        type: 'room.upsert',
+        room: {
+          ...legacyRoom('r_legacy_leader'),
+          leaderStatus: { handle: 'alpha', state: 'reported', kind: 'done', label: '完成', at: 7 },
+        },
+      });
+      assert.equal(legacyLeader.status, 200, legacyLeader.text);
+      const legacyLeaderView = (await admin('GET', '/v1/admin/rooms')).data.rooms.find((entry) => entry.roomId === 'r_legacy_leader');
+      assert.ok(legacyLeaderView?.leaderStatus, 'legacy leader status was not stored');
+      assert.equal(legacyLeaderView.leaderStatus.progress, undefined);
+      assert.equal(legacyLeaderView.leaderStatus.next, undefined);
+      const legacyLeaderDelete = await syncOne('legacy-leader-delete', 31, { type: 'room.delete', roomId: 'r_legacy_leader' });
+      assert.equal(legacyLeaderDelete.status, 200, legacyLeaderDelete.text);
       const badLastNotice = await syncOne('bad-last-notice', 24, {
         type: 'room.upsert',
         room: {

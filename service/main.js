@@ -537,6 +537,31 @@ function proxyRequest(url, init, proxy) {
   });
 }
 
+// shared/leader-status.ts
+var LEADER_STATUS_LABEL_MAX = 40;
+var LEADER_STATUS_TEXT_MAX = 120;
+function normalizeLeaderText(value) {
+  return String(value ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
+}
+function hasSensitiveLeaderText(text) {
+  return /[\\/]/.test(text) || /(?:^|[^a-z0-9])ses_[a-z0-9]/i.test(text) || /https?:\/\//i.test(text) || /\bbearer\s+\S+/i.test(text) || /\b(?:api[_-]?key|token|secret|password)\s*[:=]/i.test(text) || /\bsk-[a-z0-9_-]{8,}/i.test(text);
+}
+function sanitizeLeaderStatusText(value, max = LEADER_STATUS_TEXT_MAX) {
+  const text = normalizeLeaderText(value);
+  if (!text || hasSensitiveLeaderText(text)) return "";
+  const cap = Math.max(1, Math.min(LEADER_STATUS_TEXT_MAX, Math.floor(Number(max) || LEADER_STATUS_TEXT_MAX)));
+  return text.length > cap ? text.slice(0, cap) : text;
+}
+function sanitizeLeaderStatusLabel(label, kind) {
+  if (kind !== "other" && kind !== "unknown") {
+    const known = String(label ?? "").trim().slice(0, LEADER_STATUS_LABEL_MAX);
+    return known || "\u72B6\u6001";
+  }
+  const text = normalizeLeaderText(label);
+  if (!text || text.length > LEADER_STATUS_LABEL_MAX || hasSensitiveLeaderText(text)) return "\u5176\u4ED6";
+  return text;
+}
+
 // shared/remote-protocol.ts
 var REMOTE_PROTOCOL_VERSION = 1;
 var MAX_SYNC_EVENTS_PER_BATCH = 200;
@@ -601,6 +626,12 @@ function isCommandInput(value) {
 function isQuotaLevel(value) {
   return value === "ok" || value === "warn" || value === "full" || value === "host-limit";
 }
+function isRoomQuotaQueueReason(value) {
+  return value === "host-limit" || value === "room-budget" || value === "pool-budget" || value === "recipient-limit" || value === "send-failed";
+}
+function isOptionalQueueReason(value) {
+  return value === void 0 || value === null || isRoomQuotaQueueReason(value);
+}
 function isFiniteNonNegative(value) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
@@ -619,14 +650,14 @@ function isRoomQuotaSummary(value) {
   const pools = value.pools;
   if (!isRecord(pools) || !isQuotaPool(pools.agent) || !isQuotaPool(pools.human) || !isQuotaPool(pools.force) || !isQuotaPool(pools.total)) return false;
   const room = value.room;
-  if (!isRecord(room) || !isQuotaPool(room.agent) || !isRecord(room.queued) || !isFiniteNonNegative(room.queued.mentions) || !isNullableFinite(room.queued.nextAt) || typeof room.queued.hostLimited !== "boolean") return false;
+  if (!isRecord(room) || !isQuotaPool(room.agent) || !isRecord(room.queued) || !isFiniteNonNegative(room.queued.mentions) || !isNullableFinite(room.queued.nextAt) || typeof room.queued.hostLimited !== "boolean" || !isOptionalQueueReason(room.queued.reason)) return false;
   const queued = value.queued;
-  if (!isRecord(queued) || !isFiniteNonNegative(queued.mentions) || !isNullableFinite(queued.nextAt) || typeof queued.hostLimited !== "boolean") return false;
+  if (!isRecord(queued) || !isFiniteNonNegative(queued.mentions) || !isNullableFinite(queued.nextAt) || typeof queued.hostLimited !== "boolean" || !isOptionalQueueReason(queued.reason)) return false;
   const allowedTop = /* @__PURE__ */ new Set(["asOf", "warnPercent", "level", "overallLevel", "hostPrompt", "pools", "room", "queued"]);
   if (!Object.keys(value).every((key) => allowedTop.has(key))) return false;
   const allowedHost = /* @__PURE__ */ new Set(["used", "limit", "windowMs", "nextAt", "resetAt", "limited"]);
   if (!Object.keys(host2).every((key) => allowedHost.has(key))) return false;
-  const allowedQueued = /* @__PURE__ */ new Set(["mentions", "nextAt", "hostLimited"]);
+  const allowedQueued = /* @__PURE__ */ new Set(["mentions", "nextAt", "hostLimited", "reason"]);
   if (!Object.keys(queued).every((key) => allowedQueued.has(key))) return false;
   if (!Object.keys(room.queued).every((key) => allowedQueued.has(key))) return false;
   if (!Object.keys(pools).every((key) => key === "agent" || key === "human" || key === "force" || key === "total")) return false;
@@ -643,9 +674,15 @@ function isLeaderStatusView(value) {
   if (!isLeaderStatusKind(value.kind)) return false;
   if (typeof value.label !== "string" || value.label.length > 40) return false;
   if (!isNullableFinite(value.at)) return false;
-  if (value.state === "unknown" && (value.kind !== "unknown" || value.label !== "" || value.at !== null)) return false;
+  for (const key of ["supplement", "progress", "next"]) {
+    const field = value[key];
+    if (field === void 0) continue;
+    if (typeof field !== "string" || field.length > LEADER_STATUS_TEXT_MAX) return false;
+    if (/[\u0000-\u001f\u007f]/.test(field)) return false;
+  }
+  if (value.state === "unknown" && (value.kind !== "unknown" || value.label !== "" || value.at !== null || value.supplement !== void 0 || value.progress !== void 0 || value.next !== void 0)) return false;
   if (value.state === "reported" && (value.kind === "unknown" || !value.label.trim())) return false;
-  return Object.keys(value).every((key) => key === "handle" || key === "state" || key === "kind" || key === "label" || key === "at");
+  return Object.keys(value).every((key) => key === "handle" || key === "state" || key === "kind" || key === "label" || key === "at" || key === "supplement" || key === "progress" || key === "next");
 }
 
 // service/remote.ts
@@ -6199,6 +6236,17 @@ async function syncRoomRuntime(roomId) {
   }));
   return { roomId: room.id, members };
 }
+function sanitizedQueueReason(reasons) {
+  const list = Array.isArray(reasons) ? reasons : [];
+  if (list.includes("host-limit")) return "host-limit";
+  if (list.includes("room-budget")) return "room-budget";
+  if (list.includes("agent-budget") || list.includes("human-budget") || list.includes("force-budget")) {
+    return "pool-budget";
+  }
+  if (list.includes("recipient-limit")) return "recipient-limit";
+  if (list.includes("send-failed")) return "send-failed";
+  return null;
+}
 function sanitizedRoomQuota(roomId) {
   const snapshot = quotaSnapshotFor({ roomIds: [roomId], now: Date.now() });
   const entry = snapshot.rooms?.[roomId];
@@ -6206,6 +6254,7 @@ function sanitizedRoomQuota(roomId) {
   const roomQueued = entry?.queued ?? { mentions: 0, nextAt: null, reasons: [] };
   const pool = (value) => ({ used: value.used, limit: value.limit });
   const roomHostLimited = roomQueued.reasons.includes("host-limit") || entry?.level === "host-limit";
+  const queueReason = sanitizedQueueReason(roomQueued.reasons);
   return {
     asOf: snapshot.asOf,
     warnPercent: snapshot.warnPercent,
@@ -6230,13 +6279,15 @@ function sanitizedRoomQuota(roomId) {
       queued: {
         mentions: roomQueued.mentions,
         nextAt: roomQueued.nextAt,
-        hostLimited: roomHostLimited
+        hostLimited: roomHostLimited,
+        reason: queueReason
       }
     },
     queued: {
       mentions: snapshot.queued.mentions,
       nextAt: snapshot.queued.nextAt,
-      hostLimited: snapshot.queued.hostLimited
+      hostLimited: snapshot.queued.hostLimited,
+      reason: queueReason
     }
   };
 }
@@ -6246,16 +6297,6 @@ async function syncRoomQuota(roomId) {
   if (!room) throw new HttpError(404, "Room not found.");
   if (room.remote !== true) throw new HttpError(403, "This room is not shared to the remote Hub.");
   return sanitizedRoomQuota(room.id);
-}
-function sanitizedLeaderLabel(label, kind) {
-  if (kind !== "other" && kind !== "unknown") {
-    const known = String(label ?? "").trim().slice(0, 40);
-    return known || "\u72B6\u6001";
-  }
-  const text = String(label ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
-  if (!text || text.length > 40) return "\u5176\u4ED6";
-  if (/[\\/]/.test(text) || /(?:^|[^a-z0-9])ses_[a-z0-9]/i.test(text) || /https?:\/\//i.test(text)) return "\u5176\u4ED6";
-  return text;
 }
 async function syncRoomLeaderStatus(roomId) {
   const store = await readStore();
@@ -6269,12 +6310,18 @@ async function syncRoomLeaderStatus(roomId) {
   if (!line) {
     return { handle: leader.handle, state: "unknown", kind: "unknown", label: "", at: null };
   }
+  const supplement = sanitizeLeaderStatusText(line.supplement);
+  const progress = sanitizeLeaderStatusText(line.progress);
+  const next = sanitizeLeaderStatusText(line.next);
   return {
     handle: leader.handle,
     state: "reported",
     kind: line.kind,
-    label: sanitizedLeaderLabel(line.label, line.kind),
-    at: line.ts
+    label: sanitizeLeaderStatusLabel(line.label, line.kind),
+    at: line.ts,
+    ...supplement ? { supplement } : {},
+    ...progress ? { progress } : {},
+    ...next ? { next } : {}
   };
 }
 var HttpError = class extends Error {

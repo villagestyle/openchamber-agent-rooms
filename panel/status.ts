@@ -493,6 +493,43 @@ export function quotaGuidanceFor(level: QuotaLevel, queued: boolean): string {
   return level !== 'ok' || queued ? QUOTA_GUIDANCE_TEXT : '';
 }
 
+export function quotaQueueReasonLabel(reason?: string | null): string {
+  if (reason === 'host-limit') return '唤醒额度已满（限流）';
+  if (reason === 'room-budget') return '本房额度已满';
+  if (reason === 'pool-budget') return '全局唤醒池已满';
+  if (reason === 'recipient-limit') return '接收方达到上限';
+  if (reason === 'send-failed') return '发送失败待重试';
+  return '';
+}
+
+// Truncation hints are only meaningful when at least one message was actually
+// loaded; otherwise a fresh/purged room would say "仅显示最近 0 条".
+export function shouldShowTruncatedHint(loaded: number, total: number): boolean {
+  return Number(loaded) > 0 && Number(total) > Number(loaded);
+}
+
+export type QuotaRetryLike = {
+  hostPrompt?: { nextAt?: number | null } | null;
+  room?: { queued?: { nextAt?: number | null } | null } | null;
+  queued?: { nextAt?: number | null } | null;
+};
+
+// Pick the earliest scheduled auto-retry slot from the synced summary. The
+// server pre-computes minima inside a room, but the host and queue fields can
+// still differ; the client takes the earliest positive finite timestamp and
+// returns null when no candidate time is present (old node / held queue).
+export function earliestQuotaRetryAt(quota?: QuotaRetryLike | null): number | null {
+  if (!quota) return null;
+  const candidates = [
+    quota.hostPrompt?.nextAt,
+    quota.room?.queued?.nextAt,
+    quota.queued?.nextAt,
+  ]
+    .map((value) => Number(value))
+    .filter((value) => Number.isFinite(value) && value > 0);
+  return candidates.length ? Math.min(...candidates) : null;
+}
+
 export function quotaLimitDetailText(whenClock: string, queued: boolean): string {
   const base = `唤醒额度已满 · 最早 ${whenClock} 自动重试 · 紧急事项可改为直接私聊对方负责人，非紧急等待自动重试`;
   return queued ? `${base} · 不是已送达` : base;

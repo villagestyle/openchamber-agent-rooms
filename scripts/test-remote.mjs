@@ -278,6 +278,8 @@ const main = async () => {
       assert.equal(typeof quota.room.queued.mentions, 'number');
       assert.ok(quota.room.queued.mentions >= 0);
       assert.equal(typeof quota.queued.mentions, 'number');
+      assert.equal(quota.room.queued.reason, null);
+      assert.equal(quota.queued.reason, null);
       assert.deepEqual(
         Object.keys(quota).sort(),
         ['asOf', 'hostPrompt', 'level', 'overallLevel', 'pools', 'queued', 'room', 'warnPercent'],
@@ -288,6 +290,11 @@ const main = async () => {
       }
       assert.ok(blob.includes('"leadHandle":"alpha"'));
       assert.equal(detail.data.room.leaderStatus, undefined, 'shareRuntime defaults off; leader status must not sync');
+      const consolePage = await request(hubBase, 'GET', '/');
+      assert.equal(consolePage.status, 200);
+      assert.match(consolePage.text, /room-quota-guidance/);
+      assert.match(consolePage.text, /room-leader-detail/);
+      assert.match(consolePage.text, /非紧急等待自动重试/);
     });
 
     await check('session ids never leave the machine', async () => {
@@ -314,6 +321,9 @@ const main = async () => {
       assert.equal(unknown.leaderStatus.kind, 'unknown');
       assert.equal(unknown.leaderStatus.label, '');
       assert.equal(unknown.leaderStatus.at, null);
+      assert.equal(unknown.leaderStatus.supplement, undefined);
+      assert.equal(unknown.leaderStatus.progress, undefined);
+      assert.equal(unknown.leaderStatus.next, undefined);
 
       await appendLocalMessage(roomId, {
         v: 1,
@@ -321,7 +331,7 @@ const main = async () => {
         roomId,
         ts: Date.now(),
         author: { kind: 'agent', sessionId: 'ses_remote_test', handle: 'alpha' },
-        text: '**状态：完成（rev2 就绪） | 进展：内部细节只在本地 | 下一步：明天复验**',
+        text: '**状态：完成（rev2 就绪） | 进展：已通过 12 项检查 | 下一步：/Users/private/secret ses_deadbeef**',
         mentions: [],
       });
       const reported = await waitFor('leader status reported on the Hub', async () => {
@@ -333,10 +343,17 @@ const main = async () => {
       assert.equal(reported.leaderStatus.kind, 'done');
       assert.equal(reported.leaderStatus.label, '完成');
       assert.equal(typeof reported.leaderStatus.at, 'number');
+      assert.equal(reported.leaderStatus.supplement, 'rev2 就绪');
+      assert.equal(reported.leaderStatus.progress, '已通过 12 项检查');
+      assert.equal(reported.leaderStatus.next, undefined, 'unsafe next snippet must be dropped');
       const statusBlob = JSON.stringify(reported.leaderStatus);
-      for (const forbidden of ['内部细节', '明天复验', '进展', '下一步', 'ses_']) {
+      for (const forbidden of ['ses_', 'ses_remote_test', '/Users', LOCAL_TOKEN, 'Remote test room', 'Bearer ', 'token=']) {
         assert.equal(statusBlob.includes(forbidden), false, `leaderStatus leaked ${forbidden}`);
       }
+      assert.deepEqual(
+        Object.keys(reported.leaderStatus).sort(),
+        ['at', 'handle', 'kind', 'label', 'progress', 'state', 'supplement'],
+      );
     });
 
     await check('a remote message is stored locally and synced back', async () => {
