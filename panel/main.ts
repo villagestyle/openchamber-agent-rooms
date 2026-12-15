@@ -1,5 +1,15 @@
 import { connectHost, type GuestSessionRecord } from '@openchamber/sdk';
 import { applyHostReady } from '@openchamber/sdk/ui';
+import {
+  aggregateWakeEntries,
+  findLatestStatusLine,
+  resolveMemberStatus,
+  type MemberStatus,
+  type ParsedStatusLine,
+  type SessionLoadState,
+  type SessionStatusInput,
+  type WakePendingLike,
+} from './status';
 import './styles.css';
 
 type Author = { kind: 'agent' | 'user' | 'system'; sessionId?: string; handle: string };
@@ -209,7 +219,7 @@ type StateAnswer = {
   leadsDir: string | null;
   pendingApprovals: number;
 };
-type SessionRow = GuestSessionRecord & { projectName: string };
+type SessionRow = GuestSessionRecord & { projectName: string; doneSuggested?: boolean };
 
 type Method = 'GET' | 'POST' | 'PATCH' | 'DELETE';
 
@@ -428,7 +438,10 @@ let lastId = '';
 let sessions = new Map<string, SessionRow>();
 let allSessions: SessionRow[] = [];
 let sessionsLoadedAt = 0;
+let sessionsState: SessionLoadState = 'loading';
 let loadingSessions: Promise<void> | null = null;
+const subscribedProjects = new Set<string>();
+const projectNames = new Map<string, string>();
 let mounted = false;
 let sending = false;
 let bannerTimer: number | null = null;
@@ -793,12 +806,88 @@ let wakeLiveKey = '';
 let wakeBusyTimer: number | null = null;
 let wakeBusyTicker: number | null = null;
 
+// Why a member's mentions are waiting. The service emits wake-skipped with a
+// reason (room-budget / *-budget / recipient-limit); /state only carries the
+// pending rows, so the panel remembers the latest reason per room+session.
+type WakeReasonRecord = { reason: string; at: number; resetAt?: number };
+const wakeReasonByKey = new Map<string, WakeReasonRecord>();
+const WAKE_REASON_TTL_MS = 120 * 60_000;
+let statusTicker: number | null = null;
+
 function formatWakeClock(ts: number): string {
   return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false });
 }
 
 function roomWakeEntries(roomId: string): WakePending[] {
   return (state?.wake?.pending ?? []).filter((entry) => entry.roomId === roomId);
+}
+
+function isForcePoolFull(): boolean {
+  const wake = state?.wake;
+  return Boolean(wake && wake.force.used >= wake.force.limit);
+}
+
+function pruneWakeReasons(): void {
+  if (!wakeReasonByKey.size) return;
+  const pending = state?.wake?.pending ?? [];
+  const live = new Set(pending.map((entry) => `${entry.roomId}|${entry.sessionId}`));
+  for (const key of [...wakeReasonByKey.keys()]) {
+    if (!live.has(key)) wakeReasonByKey.delete(key);
+  }
+}
+
+function wakeReasonFor(roomId: string, sessionId: string, _entry: WakePending): string | null {
+  // /state wake.pending has no reason field. We only know why the service
+  // queued a mention from its live wake-skipped event; after a reload the
+  // reason is unknown and the card says "其他" instead of guessing.
+  const cached = wakeReasonByKey.get(`${roomId}|${sessionId}`);
+  if (cached && Date.now() - cached.at < WAKE_REASON_TTL_MS) return cached.reason;
+  return null;
+}
+
+function recordWakeReason(payload: {
+  reason?: unknown;
+  kind?: unknown;
+  resetAt?: unknown;
+  rooms?: unknown;
+  sessions?: unknown;
+  roomId?: unknown;
+  sessionId?: unknown;
+} | null): void {
+  const reason = typeof payload?.reason === 'string' ? payload.reason : '';
+  if (!reason) return;
+  const resetAt = Number(payload?.resetAt);
+  const rooms = Array.isArray(payload?.rooms)
+    ? payload.rooms.filter((value): value is string => typeof value === 'string' && Boolean(value))
+    : typeof payload?.roomId === 'string' && payload.roomId
+      ? [payload.roomId]
+      : [];
+  const sessions = Array.isArray(payload?.sessions)
+    ? payload.sessions.filter((value): value is string => typeof value === 'string' && Boolean(value))
+    : typeof payload?.sessionId === 'string' && payload.sessionId
+      ? [payload.sessionId]
+      : [];
+  const record: WakeReasonRecord = {
+    reason,
+    at: Date.now(),
+    ...(Number.isFinite(resetAt) && resetAt > 0 ? { resetAt } : {}),
+  };
+  for (const roomId of rooms) {
+    for (const sessionId of sessions) wakeReasonByKey.set(`${roomId}|${sessionId}`, record);
+  }
+  if (!rooms.length && typeof payload?.sessionId === 'string' && payload.sessionId) {
+    for (const entry of state?.wake?.pending ?? []) {
+      if (entry.sessionId === payload.sessionId) {
+        wakeReasonByKey.set(`${entry.roomId}|${entry.sessionId}`, record);
+      }
+    }
+  }
+}
+
+function isWakingFor(roomId: string, sessionId: string): boolean {
+  if (!wakeAction || wakeAction.roomId !== roomId) return false;
+  if (wakeAction.sessionId !== '*' && wakeAction.sessionId !== sessionId) return false;
+  return wakeFeedback.get(roomId)?.phase === 'running';
 }
 
 function wakePoolSummary(): string {
@@ -998,6 +1087,7 @@ function paintWakeFeedback(): void {
 function setWakeFeedback(feedback: Omit<WakeFeedback, 'at'>): void {
   wakeFeedback.set(feedback.roomId, { ...feedback, at: Date.now() });
   paintWakeFeedback();
+  refreshStatusUi();
   if (wakeFeedbackTimer) {
     window.clearTimeout(wakeFeedbackTimer);
     wakeFeedbackTimer = null;
@@ -1007,6 +1097,7 @@ function setWakeFeedback(feedback: Omit<WakeFeedback, 'at'>): void {
       wakeFeedbackTimer = null;
       wakeFeedback.delete(feedback.roomId);
       paintWakeFeedback();
+      refreshStatusUi();
     }, feedback.phase === 'success' ? WAKE_SUCCESS_TTL_MS : WAKE_FEEDBACK_TTL_MS);
   }
 }
@@ -1211,6 +1302,7 @@ async function wakeNowFor(entry: WakePending, button: HTMLButtonElement): Promis
     button.removeAttribute('data-running');
     button.textContent = 'Wake now';
     if (button.dataset.wakeAria) button.setAttribute('aria-label', button.dataset.wakeAria);
+    refreshStatusUi();
   }
   // Store the receipt before refreshing: renderWake rebuilds the queue UI and
   // must not replace the inline result.
@@ -1345,6 +1437,7 @@ async function wakeRoomNow(entries: WakePending[], button: HTMLButtonElement): P
     button.removeAttribute('data-running');
     button.textContent = 'Wake now';
     if (button.dataset.wakeAria) button.setAttribute('aria-label', button.dataset.wakeAria);
+    refreshStatusUi();
   }
   try {
     await refreshState();
@@ -1847,6 +1940,11 @@ function renderMembers(): void {
   const room = selectedRoom();
   if (!room) {
     membersEl.replaceChildren();
+    membersEl.removeAttribute('role');
+    membersEl.removeAttribute('aria-label');
+    membersEl.classList.remove('has-more-right');
+    chipRefs.clear();
+    if (statusDetail) closeStatusDetail({ restoreFocus: false });
     return;
   }
   if (!room.members.length) {
@@ -1854,35 +1952,655 @@ function renderMembers(): void {
     note.className = 'muted';
     note.textContent = 'No agents yet. Add one to start.';
     membersEl.replaceChildren(note);
+    membersEl.removeAttribute('role');
+    membersEl.removeAttribute('aria-label');
+    membersEl.classList.remove('has-more-right');
+    chipRefs.clear();
+    if (statusDetail) closeStatusDetail({ restoreFocus: false });
     return;
   }
-  const nodes = room.members.map((member) => {
-    const session = sessions.get(member.sessionId);
-    const activity = session?.activity ?? 'unknown';
-    const title = session?.title?.trim();
-    const button = document.createElement('button');
-    button.className = 'member';
-    button.type = 'button';
-    button.dataset.activity = activity;
-    button.title = title
-      ? `${title} (${handleTag(member.handle)}) — ${ACTIVITY_LABEL[activity] ?? activity}`
-      : `${handleTag(member.handle)} — ${ACTIVITY_LABEL[activity] ?? activity}`;
-    const dot = document.createElement('span');
-    dot.className = 'dot';
-    const name = document.createElement('span');
-    name.className = 'member-name';
-    name.textContent = title || handleTag(member.handle);
-    button.append(dot, name);
-    if (title) {
-      const handle = document.createElement('span');
-      handle.className = 'member-handle';
-      handle.textContent = handleTag(member.handle);
-      button.append(handle);
+  membersEl.setAttribute('role', 'group');
+  membersEl.setAttribute('aria-label', '成员状态，可横向滚动');
+  const memberHandles = new Set(room.members.map((member) => member.handle));
+  for (const handle of [...chipRefs.keys()]) {
+    if (!memberHandles.has(handle)) {
+      chipRefs.get(handle)?.root.remove();
+      chipRefs.delete(handle);
     }
-    button.addEventListener('click', () => insertMention(member.handle));
-    return button;
+  }
+  const openHandle = statusDetail && statusDetail.roomId === room.id ? statusDetail.handle : '';
+  const nodes = room.members.map((member) => {
+    const status = memberStatusFor(room, member);
+    let ref = chipRefs.get(member.handle);
+    if (!ref) {
+      ref = createChipRef(member.handle);
+      chipRefs.set(member.handle, ref);
+    }
+    const open = member.handle === openHandle;
+    ref.root.dataset.status = status.statusClass;
+    ref.root.dataset.highlight = status.highlight;
+    ref.root.dataset.open = open ? 'true' : 'false';
+    ref.root.dataset.wake = status.wakeState ?? '';
+    ref.root.dataset.conclusion = status.conclusion && status.conclusion.kind !== 'none' ? status.conclusion.kind : '';
+    ref.root.dataset.conclusionRole = status.conclusionRole;
+    ref.root.dataset.session = status.hasSession ? 'ready' : status.sessionState;
+    ref.main.setAttribute('aria-expanded', open ? 'true' : 'false');
+    ref.main.setAttribute('aria-label', status.ariaLabel);
+    ref.main.title = status.tooltipTitle;
+    ref.dot.dataset.tone = status.dotTone;
+    ref.handle.textContent = `@${member.handle}`;
+    ref.second.textContent = status.secondLine;
+    ref.second.dataset.tone = status.secondTone;
+    ref.at.setAttribute('aria-label', `插入 @${member.handle} 到输入框`);
+    ref.at.title = `插入 @${member.handle}`;
+    return ref.root;
   });
-  membersEl.replaceChildren(...nodes);
+  const roomChanged = stripRoomId !== room.id;
+  if (roomChanged) {
+    stripRoomId = room.id;
+    membersEl.scrollLeft = 0;
+  }
+  const current = Array.from(membersEl.children);
+  const same = current.length === nodes.length && nodes.every((node, index) => current[index] === node);
+  if (!same) {
+    const previousScroll = roomChanged ? 0 : membersEl.scrollLeft;
+    membersEl.replaceChildren(...nodes);
+    membersEl.scrollLeft = previousScroll;
+  }
+  updateStatusFade();
+  syncStatusDetail();
+}
+
+// ---------------------------------------------------------------------------
+// Member status chips and the detail card (#25)
+//
+// Each chip is split: the body opens a modal-free detail card (a bottom drawer
+// at 480, an anchored popover at 1280) and the 44x44 @ segment inserts a mention.
+// The card only reads the room messages and the live /state wake queue; it
+// never shows a session id, transcript or secret.
+
+type ChipRef = {
+  root: HTMLDivElement;
+  main: HTMLButtonElement;
+  at: HTMLButtonElement;
+  dot: HTMLSpanElement;
+  handle: HTMLSpanElement;
+  second: HTMLSpanElement;
+};
+
+type StatusDetailState = { roomId: string; handle: string; sessionId: string };
+
+const chipRefs = new Map<string, ChipRef>();
+let statusDetail: StatusDetailState | null = null;
+let stripPointer: { x: number; y: number; scrollLeft: number } | null = null;
+let stripRoomId = '';
+
+const statusAppEl = $<HTMLDivElement>('.app');
+const statusLayerEl = document.createElement('div');
+statusLayerEl.id = 'status-layer';
+statusLayerEl.className = 'status-layer hidden';
+const statusDialogEl = document.createElement('div');
+statusDialogEl.id = 'status-dialog';
+statusDialogEl.className = 'status-dialog';
+statusDialogEl.setAttribute('role', 'dialog');
+statusDialogEl.setAttribute('aria-modal', 'true');
+statusDialogEl.setAttribute('aria-labelledby', 'status-dialog-title');
+statusDialogEl.tabIndex = -1;
+
+const statusGrabberEl = document.createElement('div');
+statusGrabberEl.className = 'status-dialog-grabber';
+statusGrabberEl.setAttribute('aria-hidden', 'true');
+const statusScrollEl = document.createElement('div');
+statusScrollEl.className = 'status-dialog-scroll';
+
+const statusHeadEl = document.createElement('div');
+statusHeadEl.className = 'status-dialog-head';
+const statusWhoEl = document.createElement('div');
+statusWhoEl.className = 'status-dialog-who';
+const statusTitleEl = document.createElement('h2');
+statusTitleEl.id = 'status-dialog-title';
+statusTitleEl.className = 'status-dialog-handle';
+const statusTitleDotEl = document.createElement('span');
+statusTitleDotEl.className = 'status-dot';
+const statusTitleTextEl = document.createElement('span');
+statusTitleTextEl.id = 'status-dialog-handle-text';
+statusTitleTextEl.className = 'status-dialog-handle-text';
+statusTitleEl.append(statusTitleDotEl, statusTitleTextEl);
+const statusMetaEl = document.createElement('div');
+statusMetaEl.id = 'status-dialog-meta';
+statusMetaEl.className = 'status-dialog-meta';
+statusWhoEl.append(statusTitleEl, statusMetaEl);
+const statusCloseBtn = document.createElement('button');
+statusCloseBtn.id = 'status-dialog-close';
+statusCloseBtn.type = 'button';
+statusCloseBtn.className = 'status-dialog-x';
+statusCloseBtn.setAttribute('aria-label', '关闭');
+statusCloseBtn.textContent = '×';
+statusHeadEl.append(statusWhoEl, statusCloseBtn);
+
+const statusCurrentEl = document.createElement('div');
+statusCurrentEl.id = 'status-dialog-current';
+statusCurrentEl.className = 'status-dialog-current';
+const statusCurrentRowEl = document.createElement('div');
+statusCurrentRowEl.className = 'status-current-row';
+const statusCurrentLabelEl = document.createElement('span');
+statusCurrentLabelEl.className = 'status-current-label';
+statusCurrentLabelEl.textContent = '当前状态';
+const statusCurrentValueEl = document.createElement('span');
+statusCurrentValueEl.className = 'status-current-value';
+const statusCurrentDotEl = document.createElement('span');
+statusCurrentDotEl.className = 'status-dot';
+const statusCurrentWordEl = document.createElement('span');
+statusCurrentWordEl.id = 'status-current-word';
+statusCurrentValueEl.append(statusCurrentDotEl, statusCurrentWordEl);
+statusCurrentRowEl.append(statusCurrentLabelEl, statusCurrentValueEl);
+const statusCurrentNoteEl = document.createElement('div');
+statusCurrentNoteEl.id = 'status-current-note';
+statusCurrentNoteEl.className = 'status-dialog-note hidden';
+statusCurrentEl.append(statusCurrentRowEl, statusCurrentNoteEl);
+
+const statusWakeEl = document.createElement('div');
+statusWakeEl.id = 'status-dialog-wake';
+statusWakeEl.className = 'status-wake-block hidden';
+
+const statusConclusionEl = document.createElement('div');
+statusConclusionEl.id = 'status-dialog-conclusion';
+statusConclusionEl.className = 'status-conclusion-section hidden';
+const statusConclusionTitleRowEl = document.createElement('div');
+statusConclusionTitleRowEl.className = 'status-conclusion-title-row';
+const statusConclusionTitleEl = document.createElement('span');
+statusConclusionTitleEl.id = 'status-conclusion-title';
+statusConclusionTitleEl.className = 'status-conclusion-title';
+const statusConclusionUnfinishedEl = document.createElement('span');
+statusConclusionUnfinishedEl.id = 'status-conclusion-unfinished';
+statusConclusionUnfinishedEl.className = 'status-unfinished';
+statusConclusionUnfinishedEl.textContent = '（本轮尚未结束）';
+const statusConclusionBodyEl = document.createElement('div');
+statusConclusionBodyEl.id = 'status-conclusion-body';
+statusConclusionBodyEl.className = 'status-conclusion-body';
+statusConclusionTitleRowEl.append(statusConclusionTitleEl, statusConclusionUnfinishedEl);
+statusConclusionEl.append(statusConclusionTitleRowEl, statusConclusionBodyEl);
+
+statusScrollEl.append(statusHeadEl, statusCurrentEl, statusWakeEl, statusConclusionEl);
+const statusActionsEl = document.createElement('div');
+statusActionsEl.className = 'status-dialog-actions';
+const statusInsertBtn = document.createElement('button');
+statusInsertBtn.id = 'status-dialog-insert';
+statusInsertBtn.type = 'button';
+statusInsertBtn.className = 'primary status-dialog-insert';
+const statusDismissBtn = document.createElement('button');
+statusDismissBtn.id = 'status-dialog-dismiss';
+statusDismissBtn.type = 'button';
+statusDismissBtn.className = 'secondary status-dialog-dismiss';
+statusDismissBtn.textContent = '关闭';
+statusActionsEl.append(statusInsertBtn, statusDismissBtn);
+statusDialogEl.append(statusGrabberEl, statusScrollEl, statusActionsEl);
+statusLayerEl.append(statusDialogEl);
+statusAppEl.append(statusLayerEl);
+
+statusLayerEl.addEventListener('click', (event) => {
+  if (event.target === statusLayerEl) closeStatusDetail();
+});
+statusCloseBtn.addEventListener('click', () => closeStatusDetail());
+statusDismissBtn.addEventListener('click', () => closeStatusDetail());
+statusInsertBtn.addEventListener('click', () => {
+  const detail = statusDetail;
+  if (!detail) return;
+  closeStatusDetail({ restoreFocus: false });
+  insertMention(detail.handle);
+});
+statusDialogEl.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') {
+    event.preventDefault();
+    event.stopPropagation();
+    closeStatusDetail();
+    return;
+  }
+  if (event.key !== 'Tab') return;
+  const focusables = Array.from(statusDialogEl.querySelectorAll<HTMLElement>(
+    'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+  )).filter((element) => !element.classList.contains('hidden') && element.offsetParent !== null);
+  if (!focusables.length) {
+    event.preventDefault();
+    statusDialogEl.focus();
+    return;
+  }
+  const first = focusables[0];
+  const last = focusables[focusables.length - 1];
+  const active = document.activeElement as HTMLElement | null;
+  if (!active || !statusDialogEl.contains(active)) {
+    event.preventDefault();
+    first.focus();
+    return;
+  }
+  if (event.shiftKey) {
+    if (active === first || active === statusDialogEl) {
+      event.preventDefault();
+      last.focus();
+    }
+  } else if (active === last) {
+    event.preventDefault();
+    first.focus();
+  }
+});
+
+membersEl.addEventListener('pointerdown', (event) => {
+  stripPointer = { x: event.clientX, y: event.clientY, scrollLeft: membersEl.scrollLeft };
+}, true);
+membersEl.addEventListener('pointerup', () => {
+  window.setTimeout(() => { stripPointer = null; }, 0);
+}, true);
+membersEl.addEventListener('pointercancel', () => { stripPointer = null; }, true);
+membersEl.addEventListener('click', (event) => {
+  if (!stripPointer) return;
+  const pointer = stripPointer;
+  stripPointer = null;
+  const moved = Math.abs(event.clientX - pointer.x) > 8
+    || Math.abs(event.clientY - pointer.y) > 8
+    || Math.abs(membersEl.scrollLeft - pointer.scrollLeft) > 4;
+  if (moved) {
+    event.preventDefault();
+    event.stopPropagation();
+  }
+}, true);
+membersEl.addEventListener('scroll', () => { updateStatusFade(); }, { passive: true });
+window.addEventListener('resize', () => {
+  updateStatusFade();
+  if (statusDetail) placeStatusDialog();
+});
+if (typeof ResizeObserver !== 'undefined') {
+  new ResizeObserver(() => updateStatusFade()).observe(membersEl);
+}
+
+function createChipRef(handle: string): ChipRef {
+  const root = document.createElement('div');
+  root.className = 'status-chip';
+  root.dataset.handle = handle;
+  const main = document.createElement('button');
+  main.type = 'button';
+  main.className = 'status-chip-main';
+  main.setAttribute('aria-haspopup', 'dialog');
+  main.setAttribute('aria-controls', 'status-dialog');
+  main.setAttribute('aria-expanded', 'false');
+  const row1 = document.createElement('span');
+  row1.className = 'status-chip-row status-chip-row1';
+  const dot = document.createElement('span');
+  dot.className = 'status-dot';
+  const handleEl = document.createElement('span');
+  handleEl.className = 'status-chip-handle';
+  row1.append(dot, handleEl);
+  const second = document.createElement('span');
+  second.className = 'status-chip-row status-chip-second';
+  main.append(row1, second);
+  const at = document.createElement('button');
+  at.type = 'button';
+  at.className = 'status-chip-at';
+  at.textContent = '@';
+  root.append(main, at);
+  main.addEventListener('click', () => {
+    const room = selectedRoom();
+    const member = room?.members.find((entry) => entry.handle === handle);
+    if (!room || !member) return;
+    openStatusDetail(room.id, member);
+  });
+  at.addEventListener('click', () => {
+    insertMention(handle);
+  });
+  return { root, main, at, dot, handle: handleEl, second };
+}
+
+function refreshStatusUi(): void {
+  if (!selectedId) return;
+  renderMembers();
+}
+
+function startStatusTicker(): void {
+  if (statusTicker) return;
+  // Relative times (刚刚 / N 分钟前 / 昨天 HH:MM) are recomputed once a
+  // minute while the panel is visible. A hidden panel does no work.
+  statusTicker = window.setInterval(() => {
+    if (document.hidden || mode === 'remote') return;
+    if (selectedId) refreshStatusUi();
+    if (Date.now() - sessionsLoadedAt > 60_000) {
+      void loadSessions(true).catch(() => undefined);
+    }
+  }, 60_000);
+}
+
+function updateStatusFade(): void {
+  const room = selectedRoom();
+  if (!room || !room.members.length) {
+    membersEl.classList.remove('has-more-right');
+    return;
+  }
+  const more = membersEl.scrollWidth - membersEl.clientWidth - membersEl.scrollLeft > 1;
+  membersEl.classList.toggle('has-more-right', more);
+}
+
+function memberStatusFor(room: Room, member: Member): MemberStatus {
+  const session = sessions.get(member.sessionId) ?? null;
+  const sessionState: SessionLoadState = session ? 'ready' : sessionsState;
+  const roomMessages = loadedRoomId === room.id ? messages : [];
+  const statusLine: ParsedStatusLine | null = findLatestStatusLine(roomMessages, {
+    handle: member.handle,
+    sessionId: member.sessionId,
+  });
+  const entries = roomWakeEntries(room.id);
+  const ownEntries = entries.filter((entry) => entry.sessionId === member.sessionId);
+  let wake = null;
+  if (ownEntries.length) {
+    const waking = isWakingFor(room.id, member.sessionId);
+    const reasonEntry = ownEntries.find((entry) => !entry.failed && !entry.held) ?? ownEntries[0];
+    const reason = reasonEntry && !reasonEntry.failed && !reasonEntry.held
+      ? wakeReasonFor(room.id, member.sessionId, reasonEntry)
+      : null;
+    wake = aggregateWakeEntries(
+      entries as WakePendingLike[],
+      room.id,
+      member.sessionId,
+      waking,
+      reason,
+      state?.wake?.resetAt ?? null,
+    );
+  }
+  const sessionInput: SessionStatusInput | null = session
+    ? {
+      title: session.title,
+      activity: session.activity,
+      outcome: session.outcome,
+      doneSuggested: session.doneSuggested === true,
+      updatedAt: session.updatedAt,
+    }
+    : null;
+  return resolveMemberStatus({
+    handle: member.handle,
+    sessionId: member.sessionId,
+    sessionState,
+    session: sessionInput,
+    statusLine,
+    wake,
+    now: Date.now(),
+  });
+}
+
+function findRoomMember(room: Room | null, handle: string): Member | null {
+  if (!room) return null;
+  return room.members.find((member) => member.handle === handle) ?? null;
+}
+
+function conclusionNodes(status: MemberStatus): HTMLElement[] {
+  const conclusion = status.conclusion;
+  if (!conclusion) return [];
+  const nodes: HTMLElement[] = [];
+  if (conclusion.kind === 'none') {
+    const empty = document.createElement('div');
+    empty.className = 'status-conclusion-empty';
+    empty.textContent = conclusion.explanation || '暂无本轮结论。';
+    nodes.push(empty);
+    return nodes;
+  }
+  const badgeRow = document.createElement('div');
+  badgeRow.className = 'status-badge-row';
+  const badge = document.createElement('span');
+  badge.className = 'status-badge';
+  badge.dataset.tone = conclusion.tone;
+  badge.dataset.kind = conclusion.kind;
+  badge.textContent = conclusion.badgeLabel;
+  badgeRow.append(badge);
+  if (conclusion.supplement) {
+    const supplement = document.createElement('span');
+    supplement.className = 'status-conclusion-supplement';
+    supplement.textContent = conclusion.supplement;
+    badgeRow.append(supplement);
+  }
+  nodes.push(badgeRow);
+  if (conclusion.explanation) {
+    const note = document.createElement('p');
+    note.className = 'status-conclusion-note';
+    note.textContent = conclusion.explanation;
+    nodes.push(note);
+  }
+  if (conclusion.progress) {
+    const line = document.createElement('div');
+    line.className = 'status-conclusion-line';
+    const key = document.createElement('span');
+    key.className = 'status-conclusion-key';
+    key.textContent = '进展：';
+    const value = document.createElement('span');
+    value.textContent = conclusion.progress;
+    line.append(key, value);
+    nodes.push(line);
+  }
+  if (conclusion.next) {
+    const line = document.createElement('div');
+    line.className = 'status-conclusion-line';
+    const key = document.createElement('span');
+    key.className = 'status-conclusion-key';
+    key.textContent = '下一步：';
+    const value = document.createElement('span');
+    value.textContent = conclusion.next;
+    line.append(key, value);
+    nodes.push(line);
+  }
+  if (conclusion.sourceLine) {
+    const source = document.createElement('div');
+    source.className = 'status-conclusion-source';
+    source.textContent = conclusion.sourceLine;
+    nodes.push(source);
+  }
+  return nodes;
+}
+
+function updateStatusDialogContent(): void {
+  if (!statusDetail) return;
+  const room = selectedRoom();
+  if (!room || room.id !== statusDetail.roomId) {
+    closeStatusDetail({ restoreFocus: false });
+    return;
+  }
+  const member = findRoomMember(room, statusDetail.handle);
+  if (!member) {
+    closeStatusDetail({ restoreFocus: false });
+    return;
+  }
+  if (statusDetail.sessionId !== member.sessionId) {
+    statusDetail = { ...statusDetail, sessionId: member.sessionId };
+  }
+  const status = memberStatusFor(room, member);
+  const activeBefore = document.activeElement as HTMLElement | null;
+  const focusAction = activeBefore && statusWakeEl.contains(activeBefore)
+    ? activeBefore.dataset.statusAction ?? ''
+    : '';
+  statusTitleTextEl.textContent = `@${status.handle}`;
+  statusTitleDotEl.dataset.tone = status.dotTone;
+  statusMetaEl.textContent = status.cardMeta;
+  statusCurrentEl.dataset.status = status.statusClass;
+  statusCurrentDotEl.dataset.tone = status.dotTone;
+  statusCurrentWordEl.textContent = status.statusWord;
+  if (status.unknownNote) {
+    statusCurrentNoteEl.textContent = status.unknownNote;
+    statusCurrentNoteEl.classList.remove('hidden');
+  } else {
+    statusCurrentNoteEl.textContent = '';
+    statusCurrentNoteEl.classList.add('hidden');
+  }
+  if (status.wakeBlock) {
+    statusWakeEl.classList.remove('hidden');
+    statusWakeEl.dataset.tone = status.wakeBlock.tone;
+    statusWakeEl.dataset.state = status.wakeBlock.state;
+    const left = document.createElement('div');
+    left.className = 'status-wake-copy';
+    const title = document.createElement('div');
+    title.className = 'status-wake-title';
+    title.textContent = status.wakeBlock.title;
+    left.append(title);
+    if (status.wakeBlock.detail) {
+      const detail = document.createElement('div');
+      detail.className = 'status-wake-detail';
+      detail.textContent = status.wakeBlock.detail;
+      left.append(detail);
+    }
+    const children: HTMLElement[] = [left];
+    if (status.wakeBlock.action && status.wakeBlock.actionLabel) {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.className = 'status-wake-action';
+      button.dataset.statusAction = status.wakeBlock.action;
+      button.textContent = status.wakeBlock.actionLabel;
+      const forceFull = isForcePoolFull();
+      button.disabled = forceFull;
+      if (forceFull && state) {
+        button.title = `force 池 ${state.wake.force.used}/${state.wake.force.limit} 已满，${formatWakeClock(state.wake.resetAt)} 重置`;
+      }
+      button.addEventListener('click', () => retryMemberWake(member.sessionId));
+      children.push(button);
+    }
+    statusWakeEl.replaceChildren(...children);
+    if (focusAction) {
+      const next = statusWakeEl.querySelector<HTMLButtonElement>(`button[data-status-action="${focusAction}"]`);
+      if (next && !next.disabled) next.focus();
+    }
+  } else {
+    statusWakeEl.classList.add('hidden');
+    statusWakeEl.replaceChildren();
+    statusWakeEl.removeAttribute('data-tone');
+    statusWakeEl.removeAttribute('data-state');
+  }
+  if (!status.conclusion || !status.conclusionTitle) {
+    statusConclusionEl.classList.add('hidden');
+    statusConclusionEl.removeAttribute('data-role');
+    statusConclusionTitleEl.textContent = '';
+    statusConclusionUnfinishedEl.classList.add('hidden');
+    statusConclusionBodyEl.replaceChildren();
+  } else {
+    statusConclusionEl.classList.remove('hidden');
+    statusConclusionEl.dataset.role = status.conclusionRole;
+    statusConclusionTitleEl.textContent = status.conclusionTitle;
+    if (status.conclusionUnfinished) statusConclusionUnfinishedEl.classList.remove('hidden');
+    else statusConclusionUnfinishedEl.classList.add('hidden');
+    statusConclusionBodyEl.replaceChildren(...conclusionNodes(status));
+  }
+  statusInsertBtn.textContent = `插入 @${status.handle}`;
+  statusInsertBtn.setAttribute('aria-label', `插入 @${status.handle} 到输入框`);
+  if (focusAction && !statusWakeEl.contains(document.activeElement) && !statusDialogEl.contains(document.activeElement)) {
+    statusCloseBtn.focus({ preventScroll: true });
+  }
+  placeStatusDialog();
+}
+
+function syncStatusDetail(): void {
+  if (!statusDetail) return;
+  const room = selectedRoom();
+  if (!room || room.id !== statusDetail.roomId) {
+    closeStatusDetail({ restoreFocus: false });
+    return;
+  }
+  const member = findRoomMember(room, statusDetail.handle);
+  if (!member) {
+    closeStatusDetail({ restoreFocus: false });
+    return;
+  }
+  updateStatusDialogContent();
+}
+
+function retryMemberWake(sessionId: string): void {
+  const room = selectedRoom();
+  if (!room || !statusDetail) return;
+  const entries = roomWakeEntries(room.id).filter((entry) => entry.sessionId === sessionId);
+  const entry = entries.find((item) => item.failed)
+    ?? entries.find((item) => item.held)
+    ?? entries[0];
+  if (!entry) return;
+  closeStatusDetail({ restoreFocus: true });
+  const button = document.createElement('button');
+  button.type = 'button';
+  void wakeNowFor(entry, button);
+}
+
+function openStatusDetail(roomId: string, member: Member): void {
+  if (statusDetail && statusDetail.roomId === roomId && statusDetail.handle === member.handle) {
+    statusDetail = { ...statusDetail, sessionId: member.sessionId };
+    syncStatusDetail();
+    return;
+  }
+  statusDetail = { roomId, handle: member.handle, sessionId: member.sessionId };
+  statusLayerEl.classList.remove('hidden');
+  statusScrollEl.scrollTop = 0;
+  renderMembers();
+  statusCloseBtn.focus({ preventScroll: true });
+  placeStatusDialog();
+}
+
+function closeStatusDetail(options: { restoreFocus?: boolean } = {}): void {
+  const detail = statusDetail;
+  if (!detail) return;
+  statusDetail = null;
+  statusLayerEl.classList.add('hidden');
+  statusDialogEl.style.left = '';
+  statusDialogEl.style.right = '';
+  statusDialogEl.style.top = '';
+  statusDialogEl.style.bottom = '';
+  statusDialogEl.style.width = '';
+  statusDialogEl.style.maxHeight = '';
+  statusScrollEl.scrollTop = 0;
+  statusWakeEl.replaceChildren();
+  statusConclusionBodyEl.replaceChildren();
+  for (const ref of chipRefs.values()) {
+    ref.root.dataset.open = 'false';
+    ref.main.setAttribute('aria-expanded', 'false');
+  }
+  if (options.restoreFocus !== false) {
+    const ref = detail.roomId === selectedId ? chipRefs.get(detail.handle) : null;
+    if (ref && ref.main.isConnected) ref.main.focus();
+  }
+}
+
+function isNarrowStatusLayout(): boolean {
+  return window.matchMedia('(max-width: 520px)').matches;
+}
+
+function placeStatusDialog(): void {
+  if (!statusDetail) return;
+  if (isNarrowStatusLayout()) {
+    statusDialogEl.style.left = '';
+    statusDialogEl.style.right = '';
+    statusDialogEl.style.top = '';
+    statusDialogEl.style.bottom = '';
+    statusDialogEl.style.width = '';
+    statusDialogEl.style.maxHeight = '';
+    return;
+  }
+  const ref = chipRefs.get(statusDetail.handle);
+  if (!ref) return;
+  const rect = ref.root.getBoundingClientRect();
+  const viewWidth = window.innerWidth;
+  const viewHeight = window.innerHeight;
+  const gap = 6;
+  const margin = 12;
+  const maxDialogHeight = 480;
+  const width = Math.min(360, Math.max(280, viewWidth - margin * 2));
+  let left = rect.left;
+  if (left + width > viewWidth - margin) left = viewWidth - margin - width;
+  left = Math.max(margin, left);
+  statusDialogEl.style.width = `${width}px`;
+  statusDialogEl.style.left = `${left}px`;
+  statusDialogEl.style.right = 'auto';
+  statusDialogEl.style.top = `${Math.max(margin, rect.bottom + gap)}px`;
+  statusDialogEl.style.bottom = 'auto';
+  statusDialogEl.style.maxHeight = `${maxDialogHeight}px`;
+  const naturalHeight = statusDialogEl.offsetHeight;
+  const spaceBelow = viewHeight - rect.bottom - gap - margin;
+  const spaceAbove = rect.top - gap - margin;
+  const desired = Math.min(naturalHeight, maxDialogHeight);
+  if (desired > spaceBelow && spaceAbove > spaceBelow) {
+    const cap = Math.max(120, Math.min(maxDialogHeight, spaceAbove));
+    statusDialogEl.style.maxHeight = `${cap}px`;
+    const actual = statusDialogEl.offsetHeight;
+    statusDialogEl.style.top = `${Math.max(margin, rect.top - gap - actual)}px`;
+  } else {
+    statusDialogEl.style.maxHeight = `${Math.max(120, Math.min(maxDialogHeight, spaceBelow))}px`;
+    statusDialogEl.style.top = `${Math.max(margin, rect.bottom + gap)}px`;
+  }
 }
 
 function appendDocRefs(node: HTMLElement, message: RoomMessage): void {
@@ -2486,6 +3204,7 @@ async function refreshState(): Promise<boolean> {
   const next = await service<StateAnswer>('GET', '/state');
   if (token !== stateToken) return false;
   state = next;
+  pruneWakeReasons();
   updateApprovalBadge();
   hideBanner();
   if (!selectedId || !next.rooms.some((room) => room.id === selectedId)) {
@@ -2528,6 +3247,7 @@ async function loadMessages(roomId: string): Promise<void> {
   lastId = '';
   loadedRoomId = roomId;
   renderMessages(true);
+  refreshStatusUi();
   try {
     const answer = await service<{ messages: RoomMessage[]; lastId: string }>(
       'GET',
@@ -2537,6 +3257,7 @@ async function loadMessages(roomId: string): Promise<void> {
     messages = answer.messages;
     lastId = answer.lastId;
     renderMessages(true);
+    refreshStatusUi();
     void ensureDocIndex(roomId).catch((error) => toastError(error));
     void loadRoomApprovals(roomId).catch((error) => toastError(error));
     markSeen(roomId);
@@ -2574,6 +3295,7 @@ async function refreshMessages(): Promise<void> {
     lastId = answer.lastId;
     if (messages.length > 400) messages = messages.slice(-400);
     renderMessages(false);
+    refreshStatusUi();
     if (answer.messages.some((message) => message.docRefs?.length)) {
       // A document event carries the new revision; refresh the index so open
       // citations can mark earlier revisions as outdated.
@@ -2736,7 +3458,7 @@ function approvalRow(approval: ApprovalSummary): HTMLButtonElement {
   const top = document.createElement('div');
   top.className = 'approval-row-top';
   const chip = document.createElement('span');
-  chip.className = 'status-chip';
+  chip.className = 'approval-chip';
   chip.dataset.status = approval.status;
   chip.textContent = APPROVAL_STATUS_LABEL[approval.status];
   const title = document.createElement('span');
@@ -3273,6 +3995,7 @@ async function cancelApprovalRequest(): Promise<void> {
 }
 
 function openRoom(roomId: string): void {
+  if (statusDetail) closeStatusDetail({ restoreFocus: false });
   rememberSelected(roomId);
   renderRoomSelect();
   renderHeader();
@@ -3308,8 +4031,11 @@ function insertMention(handle: string): void {
   const end = inputEl.selectionEnd ?? start;
   const before = inputEl.value.slice(0, start);
   const after = inputEl.value.slice(end);
-  const space = before && !/\s$/.test(before) ? ' ' : '';
-  const inserted = `${space}@${handle} `;
+  const lead = before && !/\s$/.test(before) ? ' ' : '';
+  // Keep the trailing space that lets the user keep typing, unless the text
+  // after the cursor already starts with whitespace (never insert two).
+  const trail = /^\s/.test(after) ? '' : ' ';
+  const inserted = `${lead}@${handle}${trail}`;
   inputEl.value = `${before}${inserted}${after}`;
   const caret = before.length + inserted.length;
   inputEl.focus();
@@ -3399,27 +4125,64 @@ function setAddOpen(open: boolean): void {
   }
 }
 
+function subscribeProjectSessions(projectId: string): void {
+  if (subscribedProjects.has(projectId)) return;
+  subscribedProjects.add(projectId);
+  void host.onSessions(projectId, (snapshot) => {
+    if (!snapshot || snapshot.kind !== 'sessions') return;
+    if (snapshot.state === 'loading') return;
+    const projectName = projectNames.get(snapshot.projectId) ?? '';
+    const rows: SessionRow[] = [];
+    for (const raw of snapshot.sessions ?? []) {
+      // doneSuggested is not part of the 2.9.1 session schema yet; read it
+      // defensively so the display rule is ready when the host starts sending
+      // it, without ever inventing it client-side.
+      const session = raw as GuestSessionRecord & { doneSuggested?: unknown };
+      if (session.archivedAt) continue;
+      rows.push({ ...session, projectName, doneSuggested: session.doneSuggested === true });
+    }
+    const others = allSessions.filter((session) => session.projectId !== snapshot.projectId);
+    allSessions = [...others, ...rows].sort((a, b) => b.updatedAt - a.updatedAt);
+    sessions = new Map(allSessions.map((session) => [session.id, session]));
+    sessionsLoadedAt = Date.now();
+    sessionsState = 'ready';
+    renderMembers();
+  }).catch(() => {
+    subscribedProjects.delete(projectId);
+  });
+}
+
 async function loadSessions(force = false): Promise<void> {
   if (!force && Date.now() - sessionsLoadedAt < 20_000 && sessions.size) return;
   if (loadingSessions) return loadingSessions;
   loadingSessions = (async () => {
-    const projects = await host.listProjects();
-    const rows: SessionRow[] = [];
-    await Promise.all(projects.projects.map(async (project) => {
-      try {
-        const snapshot = await host.listSessions(project.id);
-        for (const session of snapshot.sessions) {
-          if (session.archivedAt) continue;
-          rows.push({ ...session, projectName: project.name });
+    try {
+      const projects = await host.listProjects();
+      const rows: SessionRow[] = [];
+      await Promise.all(projects.projects.map(async (project) => {
+        projectNames.set(project.id, project.name);
+        subscribeProjectSessions(project.id);
+        try {
+          const snapshot = await host.listSessions(project.id);
+          for (const raw of snapshot.sessions) {
+            const session = raw as GuestSessionRecord & { doneSuggested?: unknown };
+            if (session.archivedAt) continue;
+            rows.push({ ...session, projectName: project.name, doneSuggested: session.doneSuggested === true });
+          }
+        } catch {
+          // A project that cannot be read now still leaves the others usable.
         }
-      } catch {
-        // A project that cannot be read now still leaves the others usable.
-      }
-    }));
-    rows.sort((a, b) => b.updatedAt - a.updatedAt);
-    allSessions = rows;
-    sessions = new Map(rows.map((session) => [session.id, session]));
-    sessionsLoadedAt = Date.now();
+      }));
+      rows.sort((a, b) => b.updatedAt - a.updatedAt);
+      allSessions = rows;
+      sessions = new Map(rows.map((session) => [session.id, session]));
+      sessionsLoadedAt = Date.now();
+      sessionsState = 'ready';
+    } catch (error) {
+      sessionsState = sessions.size ? 'ready' : 'error';
+      refreshStatusUi();
+      throw error;
+    }
     renderMembers();
     renderHeader();
     if (messages.length) renderMessages(false);
@@ -5716,6 +6479,7 @@ function scheduleSync(): void {
 
 async function boot(): Promise<void> {
   showLoading();
+  startStatusTicker();
   try {
     await loadPrefs();
     const loaded = await refreshState();
@@ -6113,7 +6877,12 @@ host.onServiceEvent(({ topic, data }) => {
       kind?: unknown;
       resetAt?: unknown;
       queued?: unknown;
+      rooms?: unknown;
+      sessions?: unknown;
+      roomId?: unknown;
+      sessionId?: unknown;
     } | null;
+    recordWakeReason(payload);
     const resetAt = Number(payload?.resetAt);
     const when = Number.isFinite(resetAt) ? formatWakeClock(resetAt) : '';
     const queued = Number(payload?.queued) || 0;
@@ -6162,6 +6931,10 @@ host.onReady((context) => {
 // The overlay starts hidden; make sure Escape also closes the new-room form.
 document.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape') return;
+  if (statusDetail) {
+    closeStatusDetail();
+    return;
+  }
   if (!remoteConfirmOverlayEl.classList.contains('hidden')) {
     closeRemoteConfirm();
     return;
