@@ -329,6 +329,35 @@ export function queueReasonLabel(reason?: string | null): string {
   return '其他';
 }
 
+// The room wake banner has one retry action. Its button and any mention of it
+// in the banner copy share this label so a held + failed mix can never show
+// "点 Wake now 重试" next to a "再试" button (#25 review U1b). Held-only keeps
+// the #22 "再试" label and short copy; failed-only and queued keep "Wake now".
+export type WakeBannerInput = {
+  total: number;
+  failed: boolean;
+  held: boolean;
+  retryLabel: string;
+  pool?: string | null;
+  nextClock?: string;
+  forceFullNote?: string;
+};
+
+export function wakeRetryLabel(held: boolean): '再试' | 'Wake now' {
+  return held ? '再试' : 'Wake now';
+}
+
+export function wakeBannerText(input: WakeBannerInput): string {
+  const forced = input.forceFullNote ?? '';
+  if (input.failed) {
+    if (input.held) return `${input.total} 条提及未确认或唤醒失败，点『${input.retryLabel}』重试。`;
+    return `${input.total} 条提及唤醒失败，仍在队列，点 ${input.retryLabel} 重试。`;
+  }
+  if (input.held) return `${input.total} 条提及未确认`;
+  if (input.pool) return `${input.pool} 池已满，${input.total} 条提及排队到 ${input.nextClock}。${forced}`;
+  return `${input.total} 条提及在唤醒队列，${input.nextClock} 重试。${forced}`;
+}
+
 export function aggregateWakeEntries(
   entries: WakePendingLike[],
   roomId: string,
@@ -509,7 +538,7 @@ export function resolveMemberStatus(input: MemberStatusInput): MemberStatus {
         state: 'failed',
         tone: 'error',
         title: `唤醒失败 · ${wake.count} 条提及未送达`,
-        detail: '关闭后点房间头『Wake now』也可重试',
+        detail: '关闭后也可在房间唤醒条重试',
         action: 'retry',
         actionLabel: '重试唤醒',
       };

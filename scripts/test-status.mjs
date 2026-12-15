@@ -10,6 +10,8 @@ import {
   parseStatusLine,
   queueReasonLabel,
   resolveMemberStatus,
+  wakeBannerText,
+  wakeRetryLabel,
 } from '../panel/status.ts';
 
 let passed = 0;
@@ -375,7 +377,9 @@ test('wake failed outranks the conclusion on the chip and keeps the conclusion s
   assert.equal(result.wakeBlock.state, 'failed');
   assert.equal(result.wakeBlock.tone, 'error');
   assert.equal(result.wakeBlock.title, '唤醒失败 · 2 条提及未送达');
-  assert.equal(result.wakeBlock.detail, '关闭后点房间头『Wake now』也可重试');
+  assert.equal(result.wakeBlock.detail, '关闭后也可在房间唤醒条重试');
+  assert.equal(result.wakeBlock.detail.includes('Wake now'), false);
+  assert.equal(result.wakeBlock.detail.includes('房间头'), false);
   assert.equal(result.wakeBlock.action, 'retry');
   assert.equal(result.wakeBlock.actionLabel, '重试唤醒');
   assert.equal(result.conclusion.badgeLabel, '失败');
@@ -435,6 +439,62 @@ test('queueReasonLabel maps service wake-skipped reasons to zh-CN labels', () =>
   assert.equal(queueReasonLabel('recipient-limit'), '其他');
   assert.equal(queueReasonLabel(null), '其他');
   assert.equal(queueReasonLabel('something-new'), '其他');
+});
+
+test('wake banner retry label matches the button in failed, held, mixed and queued states', () => {
+  // Held entries keep the #22 "再试" label; failed/queued keep "Wake now".
+  assert.equal(wakeRetryLabel(false), 'Wake now');
+  assert.equal(wakeRetryLabel(true), '再试');
+
+  const failedOnly = wakeBannerText({ total: 2, failed: true, held: false, retryLabel: wakeRetryLabel(false) });
+  assert.equal(failedOnly, '2 条提及唤醒失败，仍在队列，点 Wake now 重试。');
+  assert.ok(failedOnly.includes(wakeRetryLabel(false)));
+  assert.equal(failedOnly.includes('再试'), false);
+
+  const heldOnly = wakeBannerText({ total: 3, failed: false, held: true, retryLabel: wakeRetryLabel(true) });
+  assert.equal(heldOnly, '3 条提及未确认');
+  assert.equal(heldOnly.includes('Wake now'), false);
+  assert.equal(heldOnly.includes('再试'), false);
+  assert.equal(wakeRetryLabel(true), '再试');
+
+  // #25 review U1b: a failed + held mix names only the button the banner shows.
+  const mixedLabel = wakeRetryLabel(true);
+  assert.equal(mixedLabel, '再试');
+  const mixed = wakeBannerText({ total: 2, failed: true, held: true, retryLabel: mixedLabel });
+  assert.equal(mixed, '2 条提及未确认或唤醒失败，点『再试』重试。');
+  assert.ok(mixed.includes(mixedLabel));
+  assert.equal(mixed.includes('Wake now'), false);
+
+  // #20 force-full / queued banner copy is unchanged.
+  const queuedPool = wakeBannerText({
+    total: 4,
+    failed: false,
+    held: false,
+    retryLabel: wakeRetryLabel(false),
+    pool: 'agent 8/10',
+    nextClock: '12:30',
+  });
+  assert.equal(queuedPool, 'agent 8/10 池已满，4 条提及排队到 12:30。');
+  const forceFull = wakeBannerText({
+    total: 4,
+    failed: false,
+    held: false,
+    retryLabel: wakeRetryLabel(false),
+    pool: 'force 10/10',
+    nextClock: '12:30',
+    forceFullNote: '12:45 重置后才能 Wake now。',
+  });
+  assert.equal(forceFull, 'force 10/10 池已满，4 条提及排队到 12:30。12:45 重置后才能 Wake now。');
+  const plainQueued = wakeBannerText({
+    total: 1,
+    failed: false,
+    held: false,
+    retryLabel: wakeRetryLabel(false),
+    pool: '',
+    nextClock: '12:30',
+    forceFullNote: '',
+  });
+  assert.equal(plainQueued, '1 条提及在唤醒队列，12:30 重试。');
 });
 
 test('a notice message mentioning a wake count/完成 never becomes the live wake badge or conclusion', () => {
