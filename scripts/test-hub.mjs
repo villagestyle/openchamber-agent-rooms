@@ -318,9 +318,9 @@ const main = async () => {
       assert.equal(answer.status, 200);
       assert.equal(answer.data.name, 'agent-rooms-hub');
       assert.equal(answer.data.protocolVersion, 1);
-      // The Hub is deployed separately and stays on 0.3.0 while the extension
-      // moves to 0.3.3; PACKAGE_VERSION is the extension manifest version.
-      assert.equal(answer.data.version, '0.3.0');
+      // The Hub and extension share the release version in 0.3.7.
+      assert.equal(answer.data.version, PACKAGE_VERSION);
+      assert.equal(answer.data.version, '0.3.7');
     });
 
     await check('source IP allowlist uses the socket peer, not a forwarding header', async () => {

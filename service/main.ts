@@ -47,7 +47,7 @@ import {
 } from './hub-admin.ts';
 
 const VERSION = 1;
-const SERVICE_VERSION = '0.3.6';
+const SERVICE_VERSION = '0.3.7';
 const DATA_DIR = process.env.OPENCHAMBER_AGENT_ROOMS_DIR?.trim()
   || path.join(os.homedir(), '.openchamber-agent-rooms');
 const ROOMS_FILE = path.join(DATA_DIR, 'rooms.json');
