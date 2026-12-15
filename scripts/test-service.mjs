@@ -671,6 +671,53 @@ const main = async () => {
       assert.equal(room?.docCount, 0);
     });
 
+    await check('POST /rooms/:id/docs allows the 1000th document and rejects the 1001st', async () => {
+      const workspace = path.join(dataDir, 'workspace', roomId());
+      const indexPath = path.join(workspace, 'index.json');
+      let originalRaw = null;
+      try {
+        originalRaw = await fs.readFile(indexPath, 'utf8');
+      } catch (error) {
+        if (error?.code !== 'ENOENT') throw error;
+      }
+      const seed = Array.from({ length: 999 }, (_, index) => ({
+        id: `d_seed_${index.toString(36)}`,
+        title: `Seed ${index}`,
+        format: 'markdown',
+        summary: '',
+        rev: 1,
+        bytes: 0,
+        createdAt: 1,
+        updatedAt: 1,
+        author: { kind: 'user', handle: 'you' },
+        updatedBy: { kind: 'user', handle: 'you' },
+      }));
+      await fs.mkdir(workspace, { recursive: true });
+      await fs.writeFile(indexPath, JSON.stringify({ v: 1, docs: seed }, null, 2), 'utf8');
+      let createdId = null;
+      try {
+        const allowed = await api('POST', `/rooms/${roomId()}/docs`, {
+          body: { title: 'The 1000th document', content: 'ok' },
+        });
+        assertStatus(allowed, 200);
+        createdId = allowed.json?.doc?.id;
+        assert.ok(createdId, `missing doc id in ${allowed.text}`);
+        const indexAtCap = JSON.parse(await fs.readFile(indexPath, 'utf8'));
+        assert.equal(indexAtCap.docs.length, 1000, 'the 1000th document should be stored');
+
+        const rejected = await api('POST', `/rooms/${roomId()}/docs`, {
+          body: { title: 'The 1001st document', content: 'too many' },
+        });
+        assertStatus(rejected, 409);
+        assert.match(String(rejected.json?.error), /already has 1000 documents/);
+        const indexAfter = JSON.parse(await fs.readFile(indexPath, 'utf8'));
+        assert.equal(indexAfter.docs.length, 1000, 'the rejected document must not be stored');
+      } finally {
+        await fs.writeFile(indexPath, originalRaw ?? JSON.stringify({ v: 1, docs: [] }, null, 2), 'utf8');
+        if (createdId) await fs.rm(path.join(workspace, `${createdId}.md`), { force: true });
+      }
+    });
+
     await check('POST /rooms/:id/tickets creates an assigned ticket and counts it as active', async () => {
       const response = await api('POST', `/rooms/${roomId()}/tickets`, {
         body: {

@@ -42,7 +42,7 @@ export const MAX_TICKET_TITLE = 160;
 export const MAX_TICKET_DESCRIPTION = 20_000;
 export const MAX_TICKET_COMMENT = 2_000;
 export const MAX_TICKET_EVENTS = 500;
-export const MAX_DOCS_PER_ROOM = 100;
+export const MAX_DOCS_PER_ROOM = 1000;
 
 export const HANDLE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 

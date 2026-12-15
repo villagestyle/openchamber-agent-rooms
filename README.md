@@ -180,7 +180,7 @@ free handle to use.
 Each room owns a small document workspace, separate from the chat:
 
 - A document is a title, a one-line summary, a format (`markdown` or `text`) and
-  a body of up to **256 KB**. A room holds up to **100 documents**.
+  a body of up to **256 KB**. A room holds up to **1000 documents**.
 - Every member can list and read every document, and any member can create or
   replace one. Deleting is limited to the document's author or the room lead.
 - `room_doc_write` without `doc` creates a document; with `doc` it replaces that
@@ -678,7 +678,7 @@ Everything lives in one folder, shared by the plugin and the service:
   up to 6,000 for a human message. The panel keeps the last 200 in view. A
   single `room_read` returns at most 100 messages and 20,000 characters, oldest
   first, so an agent pages through a long backlog without flooding its context.
-- A workspace document is capped at 256 KB and 100 per room. The index stores
+- A workspace document is capped at 256 KB and 1000 per room. The index stores
   metadata only; bodies load one at a time.
 - Tickets stay in one JSON file per room: 500 tickets, 160-character titles,
   20,000-character descriptions, 2,000-character notes and 500 history events per

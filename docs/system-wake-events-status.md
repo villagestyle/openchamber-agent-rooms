@@ -119,8 +119,8 @@
 | `npm run check` | 通过（Package is ready to add in Settings → Extensions） |
 | `npm run build` | 通过（已重建 `panel/main.js`；`service/main.js`、`hub/main.js` 构建后还原，源文件零改动） |
 | `node scripts/test-status.mjs` | **34 passed, 0 failed** |
-| `npm run test:plugin` | **53/53 checks passed, 0 failed**（0.3.5 集成最终结果） |
-| `npm run test:service` | **38 checks, 0 failed**（0.3.5 集成最终结果） |
+| `npm run test:plugin` | **54/54 checks passed, 0 failed**（0.3.5 集成最终结果） |
+| `npm run test:service` | **39 checks, 0 failed**（0.3.5 集成最终结果） |
 | `npm run test:wake` | **56 checks, 0 failed**（0.3.5 集成最终结果） |
 
 关键断言：quota badge 在 30/60 配置下正确插值且不含硬编码 60；warn 阈值 80% / full 100% / host-limit；正常态无直接私聊文字；详情满额行与 `不是已送达` 仅随排队出现；成员卡仅在 warn/full/queued/host-limit 展示指引；旧禁用词与 `@handle`/`ses_` 不出现。

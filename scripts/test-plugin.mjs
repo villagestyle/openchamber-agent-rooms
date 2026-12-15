@@ -631,6 +631,60 @@ await check('room_doc_delete is limited to the author or the lead', async () => 
   assert.ok(!index.docs.some((doc) => doc.title === 'Lead notes'), 'the deleted document should leave the index');
 });
 
+await check('room_doc_write allows the 1000th document and refuses the 1001st', async () => {
+  const workspace = path.join(tempDir, 'workspace', roomId);
+  const indexPath = path.join(workspace, 'index.json');
+  const originalRaw = await fs.readFile(indexPath, 'utf8');
+  const originalIndex = JSON.parse(originalRaw);
+  const seeded = {
+    v: 1,
+    docs: [
+      ...originalIndex.docs,
+      ...Array.from({ length: 999 - originalIndex.docs.length }, (_, index) => ({
+        id: `d_seed_${index.toString(36)}`,
+        title: `Seed ${index}`,
+        format: 'markdown',
+        summary: '',
+        rev: 1,
+        bytes: 0,
+        createdAt: 1,
+        updatedAt: 1,
+        author: { kind: 'agent', sessionId: SESSION.lead, handle: 'lead' },
+        updatedBy: { kind: 'agent', sessionId: SESSION.lead, handle: 'lead' },
+      })),
+    ],
+  };
+  assert.equal(seeded.docs.length, 999, 'seed index should hold 999 documents');
+  let createdId = null;
+  try {
+    await fs.writeFile(indexPath, JSON.stringify(seeded, null, 2), 'utf8');
+    const allowed = await call('room_doc_write', {
+      room: roomId,
+      title: 'Cap check 1000',
+      content: 'allowed',
+    }, SESSION.backend);
+    assert.ok(allowed.includes('Stored "Cap check 1000"'), allowed);
+    const indexAtCap = JSON.parse(await fs.readFile(indexPath, 'utf8'));
+    assert.equal(indexAtCap.docs.length, 1000, 'the 1000th document should be stored');
+    createdId = indexAtCap.docs.find((doc) => doc.title === 'Cap check 1000')?.id ?? null;
+
+    const rejected = await call('room_doc_write', {
+      room: roomId,
+      title: 'Cap check 1001',
+      content: 'rejected',
+    }, SESSION.backend);
+    assert.ok(rejected.startsWith('Agent Rooms: '), rejected);
+    assert.ok(rejected.includes('already has 1000 documents'), rejected);
+    assert.ok(rejected.includes('room_doc_delete'), rejected);
+    const indexAfter = JSON.parse(await fs.readFile(indexPath, 'utf8'));
+    assert.equal(indexAfter.docs.length, 1000, 'the refused document must not be stored');
+    assert.ok(!indexAfter.docs.some((doc) => doc.title === 'Cap check 1001'));
+  } finally {
+    await fs.writeFile(indexPath, originalRaw, 'utf8');
+    if (createdId) await fs.rm(path.join(workspace, `${createdId}.md`), { force: true });
+  }
+});
+
 await check('room_post refuses a long document and points at room_doc_write', async () => {
   const before = (await readRoomFile(roomId)).messages.length;
   const content = await call('room_post', {
