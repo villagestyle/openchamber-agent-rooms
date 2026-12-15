@@ -2468,7 +2468,8 @@ function readQuotaNotices(value) {
       episode: entry.episode,
       ...typeof entry.warn80 === "boolean" ? { warn80: entry.warn80 } : {},
       ...typeof entry.full === "boolean" ? { full: entry.full } : {},
-      ...typeof entry.recovered === "boolean" ? { recovered: entry.recovered } : {}
+      ...typeof entry.recovered === "boolean" ? { recovered: entry.recovered } : {},
+      ...typeof entry.at === "number" && Number.isFinite(entry.at) ? { at: entry.at } : {}
     };
   }
   return notices;
@@ -3214,6 +3215,392 @@ function syncQuotaSnapshot(now = Date.now()) {
   const previous = wakeState.quota;
   wakeState.quota = next;
   if (!previous || quotaSignature(previous) !== quotaSignature(next)) scheduleSave();
+}
+var QUOTA_NOTICE_MIN_GAP_MS = 6e4;
+var QUOTA_RECOVERY_HYSTERESIS = 5;
+var evaluatingQuotaNotices = false;
+function quotaScopeGapElapsed(records, base, currentKey, now) {
+  let latest = 0;
+  for (const [key, state] of Object.entries(records)) {
+    const matches = base === "host" ? key === "host" : key.startsWith(`${base}|`);
+    if (!matches || key === currentKey) continue;
+    if (typeof state.at === "number" && Number.isFinite(state.at)) {
+      latest = Math.max(latest, state.at);
+    }
+  }
+  return latest === 0 || now - latest >= QUOTA_NOTICE_MIN_GAP_MS;
+}
+function quotaScopeActive(state) {
+  return Boolean(state && !state.recovered && (state.warn80 || state.full));
+}
+function quotaWarnReached(used, limit, warnPercent) {
+  return limit > 0 && used > 0 && used * 100 >= warnPercent * limit;
+}
+function quotaRecoveredReached(used, limit, warnPercent) {
+  const threshold = Math.max(1, warnPercent - QUOTA_RECOVERY_HYSTERESIS);
+  return limit <= 0 || used * 100 < threshold * limit;
+}
+function roomHasQuotaAudience(room) {
+  return leadSessionOf(room) !== null;
+}
+async function queueQuotaNotice(room, text) {
+  const message = messageFor(
+    room,
+    { kind: "system", handle: "rooms" },
+    text,
+    [],
+    true
+  );
+  message.notice = true;
+  await appendMessage(room.id, message);
+  return message.id;
+}
+async function evaluateQuotaNotices(now = Date.now(), existingStore) {
+  if (evaluatingQuotaNotices) return;
+  evaluatingQuotaNotices = true;
+  try {
+    const store = existingStore ?? await readStore();
+    const rooms = store.rooms.filter(roomHasQuotaAudience);
+    if (!rooms.length) return;
+    if (!wakeState.quotaNotices) wakeState.quotaNotices = {};
+    const states = wakeState.quotaNotices;
+    const view = budgetView();
+    const snapshot = quotaSnapshotFor({ now });
+    const warnPercent = snapshot.warnPercent;
+    const plans = [];
+    const host2 = snapshot.hostPrompt;
+    const hostFull = host2.used >= host2.limit || host2.limited;
+    const hostWarn = !hostFull && quotaWarnReached(host2.used, host2.limit, warnPercent);
+    const hostRecoveredNow = !host2.limited && quotaRecoveredReached(host2.used, host2.limit, warnPercent);
+    const hostPercent = host2.limit > 0 ? Math.min(100, Math.round(host2.used / host2.limit * 100)) : 0;
+    const hostLabel = `\u5BBF\u4E3B ${host2.used}/${host2.limit}${host2.limited && host2.used < host2.limit ? "\uFF08\u9650\u6D41\uFF09" : `\uFF08${hostPercent}%\uFF09`}`;
+    const hostEvents = ensureHostPromptLedger().events;
+    const hostWarnWhen = hostEvents.length ? hostEvents[0].at + hostPromptWindow() : view.resetAt;
+    const hostRetryWhen = host2.nextAt ?? host2.resetAt ?? view.resetAt;
+    const hostState = states.host;
+    if (quotaScopeActive(hostState) && hostState) {
+      if (hostRecoveredNow) {
+        plans.push({
+          action: "recovery",
+          base: "host",
+          key: "host",
+          episode: hostState.episode,
+          scopeKind: "host",
+          label: hostLabel,
+          recoveryName: "\u5BBF\u4E3B",
+          used: host2.used,
+          limit: host2.limit,
+          when: view.resetAt,
+          existing: hostState
+        });
+      } else if (hostFull && !hostState.full) {
+        plans.push({
+          action: "full",
+          base: "host",
+          key: "host",
+          episode: hostState.episode,
+          scopeKind: "host",
+          label: hostLabel,
+          recoveryName: "\u5BBF\u4E3B",
+          used: host2.used,
+          limit: host2.limit,
+          when: hostRetryWhen,
+          existing: hostState
+        });
+      } else if (hostWarn && !hostState.warn80 && !hostState.full) {
+        plans.push({
+          action: "warn",
+          base: "host",
+          key: "host",
+          episode: hostState.episode,
+          scopeKind: "host",
+          label: hostLabel,
+          recoveryName: "\u5BBF\u4E3B",
+          used: host2.used,
+          limit: host2.limit,
+          when: hostWarnWhen,
+          existing: hostState
+        });
+      }
+    } else if (hostFull || hostWarn) {
+      const hostGapOk = !hostState || typeof hostState.at !== "number" || !Number.isFinite(hostState.at) || now - hostState.at >= QUOTA_NOTICE_MIN_GAP_MS;
+      if (hostGapOk) {
+        const episode = String(now);
+        plans.push({
+          action: hostFull ? "full" : "warn",
+          base: "host",
+          key: "host",
+          episode,
+          scopeKind: "host",
+          label: hostLabel,
+          recoveryName: "\u5BBF\u4E3B",
+          used: host2.used,
+          limit: host2.limit,
+          when: hostFull ? hostRetryWhen : hostWarnWhen
+        });
+      }
+    }
+    for (const pool of ["agent", "human", "force"]) {
+      const scope = snapshot.pools[pool];
+      if (scope.limit <= 0) continue;
+      const base = `pool|${pool}`;
+      const episode = String(view.windowStart);
+      const key = `${base}|${episode}`;
+      const full = scope.full;
+      const warn = !full && quotaWarnReached(scope.used, scope.limit, warnPercent);
+      const recoveredNow = quotaRecoveredReached(scope.used, scope.limit, warnPercent);
+      const label = `\u5168\u5C40 ${pool} ${scope.used}/${scope.limit}`;
+      const recoveryName = `\u5168\u5C40 ${pool}`;
+      const previousActive = Object.entries(states).filter(([entryKey, entry]) => entryKey.startsWith(`${base}|`) && entryKey !== key && quotaScopeActive(entry));
+      let recovering = false;
+      if (recoveredNow) {
+        for (const [oldKey, oldState] of previousActive) {
+          plans.push({
+            action: "recovery",
+            base,
+            key: oldKey,
+            episode: oldState.episode,
+            scopeKind: "pool",
+            label,
+            recoveryName,
+            used: scope.used,
+            limit: scope.limit,
+            when: view.resetAt,
+            existing: oldState
+          });
+          recovering = true;
+        }
+      }
+      if (recovering) continue;
+      const state = states[key];
+      if (state?.recovered) continue;
+      if (state && (state.warn80 || state.full)) {
+        if (recoveredNow) {
+          plans.push({
+            action: "recovery",
+            base,
+            key,
+            episode: state.episode,
+            scopeKind: "pool",
+            label,
+            recoveryName,
+            used: scope.used,
+            limit: scope.limit,
+            when: view.resetAt,
+            existing: state
+          });
+        } else if (full && !state.full) {
+          plans.push({
+            action: "full",
+            base,
+            key,
+            episode,
+            scopeKind: "pool",
+            label,
+            recoveryName,
+            used: scope.used,
+            limit: scope.limit,
+            when: view.resetAt,
+            existing: state
+          });
+        } else if (warn && !state.warn80 && !state.full) {
+          plans.push({
+            action: "warn",
+            base,
+            key,
+            episode,
+            scopeKind: "pool",
+            label,
+            recoveryName,
+            used: scope.used,
+            limit: scope.limit,
+            when: view.resetAt,
+            existing: state
+          });
+        }
+      } else if (full || warn) {
+        if (quotaScopeGapElapsed(states, base, key, now)) {
+          plans.push({
+            action: full ? "full" : "warn",
+            base,
+            key,
+            episode,
+            scopeKind: "pool",
+            label,
+            recoveryName,
+            used: scope.used,
+            limit: scope.limit,
+            when: view.resetAt
+          });
+        }
+      }
+    }
+    for (const room of rooms) {
+      const roomScope = snapshot.rooms?.[room.id]?.agent;
+      if (!roomScope || roomScope.limit <= 0) continue;
+      const base = `room|${room.id}|agent`;
+      const episode = String(view.windowStart);
+      const key = `${base}|${episode}`;
+      const used = roomScope.used;
+      const limit = roomScope.limit;
+      const full = roomScope.full;
+      const warn = !full && quotaWarnReached(used, limit, warnPercent);
+      const recoveredNow = quotaRecoveredReached(used, limit, warnPercent);
+      const label = `\u672C\u623F agent ${used}/${limit}`;
+      const recoveryName = "\u672C\u623F agent";
+      const previousActive = Object.entries(states).filter(([entryKey, entry]) => entryKey.startsWith(`${base}|`) && entryKey !== key && quotaScopeActive(entry));
+      let recovering = false;
+      if (recoveredNow) {
+        for (const [oldKey, oldState] of previousActive) {
+          plans.push({
+            action: "recovery",
+            base,
+            key: oldKey,
+            episode: oldState.episode,
+            scopeKind: "room",
+            roomId: room.id,
+            label,
+            recoveryName,
+            used,
+            limit,
+            when: view.resetAt,
+            existing: oldState
+          });
+          recovering = true;
+        }
+      }
+      if (recovering) continue;
+      const state = states[key];
+      if (state?.recovered) continue;
+      if (state && (state.warn80 || state.full)) {
+        if (recoveredNow) {
+          plans.push({
+            action: "recovery",
+            base,
+            key,
+            episode: state.episode,
+            scopeKind: "room",
+            roomId: room.id,
+            label,
+            recoveryName,
+            used,
+            limit,
+            when: view.resetAt,
+            existing: state
+          });
+        } else if (full && !state.full) {
+          plans.push({
+            action: "full",
+            base,
+            key,
+            episode,
+            scopeKind: "room",
+            roomId: room.id,
+            label,
+            recoveryName,
+            used,
+            limit,
+            when: view.resetAt,
+            existing: state
+          });
+        } else if (warn && !state.warn80 && !state.full) {
+          plans.push({
+            action: "warn",
+            base,
+            key,
+            episode,
+            scopeKind: "room",
+            roomId: room.id,
+            label,
+            recoveryName,
+            used,
+            limit,
+            when: view.resetAt,
+            existing: state
+          });
+        }
+      } else if (full || warn) {
+        if (quotaScopeGapElapsed(states, base, key, now)) {
+          plans.push({
+            action: full ? "full" : "warn",
+            base,
+            key,
+            episode,
+            scopeKind: "room",
+            roomId: room.id,
+            label,
+            recoveryName,
+            used,
+            limit,
+            when: view.resetAt
+          });
+        }
+      }
+    }
+    if (!plans.length) return;
+    const delivered = /* @__PURE__ */ new Set();
+    for (const room of rooms) {
+      const applicable = plans.filter((plan) => !plan.roomId || plan.roomId === room.id);
+      if (!applicable.length) continue;
+      const queuedHere = pendingMessageCount(room.id) > 0;
+      const warnPlans = applicable.filter((plan) => plan.action === "warn");
+      const fullPlans = applicable.filter((plan) => plan.action === "full");
+      const recoveryPlans = applicable.filter((plan) => plan.action === "recovery");
+      if (warnPlans.length) {
+        const when = formatNoticeClock(Math.min(...warnPlans.map((plan) => plan.when)));
+        const scopes = warnPlans.map((plan) => plan.label).join("\uFF1B");
+        const text = `[\u989D\u5EA6\u9884\u8B66] \u5524\u9192\u989D\u5EA6\u63A5\u8FD1\u4E0A\u9650\uFF1A${scopes}\uFF1B\u6700\u65E9 ${when} \u5F00\u59CB\u91CA\u653E\u3002\u7D27\u6025\u4E8B\u9879\u53EF\u6539\u4E3A\u76F4\u63A5\u79C1\u804A\u5BF9\u65B9\u8D1F\u8D23\u4EBA\uFF0C\u975E\u7D27\u6025\u7B49\u5F85\u81EA\u52A8\u91CD\u8BD5\uFF1B\u8BF7\u5728\u623F\u95F4\u4FDD\u7559\u5DE5\u5355/\u6587\u6863\u8BB0\u5F55\u3002`;
+        await queueQuotaNotice(room, text);
+        for (const plan of warnPlans) delivered.add(plan);
+      }
+      if (fullPlans.length) {
+        const when = formatNoticeClock(Math.min(...fullPlans.map((plan) => plan.when)));
+        const scopes = fullPlans.map((plan) => plan.label).join("\uFF1B");
+        const text = `[\u989D\u5EA6\u9884\u8B66] \u5524\u9192\u989D\u5EA6\u5DF2\u6EE1\uFF1A${scopes}\uFF1B\u6700\u65E9 ${when} \u81EA\u52A8\u91CD\u8BD5\u3002${queuedHere ? "\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\u3002" : ""}\u7D27\u6025\u4E8B\u9879\u53EF\u6539\u4E3A\u76F4\u63A5\u79C1\u804A\u5BF9\u65B9\u8D1F\u8D23\u4EBA\uFF0C\u975E\u7D27\u6025\u7B49\u5F85\u81EA\u52A8\u91CD\u8BD5\uFF1B\u8BF7\u5728\u623F\u95F4\u4FDD\u7559\u5DE5\u5355/\u6587\u6863\u8BB0\u5F55\u3002`;
+        await queueQuotaNotice(room, text);
+        for (const plan of fullPlans) delivered.add(plan);
+      }
+      if (recoveryPlans.length) {
+        const names = recoveryPlans.map((plan) => plan.recoveryName).join("\u3001");
+        const counts = recoveryPlans.length === 1 ? `${recoveryPlans[0].used}/${recoveryPlans[0].limit}` : recoveryPlans.map((plan) => `${plan.recoveryName} ${plan.used}/${plan.limit}`).join("\u3001");
+        const text = `[\u989D\u5EA6\u6062\u590D] ${names} \u5DF2\u56DE\u843D\u5230\u9884\u8B66\u7EBF\u4EE5\u4E0B\uFF08\u5F53\u524D ${counts}\uFF09\u3002${queuedHere ? "\u6392\u961F\u4E2D\u7684\u63D0\u53CA\u5C06\u6309\u8BA1\u5212\u81EA\u52A8\u91CD\u8BD5\uFF1B\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\u3002" : ""}`;
+        await queueQuotaNotice(room, text);
+        for (const plan of recoveryPlans) delivered.add(plan);
+      }
+    }
+    if (!delivered.size) return;
+    for (const plan of delivered) {
+      const previous = plan.existing ?? states[plan.key];
+      if (plan.action === "recovery") {
+        states[plan.key] = {
+          episode: plan.episode,
+          warn80: previous?.warn80 ?? false,
+          full: previous?.full ?? false,
+          recovered: true,
+          at: now
+        };
+      } else if (plan.action === "full") {
+        states[plan.key] = {
+          episode: plan.episode,
+          warn80: true,
+          full: true,
+          recovered: false,
+          at: now
+        };
+      } else {
+        states[plan.key] = {
+          episode: plan.episode,
+          warn80: true,
+          full: previous?.full ?? false,
+          recovered: false,
+          at: now
+        };
+      }
+    }
+    await flushWakeState();
+  } finally {
+    evaluatingQuotaNotices = false;
+  }
 }
 function noticeText(input) {
   const who = input.handles.length ? input.handles.join("\u3001") : "\u6709\u6210\u5458";
@@ -4109,7 +4496,8 @@ async function wakeView() {
     hostPrompt: hostPromptView(),
     quota,
     pending: await pendingView(view.resetAt),
-    metrics: metricsView()
+    metrics: metricsView(),
+    quotaNotices: { ...wakeState.quotaNotices ?? {} }
   };
 }
 async function wakeNow(roomId, sessionId) {
@@ -4262,6 +4650,9 @@ async function scan() {
     }
     if (cursorsChanged) await flushWakeState();
     syncQuotaSnapshot();
+    await evaluateQuotaNotices(Date.now(), store).catch((error) => {
+      console.warn("Agent Rooms: could not evaluate quota notices:", error);
+    });
     if (newMessages) {
       void emit("message", { roomIds: store.rooms.map((room) => room.id), at: Date.now() });
     }

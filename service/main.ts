@@ -600,6 +600,7 @@ type QuotaNoticeState = {
   warn80?: boolean;
   full?: boolean;
   recovered?: boolean;
+  at?: number;
 };
 
 const HANDLE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -1196,6 +1197,7 @@ function readQuotaNotices(value: unknown): Record<string, QuotaNoticeState> {
       ...(typeof entry.warn80 === 'boolean' ? { warn80: entry.warn80 } : {}),
       ...(typeof entry.full === 'boolean' ? { full: entry.full } : {}),
       ...(typeof entry.recovered === 'boolean' ? { recovered: entry.recovered } : {}),
+      ...(typeof entry.at === 'number' && Number.isFinite(entry.at) ? { at: entry.at } : {}),
     };
   }
   return notices;
@@ -2171,6 +2173,450 @@ function syncQuotaSnapshot(now = Date.now()): void {
   const previous = wakeState.quota;
   wakeState.quota = next;
   if (!previous || quotaSignature(previous) !== quotaSignature(next)) scheduleSave();
+}
+
+// ---------------------------------------------------------------------------
+// Quota threshold notices (80% warn, 100%/limited full, recovery)
+//
+// Silent room notices only: author system/rooms, mentions:[], silent:true,
+// notice:true. They never call the host, never spend force/agent/human and
+// never arm a wake. Scopes: host prompt ledger, global agent/human/force pools
+// and each room's agent pool (total is display only, roomLimit=0 is skipped).
+// Records live in wakeState.quotaNotices keyed per scope/episode; a scope
+// sends once per episode, honours the 5% recovery hysteresis, and starts a new
+// episode no sooner than 60s after the previous notice.
+
+const QUOTA_NOTICE_MIN_GAP_MS = 60_000;
+const QUOTA_RECOVERY_HYSTERESIS = 5;
+
+type QuotaNoticeAction = 'warn' | 'full' | 'recovery';
+
+type QuotaNoticePlan = {
+  action: QuotaNoticeAction;
+  base: string;
+  key: string;
+  episode: string;
+  scopeKind: 'host' | 'pool' | 'room';
+  roomId?: string;
+  label: string;
+  recoveryName: string;
+  used: number;
+  limit: number;
+  when: number;
+  existing?: QuotaNoticeState;
+};
+
+let evaluatingQuotaNotices = false;
+
+function quotaScopeGapElapsed(
+  records: Record<string, QuotaNoticeState>,
+  base: string,
+  currentKey: string,
+  now: number,
+): boolean {
+  let latest = 0;
+  for (const [key, state] of Object.entries(records)) {
+    const matches = base === 'host' ? key === 'host' : key.startsWith(`${base}|`);
+    if (!matches || key === currentKey) continue;
+    if (typeof state.at === 'number' && Number.isFinite(state.at)) {
+      latest = Math.max(latest, state.at);
+    }
+  }
+  return latest === 0 || now - latest >= QUOTA_NOTICE_MIN_GAP_MS;
+}
+
+function quotaScopeActive(state: QuotaNoticeState | undefined): boolean {
+  return Boolean(state && !state.recovered && (state.warn80 || state.full));
+}
+
+function quotaWarnReached(used: number, limit: number, warnPercent: number): boolean {
+  return limit > 0 && used > 0 && used * 100 >= warnPercent * limit;
+}
+
+function quotaRecoveredReached(used: number, limit: number, warnPercent: number): boolean {
+  const threshold = Math.max(1, warnPercent - QUOTA_RECOVERY_HYSTERESIS);
+  return limit <= 0 || used * 100 < threshold * limit;
+}
+
+function roomHasQuotaAudience(room: Room): boolean {
+  return leadSessionOf(room) !== null;
+}
+
+async function queueQuotaNotice(room: Room, text: string): Promise<string> {
+  const message = messageFor(
+    room,
+    { kind: 'system', handle: 'rooms' },
+    text,
+    [],
+    true,
+  );
+  message.notice = true;
+  await appendMessage(room.id, message);
+  return message.id;
+}
+
+async function evaluateQuotaNotices(now = Date.now(), existingStore?: Store): Promise<void> {
+  if (evaluatingQuotaNotices) return;
+  evaluatingQuotaNotices = true;
+  try {
+    const store = existingStore ?? await readStore();
+    const rooms = store.rooms.filter(roomHasQuotaAudience);
+    if (!rooms.length) return;
+    if (!wakeState.quotaNotices) wakeState.quotaNotices = {};
+    const states = wakeState.quotaNotices;
+    const view = budgetView();
+    const snapshot = quotaSnapshotFor({ now });
+    const warnPercent = snapshot.warnPercent;
+    const plans: QuotaNoticePlan[] = [];
+
+    // Host sliding-window scope.
+    const host = snapshot.hostPrompt;
+    const hostFull = host.used >= host.limit || host.limited;
+    const hostWarn = !hostFull && quotaWarnReached(host.used, host.limit, warnPercent);
+    const hostRecoveredNow = !host.limited && quotaRecoveredReached(host.used, host.limit, warnPercent);
+    const hostPercent = host.limit > 0 ? Math.min(100, Math.round((host.used / host.limit) * 100)) : 0;
+    const hostLabel = `宿主 ${host.used}/${host.limit}${host.limited && host.used < host.limit ? '（限流）' : `（${hostPercent}%）`}`;
+    const hostEvents = ensureHostPromptLedger().events;
+    const hostWarnWhen = hostEvents.length ? hostEvents[0].at + hostPromptWindow() : view.resetAt;
+    const hostRetryWhen = host.nextAt ?? host.resetAt ?? view.resetAt;
+    const hostState = states.host;
+    if (quotaScopeActive(hostState) && hostState) {
+      if (hostRecoveredNow) {
+        plans.push({
+          action: 'recovery',
+          base: 'host',
+          key: 'host',
+          episode: hostState.episode,
+          scopeKind: 'host',
+          label: hostLabel,
+          recoveryName: '宿主',
+          used: host.used,
+          limit: host.limit,
+          when: view.resetAt,
+          existing: hostState,
+        });
+      } else if (hostFull && !hostState.full) {
+        plans.push({
+          action: 'full',
+          base: 'host',
+          key: 'host',
+          episode: hostState.episode,
+          scopeKind: 'host',
+          label: hostLabel,
+          recoveryName: '宿主',
+          used: host.used,
+          limit: host.limit,
+          when: hostRetryWhen,
+          existing: hostState,
+        });
+      } else if (hostWarn && !hostState.warn80 && !hostState.full) {
+        plans.push({
+          action: 'warn',
+          base: 'host',
+          key: 'host',
+          episode: hostState.episode,
+          scopeKind: 'host',
+          label: hostLabel,
+          recoveryName: '宿主',
+          used: host.used,
+          limit: host.limit,
+          when: hostWarnWhen,
+          existing: hostState,
+        });
+      }
+    } else if (hostFull || hostWarn) {
+      const hostGapOk = !hostState
+        || typeof hostState.at !== 'number'
+        || !Number.isFinite(hostState.at)
+        || now - hostState.at >= QUOTA_NOTICE_MIN_GAP_MS;
+      if (hostGapOk) {
+        const episode = String(now);
+        plans.push({
+          action: hostFull ? 'full' : 'warn',
+          base: 'host',
+          key: 'host',
+          episode,
+          scopeKind: 'host',
+          label: hostLabel,
+          recoveryName: '宿主',
+          used: host.used,
+          limit: host.limit,
+          when: hostFull ? hostRetryWhen : hostWarnWhen,
+        });
+      }
+    }
+
+    // Global agent/human/force pools (total is display only).
+    for (const pool of ['agent', 'human', 'force'] as const) {
+      const scope = snapshot.pools[pool];
+      if (scope.limit <= 0) continue;
+      const base = `pool|${pool}`;
+      const episode = String(view.windowStart);
+      const key = `${base}|${episode}`;
+      const full = scope.full;
+      const warn = !full && quotaWarnReached(scope.used, scope.limit, warnPercent);
+      const recoveredNow = quotaRecoveredReached(scope.used, scope.limit, warnPercent);
+      const label = `全局 ${pool} ${scope.used}/${scope.limit}`;
+      const recoveryName = `全局 ${pool}`;
+      const previousActive = Object.entries(states).filter(([entryKey, entry]) => (
+        entryKey.startsWith(`${base}|`) && entryKey !== key && quotaScopeActive(entry)
+      ));
+      let recovering = false;
+      if (recoveredNow) {
+        for (const [oldKey, oldState] of previousActive) {
+          plans.push({
+            action: 'recovery',
+            base,
+            key: oldKey,
+            episode: oldState.episode,
+            scopeKind: 'pool',
+            label,
+            recoveryName,
+            used: scope.used,
+            limit: scope.limit,
+            when: view.resetAt,
+            existing: oldState,
+          });
+          recovering = true;
+        }
+      }
+      if (recovering) continue;
+      const state = states[key];
+      if (state?.recovered) continue;
+      if (state && (state.warn80 || state.full)) {
+        if (recoveredNow) {
+          plans.push({
+            action: 'recovery',
+            base,
+            key,
+            episode: state.episode,
+            scopeKind: 'pool',
+            label,
+            recoveryName,
+            used: scope.used,
+            limit: scope.limit,
+            when: view.resetAt,
+            existing: state,
+          });
+        } else if (full && !state.full) {
+          plans.push({
+            action: 'full',
+            base,
+            key,
+            episode,
+            scopeKind: 'pool',
+            label,
+            recoveryName,
+            used: scope.used,
+            limit: scope.limit,
+            when: view.resetAt,
+            existing: state,
+          });
+        } else if (warn && !state.warn80 && !state.full) {
+          plans.push({
+            action: 'warn',
+            base,
+            key,
+            episode,
+            scopeKind: 'pool',
+            label,
+            recoveryName,
+            used: scope.used,
+            limit: scope.limit,
+            when: view.resetAt,
+            existing: state,
+          });
+        }
+      } else if (full || warn) {
+        if (quotaScopeGapElapsed(states, base, key, now)) {
+          plans.push({
+            action: full ? 'full' : 'warn',
+            base,
+            key,
+            episode,
+            scopeKind: 'pool',
+            label,
+            recoveryName,
+            used: scope.used,
+            limit: scope.limit,
+            when: view.resetAt,
+          });
+        }
+      }
+    }
+
+    // Per-room agent pools (own room only, roomLimit=0 skipped).
+    for (const room of rooms) {
+      const roomScope = snapshot.rooms?.[room.id]?.agent;
+      if (!roomScope || roomScope.limit <= 0) continue;
+      const base = `room|${room.id}|agent`;
+      const episode = String(view.windowStart);
+      const key = `${base}|${episode}`;
+      const used = roomScope.used;
+      const limit = roomScope.limit;
+      const full = roomScope.full;
+      const warn = !full && quotaWarnReached(used, limit, warnPercent);
+      const recoveredNow = quotaRecoveredReached(used, limit, warnPercent);
+      const label = `本房 agent ${used}/${limit}`;
+      const recoveryName = '本房 agent';
+      const previousActive = Object.entries(states).filter(([entryKey, entry]) => (
+        entryKey.startsWith(`${base}|`) && entryKey !== key && quotaScopeActive(entry)
+      ));
+      let recovering = false;
+      if (recoveredNow) {
+        for (const [oldKey, oldState] of previousActive) {
+          plans.push({
+            action: 'recovery',
+            base,
+            key: oldKey,
+            episode: oldState.episode,
+            scopeKind: 'room',
+            roomId: room.id,
+            label,
+            recoveryName,
+            used,
+            limit,
+            when: view.resetAt,
+            existing: oldState,
+          });
+          recovering = true;
+        }
+      }
+      if (recovering) continue;
+      const state = states[key];
+      if (state?.recovered) continue;
+      if (state && (state.warn80 || state.full)) {
+        if (recoveredNow) {
+          plans.push({
+            action: 'recovery',
+            base,
+            key,
+            episode: state.episode,
+            scopeKind: 'room',
+            roomId: room.id,
+            label,
+            recoveryName,
+            used,
+            limit,
+            when: view.resetAt,
+            existing: state,
+          });
+        } else if (full && !state.full) {
+          plans.push({
+            action: 'full',
+            base,
+            key,
+            episode,
+            scopeKind: 'room',
+            roomId: room.id,
+            label,
+            recoveryName,
+            used,
+            limit,
+            when: view.resetAt,
+            existing: state,
+          });
+        } else if (warn && !state.warn80 && !state.full) {
+          plans.push({
+            action: 'warn',
+            base,
+            key,
+            episode,
+            scopeKind: 'room',
+            roomId: room.id,
+            label,
+            recoveryName,
+            used,
+            limit,
+            when: view.resetAt,
+            existing: state,
+          });
+        }
+      } else if (full || warn) {
+        if (quotaScopeGapElapsed(states, base, key, now)) {
+          plans.push({
+            action: full ? 'full' : 'warn',
+            base,
+            key,
+            episode,
+            scopeKind: 'room',
+            roomId: room.id,
+            label,
+            recoveryName,
+            used,
+            limit,
+            when: view.resetAt,
+          });
+        }
+      }
+    }
+
+    if (!plans.length) return;
+    const delivered = new Set<QuotaNoticePlan>();
+    for (const room of rooms) {
+      const applicable = plans.filter((plan) => !plan.roomId || plan.roomId === room.id);
+      if (!applicable.length) continue;
+      const queuedHere = pendingMessageCount(room.id) > 0;
+      const warnPlans = applicable.filter((plan) => plan.action === 'warn');
+      const fullPlans = applicable.filter((plan) => plan.action === 'full');
+      const recoveryPlans = applicable.filter((plan) => plan.action === 'recovery');
+      if (warnPlans.length) {
+        const when = formatNoticeClock(Math.min(...warnPlans.map((plan) => plan.when)));
+        const scopes = warnPlans.map((plan) => plan.label).join('；');
+        const text = `[额度预警] 唤醒额度接近上限：${scopes}；最早 ${when} 开始释放。紧急事项可改为直接私聊对方负责人，非紧急等待自动重试；请在房间保留工单/文档记录。`;
+        await queueQuotaNotice(room, text);
+        for (const plan of warnPlans) delivered.add(plan);
+      }
+      if (fullPlans.length) {
+        const when = formatNoticeClock(Math.min(...fullPlans.map((plan) => plan.when)));
+        const scopes = fullPlans.map((plan) => plan.label).join('；');
+        const text = `[额度预警] 唤醒额度已满：${scopes}；最早 ${when} 自动重试。${queuedHere ? '这不是已送达。' : ''}紧急事项可改为直接私聊对方负责人，非紧急等待自动重试；请在房间保留工单/文档记录。`;
+        await queueQuotaNotice(room, text);
+        for (const plan of fullPlans) delivered.add(plan);
+      }
+      if (recoveryPlans.length) {
+        const names = recoveryPlans.map((plan) => plan.recoveryName).join('、');
+        const counts = recoveryPlans.length === 1
+          ? `${recoveryPlans[0].used}/${recoveryPlans[0].limit}`
+          : recoveryPlans.map((plan) => `${plan.recoveryName} ${plan.used}/${plan.limit}`).join('、');
+        const text = `[额度恢复] ${names} 已回落到预警线以下（当前 ${counts}）。${queuedHere ? '排队中的提及将按计划自动重试；这不是已送达。' : ''}`;
+        await queueQuotaNotice(room, text);
+        for (const plan of recoveryPlans) delivered.add(plan);
+      }
+    }
+    if (!delivered.size) return;
+    for (const plan of delivered) {
+      const previous = plan.existing ?? states[plan.key];
+      if (plan.action === 'recovery') {
+        states[plan.key] = {
+          episode: plan.episode,
+          warn80: previous?.warn80 ?? false,
+          full: previous?.full ?? false,
+          recovered: true,
+          at: now,
+        };
+      } else if (plan.action === 'full') {
+        states[plan.key] = {
+          episode: plan.episode,
+          warn80: true,
+          full: true,
+          recovered: false,
+          at: now,
+        };
+      } else {
+        states[plan.key] = {
+          episode: plan.episode,
+          warn80: true,
+          full: previous?.full ?? false,
+          recovered: false,
+          at: now,
+        };
+      }
+    }
+    await flushWakeState();
+  } finally {
+    evaluatingQuotaNotices = false;
+  }
 }
 
 function noticeText(input: {
@@ -3299,6 +3745,7 @@ async function wakeView() {
     quota,
     pending: await pendingView(view.resetAt),
     metrics: metricsView(),
+    quotaNotices: { ...(wakeState.quotaNotices ?? {}) },
   };
 }
 
@@ -3480,6 +3927,9 @@ async function scan(): Promise<void> {
     }
     if (cursorsChanged) await flushWakeState();
     syncQuotaSnapshot();
+    await evaluateQuotaNotices(Date.now(), store).catch((error) => {
+      console.warn('Agent Rooms: could not evaluate quota notices:', error);
+    });
     if (newMessages) {
       // One event per scan: the panel reloads the thread on it, and this stays
       // inside the host's 30-events-per-second cap for a burst.
