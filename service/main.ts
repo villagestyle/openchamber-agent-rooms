@@ -282,6 +282,10 @@ type Ticket = {
   createdBy: DocAuthor;
   createdAt: number;
   updatedAt: number;
+  // Monotonic revision, one per accepted change. System-wake event ids use it
+  // so a repeated scan cannot deliver the same ticket decision twice. Older
+  // tickets without the field start at their event count.
+  version: number;
   events: TicketEvent[];
 };
 type TicketStore = { v: 1; next: number; tickets: Ticket[] };
@@ -339,6 +343,21 @@ type Message = {
   notice?: boolean;
   // A message that asked for an explicit force wake (`room_post wake:"now"`).
   wake?: 'now';
+  // A system decision event: an approval decision, a ticket assignment, or a
+  // ticket that changed to blocked/done. It wakes its target on the force pool
+  // and is skipped by the ordinary mention scan, so one event cannot be woken
+  // twice (the direct path and a later scan) or fall back to the agent pool.
+  systemWake?: SystemWakeEvent;
+};
+
+type SystemWakeEvent = {
+  // Idempotency key: approval:<approvalId> or
+  // ticket:<ticketId>:v<version>:<assigned|blocked|done>.
+  id: string;
+  // Short human label used by the queue notice and the pending row.
+  label: string;
+  // Room handle of the member to wake.
+  target: string;
 };
 
 type PendingRef = {
@@ -350,6 +369,10 @@ type PendingRef = {
   // a new mention sends only its own messages, and only an explicit Wake now
   // resends a held prompt. A restart leaves it held.
   hold?: boolean;
+  // Present for a system decision event. Copied from the message so the queue
+  // view and the event registry can identify it without reading the room.
+  eventId?: string;
+  event?: string;
 };
 
 type WakeKind = 'human' | 'agent' | 'force';
@@ -374,7 +397,21 @@ type WakeMetrics = {
   byReason: WakeMetricCounts;
 };
 
-type WakeNotice = { at: number; pool: WakeKind; count: number };
+type WakeNotice = { at: number; pool: WakeKind; count: number; eventId?: string };
+
+// Every system decision event is recorded under its idempotency key. Delivered
+// and held records persist, so a restart neither replays a delivered event nor
+// forgets that an accepted prompt is still held.
+type WakeEventState = 'pending' | 'held' | 'delivered' | 'failed';
+type WakeEventRecord = {
+  at: number;
+  roomId: string;
+  sessionId: string;
+  messageId: string;
+  label: string;
+  state: WakeEventState;
+  deliveredAt?: number;
+};
 
 type WakeState = {
   v: 1;
@@ -385,7 +422,12 @@ type WakeState = {
   // `"<roomId>|<pool>"` → the last queue notice, and
   // `"<roomId>|unconfirmed|<sessionId>"` → a held-wake notice. Persisted so a
   // restart neither repeats the notice nor forgets that an episode is open.
+  // System events use `"<roomId>|event|<eventId>"` so each event keeps its own
+  // notice instead of being hidden by an unrelated queue event in the room.
   notices?: Record<string, WakeNotice>;
+  // Idempotency registry for system decision events. Older state files have no
+  // field; it starts empty.
+  events?: Record<string, WakeEventRecord>;
   metrics?: WakeMetrics;
   // Effective limits for this process, so the plugin can give an honest tool
   // receipt even when the values come from env or config.json.
@@ -439,6 +481,7 @@ const defaultWakeState = (): WakeState => ({
   skipped: 0,
   pending: {},
   notices: {},
+  events: {},
   metrics: emptyWakeMetrics(),
   limits: { agentLimit: WAKE_AGENT_LIMIT, roomLimit: WAKE_ROOM_LIMIT },
 });
@@ -882,6 +925,33 @@ function visibleMessages(room: Room, member: Member, messages: Message[]): numbe
 
 let wakeState: WakeState = defaultWakeState();
 
+function readWakeEvents(value: unknown): Record<string, WakeEventRecord> {
+  const events: Record<string, WakeEventRecord> = {};
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return events;
+  for (const [id, raw] of Object.entries(value)) {
+    if (!id || id.length > 200) continue;
+    const entry = raw as Partial<WakeEventRecord>;
+    const at = Number(entry.at);
+    const roomId = typeof entry.roomId === 'string' ? entry.roomId : '';
+    const sessionId = typeof entry.sessionId === 'string' ? entry.sessionId : '';
+    const messageId = typeof entry.messageId === 'string' ? entry.messageId : '';
+    const label = typeof entry.label === 'string' ? entry.label : '';
+    const state = entry.state;
+    if (!Number.isFinite(at) || !roomId || !sessionId || !messageId) continue;
+    if (state !== 'pending' && state !== 'held' && state !== 'delivered' && state !== 'failed') continue;
+    events[id] = {
+      at,
+      roomId,
+      sessionId,
+      messageId,
+      label,
+      state,
+      ...(Number.isFinite(Number(entry.deliveredAt)) ? { deliveredAt: Number(entry.deliveredAt) } : {}),
+    };
+  }
+  return events;
+}
+
 async function loadWakeState(): Promise<void> {
   try {
     const raw = await fs.readFile(WAKE_FILE, 'utf8');
@@ -912,9 +982,18 @@ async function loadWakeState(): Promise<void> {
         const at = Number(entry.at);
         const pool = entry.pool;
         if (!Number.isFinite(at) || (pool !== 'agent' && pool !== 'human' && pool !== 'force')) continue;
-        notices[key] = { at, pool, count: Math.max(0, Math.floor(Number(entry.count) || 0)) };
+        const eventId = typeof (entry as { eventId?: unknown }).eventId === 'string'
+          ? (entry as { eventId: string }).eventId
+          : undefined;
+        notices[key] = {
+          at,
+          pool,
+          count: Math.max(0, Math.floor(Number(entry.count) || 0)),
+          ...(eventId ? { eventId } : {}),
+        };
       }
     }
+    const events = readWakeEvents(parsed.events);
     const savedMetrics = parsed.metrics;
     const metricsStart = Number(savedMetrics?.windowStart) || Date.now();
     const metrics = savedMetrics && Date.now() - metricsStart < WAKE_METRICS_WINDOW_MS
@@ -938,6 +1017,7 @@ async function loadWakeState(): Promise<void> {
       skipped: Number(parsed.skipped) || 0,
       pending: parsed.pending && typeof parsed.pending === 'object' ? parsed.pending : {},
       notices,
+      events,
       metrics,
       limits: { agentLimit: WAKE_AGENT_LIMIT, roomLimit: WAKE_ROOM_LIMIT },
     };
@@ -1033,6 +1113,10 @@ function scheduleSave(): void {
 const MAX_PENDING_PER_SESSION = 50;
 const MAX_WAKE_ATTEMPTS = 5;
 const RESTORE_WAKE_DELAY_MS = 750;
+// Delivered and held event ids stay long enough to absorb a duplicate click or
+// a repeated scan while keeping wake-state.json bounded.
+const MAX_WAKE_EVENTS = 1_000;
+const WAKE_EVENT_KEEP_MS = 7 * 24 * 60 * 60 * 1_000;
 const refKey = (ref: { roomId: string; id: string }) => `${ref.roomId}|${ref.id}`;
 
 function rememberPending(sessionId: string, message: Message): void {
@@ -1040,7 +1124,13 @@ function rememberPending(sessionId: string, message: Message): void {
   const list = wakeState.pending[sessionId] ?? (wakeState.pending[sessionId] = []);
   const key = refKey(message);
   if (list.some((ref) => refKey(ref) === key)) return;
-  list.push({ roomId: message.roomId, id: message.id, attempts: 0 });
+  const event = message.systemWake;
+  list.push({
+    roomId: message.roomId,
+    id: message.id,
+    attempts: 0,
+    ...(event ? { eventId: event.id, event: event.label } : {}),
+  });
   if (list.length > MAX_PENDING_PER_SESSION) list.splice(0, list.length - MAX_PENDING_PER_SESSION);
   scheduleSave();
 }
@@ -1069,6 +1159,48 @@ function bumpAttempts(sessionId: string, messages: Message[]): number {
   return attempts;
 }
 
+function pruneWakeEvents(now = Date.now()): void {
+  const events = wakeState.events;
+  if (!events) return;
+  let changed = false;
+  for (const [id, event] of Object.entries(events)) {
+    if ((event.state === 'delivered' || event.state === 'failed') && now - event.at > WAKE_EVENT_KEEP_MS) {
+      delete events[id];
+      changed = true;
+    }
+  }
+  const remaining = Object.entries(events);
+  if (remaining.length > MAX_WAKE_EVENTS) {
+    remaining.sort((a, b) => a[1].at - b[1].at);
+    for (const [id] of remaining.slice(0, remaining.length - MAX_WAKE_EVENTS)) {
+      delete events[id];
+      changed = true;
+    }
+  }
+  if (changed) scheduleSave();
+}
+
+// The event registry follows the actual send outcome: delivered clears the
+// idempotency entry for automatic delivery, held keeps it owed for Wake now,
+// and failed still leaves the pending ref recoverable by hand.
+function setWakeEventState(messages: Message[], state: WakeEventState): void {
+  if (!wakeState.events) return;
+  const now = Date.now();
+  let changed = false;
+  for (const message of messages) {
+    const event = message.systemWake;
+    if (!event) continue;
+    const record = wakeState.events[event.id];
+    if (!record) continue;
+    if (record.state === state && (state !== 'delivered' || record.deliveredAt)) continue;
+    record.state = state;
+    if (state === 'delivered') record.deliveredAt = now;
+    else delete record.deliveredAt;
+    changed = true;
+  }
+  if (changed) scheduleSave();
+}
+
 // A hold is not an attempt: the host took the prompt, so re-sending it could
 // only duplicate it. The messages stay visible and owed until someone acts.
 function setPendingHold(sessionId: string, messages: Message[], hold: boolean): void {
@@ -1082,7 +1214,10 @@ function setPendingHold(sessionId: string, messages: Message[], hold: boolean): 
     else delete ref.hold;
     changed = true;
   }
-  if (changed) scheduleSave();
+  if (changed) {
+    setWakeEventState(messages, hold ? 'held' : 'pending');
+    scheduleSave();
+  }
 }
 
 // Resolves everything the session still owes a prompt for. Delivery always
@@ -1350,8 +1485,14 @@ function noticeText(input: {
   handles: string[];
   queued: number;
   retryAt?: number;
+  systemEvent?: SystemWakeEvent;
 }): string {
   const who = input.handles.length ? input.handles.join('、') : '有成员';
+  if (input.systemEvent) {
+    const when = formatNoticeClock(input.retryAt ?? budgetView().resetAt);
+    const view = budgetView();
+    return `[系统优先唤醒排队] ${input.systemEvent.label} → @${input.systemEvent.target}（事件 ${input.systemEvent.id}）待送达：force 池 ${view.force.used}/${view.force.limit} 已满，${when} 自动重试；点房间头部「Wake now」可立即发送。`;
+  }
   if (input.reason === 'recipient-limit') {
     return `[唤醒排队] 超过单条消息 ${MAX_WAKE_TARGETS} 个唤醒目标的上限：${who} 等 ${input.queued} 个提及未排队。请在面板房间头部点「Wake now」，或分别在房间里提及目标。`;
   }
@@ -1375,9 +1516,14 @@ async function queueNotice(input: {
   handles: string[];
   count?: number;
   retryAt?: number;
+  systemEvent?: SystemWakeEvent;
 }): Promise<{ noticeId: string | null; queued: number }> {
   const now = Date.now();
-  const key = `${input.room.id}|${input.pool}`;
+  // A system event keeps one notice per event, not one per room and pool: two
+  // decisions in the same ten minutes must both remain explainable.
+  const key = input.systemEvent
+    ? `${input.room.id}|event|${input.systemEvent.id}`
+    : `${input.room.id}|${input.pool}`;
   const queued = input.count !== undefined && input.count > 0
     ? input.count
     : pendingMessageCount(input.room.id);
@@ -1397,7 +1543,12 @@ async function queueNotice(input: {
   );
   message.notice = true;
   await appendMessage(input.room.id, message);
-  wakeState.notices[key] = { at: now, pool: input.pool, count: queued };
+  wakeState.notices[key] = {
+    at: now,
+    pool: input.pool,
+    count: queued,
+    ...(input.systemEvent ? { eventId: input.systemEvent.id } : {}),
+  };
   await flushWakeState();
   return { noticeId: message.id, queued };
 }
@@ -1493,6 +1644,23 @@ async function announceForcedWake(room: Room, handles: string[], who: string): P
   return message.id;
 }
 
+// A system decision event is auditable even though it bypasses the mention
+// scan: one notice per delivered event, carrying its idempotency id and the
+// force count after the slot was charged.
+async function announceSystemWake(room: Room, event: SystemWakeEvent): Promise<string | null> {
+  const view = budgetView();
+  const message = messageFor(
+    room,
+    { kind: 'system', handle: 'rooms' },
+    `[系统优先唤醒] @${event.target}（${event.id}；force ${view.force.used}/${view.force.limit}）。`,
+    [],
+    true,
+  );
+  message.notice = true;
+  await appendMessage(room.id, message);
+  return message.id;
+}
+
 function resolveTargets(room: Room, message: Message): Member[] {
   const authorId = message.author.kind === 'agent' ? message.author.sessionId : undefined;
   const mentioned = new Set(message.mentions.map(normalize));
@@ -1506,7 +1674,78 @@ function resolveTargets(room: Room, message: Message): Member[] {
   ));
 }
 
+type SystemWakeEnqueue = {
+  id: string;
+  label: string;
+  target: string;
+  pool: 'force';
+  queued: boolean;
+  duplicate: boolean;
+  forceFull: boolean;
+  retryAt: number;
+};
+
+// Registers one system decision event and arms the target immediately. The
+// event id is checked before the pending ref is added, so a repeated decision,
+// a later scan of the same message, or a restart cannot send it twice. Delivery
+// itself still decides whether the force slot is available; a full pool keeps
+// the ref pending and posts the event-specific notice.
+function enqueueSystemWake(room: Room, message: Message, member?: Member | null): SystemWakeEnqueue | null {
+  const event = message.systemWake;
+  if (!event) return null;
+  const target = member ?? (() => {
+    const handle = normalize(event.target).replace(/^@/, '');
+    return room.members.find((entry) => entry.handle === handle) ?? null;
+  })();
+  if (!target || target.sessionId === message.author.sessionId) return null;
+  pruneWakeEvents();
+  if (!wakeState.events) wakeState.events = {};
+  const view = budgetView();
+  const forceFull = view.force.used >= view.force.limit;
+  const existing = wakeState.events[event.id];
+  if (existing) {
+    return {
+      id: event.id,
+      label: event.label,
+      target: target.handle,
+      pool: 'force',
+      queued: existing.state === 'pending' || existing.state === 'held',
+      duplicate: true,
+      forceFull,
+      retryAt: view.resetAt,
+    };
+  }
+  wakeState.events[event.id] = {
+    at: Date.now(),
+    roomId: room.id,
+    sessionId: target.sessionId,
+    messageId: message.id,
+    label: event.label,
+    state: 'pending',
+  };
+  rememberPending(target.sessionId, message);
+  armWake(target.sessionId, 0, 'force');
+  scheduleSave();
+  return {
+    id: event.id,
+    label: event.label,
+    target: target.handle,
+    pool: 'force',
+    queued: true,
+    duplicate: false,
+    forceFull,
+    retryAt: view.resetAt,
+  };
+}
+
 function scheduleWake(room: Room, message: Message): void {
+  // A decision event owns its delivery: it goes straight to the force pool and
+  // has its own idempotency record. Letting the ordinary scan repeat it would
+  // either wake an agent pool or send a duplicate after the direct path won.
+  if (message.systemWake) {
+    enqueueSystemWake(room, message);
+    return;
+  }
   if (message.silent) return;
   const allTargets = resolveTargets(room, message);
   const targets = allTargets.slice(0, MAX_WAKE_TARGETS);
@@ -1730,15 +1969,19 @@ async function deliverWake(sessionId: string, options: { force?: boolean; forced
       const rooms = groups.map((group) => group.room.id);
       const resetAt = budgetView().resetAt;
       let noticeId: string | null = null;
+      let eventId: string | null = null;
       for (const group of groups) {
+        const systemEvent = group.messages.find((message) => message.systemWake)?.systemWake;
         const result = await queueNotice({
           room: group.room,
           pool: kind,
           reason: reasonForPool(kind),
           handles: [group.member.handle],
           retryAt: resetAt,
+          ...(systemEvent ? { systemEvent } : {}),
         });
         if (result.noticeId) noticeId = result.noticeId;
+        if (systemEvent) eventId = systemEvent.id;
       }
       await emit('wake-skipped', {
         sessionId,
@@ -1750,11 +1993,14 @@ async function deliverWake(sessionId: string, options: { force?: boolean; forced
         sessions: [sessionId],
         pending: pendingCountForSession(sessionId),
         noticeId,
+        ...(eventId ? { eventId } : {}),
       });
       recordWakeMetric(rooms, sessionId, reasonForPool(kind));
       // Keep the messages pending and try again when the hourly window resets.
+      // A system event keeps the force kind, so the retry cannot be mistaken
+      // for agent chatter.
       const wait = Math.min(WAKE_WINDOW_MS, Math.max(30_000, resetAt - Date.now() + 5_000));
-      armWake(sessionId, wait, 'agent');
+      armWake(sessionId, wait, kind);
       return { status: 'queued', delivered: 0, queued: messages.length, reason: reasonForPool(kind), resetAt, noticeId };
     }
     budgetWindow = wakeState.budget.windowStart;
@@ -1828,15 +2074,26 @@ async function deliverWake(sessionId: string, options: { force?: boolean; forced
     }
     budgetTaken = false;
     roomBudgetRooms = [];
-    if (forgetPending(sessionId, sendMessages)) await flushWakeState();
+    forgetPending(sessionId, sendMessages);
+    setWakeEventState(sendMessages, 'delivered');
+    // Flush the cleared pending refs and the delivered event ids together; a
+    // restart between this send and the next scan must not replay the event.
+    await flushWakeState();
     await notifyQueueClearedFor(sendGroups.map((group) => group.room.id));
     if (kind === 'force') {
       const forceMessage = sendMessages.find((message) => message.wake === 'now');
       const who = options.forcedBy ?? (forceMessage?.author.handle || 'an agent');
       for (const group of sendGroups) {
-        await announceForcedWake(group.room, [group.member.handle], who).catch((error) => {
-          console.warn('Agent Rooms: could not write the force-wake audit notice:', error);
-        });
+        const systemEvent = group.messages.find((message) => message.systemWake)?.systemWake;
+        if (systemEvent) {
+          await announceSystemWake(group.room, systemEvent).catch((error) => {
+            console.warn('Agent Rooms: could not write the system-wake audit notice:', error);
+          });
+        } else {
+          await announceForcedWake(group.room, [group.member.handle], who).catch((error) => {
+            console.warn('Agent Rooms: could not write the force-wake audit notice:', error);
+          });
+        }
       }
     }
     await emit('wake', {
@@ -1896,7 +2153,9 @@ async function deliverWake(sessionId: string, options: { force?: boolean; forced
     }
     // Out of automatic attempts. The queue stays visible (and the pending refs
     // stay on disk) so the user can still press Wake now; a final notice tells
-    // them what happened.
+    // them what happened. A system event records the exhausted state but keeps
+    // the same pending ref, so Wake now can still deliver it by hand.
+    setWakeEventState(attempted, 'failed');
     let noticeId: string | null = null;
     try {
       const store = await readStore();
@@ -1969,6 +2228,11 @@ type WakePendingView = {
   attempts: number;
   failed: boolean;
   held: boolean;
+  // A queue row caused by a system decision event. The panel shows its label
+  // instead of making it look like ordinary mention chatter.
+  system: boolean;
+  event: string | null;
+  eventId: string | null;
 };
 
 async function pendingView(resetAt: number): Promise<WakePendingView[]> {
@@ -1980,7 +2244,14 @@ async function pendingView(resetAt: number): Promise<WakePendingView[]> {
   for (const [sessionId, refs] of Object.entries(pending)) {
     if (!Array.isArray(refs) || !refs.length) continue;
     if (!store) store = await readStore();
-    const byRoom = new Map<string, { count: number; oldestAt: number; attempts: number; held: boolean }>();
+    const byRoom = new Map<string, {
+      count: number;
+      oldestAt: number;
+      attempts: number;
+      held: boolean;
+      event: string | null;
+      eventId: string | null;
+    }>();
     for (const ref of refs) {
       if (!store.rooms.some((room) => room.id === ref.roomId)) continue;
       let list = cache.get(ref.roomId);
@@ -1989,10 +2260,19 @@ async function pendingView(resetAt: number): Promise<WakePendingView[]> {
         cache.set(ref.roomId, list);
       }
       const message = list.find((entry) => entry.id === ref.id);
-      const entry = byRoom.get(ref.roomId) ?? { count: 0, oldestAt: 0, attempts: 0, held: false };
+      const entry = byRoom.get(ref.roomId) ?? {
+        count: 0,
+        oldestAt: 0,
+        attempts: 0,
+        held: false,
+        event: null,
+        eventId: null,
+      };
       entry.count += 1;
       entry.attempts = Math.max(entry.attempts, Number(ref.attempts) || 0);
       entry.held = entry.held || ref.hold === true;
+      entry.event = entry.event ?? ref.event ?? message?.systemWake?.label ?? null;
+      entry.eventId = entry.eventId ?? ref.eventId ?? message?.systemWake?.id ?? null;
       if (message) entry.oldestAt = entry.oldestAt ? Math.min(entry.oldestAt, message.ts) : message.ts;
       byRoom.set(ref.roomId, entry);
     }
@@ -2010,6 +2290,9 @@ async function pendingView(resetAt: number): Promise<WakePendingView[]> {
         attempts: entry.attempts,
         failed: entry.attempts > MAX_WAKE_ATTEMPTS,
         held: entry.held,
+        system: Boolean(entry.eventId),
+        event: entry.event,
+        eventId: entry.eventId,
       });
     }
   }
@@ -2051,6 +2334,7 @@ async function wakeNow(roomId: string, sessionId: string) {
     if (!ref.hold) continue;
     delete ref.hold;
     released = true;
+    if (ref.eventId && wakeState.events?.[ref.eventId]) wakeState.events[ref.eventId].state = 'pending';
   }
   if (released) scheduleSave();
   const outcome = await deliverWake(sessionId, { force: true, forcedBy: '你', manual: true });
@@ -2515,13 +2799,20 @@ async function readTicketStore(roomId: string): Promise<TicketStore> {
     return {
       v: 1,
       next: Math.max(1, Number(parsed.next) || parsed.tickets.length + 1),
-      tickets: parsed.tickets.filter((ticket) => (
-        ticket
-        && typeof ticket.id === 'string'
-        && TICKET_ID_RE.test(ticket.id)
-        && typeof ticket.title === 'string'
-        && Array.isArray(ticket.events)
-      )),
+      tickets: parsed.tickets
+        .filter((ticket) => (
+          ticket
+          && typeof ticket.id === 'string'
+          && TICKET_ID_RE.test(ticket.id)
+          && typeof ticket.title === 'string'
+          && Array.isArray(ticket.events)
+        ))
+        .map((ticket) => ({
+          ...ticket,
+          // A store written before 0.3.2 has no version. Event count is the
+          // closest existing revision and keeps the first new update distinct.
+          version: Math.max(1, Number(ticket.version) || ticket.events.length),
+        })),
     };
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return emptyTicketStore();
@@ -2647,6 +2938,7 @@ function ticketSummary(ticket: Ticket) {
     createdBy: ticket.createdBy,
     createdAt: ticket.createdAt,
     updatedAt: ticket.updatedAt,
+    version: ticket.version,
     eventCount: ticket.events.length,
     lastEvent: ticket.events[ticket.events.length - 1] ?? null,
   };
@@ -2660,24 +2952,45 @@ function ticketDetail(ticket: Ticket) {
   };
 }
 
-async function appendTicketSignal(room: Room, text: string): Promise<void> {
-  await appendMessage(room.id, messageFor(
+async function appendTicketSignal(
+  room: Room,
+  text: string,
+  systemWake?: SystemWakeEvent,
+): Promise<Message> {
+  const message = messageFor(
     room,
     { kind: 'system', handle: 'rooms' },
     text,
     [],
     true,
     'ticket',
-  ));
+  );
+  if (systemWake) {
+    message.systemWake = systemWake;
+    message.wake = 'now';
+  }
+  await appendMessage(room.id, message);
+  return message;
 }
 
-async function appendTicketAssignment(room: Room, ticket: Ticket, assignee: TicketAssignee): Promise<void> {
-  await appendMessage(room.id, messageFor(
+async function appendTicketAssignment(
+  room: Room,
+  ticket: Ticket,
+  assignee: TicketAssignee,
+  systemWake?: SystemWakeEvent,
+): Promise<Message> {
+  const message = messageFor(
     room,
     { kind: 'system', handle: 'rooms' },
     `Ticket #${ticket.num} "${ticket.title}" (${ticket.id}) is assigned to ${ticketAssigneeLabel(assignee)}.`,
     isUserAssignee(assignee) ? [] : [assignee.handle],
-  ));
+  );
+  if (systemWake) {
+    message.systemWake = systemWake;
+    message.wake = 'now';
+  }
+  await appendMessage(room.id, message);
+  return message;
 }
 
 async function listTickets(roomId: string) {
@@ -2735,6 +3048,7 @@ async function createTicket(
       createdBy: actor,
       createdAt: now,
       updatedAt: now,
+      version: 1,
       events: [{
         ts: now,
         kind: 'created',
@@ -2745,12 +3059,19 @@ async function createTicket(
     ticketStore.tickets.push(ticket);
     ticketStore.next += 1;
     await writeTicketStore(room.id, ticketStore);
+    let systemWake: SystemWakeEnqueue | null = null;
     if (assignee && assignee.sessionId !== actor.sessionId) {
-      await appendTicketAssignment(room, ticket, assignee);
+      const systemEvent: SystemWakeEvent = {
+        id: `ticket:${ticket.id}:v${ticket.version}:assigned`,
+        label: 'Ticket 指派',
+        target: assignee.handle,
+      };
+      const message = await appendTicketAssignment(room, ticket, assignee, systemEvent);
+      systemWake = enqueueSystemWake(room, message);
     } else {
       await appendTicketSignal(room, `Ticket #${ticket.num} "${ticket.title}" created (${ticket.id}).`);
     }
-    return { room, ticket };
+    return { room, ticket, systemWake };
   });
 }
 
@@ -2777,6 +3098,7 @@ async function updateTicket(
     const events: TicketEvent[] = [];
     let assignmentChanged = false;
     let nextAssignee: TicketAssignee | null = ticket.assignee;
+    let statusChangedTo: 'blocked' | 'done' | null = null;
 
     if (input.title !== undefined) {
       const title = cleanTicketTitle(input.title);
@@ -2819,6 +3141,7 @@ async function updateTicket(
           text: `Status ${TICKET_STATUS_LABEL[ticket.status]} → ${TICKET_STATUS_LABEL[status]}.`,
         });
         ticket.status = status;
+        if (status === 'blocked' || status === 'done') statusChangedTo = status;
       }
     }
     if (input.assignee !== undefined) {
@@ -2847,18 +3170,63 @@ async function updateTicket(
     }
     ticket.events.push(...events);
     ticket.updatedAt = now;
+    ticket.version += 1;
     await writeTicketStore(room.id, ticketStore);
 
-    if (assignmentChanged && nextAssignee && nextAssignee.sessionId !== actor.sessionId) {
-      await appendTicketAssignment(room, ticket, nextAssignee);
-    } else {
+    // Only a real hand-off and a move to blocked/done are decision events.
+    // Edits, priorities and ordinary comments stay silent, exactly as before.
+    const queued: { message: Message; event: SystemWakeEvent }[] = [];
+    let wroteSpecific = false;
+    if (assignmentChanged && nextAssignee?.sessionId && nextAssignee.sessionId !== actor.sessionId) {
+      const event: SystemWakeEvent = {
+        id: `ticket:${ticket.id}:v${ticket.version}:assigned`,
+        label: 'Ticket 指派',
+        target: nextAssignee.handle,
+      };
+      const message = await appendTicketAssignment(room, ticket, nextAssignee, event);
+      queued.push({ message, event });
+      wroteSpecific = true;
+    }
+    if (statusChangedTo) {
+      // blocked → the owner has the next step; done → the creator accepts the
+      // result. An operator that is itself the target is never woken.
+      const target = statusChangedTo === 'blocked'
+        ? (ticket.assignee?.sessionId ? memberOf(room, ticket.assignee.sessionId) : null)
+        : (ticket.createdBy.sessionId ? memberOf(room, ticket.createdBy.sessionId) : null);
+      if (target && target.sessionId !== actor.sessionId) {
+        const label = statusChangedTo === 'blocked' ? 'Ticket blocked' : 'Ticket done';
+        const event: SystemWakeEvent = {
+          id: `ticket:${ticket.id}:v${ticket.version}:${statusChangedTo}`,
+          label,
+          target: target.handle,
+        };
+        const detail = statusChangedTo === 'blocked'
+          ? `Ticket #${ticket.num} "${ticket.title}" is blocked (${ticket.id}); ${ticketAssigneeLabel(ticket.assignee)} owns the next step.`
+          : `Ticket #${ticket.num} "${ticket.title}" is done (${ticket.id}); the creator should check the result.`;
+        const message = await appendTicketSignal(room, detail, event);
+        queued.push({ message, event });
+        wroteSpecific = true;
+      }
+    }
+    if (!wroteSpecific) {
       const summary = events.map((event) => event.text).join(' ');
       await appendTicketSignal(
         room,
         `Ticket #${ticket.num} "${ticket.title}" updated: ${summary.length > 400 ? `${summary.slice(0, 400)}…` : summary}`,
       );
     }
-    return { room, ticket, assignmentChanged };
+    const systemWakes = queued
+      .map(({ message, event }) => enqueueSystemWake(room, message) ?? {
+        id: event.id,
+        label: event.label,
+        target: event.target,
+        pool: 'force' as const,
+        queued: false,
+        duplicate: true,
+        forceFull: false,
+        retryAt: budgetView().resetAt,
+      });
+    return { room, ticket, assignmentChanged, systemWakes };
   });
 }
 
@@ -3088,7 +3456,8 @@ async function appendApprovalMessage(
   text: string,
   mentions: string[] = [],
   silent = true,
-): Promise<void> {
+  systemWake?: SystemWakeEvent,
+): Promise<Message> {
   const message = messageFor(
     room,
     { kind: 'system', handle: 'rooms' },
@@ -3098,7 +3467,12 @@ async function appendApprovalMessage(
     'approval',
   );
   message.approvalId = approval.id;
+  if (systemWake) {
+    message.systemWake = systemWake;
+    message.wake = 'now';
+  }
   await appendMessage(room.id, message);
+  return message;
 }
 
 async function createApproval(
@@ -3197,7 +3571,7 @@ async function decideApproval(
     if (approval.status !== 'pending') {
       // Repeating the same decision, or any decision on a settled request,
       // returns the stored result. It never overwrites or wakes again.
-      if (approval.decision) return { room, approval, duplicate: true };
+      if (approval.decision) return { room, approval, duplicate: true, systemWake: null };
       throw new HttpError(409, `This request is already ${approval.status}.`, { approval: approvalDetail(approval) });
     }
 
@@ -3244,14 +3618,25 @@ async function decideApproval(
       by: actor.kind === 'remote-admin' ? 'remote-admin' : 'the user',
       text: `${status}${message ? `: ${message}` : ''}`,
     });
-    await appendApprovalMessage(
+    // A decided approval is a system decision event: wake the requester on the
+    // force pool, not through the ordinary mention scan. The idempotency id is
+    // the approval id; a repeated click returns above without reaching here.
+    const requester = approval.requestedBy.sessionId
+      ? memberOf(room, approval.requestedBy.sessionId)
+      : null;
+    const systemEvent: SystemWakeEvent | null = requester && requester.sessionId !== actor.sessionId
+      ? { id: `approval:${approval.id}`, label: '审批决定', target: requester.handle }
+      : null;
+    const message = await appendApprovalMessage(
       room,
       approval,
       approvalOutcomeText(approval, status, decision),
       approval.requestedBy.handle ? [approval.requestedBy.handle] : [],
       false,
+      systemEvent ?? undefined,
     );
-    return { room, approval, duplicate: false };
+    const systemWake = systemEvent ? enqueueSystemWake(room, message, requester) : null;
+    return { room, approval, duplicate: false, systemWake };
   });
 }
 
@@ -3958,7 +4343,11 @@ async function route(method: string, url: URL, body: string): Promise<JsonValue>
       const result = await decideApproval(roomId, approvalId, input, actor);
       void emit('approvals-changed', { roomId: result.room.id, approvalId: result.approval.id });
       void emit('rooms-changed', { at: Date.now() });
-      return { approval: approvalDetail(result.approval), duplicate: result.duplicate };
+      return {
+        approval: approvalDetail(result.approval),
+        duplicate: result.duplicate,
+        systemWake: result.systemWake,
+      };
     }
     if (approvalId && action === 'cancel' && method === 'POST') {
       const input = parseJson<{ reason?: unknown }>(body);
