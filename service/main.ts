@@ -45,7 +45,7 @@ import {
 } from './hub-admin.ts';
 
 const VERSION = 1;
-const SERVICE_VERSION = '0.3.5';
+const SERVICE_VERSION = '0.3.6';
 const DATA_DIR = process.env.OPENCHAMBER_AGENT_ROOMS_DIR?.trim()
   || path.join(os.homedir(), '.openchamber-agent-rooms');
 const ROOMS_FILE = path.join(DATA_DIR, 'rooms.json');
@@ -245,10 +245,11 @@ const WAKE_RETRY_BASE_MS = (() => {
   const raw = Number(process.env.OPENCHAMBER_AGENT_ROOMS_RETRY_MS);
   return Number.isFinite(raw) && raw >= 20 ? Math.min(raw, 60_000) : 5_000;
 })();
-// A human mention is near-immediate; agent-to-agent mentions are batched, so a
-// burst of replies becomes one prompt instead of one per message.
+// A human mention is near-immediate (2 s); agent-to-agent mentions are batched
+// for two minutes, so a burst of replies becomes one prompt instead of one per
+// message.
 const WAKE_DEBOUNCE_MS = 2_000;
-const WAKE_AGENT_DEBOUNCE_MS = 30_000;
+const WAKE_AGENT_DEBOUNCE_MS = 120_000;
 // `sessions.send` answers `{ sent: true }` as soon as the host accepted the
 // call, even when OpenCode never queued the prompt. An idle target must leave
 // idle after the send; if it does not, the prompt stays owed but is not sent
@@ -2941,9 +2942,9 @@ function scheduleWake(room: Room, message: Message): void {
       recordWakeMetric([room.id], null, 'recipient-limit');
     })().catch((error) => console.warn('Agent Rooms: could not report a recipient limit:', error));
   }
-  // Only ordinary agent chatter coalesces for 30 s. A human mention, an
-  // explicit force wake, or a system event (approval/ticket) goes on the short
-  // 2 s debounce, so it is not held behind a chatty agent.
+  // Only ordinary agent chatter coalesces for two minutes (120 s). A human
+  // mention, an explicit force wake, or a system event (approval/ticket) goes
+  // on the short 2 s debounce, so it is not held behind a chatty agent.
   const delay = message.author.kind === 'agent' && message.wake !== 'now'
     ? WAKE_AGENT_DEBOUNCE_MS
     : WAKE_DEBOUNCE_MS;

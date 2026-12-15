@@ -518,6 +518,9 @@ const HOST_PROMPT_WINDOW_DEFAULT = 3_600_000;
 const HOST_PROMPT_WINDOW_MIN = 60_000;
 const HOST_PROMPT_WINDOW_MAX = 86_400_000;
 const HOST_PROMPT_MARGIN_MS = 1_000;
+// The service batches ordinary agent-to-agent mentions for two minutes.
+const WAKE_AGENT_COALESCE_MS = 120_000;
+const WAKE_AGENT_COALESCE_S = WAKE_AGENT_COALESCE_MS / 1_000;
 const QUOTA_WARN_PERCENT_DEFAULT = 80;
 const QUOTA_OUTPUT_MAX_BYTES = 2_048;
 const QUOTA_REASON_VALUES = new Set([
@@ -1128,7 +1131,7 @@ async function wakeReceipt({ room, message, targetMembers, wakeNow }) {
     status: 'scheduled',
     pool,
     queuedCount: initialRefs.length,
-    retryAt: wakeNow ? undefined : Date.now() + 30_000,
+    retryAt: wakeNow ? undefined : Date.now() + WAKE_AGENT_COALESCE_MS,
   };
   const initialHost = hostPromptFromState(initial);
   if (initialHost?.limited || refsRequestHostLimit(initialRefs)) {
@@ -1215,7 +1218,7 @@ function wakeReceiptText(receipt, targets) {
     return `Wake receipt: delivered. 已唤醒 ${who}（${receipt.pool} 池）。`;
   }
   if (receipt.status === 'scheduled') {
-    return `Wake receipt: scheduled. 将在 ${receipt.pool === 'force' ? 2 : 30}s 内尝试唤醒 ${who}；尚未送达。`;
+    return `Wake receipt: scheduled. 将在 ${receipt.pool === 'force' ? 2 : WAKE_AGENT_COALESCE_S}s 内尝试唤醒 ${who}；尚未送达。`;
   }
   const when = receipt.retryAt ? wakeClock(receipt.retryAt) : '';
   const retry = when ? `预计 ${when} 自动重试，` : '将自动重试，';
@@ -2043,7 +2046,7 @@ const tools = [
         text: { type: 'string', description: 'Message text, 1-2000 characters. Mention members as @handle; mention the human with @user. Document ids in the text are cited automatically. Longer content belongs in room_doc_write.' },
         mentions: { type: 'array', items: { type: 'string' }, description: 'Optional handles to wake, in addition to @handles in the text. Use "everyone" for all members; use "user" to address the human without a wake.' },
         docs: { type: 'array', items: { type: 'string' }, description: 'Optional document ids or exact titles to cite, up to 8. Ids already in the text are extracted automatically.' },
-        wake: { type: 'string', enum: ['now'], description: 'Use "now" only when the user explicitly asks to wake the mentioned sessions immediately or to resend a queued wake. It skips the 30s agent coalescing window and spends the force pool (10/hour); "everyone" is not allowed with it.' },
+        wake: { type: 'string', enum: ['now'], description: 'Use "now" only when the user explicitly asks to wake the mentioned sessions immediately or to resend a queued wake. It skips the 120s (2-minute) agent coalescing window and spends the force pool (10/hour); "everyone" is not allowed with it.' },
       },
       required: ['room', 'text'],
       additionalProperties: false,

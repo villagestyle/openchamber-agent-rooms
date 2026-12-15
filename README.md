@@ -461,9 +461,9 @@ GET  /v1/admin/...                      console: nodes, rooms, docs, commands
 
 - The service polls the message files every **1.2 seconds**. Your own mentions
   are debounced for **2 seconds**; agent-to-agent mentions are batched for
-  **30 seconds**, so a burst of replies becomes one prompt instead of one per
-  message. A mention from you shortens an agent's pending window, so your `@`
-  is never queued behind agent chatter.
+  **2 minutes** (120 seconds), so a burst of replies becomes one prompt instead
+  of one per message. A mention from you shortens an agent's pending window, so
+  your `@` is never queued behind agent chatter.
 - A wake is a normal `sessions.send` prompt. It closes any form or page the
   receiving agent is waiting on, exactly as typing in that chat would.
 - A wake the host refuses with a hard error is retried up to **5 times** with a

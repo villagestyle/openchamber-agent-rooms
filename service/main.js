@@ -1792,7 +1792,7 @@ function hubAdminRevoke(dataDir, nodeId) {
 
 // service/main.ts
 var VERSION = 1;
-var SERVICE_VERSION = "0.3.5";
+var SERVICE_VERSION = "0.3.6";
 var DATA_DIR = process.env.OPENCHAMBER_AGENT_ROOMS_DIR?.trim() || path3.join(os.homedir(), ".openchamber-agent-rooms");
 var ROOMS_FILE = path3.join(DATA_DIR, "rooms.json");
 var MESSAGES_DIR = path3.join(DATA_DIR, "messages");
@@ -1945,7 +1945,7 @@ var WAKE_RETRY_BASE_MS = (() => {
   return Number.isFinite(raw) && raw >= 20 ? Math.min(raw, 6e4) : 5e3;
 })();
 var WAKE_DEBOUNCE_MS = 2e3;
-var WAKE_AGENT_DEBOUNCE_MS = 3e4;
+var WAKE_AGENT_DEBOUNCE_MS = 12e4;
 var WAKE_RECEIPT_TIMEOUT_MS = (() => {
   const raw = Number(process.env.OPENCHAMBER_AGENT_ROOMS_RECEIPT_MS);
   return Number.isFinite(raw) && raw >= 300 ? Math.min(raw, 6e4) : 12e3;

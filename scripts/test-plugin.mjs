@@ -1094,12 +1094,22 @@ await check('when the lead leaves, the earliest remaining member becomes the lea
 
 await check('room_post reports a scheduled wake while the service has not delivered yet', async () => {
   await deleteWakeState();
+  const before = Date.now();
   const content = await call('room_post', { room: roomId, text: 'receipt scheduled @backend' }, SESSION.lead);
+  const after = Date.now();
   assert.ok(content.includes('Wake receipt: scheduled'), content);
-  assert.ok(content.includes('将在 30s 内尝试'), content);
-  assert.ok(content.includes('将在 30s 内尝试唤醒 backend；尚未送达。'), content);
+  assert.ok(content.includes('将在 120s 内尝试'), content);
+  assert.ok(content.includes('将在 120s 内尝试唤醒 backend；尚未送达。'), content);
+  assert.ok(!content.includes('30s'), content);
   assert.ok(!content.includes('已唤醒'), content);
   assert.ok(content.includes('"status":"scheduled"'), content);
+  const receipt = receiptJson(content);
+  assert.ok(
+    receipt.retryAt >= before + 120_000 && receipt.retryAt <= after + 120_000,
+    `scheduled retryAt must use the 2-minute window: ${JSON.stringify(receipt)}`,
+  );
+  assert.equal(toolByName.get('room_post').input.properties.wake.description.includes('120s (2-minute) agent coalescing window'), true);
+  assert.equal(toolByName.get('room_post').input.properties.wake.description.includes('30s'), false);
   assertNoBanned(content, 'scheduled receipt');
   assertNoMentions(receiptText(content, 'scheduled'), 'scheduled receipt');
   const { messages } = await readRoomFile(roomId);

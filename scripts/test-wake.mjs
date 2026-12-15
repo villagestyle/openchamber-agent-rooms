@@ -3,7 +3,7 @@
 //
 // Covers the acceptance matrix in the product note (§6.1):
 //   - three independent pools: agent 100 (40 per room) / human 10 / force 10, total 120
-//   - agent mentions coalesce for 30 s; human and force wakes take 2 s
+//   - agent mentions coalesce for 2 minutes (120 s); human and force wakes take 2 s
 //   - a full pool queues the message, posts a visible room notice and emits
 //     wake-skipped with resetAt/queued/rooms/sessions/noticeId
 //   - a notice counts as unread and as a new message
@@ -28,12 +28,12 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TOKEN = 'wake-test-token';
 const HEALTH_TIMEOUT_MS = 10_000;
-const AGENT_WINDOW_MS = 30_000;
+const AGENT_WINDOW_MS = 120_000;
 const RECEIPT_TIMEOUT_MS = 1_500;
 const ROOM_ID = 'r_waketest1';
 const ROOM_TWO = 'r_waketest2';
@@ -152,7 +152,9 @@ const createClient = (baseUrl) => async (method, pathname, options = {}) => {
 };
 
 const startService = ({ port, callbackUrl, dataDir, env = {} }) => {
-  const child = spawn(process.execPath, ['service/main.js'], {
+  const { OPENCHAMBER_TEST_PRELOAD: preload, ...serviceEnv } = env;
+  const nodeArgs = preload ? ['--import', preload, 'service/main.js'] : ['service/main.js'];
+  const child = spawn(process.execPath, nodeArgs, {
     cwd: ROOT,
     env: {
       ...process.env,
@@ -162,7 +164,7 @@ const startService = ({ port, callbackUrl, dataDir, env = {} }) => {
       OPENCHAMBER_AGENT_ROOMS_DIR: dataDir,
       OPENCHAMBER_AGENT_ROOMS_LEADS_DIR: path.join(dataDir, 'leads'),
       OPENCHAMBER_AGENT_ROOMS_RECEIPT_MS: String(RECEIPT_TIMEOUT_MS),
-      ...env,
+      ...serviceEnv,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
@@ -233,6 +235,30 @@ const makeDataDir = async (name) => {
     await fs.writeFile(path.join(dataDir, 'leads', `${id}.md`), '# Lead brief\n', 'utf8');
   }
   return dataDir;
+};
+
+// The service's real agent coalescing window is two minutes. For the checks
+// that must observe the window itself, a preload scales only the 120_000 ms
+// timer down to a few seconds; human/force/system 2 s timers and every other
+// timer stay real. A 30_000 ms timer would not be scaled and would fail the
+// check on timeout, so the tests still distinguish 120 s from 30 s.
+const agentWindowScaleEnv = async (dataDir, scaledWindowMs) => {
+  const preload = path.join(dataDir, 'scale-agent-window.mjs');
+  await fs.writeFile(preload, [
+    'const realSetTimeout = globalThis.setTimeout;',
+    'const scaledWindow = Number(process.env.OPENCHAMBER_TEST_AGENT_WINDOW_MS);',
+    'if (Number.isFinite(scaledWindow) && scaledWindow > 0) {',
+    '  globalThis.setTimeout = (fn, delay = 0, ...args) => {',
+    '    const ms = Number(delay) >= 119_000 && Number(delay) <= 120_500 ? scaledWindow : delay;',
+    '    return realSetTimeout(fn, ms, ...args);',
+    '  };',
+    '}',
+    '',
+  ].join('\n'), 'utf8');
+  return {
+    OPENCHAMBER_TEST_PRELOAD: pathToFileURL(preload).href,
+    OPENCHAMBER_TEST_AGENT_WINDOW_MS: String(scaledWindowMs),
+  };
 };
 
 const launch = async (dataDir, env = {}) => {
@@ -532,24 +558,77 @@ const withPhase = async (dataDir, fn, env = {}) => {
 };
 
 const main = async () => {
-  await check('agent mentions are coalesced for 30 s and spend one agent slot', async () => {
+  await check('coalescing constants keep the 120_000 ms agent window and 2_000 ms human/system debounce', async () => {
+    assert.equal(AGENT_WINDOW_MS, 120_000);
+    const ts = await fs.readFile(path.join(ROOT, 'service/main.ts'), 'utf8');
+    const js = await fs.readFile(path.join(ROOT, 'service/main.js'), 'utf8');
+    assert.match(ts, /const WAKE_DEBOUNCE_MS = 2_000;/);
+    assert.match(ts, /const WAKE_AGENT_DEBOUNCE_MS = 120_000;/);
+    assert.match(js, /var WAKE_DEBOUNCE_MS = (?:2_000|2000|2e3);/);
+    assert.match(js, /var WAKE_AGENT_DEBOUNCE_MS = (?:120_000|120000|120e3|12e4);/);
+  });
+
+  await check('agent mentions inside the 2-minute window coalesce into one wake and spend one agent slot', async () => {
     const dataDir = await makeDataDir('coalesce');
     const roomId = await seedRoom(dataDir, 'coalesce');
+    const acceleration = await agentWindowScaleEnv(dataDir, 4_000);
     await withPhase(dataDir, async (phase) => {
       await appendAgentMessage(phase.dataDir, roomId, { id: 'm_a1', text: 'agent one needs a review' });
-      await sleep(4_000);
+      await waitFor(async () => {
+        const state = await phase.api('GET', '/state');
+        return state.json.wake.pending?.some((entry) => entry.sessionId === 'ses_bbbb');
+      }, 5_000, 'the first agent mention pending in its window');
+      // 2.2 s of the scaled 4 s window is 66 s of the real 120 s window: still
+      // inside the coalescing window, and early enough for the next 1.2 s scan
+      // to queue the second mention before the timer fires.
+      await sleep(2_200);
       assert.equal(sends(phase).length, 0, 'an agent mention must wait for the coalescing window');
       await appendAgentMessage(phase.dataDir, roomId, { id: 'm_a2', text: 'agent two also needs a review' });
-      const send = await waitFor(() => sends(phase)[0], AGENT_WINDOW_MS + 12_000, 'the coalesced agent wake');
+      const send = await waitFor(() => sends(phase)[0], 8_000, 'the coalesced agent wake');
       assert.ok(String(send.input?.prompt).includes('agent one needs a review'), send.input?.prompt);
       assert.ok(String(send.input?.prompt).includes('agent two also needs a review'), send.input?.prompt);
       assert.equal(sends(phase).length, 1, 'two agent mentions became two prompts');
+      await waitFor(async () => {
+        const state = await phase.api('GET', '/state');
+        return state.json.wake.pending.length === 0 ? state.json : null;
+      }, 4_000, 'the coalesced wake clearing pending');
       const state = await phase.api('GET', '/state');
       assert.deepEqual(state.json.wake.agent, { used: 1, limit: 100 });
       assert.deepEqual(state.json.wake.human, { used: 0, limit: 10 });
       assert.deepEqual(state.json.wake.force, { used: 0, limit: 10 });
       assert.deepEqual(state.json.wake.total, { used: 1, limit: 120 });
-    });
+    }, acceleration);
+  });
+
+  await check('an agent mention after the 2-minute window starts a new wake', async () => {
+    const dataDir = await makeDataDir('coalesce-next');
+    const roomId = await seedRoom(dataDir, 'coalesce-next');
+    const acceleration = await agentWindowScaleEnv(dataDir, 2_000);
+    await withPhase(dataDir, async (phase) => {
+      const first = await appendAgentMessage(phase.dataDir, roomId, {
+        id: 'm_a3',
+        text: 'agent message in the first window',
+      });
+      const firstSend = await waitFor(() => sends(phase)[0], 7_000, 'the first-window agent wake');
+      assert.ok(String(firstSend.input?.prompt).includes('agent message in the first window'), firstSend.input?.prompt);
+      await waitFor(async () => {
+        const state = await phase.api('GET', '/state');
+        return state.json.wake.pending.length === 0 ? state.json : null;
+      }, 4_000, 'the first-window wake clearing pending');
+      await sleep(250);
+      const second = await appendAgentMessage(phase.dataDir, roomId, {
+        id: 'm_a4',
+        text: 'agent message in the next window',
+      });
+      const secondSend = await waitFor(() => sends(phase)[1], 7_000, 'the next-window agent wake');
+      assert.ok(String(secondSend.input?.prompt).includes('agent message in the next window'), secondSend.input?.prompt);
+      assert.ok(!String(secondSend.input?.prompt).includes('agent message in the first window'), secondSend.input?.prompt);
+      assert.equal(sends(phase).length, 2, 'a mention after the window must start a new wake');
+      assert.ok(second.ts > first.ts);
+      const state = await phase.api('GET', '/state');
+      assert.deepEqual(state.json.wake.agent, { used: 2, limit: 100 });
+      assert.deepEqual(state.json.wake.total, { used: 2, limit: 120 });
+    }, acceleration);
   });
 
   await check('an agent @user mention highlights but wakes nobody and spends no budget', async () => {
@@ -571,13 +650,17 @@ const main = async () => {
     });
   });
 
-  await check('a human mention jumps an agent window and spends the human pool', async () => {
+  await check('a human mention keeps its 2 s debounce, jumps the 2-minute agent window and spends the human pool', async () => {
     const dataDir = await makeDataDir('priority');
     const roomId = await seedRoom(dataDir, 'priority');
     await withPhase(dataDir, async (phase) => {
       await appendAgentMessage(phase.dataDir, roomId, { id: 'm_b1', text: 'agent queued message' });
-      await sleep(4_000);
-      assert.equal(sends(phase).length, 0, 'the agent message must still be waiting');
+      await waitFor(async () => {
+        const state = await phase.api('GET', '/state');
+        return state.json.wake.pending?.some((entry) => entry.sessionId === 'ses_bbbb');
+      }, 5_000, 'the agent mention pending in its 2-minute window');
+      await sleep(500);
+      assert.equal(sends(phase).length, 0, 'the agent message must still be waiting inside its 2-minute window');
 
       const started = Date.now();
       const posted = await phase.api('POST', `/rooms/${roomId}/post`, {
@@ -585,7 +668,9 @@ const main = async () => {
       });
       assert.equal(posted.status, 200, posted.text);
       const send = await waitFor(() => sends(phase)[0], 8_000, 'the human wake');
-      assert.ok(Date.now() - started < 8_000, 'the human wake waited for the agent window');
+      const elapsed = Date.now() - started;
+      assert.ok(elapsed < 5_000, `the human wake must not wait for the 2-minute agent window, took ${elapsed} ms`);
+      assert.ok(elapsed >= 1_500, `the human wake must keep its 2 s debounce, took ${elapsed} ms`);
       assert.ok(String(send.input?.prompt).includes('agent queued message'), send.input?.prompt);
       assert.ok(String(send.input?.prompt).includes('the user needs this now'), send.input?.prompt);
       await sleep(1_000);
@@ -594,6 +679,39 @@ const main = async () => {
       assert.deepEqual(state.json.wake.human, { used: 1, limit: 10 });
       assert.deepEqual(state.json.wake.agent, { used: 0, limit: 100 });
       assert.deepEqual(state.json.wake.total, { used: 1, limit: 120 });
+    });
+  });
+
+  await check('agent wake:"now" skips an existing 2-minute agent window and keeps the force debounce', async () => {
+    const dataDir = await makeDataDir('force-jump');
+    const roomId = await seedRoom(dataDir, 'force-jump');
+    await withPhase(dataDir, async (phase) => {
+      await appendAgentMessage(phase.dataDir, roomId, { id: 'm_fj1', text: 'ordinary agent chatter waiting' });
+      await waitFor(async () => {
+        const state = await phase.api('GET', '/state');
+        return state.json.wake.pending?.some((entry) => entry.sessionId === 'ses_bbbb');
+      }, 5_000, 'the ordinary agent mention pending in its window');
+      await sleep(500);
+      assert.equal(sends(phase).length, 0, 'the ordinary agent mention must still be inside its window');
+
+      const started = Date.now();
+      await appendAgentMessage(phase.dataDir, roomId, {
+        id: 'm_fj2',
+        text: 'the urgent mention with wake now',
+        wake: 'now',
+      });
+      const send = await waitFor(() => sends(phase)[0], 8_000, 'the force wake skipping the agent window');
+      const elapsed = Date.now() - started;
+      assert.ok(elapsed < 6_000, `wake:"now" must skip the 2-minute agent window, took ${elapsed} ms`);
+      assert.ok(elapsed >= 1_500, `wake:"now" must keep the 2 s force debounce, took ${elapsed} ms`);
+      assert.ok(String(send.input?.prompt).includes('ordinary agent chatter waiting'), send.input?.prompt);
+      assert.ok(String(send.input?.prompt).includes('the urgent mention with wake now'), send.input?.prompt);
+      await sleep(500);
+      assert.equal(sends(phase).length, 1);
+      const state = await phase.api('GET', '/state');
+      assert.deepEqual(state.json.wake.agent, { used: 0, limit: 100 });
+      assert.deepEqual(state.json.wake.human, { used: 0, limit: 10 });
+      assert.deepEqual(state.json.wake.force, { used: 1, limit: 10 });
     });
   });
 
