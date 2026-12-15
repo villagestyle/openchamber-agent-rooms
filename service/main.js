@@ -1819,6 +1819,7 @@ var HOST_PROMPT_WINDOW_DEFAULT = 36e5;
 var HOST_PROMPT_WINDOW_MIN = 6e4;
 var HOST_PROMPT_WINDOW_MAX = 864e5;
 var HOST_PROMPT_MARGIN_MS = 1e3;
+var HOST_PROMPT_PROBE_BASE_MS = 6e4;
 var HOST_PROMPT_PROBE_MAX_MS = 15 * 6e4;
 var HOST_PROMPT_PROBE_ON_MANUAL_DEFAULT = true;
 var QUOTA_WARN_PERCENT = 80;
@@ -2576,6 +2577,8 @@ function scheduleSave() {
     void flushWakeState();
   }, 400);
 }
+var hostPromptReservations = /* @__PURE__ */ new Map();
+var nextHostPromptReservationId = 0;
 function hostPromptLimit() {
   const value = wakeState.limits?.hostPromptLimit;
   return Number.isInteger(value) && value >= HOST_PROMPT_LIMIT_MIN && value <= HOST_PROMPT_LIMIT_MAX ? value : WAKE_HOST_PROMPT_LIMIT;
@@ -2608,6 +2611,27 @@ function pruneHostPromptEvents(now = Date.now()) {
 function pruneHostPrompt(now = Date.now()) {
   if (pruneHostPromptEvents(now)) scheduleSave();
 }
+function hostPromptUsed(now = Date.now()) {
+  pruneHostPrompt(now);
+  return ensureHostPromptLedger().events.length;
+}
+function hostPromptNextAt(now = Date.now()) {
+  pruneHostPrompt(now);
+  const events = ensureHostPromptLedger().events;
+  const limit = hostPromptLimit();
+  if (events.length < limit) return null;
+  const index = Math.max(0, events.length - limit);
+  return events[index].at + hostPromptWindow() + HOST_PROMPT_MARGIN_MS;
+}
+function hostPromptRetryAt(now = Date.now()) {
+  const next = hostPromptNextAt(now);
+  if (next !== null) return next;
+  const until = ensureHostPromptLedger().lastLimitUntil;
+  return typeof until === "number" && until > now ? until : null;
+}
+function hostPromptLimited(now = Date.now()) {
+  return hostPromptRetryAt(now) !== null;
+}
 function hostPromptView(now = Date.now()) {
   const ledger = ensureHostPromptLedger();
   pruneHostPrompt(now);
@@ -2631,6 +2655,66 @@ function hostPromptView(now = Date.now()) {
     limited: nextAt !== null,
     observedLimitAt: ledger.lastLimitAt ?? null
   };
+}
+function reserveHostPrompt(kind, options = {}) {
+  const now = Date.now();
+  pruneHostPrompt(now);
+  if (!options.allowOverLimit && hostPromptLimited(now)) return null;
+  const ledger = ensureHostPromptLedger();
+  const event = { at: now, kind, outcome: "uncertain" };
+  ledger.events.push(event);
+  if (ledger.events.length > 1 && ledger.events[ledger.events.length - 2].at > now) {
+    ledger.events.sort((a, b) => a.at - b.at);
+  }
+  nextHostPromptReservationId += 1;
+  hostPromptReservations.set(nextHostPromptReservationId, event);
+  scheduleSave();
+  return {
+    reservationId: nextHostPromptReservationId,
+    at: now,
+    kind,
+    allowOverLimit: Boolean(options.allowOverLimit)
+  };
+}
+function settleHostPrompt(reservation, outcome, now = Date.now()) {
+  const ledger = ensureHostPromptLedger();
+  const event = hostPromptReservations.get(reservation.reservationId) ?? null;
+  hostPromptReservations.delete(reservation.reservationId);
+  const release = () => {
+    if (!event) return;
+    const index = ledger.events.indexOf(event);
+    if (index >= 0) ledger.events.splice(index, 1);
+  };
+  if (outcome === "keep-uncertain") {
+    scheduleSave();
+    return hostPromptRetryAt(now);
+  }
+  if (outcome === "accepted") {
+    if (event) event.outcome = "accepted";
+    delete ledger.probeStep;
+    delete ledger.lastLimitUntil;
+    pruneHostPromptEvents(now);
+    scheduleSave();
+    return hostPromptRetryAt(now);
+  }
+  release();
+  if (outcome === "drop") {
+    scheduleSave();
+    return hostPromptRetryAt(now);
+  }
+  pruneHostPromptEvents(now);
+  ledger.lastLimitAt = now;
+  const exact = hostPromptNextAt(now);
+  if (exact !== null) {
+    ledger.lastLimitUntil = exact;
+  } else {
+    const step = Math.max(0, Math.floor(Number(ledger.probeStep) || 0));
+    const backoff = Math.min(HOST_PROMPT_PROBE_MAX_MS, HOST_PROMPT_PROBE_BASE_MS * 2 ** step);
+    ledger.probeStep = step + 1;
+    ledger.lastLimitUntil = now + backoff;
+  }
+  scheduleSave();
+  return hostPromptRetryAt(now);
 }
 var MAX_PENDING_PER_SESSION = 50;
 var MAX_WAKE_ATTEMPTS = 5;
@@ -2674,6 +2758,35 @@ function bumpAttempts(sessionId, messages) {
     attempts = Math.max(attempts, ref.attempts);
   }
   return attempts;
+}
+function setPendingReason(sessionId, messages, reason, now = Date.now()) {
+  const list = wakeState.pending?.[sessionId];
+  if (!list || !messages.length) return;
+  const keys = new Set(messages.map(refKey));
+  let changed = false;
+  for (const ref of list) {
+    if (!keys.has(refKey(ref))) continue;
+    if (reason) {
+      if (ref.reason !== reason) {
+        ref.reason = reason;
+        changed = true;
+      }
+      if (ref.queuedAt === void 0) {
+        ref.queuedAt = now;
+        changed = true;
+      }
+    } else {
+      if (ref.reason !== void 0) {
+        delete ref.reason;
+        changed = true;
+      }
+      if (ref.queuedAt !== void 0) {
+        delete ref.queuedAt;
+        changed = true;
+      }
+    }
+  }
+  if (changed) scheduleSave();
 }
 function pruneWakeEvents(now = Date.now()) {
   const events = wakeState.events;
@@ -2852,6 +2965,11 @@ function budgetView() {
     limit: WAKE_TOTAL_CEILING
   };
 }
+function canTakeBudget(kind) {
+  const now = Date.now();
+  if (wakeWindowExpired(now)) resetWakeWindow(now);
+  return wakeState.budget[kind] < poolLimit(kind);
+}
 function takeBudget(kind) {
   const now = Date.now();
   const budget = wakeState.budget;
@@ -2873,6 +2991,7 @@ function armWake(sessionId, delay, kind, options = {}) {
   if (existing) {
     const remaining = existing.dueAt - Date.now();
     if (kind === "agent") {
+      if (existing.hostBlocked) return;
       if (!existing.roomBlocked) return;
       if (wait >= remaining) return;
     } else if (remaining <= WAKE_DEBOUNCE_MS) {
@@ -2882,13 +3001,15 @@ function armWake(sessionId, delay, kind, options = {}) {
   }
   const timer = setTimeout(() => {
     wakeTimers.delete(sessionId);
-    void deliverWake(sessionId);
+    void deliverWake(sessionId, { hintKind: kind });
   }, wait);
   timer.unref?.();
   wakeTimers.set(sessionId, {
     timer,
     dueAt: Date.now() + wait,
-    ...options.roomBlocked ? { roomBlocked: true } : {}
+    kind,
+    ...options.roomBlocked ? { roomBlocked: true } : {},
+    ...options.hostBlocked ? { hostBlocked: true } : {}
   });
 }
 function disarmWake(sessionId) {
@@ -2920,7 +3041,14 @@ function roomHasPending(roomId) {
 }
 function noticeText(input) {
   const who = input.handles.length ? input.handles.join("\u3001") : "\u6709\u6210\u5458";
+  const hostLimit = hostPromptLimit();
   if (input.systemEvent) {
+    if (input.reason === "host-limit") {
+      const target = String(input.systemEvent.target ?? "").replace(/^@+/, "");
+      const prefix2 = `[\u7CFB\u7EDF\u4F18\u5148\u5524\u9192\u6392\u961F] ${input.systemEvent.label} \u2192 ${target}\uFF08\u4E8B\u4EF6 ${input.systemEvent.id}\uFF09`;
+      const when3 = formatNoticeClock(input.retryAt ?? hostPromptRetryAt(Date.now()) ?? Date.now());
+      return `${prefix2}\u5F85\u9001\u8FBE\uFF1A\u5524\u9192\u989D\u5EA6 ${hostPromptUsed()}/${hostLimit} \u5DF2\u6EE1\uFF0C\u6700\u65E9 ${when3} \u81EA\u52A8\u91CD\u8BD5\u3002\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\u3002`;
+    }
     const prefix = `[\u7CFB\u7EDF\u4F18\u5148\u5524\u9192\u6392\u961F] ${input.systemEvent.label} \u2192 @${input.systemEvent.target}\uFF08\u4E8B\u4EF6 ${input.systemEvent.id}\uFF09`;
     if (input.reason === "send-failed") {
       return `${prefix} \u5524\u9192\u5931\u8D25\uFF08\u5DF2\u91CD\u8BD5 ${MAX_WAKE_ATTEMPTS} \u6B21\uFF09\u3002\u6253\u5F00\u9762\u677F\u623F\u95F4\u5934\u90E8\u70B9\u300CWake now\u300D\u91CD\u8BD5\u3002`;
@@ -2936,6 +3064,10 @@ function noticeText(input) {
     return `[\u5524\u9192\u6392\u961F] ${who} \u7684 ${input.queued} \u6761\u63D0\u53CA\u5524\u9192\u5931\u8D25\uFF08\u5DF2\u91CD\u8BD5 ${MAX_WAKE_ATTEMPTS} \u6B21\uFF09\u3002\u6253\u5F00\u9762\u677F\u623F\u95F4\u5934\u90E8\u70B9\u300CWake now\u300D\u91CD\u8BD5\u3002`;
   }
   const when = formatNoticeClock(input.retryAt ?? budgetView().resetAt);
+  if (input.reason === "host-limit") {
+    const used = hostPromptUsed();
+    return `[\u5524\u9192\u989D\u5EA6\u6392\u961F] ${who} \u6709 ${input.queued} \u6761\u63D0\u53CA\u6392\u961F\uFF1A\u5524\u9192\u989D\u5EA6\u5DF2\u6EE1\uFF08OpenChamber \u6BCF\u5C0F\u65F6\u5171\u4EAB\u4E0A\u9650 ${hostLimit} \u6B21\uFF0C\u5F53\u524D ${used}/${hostLimit}\uFF09\uFF0C\u6700\u65E9 ${when} \u81EA\u52A8\u91CD\u8BD5\u3002\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\uFF1B\u7D27\u6025\u4E8B\u9879\u53EF\u6539\u4E3A\u76F4\u63A5\u79C1\u804A\u5BF9\u65B9\u8D1F\u8D23\u4EBA\u5E76\u5728\u623F\u95F4\u5DE5\u5355/\u6587\u6863\u7559\u75D5\uFF0C\u975E\u7D27\u6025\u7B49\u5F85\u81EA\u52A8\u91CD\u8BD5\u3002`;
+  }
   if (input.reason === "room-budget") {
     const used = roomAgentUsed(input.room.id);
     return `[\u5524\u9192\u6392\u961F] ${who} \u6709 ${input.queued} \u6761\u63D0\u53CA\u6392\u961F\uFF1A\u672C\u623F agent \u6C60 ${used}/${WAKE_ROOM_LIMIT} \u5DF2\u6EE1\uFF08\u5168\u5C40 agent ${budgetView().agent.used}/${WAKE_AGENT_LIMIT}\uFF09\uFF0C${when} \u81EA\u52A8\u91CD\u8BD5\u3002\u6253\u5F00\u9762\u677F\u623F\u95F4\u5934\u90E8\u70B9\u300CWake now\u300D\u53EF\u7ACB\u5373\u5524\u9192\u3002`;
@@ -2946,7 +3078,7 @@ function noticeText(input) {
 }
 async function queueNotice(input) {
   const now = Date.now();
-  const key = input.systemEvent ? `${input.room.id}|event|${input.systemEvent.id}|${input.reason}` : `${input.room.id}|${input.pool}`;
+  const key = input.systemEvent ? `${input.room.id}|event|${input.systemEvent.id}|${input.reason}` : `${input.room.id}|${input.reason}`;
   const queued = input.count !== void 0 && input.count > 0 ? input.count : pendingMessageCount(input.room.id);
   if (!wakeState.notices) wakeState.notices = {};
   const existing = wakeState.notices[key];
@@ -3202,7 +3334,9 @@ function pendingCountForSession(sessionId) {
 }
 async function queueRoomBudgetGroups(sessionId, groups, retryAt) {
   const rooms = groups.map((group) => group.room.id);
-  const queued = groups.reduce((sum, group) => sum + group.messages.length, 0);
+  const messages = groups.flatMap((group) => group.messages);
+  const queued = messages.length;
+  setPendingReason(sessionId, messages, "room-budget");
   let noticeId = null;
   for (const group of groups) {
     const result = await queueNotice({
@@ -3228,11 +3362,71 @@ async function queueRoomBudgetGroups(sessionId, groups, retryAt) {
     roomUsed: Object.fromEntries(rooms.map((roomId) => [roomId, roomAgentUsed(roomId)]))
   });
   recordWakeMetric(rooms, sessionId, "room-budget");
+  await flushWakeState();
+  return { noticeId, queued, rooms };
+}
+function isHostLimitError(error) {
+  if (!error || typeof error !== "object") return false;
+  const entry = error;
+  return entry.code === "TOO_MANY_PROMPTS" || entry.code === "RATE_LIMITED" || entry.status === 429;
+}
+async function sendHostPrompt(sessionId, prompt) {
+  await host.sessions.send(sessionId, prompt);
+}
+function hostWaitDelay(nextAt, now = Date.now()) {
+  return Math.min(WAKE_WINDOW_MS, Math.max(250, nextAt - now));
+}
+async function queueHostLimitGroups(sessionId, groups, kind, nextAt) {
+  const rooms = groups.map((group) => group.room.id);
+  const messages = groups.flatMap((group) => group.messages);
+  const queued = messages.length;
+  setPendingReason(sessionId, messages, "host-limit");
+  let noticeId = null;
+  for (const group of groups) {
+    const systemEvents = uniqueSystemEvents(group.messages);
+    if (systemEvents.length) {
+      for (const systemEvent of systemEvents) {
+        const result2 = await queueNotice({
+          room: group.room,
+          pool: kind,
+          reason: "host-limit",
+          handles: [group.member.handle],
+          retryAt: nextAt,
+          systemEvent
+        });
+        if (result2.noticeId) noticeId = result2.noticeId;
+      }
+      continue;
+    }
+    const result = await queueNotice({
+      room: group.room,
+      pool: kind,
+      reason: "host-limit",
+      handles: [group.member.handle],
+      retryAt: nextAt
+    });
+    if (result.noticeId) noticeId = result.noticeId;
+  }
+  await emit("wake-skipped", {
+    sessionId,
+    reason: "host-limit",
+    kind,
+    resetAt: nextAt,
+    nextAt,
+    queued,
+    rooms,
+    sessions: [sessionId],
+    pending: pendingCountForSession(sessionId),
+    noticeId,
+    hostPrompt: { used: hostPromptUsed(), limit: hostPromptLimit() }
+  });
+  recordWakeMetric(rooms, sessionId, "host-limit");
   return { noticeId, queued, rooms };
 }
 async function deliverWake(sessionId, options = {}) {
   if (delivering.has(sessionId)) {
-    armWake(sessionId, WAKE_DEBOUNCE_MS, "agent");
+    const hint = options.force ? "force" : options.hintKind ?? "agent";
+    armWake(sessionId, WAKE_DEBOUNCE_MS, hint);
     return {
       status: "in-flight",
       delivered: 0,
@@ -3246,10 +3440,13 @@ async function deliverWake(sessionId, options = {}) {
   let budgetKind = "agent";
   let budgetTaken = false;
   let messages = [];
+  let groups = [];
+  let sendGroups = [];
   let sendMessages = [];
   let roomBlockedGroups = [];
   let roomBudgetWindow = 0;
   let roomBudgetRooms = [];
+  let hostReservation = null;
   try {
     const resolved = await resolvePending(sessionId);
     messages = resolved.messages;
@@ -3257,7 +3454,7 @@ async function deliverWake(sessionId, options = {}) {
       return { status: "nothing", delivered: 0, queued: 0, reason: "nothing-pending", resetAt: budgetView().resetAt };
     }
     const store = await readStore();
-    const groups = [];
+    groups = [];
     for (const message of messages) {
       const room = store.rooms.find((entry) => entry.id === message.roomId);
       if (!room) continue;
@@ -3277,7 +3474,7 @@ async function deliverWake(sessionId, options = {}) {
     const messageWantsForce = messages.some((message) => message.wake === "now");
     const hasSystemEvent = messages.some((message) => Boolean(message.systemWake));
     const kind = options.force || hasSystemEvent ? "force" : messages.some((message) => message.author.kind === "user") ? "human" : messageWantsForce ? "force" : "agent";
-    let sendGroups = groups;
+    sendGroups = groups;
     if (kind === "agent" && WAKE_ROOM_LIMIT > 0) {
       sendGroups = groups.filter((group) => !roomAgentFull(group.room.id));
       roomBlockedGroups = groups.filter((group) => roomAgentFull(group.room.id));
@@ -3289,9 +3486,12 @@ async function deliverWake(sessionId, options = {}) {
       armWake(sessionId, retryWait(), "agent", { roomBlocked: true });
       return { status: "queued", delivered: 0, queued, reason: "room-budget", resetAt: retryAt, noticeId };
     }
-    if (!takeBudget(kind)) {
+    if (!canTakeBudget(kind)) {
+      wakeState.skipped += 1;
+      scheduleSave();
       const rooms = groups.map((group) => group.room.id);
       const resetAt = budgetView().resetAt;
+      setPendingReason(sessionId, messages, reasonForPool(kind));
       let noticeId = null;
       let eventId = null;
       for (const group of groups) {
@@ -3335,7 +3535,38 @@ async function deliverWake(sessionId, options = {}) {
       recordWakeMetric(rooms, sessionId, reasonForPool(kind));
       const wait = Math.min(WAKE_WINDOW_MS, Math.max(3e4, resetAt - Date.now() + 5e3));
       armWake(sessionId, wait, kind);
+      await flushWakeState();
       return { status: "queued", delivered: 0, queued: messages.length, reason: reasonForPool(kind), resetAt, noticeId };
+    }
+    const preflightAt = Date.now();
+    const hostLimitedAt = hostPromptRetryAt(preflightAt);
+    const allowProbe = options.manual === true && WAKE_HOST_PROMPT_PROBE_ON_MANUAL;
+    if (hostLimitedAt !== null && !allowProbe) {
+      const hostNotice = await queueHostLimitGroups(sessionId, sendGroups, kind, hostLimitedAt);
+      let armAt = hostLimitedAt;
+      if (roomBlockedGroups.length) {
+        await queueRoomBudgetGroups(sessionId, roomBlockedGroups, retryAt);
+        armAt = Math.max(armAt, retryAt + 5e3);
+      }
+      wakeState.skipped += 1;
+      scheduleSave();
+      armWake(sessionId, hostWaitDelay(armAt), kind, {
+        hostBlocked: true,
+        ...roomBlockedGroups.length ? { roomBlocked: true } : {}
+      });
+      await flushWakeState();
+      return {
+        status: "queued",
+        delivered: 0,
+        queued: messages.length,
+        reason: "host-limit",
+        resetAt: hostLimitedAt,
+        nextAt: hostLimitedAt,
+        noticeId: hostNotice.noticeId
+      };
+    }
+    if (!takeBudget(kind)) {
+      return { status: "queued", delivered: 0, queued: messages.length, reason: reasonForPool(kind), resetAt: budgetView().resetAt };
     }
     budgetWindow = wakeState.budget.windowStart;
     budgetKind = kind;
@@ -3346,9 +3577,33 @@ async function deliverWake(sessionId, options = {}) {
       takeRoomAgentBudgets(roomBudgetRooms);
     }
     sendMessages = sendGroups.flatMap((group) => group.messages);
+    setPendingReason(sessionId, sendMessages, void 0);
+    hostReservation = reserveHostPrompt(kind, { allowOverLimit: allowProbe && hostLimitedAt !== null });
+    if (!hostReservation) {
+      if (budgetTaken) refundBudget(budgetWindow, budgetKind);
+      if (roomBudgetRooms.length) refundRoomAgentBudgets(roomBudgetWindow, roomBudgetRooms);
+      budgetTaken = false;
+      roomBudgetRooms = [];
+      const nextAt = hostPromptRetryAt(Date.now()) ?? Date.now() + HOST_PROMPT_PROBE_BASE_MS;
+      const hostNotice = await queueHostLimitGroups(sessionId, sendGroups, kind, nextAt);
+      armWake(sessionId, hostWaitDelay(nextAt), kind, { hostBlocked: true });
+      await flushWakeState();
+      return {
+        status: "queued",
+        delivered: 0,
+        queued: pendingCountForSession(sessionId),
+        reason: "host-limit",
+        resetAt: nextAt,
+        nextAt,
+        noticeId: hostNotice.noticeId
+      };
+    }
     const before = await host.sessions.status(sessionId).catch(() => null);
     const prompt = composeWake(sendGroups);
-    await host.sessions.send(sessionId, prompt);
+    await sendHostPrompt(sessionId, prompt);
+    settleHostPrompt(hostReservation, "accepted");
+    hostReservation = null;
+    await flushWakeState();
     if (before?.status === "idle" && !await waitForWakeStart(sessionId)) {
       if (budgetTaken) refundBudget(budgetWindow, budgetKind);
       if (roomBudgetRooms.length) refundRoomAgentBudgets(roomBudgetWindow, roomBudgetRooms);
@@ -3434,14 +3689,55 @@ async function deliverWake(sessionId, options = {}) {
       resetAt: budgetView().resetAt
     };
   } catch (error) {
+    if (hostReservation) {
+      const reservation = hostReservation;
+      hostReservation = null;
+      if (isHostLimitError(error)) {
+        const nextAt = settleHostPrompt(reservation, "limit") ?? Date.now() + HOST_PROMPT_PROBE_BASE_MS;
+        if (budgetTaken) refundBudget(budgetWindow, budgetKind);
+        if (roomBudgetRooms.length) refundRoomAgentBudgets(roomBudgetWindow, roomBudgetRooms);
+        budgetTaken = false;
+        roomBudgetRooms = [];
+        const targetGroups = sendGroups.length ? sendGroups : groups;
+        let noticeId2 = null;
+        if (targetGroups.length) {
+          const hostNotice = await queueHostLimitGroups(sessionId, targetGroups, budgetKind, nextAt);
+          noticeId2 = hostNotice.noticeId;
+        }
+        let armAt = nextAt;
+        if (roomBlockedGroups.length) {
+          const retryReset = budgetView().resetAt;
+          await queueRoomBudgetGroups(sessionId, roomBlockedGroups, retryReset);
+          armAt = Math.max(armAt, retryReset + 5e3);
+        }
+        armWake(sessionId, hostWaitDelay(armAt), budgetKind, {
+          hostBlocked: true,
+          ...roomBlockedGroups.length ? { roomBlocked: true } : {}
+        });
+        await flushWakeState();
+        return {
+          status: "queued",
+          delivered: 0,
+          queued: pendingCountForSession(sessionId),
+          reason: "host-limit",
+          resetAt: nextAt,
+          nextAt,
+          noticeId: noticeId2
+        };
+      }
+      const code = error?.code;
+      settleHostPrompt(reservation, code === "NOT_GRANTED" || code === "DISABLED" ? "drop" : "keep-uncertain");
+    }
     if (budgetTaken) refundBudget(budgetWindow, budgetKind);
     if (roomBudgetRooms.length) refundRoomAgentBudgets(roomBudgetWindow, roomBudgetRooms);
     const attempted = sendMessages.length ? sendMessages : messages;
     const detail = error instanceof Error ? error.message : String(error);
     if (options.manual) {
       console.warn(`Agent Rooms: Wake now could not wake ${sessionId}:`, detail);
-      await emit("wake-failed", { sessionId, message: wakeErrorText(error), retrying: false, manual: true });
+      setPendingReason(sessionId, attempted, "send-failed");
+      await emit("wake-failed", { sessionId, message: wakeErrorText(error), retrying: false, manual: true, kind: budgetKind });
       recordWakeMetric([...new Set(attempted.map((message) => message.roomId))], sessionId, "send-failed");
+      await flushWakeState();
       return {
         status: "queued",
         delivered: 0,
@@ -3456,9 +3752,10 @@ async function deliverWake(sessionId, options = {}) {
     if (attempts <= MAX_WAKE_ATTEMPTS) {
       scheduleSave();
       const delay = Math.min(6e4, WAKE_RETRY_BASE_MS * 2 ** Math.max(0, attempts - 1));
-      armWake(sessionId, delay, "agent");
-      await emit("wake-failed", { sessionId, message: wakeErrorText(error), retrying: true });
+      armWake(sessionId, delay, budgetKind);
+      await emit("wake-failed", { sessionId, message: wakeErrorText(error), retrying: true, kind: budgetKind });
       recordWakeMetric([...new Set(attempted.map((message) => message.roomId))], sessionId, "send-failed");
+      await flushWakeState();
       return {
         status: "queued",
         delivered: 0,
@@ -3468,6 +3765,7 @@ async function deliverWake(sessionId, options = {}) {
       };
     }
     setWakeEventState(attempted, "failed");
+    setPendingReason(sessionId, attempted, "send-failed");
     let noticeId = null;
     let failedEventId = null;
     try {
@@ -3507,6 +3805,7 @@ async function deliverWake(sessionId, options = {}) {
       sessionId,
       message: wakeErrorText(error),
       retrying: false,
+      kind: budgetKind,
       noticeId,
       ...failedEventId ? { eventId: failedEventId } : {}
     });
@@ -3515,6 +3814,7 @@ async function deliverWake(sessionId, options = {}) {
       await queueRoomBudgetGroups(sessionId, roomBlockedGroups, budgetView().resetAt);
       armWake(sessionId, Math.min(WAKE_WINDOW_MS, Math.max(3e4, budgetView().resetAt - Date.now() + 5e3)), "agent", { roomBlocked: true });
     }
+    await flushWakeState();
     return {
       status: "queued",
       delivered: 0,
@@ -3568,12 +3868,18 @@ async function pendingView(resetAt) {
         oldestAt: 0,
         attempts: 0,
         held: false,
+        reason: null,
+        queuedAt: null,
         event: null,
         eventId: null
       };
       entry.count += 1;
       entry.attempts = Math.max(entry.attempts, Number(ref.attempts) || 0);
       entry.held = entry.held || ref.hold === true;
+      entry.reason = entry.reason ?? ref.reason ?? null;
+      if (typeof ref.queuedAt === "number" && Number.isFinite(ref.queuedAt)) {
+        entry.queuedAt = entry.queuedAt === null ? ref.queuedAt : Math.min(entry.queuedAt, ref.queuedAt);
+      }
       entry.event = entry.event ?? ref.event ?? message?.systemWake?.label ?? null;
       entry.eventId = entry.eventId ?? ref.eventId ?? message?.systemWake?.id ?? null;
       if (message) entry.oldestAt = entry.oldestAt ? Math.min(entry.oldestAt, message.ts) : message.ts;
@@ -3593,6 +3899,8 @@ async function pendingView(resetAt) {
         attempts: entry.attempts,
         failed: entry.attempts > MAX_WAKE_ATTEMPTS,
         held: entry.held,
+        reason: entry.reason,
+        queuedAt: entry.queuedAt,
         system: Boolean(entry.eventId),
         event: entry.event,
         eventId: entry.eventId
@@ -3625,7 +3933,9 @@ async function wakeNow(roomId, sessionId) {
       delivered: 0,
       queued: 0,
       reason: "nothing-pending",
-      resetAt: budgetView().resetAt
+      resetAt: budgetView().resetAt,
+      nextAt: null,
+      hostPrompt: hostPromptView()
     };
   }
   disarmWake(sessionId);
@@ -3637,13 +3947,15 @@ async function wakeNow(roomId, sessionId) {
     if (ref.eventId && wakeState.events?.[ref.eventId]) wakeState.events[ref.eventId].state = "pending";
   }
   if (released) scheduleSave();
-  const outcome = await deliverWake(sessionId, { force: true, forcedBy: "\u4F60", manual: true });
+  const outcome = await deliverWake(sessionId, { force: true, forcedBy: "\u4F60", manual: true, hintKind: "force" });
   return {
     ok: true,
     delivered: outcome.delivered,
     queued: outcome.queued,
     reason: outcome.reason ?? null,
     resetAt: outcome.resetAt,
+    nextAt: outcome.nextAt ?? null,
+    hostPrompt: hostPromptView(),
     noticeId: outcome.noticeId ?? null,
     message: outcome.message ?? null
   };

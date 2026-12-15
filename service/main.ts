@@ -1574,6 +1574,43 @@ function bumpAttempts(sessionId: string, messages: Message[]): number {
   return attempts;
 }
 
+// The cause of a queued ref travels with the pending record, so a panel
+// refresh or a service restart still explains why the mention is waiting.
+function setPendingReason(
+  sessionId: string,
+  messages: Message[],
+  reason: WakeQueueReason | undefined,
+  now = Date.now(),
+): void {
+  const list = wakeState.pending?.[sessionId];
+  if (!list || !messages.length) return;
+  const keys = new Set(messages.map(refKey));
+  let changed = false;
+  for (const ref of list) {
+    if (!keys.has(refKey(ref))) continue;
+    if (reason) {
+      if (ref.reason !== reason) {
+        ref.reason = reason;
+        changed = true;
+      }
+      if (ref.queuedAt === undefined) {
+        ref.queuedAt = now;
+        changed = true;
+      }
+    } else {
+      if (ref.reason !== undefined) {
+        delete ref.reason;
+        changed = true;
+      }
+      if (ref.queuedAt !== undefined) {
+        delete ref.queuedAt;
+        changed = true;
+      }
+    }
+  }
+  if (changed) scheduleSave();
+}
+
 function pruneWakeEvents(now = Date.now()): void {
   const events = wakeState.events;
   if (!events) return;
@@ -1793,6 +1830,12 @@ function budgetView() {
   };
 }
 
+function canTakeBudget(kind: WakeKind): boolean {
+  const now = Date.now();
+  if (wakeWindowExpired(now)) resetWakeWindow(now);
+  return wakeState.budget[kind] < poolLimit(kind);
+}
+
 function takeBudget(kind: WakeKind): boolean {
   const now = Date.now();
   const budget = wakeState.budget;
@@ -1813,7 +1856,7 @@ function takeBudget(kind: WakeKind): boolean {
 // ---------------------------------------------------------------------------
 // Waking
 
-type WakeTimer = { timer: NodeJS.Timeout; dueAt: number; roomBlocked?: boolean };
+type WakeTimer = { timer: NodeJS.Timeout; dueAt: number; kind: WakeKind; roomBlocked?: boolean; hostBlocked?: boolean };
 
 // One timer per target session. A human mention shortens an agent coalescing
 // window, so the user's @ is never queued behind agent chatter.
@@ -1824,33 +1867,40 @@ function armWake(
   sessionId: string,
   delay: number,
   kind: WakeKind,
-  options: { roomBlocked?: boolean } = {},
+  options: { roomBlocked?: boolean; hostBlocked?: boolean } = {},
 ): void {
   const existing = wakeTimers.get(sessionId);
   const wait = Math.max(0, delay);
   if (existing) {
     const remaining = existing.dueAt - Date.now();
     if (kind === 'agent') {
+      // While the host prompt window is full, pure agent chatter only merges
+      // into pending: it must not pull the timer ahead of the earliest slot.
+      if (existing.hostBlocked) return;
       // Agent chatter keeps its coalescing window, but a session held for one
       // room's quota must not delay a newer mention from another room until
       // the hourly reset. A new mention may shorten a room-blocked timer.
       if (!existing.roomBlocked) return;
       if (wait >= remaining) return;
     } else if (remaining <= WAKE_DEBOUNCE_MS) {
-      // A human or force wake jumps ahead of an agent coalescing window.
+      // A human or force wake jumps ahead of an agent coalescing window and
+      // may also probe earlier than a host-limit timer (never on its own when
+      // the preflight still sees a full ledger).
       return;
     }
     clearTimeout(existing.timer);
   }
   const timer = setTimeout(() => {
     wakeTimers.delete(sessionId);
-    void deliverWake(sessionId);
+    void deliverWake(sessionId, { hintKind: kind });
   }, wait);
   timer.unref?.();
   wakeTimers.set(sessionId, {
     timer,
     dueAt: Date.now() + wait,
+    kind,
     ...(options.roomBlocked ? { roomBlocked: true } : {}),
+    ...(options.hostBlocked ? { hostBlocked: true } : {}),
   });
 }
 
@@ -1908,7 +1958,14 @@ function noticeText(input: {
   systemEvent?: SystemWakeEvent;
 }): string {
   const who = input.handles.length ? input.handles.join('、') : '有成员';
+  const hostLimit = hostPromptLimit();
   if (input.systemEvent) {
+    if (input.reason === 'host-limit') {
+      const target = String(input.systemEvent.target ?? '').replace(/^@+/, '');
+      const prefix = `[系统优先唤醒排队] ${input.systemEvent.label} → ${target}（事件 ${input.systemEvent.id}）`;
+      const when = formatNoticeClock(input.retryAt ?? hostPromptRetryAt(Date.now()) ?? Date.now());
+      return `${prefix}待送达：唤醒额度 ${hostPromptUsed()}/${hostLimit} 已满，最早 ${when} 自动重试。这不是已送达。`;
+    }
     const prefix = `[系统优先唤醒排队] ${input.systemEvent.label} → @${input.systemEvent.target}（事件 ${input.systemEvent.id}）`;
     if (input.reason === 'send-failed') {
       return `${prefix} 唤醒失败（已重试 ${MAX_WAKE_ATTEMPTS} 次）。打开面板房间头部点「Wake now」重试。`;
@@ -1924,6 +1981,10 @@ function noticeText(input: {
     return `[唤醒排队] ${who} 的 ${input.queued} 条提及唤醒失败（已重试 ${MAX_WAKE_ATTEMPTS} 次）。打开面板房间头部点「Wake now」重试。`;
   }
   const when = formatNoticeClock(input.retryAt ?? budgetView().resetAt);
+  if (input.reason === 'host-limit') {
+    const used = hostPromptUsed();
+    return `[唤醒额度排队] ${who} 有 ${input.queued} 条提及排队：唤醒额度已满（OpenChamber 每小时共享上限 ${hostLimit} 次，当前 ${used}/${hostLimit}），最早 ${when} 自动重试。这不是已送达；紧急事项可改为直接私聊对方负责人并在房间工单/文档留痕，非紧急等待自动重试。`;
+  }
   if (input.reason === 'room-budget') {
     const used = roomAgentUsed(input.room.id);
     return `[唤醒排队] ${who} 有 ${input.queued} 条提及排队：本房 agent 池 ${used}/${WAKE_ROOM_LIMIT} 已满（全局 agent ${budgetView().agent.used}/${WAKE_AGENT_LIMIT}），${when} 自动重试。打开面板房间头部点「Wake now」可立即唤醒。`;
@@ -1952,7 +2013,7 @@ async function queueNotice(input: {
   // and a failure after a force-full wait must not be swallowed by that wait.
   const key = input.systemEvent
     ? `${input.room.id}|event|${input.systemEvent.id}|${input.reason}`
-    : `${input.room.id}|${input.pool}`;
+    : `${input.room.id}|${input.reason}`;
   const queued = input.count !== undefined && input.count > 0
     ? input.count
     : pendingMessageCount(input.room.id);
@@ -2273,6 +2334,7 @@ type WakeDeliveryOutcome = {
   queued: number;
   reason?: WakeQueueReason | 'nothing-pending' | 'in-flight' | 'unconfirmed';
   resetAt: number;
+  nextAt?: number;
   noticeId?: string | null;
   message?: string;
 };
@@ -2303,7 +2365,9 @@ async function queueRoomBudgetGroups(
   retryAt: number,
 ): Promise<{ noticeId: string | null; queued: number; rooms: string[] }> {
   const rooms = groups.map((group) => group.room.id);
-  const queued = groups.reduce((sum, group) => sum + group.messages.length, 0);
+  const messages = groups.flatMap((group) => group.messages);
+  const queued = messages.length;
+  setPendingReason(sessionId, messages, 'room-budget');
   let noticeId: string | null = null;
   for (const group of groups) {
     const result = await queueNotice({
@@ -2329,14 +2393,91 @@ async function queueRoomBudgetGroups(
     roomUsed: Object.fromEntries(rooms.map((roomId) => [roomId, roomAgentUsed(roomId)])),
   });
   recordWakeMetric(rooms, sessionId, 'room-budget');
+  await flushWakeState();
   return { noticeId, queued, rooms };
 }
 
-async function deliverWake(sessionId: string, options: { force?: boolean; forcedBy?: string; manual?: boolean } = {}): Promise<WakeDeliveryOutcome> {
+function isHostLimitError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const entry = error as { code?: unknown; status?: unknown };
+  return entry.code === 'TOO_MANY_PROMPTS'
+    || entry.code === 'RATE_LIMITED'
+    || entry.status === 429;
+}
+
+// The single host prompt send point. Every wake path must go through here so
+// the local sliding-window ledger stays the only gate around sessions.send.
+async function sendHostPrompt(sessionId: string, prompt: string): Promise<void> {
+  await host.sessions.send(sessionId, prompt);
+}
+
+function hostWaitDelay(nextAt: number, now = Date.now()): number {
+  return Math.min(WAKE_WINDOW_MS, Math.max(250, nextAt - now));
+}
+
+async function queueHostLimitGroups(
+  sessionId: string,
+  groups: WakeGroup[],
+  kind: WakeKind,
+  nextAt: number,
+): Promise<{ noticeId: string | null; queued: number; rooms: string[] }> {
+  const rooms = groups.map((group) => group.room.id);
+  const messages = groups.flatMap((group) => group.messages);
+  const queued = messages.length;
+  setPendingReason(sessionId, messages, 'host-limit');
+  let noticeId: string | null = null;
+  for (const group of groups) {
+    const systemEvents = uniqueSystemEvents(group.messages);
+    if (systemEvents.length) {
+      for (const systemEvent of systemEvents) {
+        const result = await queueNotice({
+          room: group.room,
+          pool: kind,
+          reason: 'host-limit',
+          handles: [group.member.handle],
+          retryAt: nextAt,
+          systemEvent,
+        });
+        if (result.noticeId) noticeId = result.noticeId;
+      }
+      continue;
+    }
+    const result = await queueNotice({
+      room: group.room,
+      pool: kind,
+      reason: 'host-limit',
+      handles: [group.member.handle],
+      retryAt: nextAt,
+    });
+    if (result.noticeId) noticeId = result.noticeId;
+  }
+  await emit('wake-skipped', {
+    sessionId,
+    reason: 'host-limit',
+    kind,
+    resetAt: nextAt,
+    nextAt,
+    queued,
+    rooms,
+    sessions: [sessionId],
+    pending: pendingCountForSession(sessionId),
+    noticeId,
+    hostPrompt: { used: hostPromptUsed(), limit: hostPromptLimit() },
+  });
+  recordWakeMetric(rooms, sessionId, 'host-limit');
+  return { noticeId, queued, rooms };
+}
+
+async function deliverWake(
+  sessionId: string,
+  options: { force?: boolean; forcedBy?: string; manual?: boolean; hintKind?: WakeKind } = {},
+): Promise<WakeDeliveryOutcome> {
   if (delivering.has(sessionId)) {
     // A send is in flight; whatever arrived meanwhile stays pending and goes out
-    // after it, merged into one prompt.
-    armWake(sessionId, WAKE_DEBOUNCE_MS, 'agent');
+    // after it, merged into one prompt. A human/force/manual batch keeps its
+    // priority instead of being downgraded to agent chatter.
+    const hint = options.force ? 'force' : options.hintKind ?? 'agent';
+    armWake(sessionId, WAKE_DEBOUNCE_MS, hint);
     return {
       status: 'in-flight',
       delivered: 0,
@@ -2350,10 +2491,13 @@ async function deliverWake(sessionId: string, options: { force?: boolean; forced
   let budgetKind: WakeKind = 'agent';
   let budgetTaken = false;
   let messages: Message[] = [];
+  let groups: WakeGroup[] = [];
+  let sendGroups: WakeGroup[] = [];
   let sendMessages: Message[] = [];
   let roomBlockedGroups: WakeGroup[] = [];
   let roomBudgetWindow = 0;
   let roomBudgetRooms: string[] = [];
+  let hostReservation: HostPromptReservation | null = null;
   try {
     const resolved = await resolvePending(sessionId);
     messages = resolved.messages;
@@ -2361,7 +2505,7 @@ async function deliverWake(sessionId: string, options: { force?: boolean; forced
       return { status: 'nothing', delivered: 0, queued: 0, reason: 'nothing-pending', resetAt: budgetView().resetAt };
     }
     const store = await readStore();
-    const groups: WakeGroup[] = [];
+    groups = [];
     for (const message of messages) {
       const room = store.rooms.find((entry) => entry.id === message.roomId);
       if (!room) continue;
@@ -2395,7 +2539,7 @@ async function deliverWake(sessionId: string, options: { force?: boolean; forced
     // Fairness is an agent-pool rule only. A room at its quota keeps its own
     // pending mentions, while another room in the same batch still goes out.
     // Human and force wakes are never held by the per-room quota.
-    let sendGroups = groups;
+    sendGroups = groups;
     if (kind === 'agent' && WAKE_ROOM_LIMIT > 0) {
       sendGroups = groups.filter((group) => !roomAgentFull(group.room.id));
       roomBlockedGroups = groups.filter((group) => roomAgentFull(group.room.id));
@@ -2409,9 +2553,15 @@ async function deliverWake(sessionId: string, options: { force?: boolean; forced
       armWake(sessionId, retryWait(), 'agent', { roomBlocked: true });
       return { status: 'queued', delivered: 0, queued, reason: 'room-budget', resetAt: retryAt, noticeId };
     }
-    if (!takeBudget(kind)) {
+    // Own pool first: a full agent/human/force pool keeps its own reason even
+    // when the host prompt window is also full. Check without charging so a
+    // host-limit queue never touches the pool counters.
+    if (!canTakeBudget(kind)) {
+      wakeState.skipped += 1;
+      scheduleSave();
       const rooms = groups.map((group) => group.room.id);
       const resetAt = budgetView().resetAt;
+      setPendingReason(sessionId, messages, reasonForPool(kind));
       let noticeId: string | null = null;
       let eventId: string | null = null;
       for (const group of groups) {
@@ -2458,7 +2608,41 @@ async function deliverWake(sessionId: string, options: { force?: boolean; forced
       // for agent chatter.
       const wait = Math.min(WAKE_WINDOW_MS, Math.max(30_000, resetAt - Date.now() + 5_000));
       armWake(sessionId, wait, kind);
+      await flushWakeState();
       return { status: 'queued', delivered: 0, queued: messages.length, reason: reasonForPool(kind), resetAt, noticeId };
+    }
+    // Host prompt preflight. Automatic paths never probe a full ledger; the
+    // manual Wake now click may make one probe call when configured to.
+    const preflightAt = Date.now();
+    const hostLimitedAt = hostPromptRetryAt(preflightAt);
+    const allowProbe = options.manual === true && WAKE_HOST_PROMPT_PROBE_ON_MANUAL;
+    if (hostLimitedAt !== null && !allowProbe) {
+      const hostNotice = await queueHostLimitGroups(sessionId, sendGroups, kind, hostLimitedAt);
+      let armAt = hostLimitedAt;
+      if (roomBlockedGroups.length) {
+        await queueRoomBudgetGroups(sessionId, roomBlockedGroups, retryAt);
+        armAt = Math.max(armAt, retryAt + 5_000);
+      }
+      wakeState.skipped += 1;
+      scheduleSave();
+      armWake(sessionId, hostWaitDelay(armAt), kind, {
+        hostBlocked: true,
+        ...(roomBlockedGroups.length ? { roomBlocked: true } : {}),
+      });
+      await flushWakeState();
+      return {
+        status: 'queued',
+        delivered: 0,
+        queued: messages.length,
+        reason: 'host-limit',
+        resetAt: hostLimitedAt,
+        nextAt: hostLimitedAt,
+        noticeId: hostNotice.noticeId,
+      };
+    }
+    if (!takeBudget(kind)) {
+      // Synchronous single-thread fallback; canTakeBudget just passed.
+      return { status: 'queued', delivered: 0, queued: messages.length, reason: reasonForPool(kind), resetAt: budgetView().resetAt };
     }
     budgetWindow = wakeState.budget.windowStart;
     budgetKind = kind;
@@ -2472,12 +2656,38 @@ async function deliverWake(sessionId: string, options: { force?: boolean; forced
       takeRoomAgentBudgets(roomBudgetRooms);
     }
     sendMessages = sendGroups.flatMap((group) => group.messages);
+    setPendingReason(sessionId, sendMessages, undefined);
+    // Reserve the host slot synchronously before any await that leads to the
+    // single host send, so concurrent timers cannot oversubscribe the ledger.
+    hostReservation = reserveHostPrompt(kind, { allowOverLimit: allowProbe && hostLimitedAt !== null });
+    if (!hostReservation) {
+      if (budgetTaken) refundBudget(budgetWindow, budgetKind);
+      if (roomBudgetRooms.length) refundRoomAgentBudgets(roomBudgetWindow, roomBudgetRooms);
+      budgetTaken = false;
+      roomBudgetRooms = [];
+      const nextAt = hostPromptRetryAt(Date.now()) ?? Date.now() + HOST_PROMPT_PROBE_BASE_MS;
+      const hostNotice = await queueHostLimitGroups(sessionId, sendGroups, kind, nextAt);
+      armWake(sessionId, hostWaitDelay(nextAt), kind, { hostBlocked: true });
+      await flushWakeState();
+      return {
+        status: 'queued',
+        delivered: 0,
+        queued: pendingCountForSession(sessionId),
+        reason: 'host-limit',
+        resetAt: nextAt,
+        nextAt,
+        noticeId: hostNotice.noticeId,
+      };
+    }
     // Ask before sending: only an idle target gives a clear receipt (it must
     // leave idle). A busy target already has a run; its prompt queues, and a
     // status that stays busy proves nothing either way.
     const before = await host.sessions.status(sessionId).catch(() => null);
     const prompt = composeWake(sendGroups);
-    await host.sessions.send(sessionId, prompt);
+    await sendHostPrompt(sessionId, prompt);
+    settleHostPrompt(hostReservation, 'accepted');
+    hostReservation = null;
+    await flushWakeState();
     if (before?.status === 'idle' && !(await waitForWakeStart(sessionId))) {
       // The host accepted the prompt but the target never left idle. Sending it
       // again would only duplicate the prompt; the refs stay owed and visible,
@@ -2575,6 +2785,48 @@ async function deliverWake(sessionId: string, options: { force?: boolean; forced
       resetAt: budgetView().resetAt,
     };
   } catch (error) {
+    if (hostReservation) {
+      const reservation = hostReservation;
+      hostReservation = null;
+      if (isHostLimitError(error)) {
+        // 429 is authoritative: drop the temporary slot, correct the schedule
+        // from the ledger (or bounded probe backoff), refund the pools, and
+        // queue as host-limit without spending attempts or reporting failure.
+        const nextAt = settleHostPrompt(reservation, 'limit') ?? (Date.now() + HOST_PROMPT_PROBE_BASE_MS);
+        if (budgetTaken) refundBudget(budgetWindow, budgetKind);
+        if (roomBudgetRooms.length) refundRoomAgentBudgets(roomBudgetWindow, roomBudgetRooms);
+        budgetTaken = false;
+        roomBudgetRooms = [];
+        const targetGroups = sendGroups.length ? sendGroups : groups;
+        let noticeId: string | null = null;
+        if (targetGroups.length) {
+          const hostNotice = await queueHostLimitGroups(sessionId, targetGroups, budgetKind, nextAt);
+          noticeId = hostNotice.noticeId;
+        }
+        let armAt = nextAt;
+        if (roomBlockedGroups.length) {
+          const retryReset = budgetView().resetAt;
+          await queueRoomBudgetGroups(sessionId, roomBlockedGroups, retryReset);
+          armAt = Math.max(armAt, retryReset + 5_000);
+        }
+        armWake(sessionId, hostWaitDelay(armAt), budgetKind, {
+          hostBlocked: true,
+          ...(roomBlockedGroups.length ? { roomBlocked: true } : {}),
+        });
+        await flushWakeState();
+        return {
+          status: 'queued',
+          delivered: 0,
+          queued: pendingCountForSession(sessionId),
+          reason: 'host-limit',
+          resetAt: nextAt,
+          nextAt,
+          noticeId,
+        };
+      }
+      const code = (error as { code?: unknown } | null)?.code;
+      settleHostPrompt(reservation, code === 'NOT_GRANTED' || code === 'DISABLED' ? 'drop' : 'keep-uncertain');
+    }
     if (budgetTaken) refundBudget(budgetWindow, budgetKind);
     if (roomBudgetRooms.length) refundRoomAgentBudgets(roomBudgetWindow, roomBudgetRooms);
     const attempted = sendMessages.length ? sendMessages : messages;
@@ -2583,8 +2835,10 @@ async function deliverWake(sessionId: string, options: { force?: boolean; forced
       // One click gets one answer. Retrying a hard send error here would turn
       // the click into a multi-minute request and could duplicate the prompt.
       console.warn(`Agent Rooms: Wake now could not wake ${sessionId}:`, detail);
-      await emit('wake-failed', { sessionId, message: wakeErrorText(error), retrying: false, manual: true });
+      setPendingReason(sessionId, attempted, 'send-failed');
+      await emit('wake-failed', { sessionId, message: wakeErrorText(error), retrying: false, manual: true, kind: budgetKind });
       recordWakeMetric([...new Set(attempted.map((message) => message.roomId))], sessionId, 'send-failed');
+      await flushWakeState();
       return {
         status: 'queued',
         delivered: 0,
@@ -2599,9 +2853,10 @@ async function deliverWake(sessionId: string, options: { force?: boolean; forced
     if (attempts <= MAX_WAKE_ATTEMPTS) {
       scheduleSave();
       const delay = Math.min(60_000, WAKE_RETRY_BASE_MS * 2 ** Math.max(0, attempts - 1));
-      armWake(sessionId, delay, 'agent');
-      await emit('wake-failed', { sessionId, message: wakeErrorText(error), retrying: true });
+      armWake(sessionId, delay, budgetKind);
+      await emit('wake-failed', { sessionId, message: wakeErrorText(error), retrying: true, kind: budgetKind });
       recordWakeMetric([...new Set(attempted.map((message) => message.roomId))], sessionId, 'send-failed');
+      await flushWakeState();
       return {
         status: 'queued',
         delivered: 0,
@@ -2615,6 +2870,7 @@ async function deliverWake(sessionId: string, options: { force?: boolean; forced
     // them what happened. A system event records the exhausted state but keeps
     // the same pending ref, so Wake now can still deliver it by hand.
     setWakeEventState(attempted, 'failed');
+    setPendingReason(sessionId, attempted, 'send-failed');
     let noticeId: string | null = null;
     let failedEventId: string | null = null;
     try {
@@ -2654,6 +2910,7 @@ async function deliverWake(sessionId: string, options: { force?: boolean; forced
       sessionId,
       message: wakeErrorText(error),
       retrying: false,
+      kind: budgetKind,
       noticeId,
       ...(failedEventId ? { eventId: failedEventId } : {}),
     });
@@ -2664,6 +2921,7 @@ async function deliverWake(sessionId: string, options: { force?: boolean; forced
       await queueRoomBudgetGroups(sessionId, roomBlockedGroups, budgetView().resetAt);
       armWake(sessionId, Math.min(WAKE_WINDOW_MS, Math.max(30_000, budgetView().resetAt - Date.now() + 5_000)), 'agent', { roomBlocked: true });
     }
+    await flushWakeState();
     return {
       status: 'queued',
       delivered: 0,
@@ -2709,6 +2967,8 @@ type WakePendingView = {
   attempts: number;
   failed: boolean;
   held: boolean;
+  reason: WakeQueueReason | null;
+  queuedAt: number | null;
   // A queue row caused by a system decision event. The panel shows its label
   // instead of making it look like ordinary mention chatter.
   system: boolean;
@@ -2730,6 +2990,8 @@ async function pendingView(resetAt: number): Promise<WakePendingView[]> {
       oldestAt: number;
       attempts: number;
       held: boolean;
+      reason: WakeQueueReason | null;
+      queuedAt: number | null;
       event: string | null;
       eventId: string | null;
     }>();
@@ -2746,12 +3008,18 @@ async function pendingView(resetAt: number): Promise<WakePendingView[]> {
         oldestAt: 0,
         attempts: 0,
         held: false,
+        reason: null,
+        queuedAt: null,
         event: null,
         eventId: null,
       };
       entry.count += 1;
       entry.attempts = Math.max(entry.attempts, Number(ref.attempts) || 0);
       entry.held = entry.held || ref.hold === true;
+      entry.reason = entry.reason ?? ref.reason ?? null;
+      if (typeof ref.queuedAt === 'number' && Number.isFinite(ref.queuedAt)) {
+        entry.queuedAt = entry.queuedAt === null ? ref.queuedAt : Math.min(entry.queuedAt, ref.queuedAt);
+      }
       entry.event = entry.event ?? ref.event ?? message?.systemWake?.label ?? null;
       entry.eventId = entry.eventId ?? ref.eventId ?? message?.systemWake?.id ?? null;
       if (message) entry.oldestAt = entry.oldestAt ? Math.min(entry.oldestAt, message.ts) : message.ts;
@@ -2771,6 +3039,8 @@ async function pendingView(resetAt: number): Promise<WakePendingView[]> {
         attempts: entry.attempts,
         failed: entry.attempts > MAX_WAKE_ATTEMPTS,
         held: entry.held,
+        reason: entry.reason,
+        queuedAt: entry.queuedAt,
         system: Boolean(entry.eventId),
         event: entry.event,
         eventId: entry.eventId,
@@ -2809,6 +3079,8 @@ async function wakeNow(roomId: string, sessionId: string) {
       queued: 0,
       reason: 'nothing-pending',
       resetAt: budgetView().resetAt,
+      nextAt: null,
+      hostPrompt: hostPromptView(),
     };
   }
   // A scheduled retry must not race the explicit request.
@@ -2823,13 +3095,15 @@ async function wakeNow(roomId: string, sessionId: string) {
     if (ref.eventId && wakeState.events?.[ref.eventId]) wakeState.events[ref.eventId].state = 'pending';
   }
   if (released) scheduleSave();
-  const outcome = await deliverWake(sessionId, { force: true, forcedBy: '你', manual: true });
+  const outcome = await deliverWake(sessionId, { force: true, forcedBy: '你', manual: true, hintKind: 'force' });
   return {
     ok: true,
     delivered: outcome.delivered,
     queued: outcome.queued,
     reason: outcome.reason ?? null,
     resetAt: outcome.resetAt,
+    nextAt: outcome.nextAt ?? null,
+    hostPrompt: hostPromptView(),
     noticeId: outcome.noticeId ?? null,
     message: outcome.message ?? null,
   };

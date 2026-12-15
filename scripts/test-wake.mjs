@@ -467,6 +467,15 @@ const baseWakeState = (overrides = {}) => ({
   notices: overrides.notices ?? {},
 });
 
+const makeHostEvents = (count, oldestAgoMs, spacingMs = 1_000, kind = 'agent') => {
+  const now = Date.now();
+  return Array.from({ length: count }, (_, index) => ({
+    at: now - oldestAgoMs + index * spacingMs,
+    kind,
+    outcome: 'accepted',
+  }));
+};
+
 const readRoomMessages = async (dataDir, roomId = ROOM_ID) => {
   try {
     const raw = await fs.readFile(messageFile(dataDir, roomId), 'utf8');
@@ -2538,6 +2547,653 @@ const main = async () => {
       const finalDisk = await readWakeState(dataDir);
       assert.equal(finalDisk.events[eventId].state, 'delivered');
     }, { OPENCHAMBER_AGENT_ROOMS_RETRY_MS: '20' });
+  });
+
+  await check('host prompt preflight queues host-limit without calling the host or spending pools', async () => {
+    const dataDir = await makeDataDir('host-limit-preflight');
+    const roomId = await seedRoom(dataDir, 'host-limit-preflight');
+    await writeConfig(dataDir, { wake: { hostPromptLimit: 30, hostPromptWindowMs: 60_000 } });
+    const message = await appendAgentMessage(dataDir, roomId, {
+      id: 'm_preflight',
+      text: 'the thirtieth prompt is already booked',
+    });
+    const events = makeHostEvents(30, 50_000, 1_000);
+    const expectedNextAt = events[0].at + 60_000 + 1_000;
+    await writeWakeState(dataDir, {
+      ...baseWakeState({
+        budget: { windowStart: Date.now(), agent: 5, human: 0, force: 0, rooms: {} },
+        pending: { ses_bbbb: [{ roomId, id: message.id, attempts: 0 }] },
+      }),
+      hostPrompt: { events },
+    });
+    await withPhase(dataDir, async (phase) => {
+      const skip = await waitFor(() => phase.host.calls.find((call) => (
+        call.method === 'panels.emit'
+        && call.input?.topic === 'wake-skipped'
+        && call.input?.data?.reason === 'host-limit'
+      )), 8_000, 'the host-limit preflight receipt');
+      assert.equal(skip.input.data.kind, 'agent');
+      assert.equal(skip.input.data.nextAt, expectedNextAt);
+      assert.equal(skip.input.data.resetAt, expectedNextAt);
+      assert.deepEqual(skip.input.data.hostPrompt, { used: 30, limit: 30 });
+      assert.equal(sends(phase).length, 0, 'a full host ledger must refuse before calling sessions.send');
+      const state = await phase.api('GET', '/state');
+      assert.deepEqual(state.json.wake.agent, { used: 5, limit: 100 });
+      assert.deepEqual(state.json.wake.human, { used: 0, limit: 10 });
+      assert.deepEqual(state.json.wake.force, { used: 0, limit: 10 });
+      assert.equal(state.json.wake.pending.length, 1);
+      assert.equal(state.json.wake.pending[0].reason, 'host-limit');
+      assert.equal(typeof state.json.wake.pending[0].queuedAt, 'number');
+      assert.equal(state.json.wake.pending[0].nextAt, expectedNextAt);
+      assert.equal(state.json.wake.pending[0].attempts, 0);
+      assert.equal(state.json.wake.pending[0].failed, false);
+      assert.equal(state.json.wake.metrics.byReason['host-limit'] >= 1, true);
+      assert.equal(state.json.wake.metrics.byReason['send-failed'] ?? 0, 0);
+      assert.equal(phase.host.calls.some((call) => call.input?.topic === 'wake-failed'), false);
+      const disk = await waitFor(async () => {
+        try {
+          const parsed = await readWakeState(dataDir);
+          return parsed?.pending?.ses_bbbb?.[0]?.reason === 'host-limit' ? parsed : null;
+        } catch {
+          return null;
+        }
+      }, 3_000, 'the persisted host-limit pending reason');
+      assert.equal(disk.pending.ses_bbbb[0].attempts, 0);
+      assert.equal(typeof disk.pending.ses_bbbb[0].queuedAt, 'number');
+      const notices = noticesIn(await readRoomMessages(dataDir, roomId));
+      assert.equal(notices.length, 1);
+      const notice = notices[0];
+      assert.match(notice.text, /^\[唤醒额度排队\]/);
+      assert.ok(notice.text.includes('唤醒额度已满（OpenChamber 每小时共享上限 30 次，当前 30/30）'), notice.text);
+      assert.ok(!notice.text.includes('每小时共享上限 60') && !notice.text.includes('/60'), `limit must interpolate 30: ${notice.text}`);
+      assert.ok(notice.text.includes('最早') && /\d{2}:\d{2} 自动重试/.test(notice.text), notice.text);
+      assert.ok(notice.text.includes('这不是已送达'), notice.text);
+      assert.ok(!notice.text.includes('@'), `host-limit notice must not contain @: ${notice.text}`);
+      for (const banned of ['宿主拒绝', '重试 5 次', '唤醒失败（已重试 5 次）', '房间头部', '可立即唤醒', '可立即发送']) {
+        assert.ok(!notice.text.includes(banned), `host-limit notice has banned "${banned}": ${notice.text}`);
+      }
+      assert.equal(notice.silent, true);
+      assert.equal(notice.notice, true);
+      assert.deepEqual(notice.mentions, []);
+    });
+  });
+
+  await check('host-limit retry arms at the earliest sliding-window release and sends once', async () => {
+    const dataDir = await makeDataDir('host-limit-release');
+    const roomId = await seedRoom(dataDir, 'host-limit-release');
+    await writeConfig(dataDir, { wake: { hostPromptLimit: 2, hostPromptWindowMs: 60_000 } });
+    const message = await appendAgentMessage(dataDir, roomId, {
+      id: 'm_release',
+      text: 'wait for the earliest slot to slide out',
+    });
+    const events = makeHostEvents(2, 57_000, 1_000);
+    await writeWakeState(dataDir, {
+      ...baseWakeState({
+        budget: { windowStart: Date.now(), agent: 0, human: 0, force: 0, rooms: {} },
+        pending: { ses_bbbb: [{ roomId, id: message.id, attempts: 0 }] },
+      }),
+      hostPrompt: { events },
+    });
+    await withPhase(dataDir, async (phase) => {
+      const send = await waitFor(() => sends(phase)[0], 9_000, 'the host-limit retry');
+      const prompt = String(send.input?.prompt);
+      assert.ok(prompt.includes('wait for the earliest slot to slide out'), prompt);
+      assert.ok(send.at >= events[0].at + 60_000 + 1_000 - 50, `sent before the safe slot release: ${send.at} < ${events[0].at + 61_000}`);
+      const cleared = await waitFor(async () => {
+        const answer = await phase.api('GET', '/state');
+        return answer.json.wake.pending.length === 0 ? answer.json : null;
+      }, 5_000, 'the cleared host-limit queue');
+      assert.deepEqual(cleared.wake.agent, { used: 1, limit: 100 });
+      assert.equal(cleared.wake.hostPrompt.used, 1);
+      assert.equal(cleared.wake.metrics.byReason['host-limit'] >= 1, true);
+      assert.equal(cleared.wake.metrics.byReason['send-failed'] ?? 0, 0);
+      await sleep(1_000);
+      assert.equal(sends(phase).length, 1, 'the retry must send exactly once');
+      const notices = noticesIn(await readRoomMessages(dataDir, roomId));
+      assert.ok(notices.some((entry) => entry.text.startsWith('[唤醒额度排队]')));
+      const clear = await waitFor(async () => noticesIn(await readRoomMessages(dataDir, roomId))
+        .find((entry) => entry.text.startsWith('[唤醒已清]')), 4_000, 'the [唤醒已清] notice');
+      assert.deepEqual(clear.mentions, []);
+    });
+  });
+
+  await check('new mentions for the same session merge into an armed host-limit batch without a second prompt', async () => {
+    const dataDir = await makeDataDir('host-limit-merge');
+    const roomId = await seedRoom(dataDir, 'host-limit-merge');
+    await writeConfig(dataDir, { wake: { hostPromptLimit: 2, hostPromptWindowMs: 60_000 } });
+    const first = await appendAgentMessage(dataDir, roomId, {
+      id: 'm_merge_first',
+      text: 'the first waiting mention',
+    });
+    const events = makeHostEvents(2, 55_000, 1_000);
+    await writeWakeState(dataDir, {
+      ...baseWakeState({
+        budget: { windowStart: Date.now(), agent: 0, human: 0, force: 0, rooms: {} },
+        pending: { ses_bbbb: [{ roomId, id: first.id, attempts: 0 }] },
+      }),
+      hostPrompt: { events },
+    });
+    await withPhase(dataDir, async (phase) => {
+      const skip = await waitFor(() => phase.host.calls.find((call) => (
+        call.method === 'panels.emit'
+        && call.input?.topic === 'wake-skipped'
+        && call.input?.data?.reason === 'host-limit'
+      )), 6_000, 'the armed host-limit receipt');
+      const armedNextAt = skip.input.data.nextAt;
+      await appendAgentMessage(dataDir, roomId, {
+        id: 'm_merge_second',
+        text: 'the second merged mention',
+      });
+      await waitFor(async () => (await phase.api('GET', '/state')).json.wake.pending[0]?.count === 2, 5_000, 'the second merged pending mention');
+      const mid = await phase.api('GET', '/state');
+      assert.equal(mid.json.wake.pending[0].nextAt, armedNextAt, 'a pure agent mention must not pull the host-limit timer forward');
+      await sleep(1_200);
+      assert.equal(sends(phase).length, 0, 'the merged mention must not send before the slot is free');
+      const send = await waitFor(() => sends(phase)[0], 12_000, 'the merged host-limit delivery');
+      const prompt = String(send.input?.prompt);
+      assert.ok(prompt.includes('the first waiting mention'), prompt);
+      assert.ok(prompt.includes('the second merged mention'), prompt);
+      await sleep(500);
+      assert.equal(sends(phase).length, 1, 'both mentions must share one restored prompt');
+      const state = await phase.api('GET', '/state');
+      assert.deepEqual(state.json.wake.pending, []);
+      assert.deepEqual(state.json.wake.agent, { used: 1, limit: 100 });
+      assert.ok(state.json.wake.metrics.byReason['delivered-agent'] >= 1);
+    });
+  });
+
+  await check('manual Wake now under a full host window probes once and keeps the queue on 429 without attempts', async () => {
+    const dataDir = await makeDataDir('host-limit-manual');
+    const roomId = await seedRoom(dataDir, 'host-limit-manual');
+    await writeConfig(dataDir, { wake: { hostPromptLimit: 2, hostPromptWindowMs: 60_000 } });
+    const message = await appendAgentMessage(dataDir, roomId, {
+      id: 'm_manual_probe',
+      text: 'manual probe under a full host window',
+    });
+    const events = makeHostEvents(2, 20_000, 10_000);
+    const expectedNextAt = events[0].at + 60_000 + 1_000;
+    await writeWakeState(dataDir, {
+      ...baseWakeState({
+        budget: { windowStart: Date.now(), agent: 5, human: 0, force: 4, rooms: {} },
+        pending: { ses_bbbb: [{ roomId, id: message.id, attempts: 0, reason: 'host-limit' }] },
+      }),
+      hostPrompt: { events },
+    });
+    await withPhase(dataDir, async (phase) => {
+      await waitFor(async () => (await phase.api('GET', '/state')).json.wake.pending[0]?.reason === 'host-limit', 4_000, 'the host-limit pending row');
+      assert.equal(sends(phase).length, 0, 'the automatic path must not probe a full host window');
+      phase.host.state.rateLimitNextSend = 1;
+      const result = await phase.api('POST', `/rooms/${roomId}/wake`, {
+        body: { sessionId: 'ses_bbbb' },
+      });
+      assert.equal(result.status, 200, result.text);
+      assert.equal(result.json?.delivered, 0);
+      assert.equal(result.json?.queued, 1);
+      assert.equal(result.json?.reason, 'host-limit');
+      assert.equal(result.json?.nextAt, expectedNextAt);
+      assert.equal(result.json?.resetAt, expectedNextAt);
+      assert.equal(result.json?.hostPrompt?.limit, 2);
+      assert.equal(result.json?.hostPrompt?.used, 2);
+      assert.equal(sends(phase).length, 1, 'one click makes at most one host call');
+      const state = await phase.api('GET', '/state');
+      assert.deepEqual(state.json.wake.force, { used: 4, limit: 10 }, 'a manual 429 must refund the force slot');
+      assert.deepEqual(state.json.wake.agent, { used: 5, limit: 100 });
+      assert.equal(state.json.wake.hostPrompt.used, 2, 'the temporary probe slot is released');
+      assert.equal(state.json.wake.hostPrompt.limited, true);
+      assert.equal(state.json.wake.hostPrompt.nextAt, expectedNextAt);
+      assert.ok(state.json.wake.hostPrompt.observedLimitAt > 0);
+      assert.equal(state.json.wake.pending[0].reason, 'host-limit');
+      assert.equal(state.json.wake.pending[0].attempts, 0);
+      assert.equal(state.json.wake.pending[0].failed, false);
+      assert.equal(state.json.wake.pending[0].nextAt, expectedNextAt);
+      assert.equal(state.json.wake.metrics.byReason['send-failed'] ?? 0, 0);
+      assert.equal(phase.host.calls.some((call) => call.input?.topic === 'wake-failed'), false, 'a 429 must not emit wake-failed');
+      const disk = await waitFor(async () => {
+        try {
+          const parsed = await readWakeState(dataDir);
+          return parsed?.hostPrompt?.lastLimitAt > 0 ? parsed : null;
+        } catch {
+          return null;
+        }
+      }, 3_000, 'the persisted observed host limit');
+      assert.equal(disk.hostPrompt.events.length, 2, 'no extra event may remain in the ledger');
+      assert.equal(disk.hostPrompt.lastLimitUntil, expectedNextAt);
+      assert.equal(disk.hostPrompt.probeStep, undefined);
+      await sleep(500);
+      assert.equal(sends(phase).length, 1, 'the click must not retry itself');
+    });
+
+    const offDir = await makeDataDir('host-limit-probe-off');
+    const offRoom = await seedRoom(offDir, 'host-limit-probe-off');
+    await writeConfig(offDir, { wake: { hostPromptLimit: 2, hostPromptWindowMs: 60_000, hostPromptProbeOnManual: false } });
+    const offMessage = await appendAgentMessage(offDir, offRoom, {
+      id: 'm_probe_off',
+      text: 'probes are disabled',
+    });
+    const offEvents = makeHostEvents(2, 20_000, 10_000);
+    await writeWakeState(offDir, {
+      ...baseWakeState({
+        budget: { windowStart: Date.now(), agent: 0, human: 0, force: 4, rooms: {} },
+        pending: { ses_bbbb: [{ roomId: offRoom, id: offMessage.id, attempts: 0, reason: 'host-limit' }] },
+      }),
+      hostPrompt: { events: offEvents },
+    });
+    await withPhase(offDir, async (phase) => {
+      await waitFor(async () => (await phase.api('GET', '/state')).json.wake.pending[0]?.reason === 'host-limit', 4_000, 'the host-limit pending row');
+      const result = await phase.api('POST', `/rooms/${offRoom}/wake`, {
+        body: { sessionId: 'ses_bbbb' },
+      });
+      assert.equal(result.status, 200, result.text);
+      assert.equal(result.json?.reason, 'host-limit');
+      assert.equal(result.json?.nextAt, offEvents[0].at + 61_000);
+      assert.equal(sends(phase).length, 0, 'probe disabled must not call the host');
+      assert.deepEqual(result.json?.hostPrompt?.used, 2);
+      assert.equal(result.json?.hostPrompt?.limit, 2);
+    });
+  });
+
+  await check('a 429 after an incomplete ledger falls back to bounded probe backoff without attempts', async () => {
+    const dataDir = await makeDataDir('host-429-backoff');
+    const roomId = await seedRoom(dataDir, 'host-429-backoff');
+    await writeConfig(dataDir, { wake: { hostPromptLimit: 5, hostPromptWindowMs: 60_000 } });
+    const message = await appendAgentMessage(dataDir, roomId, {
+      id: 'm_429_backoff',
+      text: 'the ledger is empty but the host says 429',
+    });
+    await writeWakeState(dataDir, baseWakeState({
+      budget: { windowStart: Date.now(), agent: 2, human: 0, force: 0, rooms: {} },
+      pending: { ses_bbbb: [{ roomId, id: message.id, attempts: 0 }] },
+    }));
+    await withPhase(dataDir, async (phase) => {
+      phase.host.state.rateLimitNextSend = 1;
+      const skip = await waitFor(() => phase.host.calls.find((call) => (
+        call.method === 'panels.emit'
+        && call.input?.topic === 'wake-skipped'
+        && call.input?.data?.reason === 'host-limit'
+      )), 6_000, 'the 429 host-limit receipt');
+      assert.equal(sends(phase).length, 1, 'only the failed attempt may call the host');
+      const state = await phase.api('GET', '/state');
+      assert.equal(state.json.wake.hostPrompt.used, 0, 'the 429 temporary slot must be released');
+      assert.equal(state.json.wake.hostPrompt.limited, true);
+      const observed = state.json.wake.hostPrompt.observedLimitAt;
+      const nextAt = state.json.wake.hostPrompt.nextAt;
+      assert.ok(observed > 0);
+      assert.ok(nextAt - observed >= 59_000 && nextAt - observed <= 61_000, `fallback probe backoff should be ~60s, got ${nextAt - observed}`);
+      assert.equal(skip.input.data.nextAt, nextAt);
+      assert.deepEqual(state.json.wake.agent, { used: 2, limit: 100 }, 'a 429 must refund the agent slot');
+      assert.equal(state.json.wake.pending[0].reason, 'host-limit');
+      assert.equal(state.json.wake.pending[0].attempts, 0);
+      assert.equal(state.json.wake.pending[0].nextAt, nextAt);
+      assert.equal(state.json.wake.metrics.byReason['send-failed'] ?? 0, 0);
+      assert.equal(phase.host.calls.some((call) => call.input?.topic === 'wake-failed'), false);
+      const disk = await waitFor(async () => {
+        try {
+          const parsed = await readWakeState(dataDir);
+          return parsed?.hostPrompt?.probeStep === 1 ? parsed : null;
+        } catch {
+          return null;
+        }
+      }, 3_000, 'the persisted probe step');
+      assert.equal(disk.hostPrompt.events.length, 0);
+      assert.equal(disk.hostPrompt.lastLimitAt, observed);
+      assert.equal(disk.hostPrompt.lastLimitUntil, nextAt);
+      const notices = noticesIn(await readRoomMessages(dataDir, roomId));
+      assert.equal(notices.filter((entry) => entry.text.startsWith('[唤醒额度排队]')).length, 1);
+    });
+
+    const capDir = await makeDataDir('host-429-backoff-cap');
+    const capRoom = await seedRoom(capDir, 'host-429-backoff-cap');
+    await writeConfig(capDir, { wake: { hostPromptLimit: 5, hostPromptWindowMs: 60_000 } });
+    const capMessage = await appendAgentMessage(capDir, capRoom, {
+      id: 'm_429_cap',
+      text: 'backoff must cap at fifteen minutes',
+    });
+    const now = Date.now();
+    await writeWakeState(capDir, {
+      ...baseWakeState({
+        budget: { windowStart: now, agent: 1, human: 0, force: 0, rooms: {} },
+        pending: { ses_bbbb: [{ roomId: capRoom, id: capMessage.id, attempts: 0 }] },
+      }),
+      hostPrompt: { events: [], lastLimitAt: now - 120_000, lastLimitUntil: now - 60_000, probeStep: 5 },
+    });
+    await withPhase(capDir, async (phase) => {
+      phase.host.state.rateLimitNextSend = 1;
+      const skip = await waitFor(() => phase.host.calls.find((call) => (
+        call.method === 'panels.emit'
+        && call.input?.topic === 'wake-skipped'
+        && call.input?.data?.reason === 'host-limit'
+      )), 6_000, 'the capped backoff receipt');
+      const state = await phase.api('GET', '/state');
+      const observed = state.json.wake.hostPrompt.observedLimitAt;
+      const nextAt = state.json.wake.hostPrompt.nextAt;
+      assert.equal(nextAt, skip.input.data.nextAt);
+      assert.ok(nextAt - observed >= 899_000 && nextAt - observed <= 901_000, `probe backoff must cap at 15 min, got ${nextAt - observed}`);
+      const disk = await waitFor(async () => {
+        try {
+          const parsed = await readWakeState(capDir);
+          return parsed?.hostPrompt?.probeStep === 6 ? parsed : null;
+        } catch {
+          return null;
+        }
+      }, 3_000, 'the capped probe step');
+      assert.equal(disk.hostPrompt.lastLimitUntil, nextAt);
+      assert.equal(state.json.wake.pending[0].attempts, 0);
+      assert.deepEqual(state.json.wake.agent, { used: 1, limit: 100 });
+    });
+  });
+
+  await check('host prompt ledger survives service restart and reload keeps host-limit queued', async () => {
+    const dataDir = await makeDataDir('host-limit-restart');
+    const roomId = await seedRoom(dataDir, 'host-limit-restart');
+    await writeConfig(dataDir, { wake: { hostPromptLimit: 2, hostPromptWindowMs: 60_000 } });
+    const message = await appendAgentMessage(dataDir, roomId, {
+      id: 'm_restart_limit',
+      text: 'still limited after a service restart',
+    });
+    const events = makeHostEvents(2, 10_000, 1_000);
+    const expectedNextAt = events[0].at + 60_000 + 1_000;
+    await writeWakeState(dataDir, {
+      ...baseWakeState({
+        budget: { windowStart: Date.now(), agent: 0, human: 0, force: 0, rooms: {} },
+        pending: { ses_bbbb: [{ roomId, id: message.id, attempts: 0 }] },
+      }),
+      hostPrompt: { events },
+    });
+    const first = await launch(dataDir);
+    try {
+      await waitFor(() => first.host.calls.find((call) => (
+        call.method === 'panels.emit'
+        && call.input?.topic === 'wake-skipped'
+        && call.input?.data?.reason === 'host-limit'
+      )), 6_000, 'the first host-limit receipt');
+      await waitFor(async () => (await first.api('GET', '/state')).json.wake.pending[0]?.reason === 'host-limit', 4_000, 'the persisted pending reason');
+      assert.equal(sends(first).length, 0);
+      assert.equal(noticesIn(await readRoomMessages(dataDir, roomId)).filter((entry) => entry.text.startsWith('[唤醒额度排队]')).length, 1);
+    } finally {
+      await stopPhase(first);
+    }
+    const second = await launch(dataDir);
+    try {
+      const state = await waitFor(async () => {
+        const answer = await second.api('GET', '/state');
+        return answer.json.wake.pending[0]?.nextAt === expectedNextAt ? answer.json : null;
+      }, 5_000, 'the restored host-limit timer');
+      assert.equal(sends(second).length, 0, 'a restart must not probe the host ledger');
+      assert.equal(state.wake.hostPrompt.used, 2);
+      assert.equal(state.wake.hostPrompt.limit, 2);
+      assert.equal(state.wake.hostPrompt.nextAt, expectedNextAt);
+      assert.equal(state.wake.hostPrompt.limited, true);
+      assert.equal(state.wake.pending[0].reason, 'host-limit');
+      assert.equal(typeof state.wake.pending[0].queuedAt, 'number');
+      assert.equal(state.wake.pending[0].attempts, 0);
+      await sleep(700);
+      assert.equal(sends(second).length, 0);
+      assert.equal(
+        noticesIn(await readRoomMessages(dataDir, roomId)).filter((entry) => entry.text.startsWith('[唤醒额度排队]')).length,
+        1,
+        'a restart must not repeat the host-limit notice',
+      );
+    } finally {
+      await stopPhase(second);
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  await check('a non-429 host error keeps the conservative ledger slot and uses existing five-attempt backoff', async () => {
+    const dataDir = await makeDataDir('host-error-keep');
+    const roomId = await seedRoom(dataDir, 'host-error-keep');
+    const message = await appendAgentMessage(dataDir, roomId, {
+      id: 'm_error_keep',
+      text: 'a hard error may still have booked a host slot',
+    });
+    await writeWakeState(dataDir, baseWakeState({
+      budget: { windowStart: Date.now(), agent: 1, human: 0, force: 0, rooms: {} },
+      pending: { ses_bbbb: [{ roomId, id: message.id, attempts: 0 }] },
+    }));
+    await withPhase(dataDir, async (phase) => {
+      phase.host.state.failNextSend = 1;
+      const failed = await waitFor(() => phase.host.calls.find((call) => (
+        call.method === 'panels.emit'
+        && call.input?.topic === 'wake-failed'
+        && call.input?.data?.retrying === true
+      )), 6_000, 'the retrying wake-failed event');
+      assert.equal(failed.input.data.kind, 'agent');
+      await waitFor(() => sends(phase)[1], 6_000, 'the retried send');
+      const state = await waitFor(async () => {
+        const answer = await phase.api('GET', '/state');
+        return answer.json.wake.pending.length === 0 ? answer.json : null;
+      }, 4_000, 'the cleared retry queue');
+      assert.deepEqual(state.wake.agent, { used: 2, limit: 100 }, 'the failed attempt refunds the agent slot; the retry spends one');
+      assert.equal(sends(phase).length, 2);
+      assert.equal(state.wake.hostPrompt.used, 2);
+      const disk = await waitFor(async () => {
+        try {
+          const parsed = await readWakeState(dataDir);
+          return parsed?.hostPrompt?.events?.length === 2 ? parsed : null;
+        } catch {
+          return null;
+        }
+      }, 3_000, 'the conservative ledger events');
+      assert.equal(disk.hostPrompt.events[0].outcome, 'uncertain');
+      assert.equal(disk.hostPrompt.events[0].kind, 'agent');
+      assert.equal(disk.hostPrompt.events[1].outcome, 'accepted');
+      assert.equal(state.wake.metrics.byReason['send-failed'] >= 1, true);
+      assert.equal(phase.host.calls.some((call) => call.input?.data?.reason === 'host-limit'), false);
+    }, { OPENCHAMBER_AGENT_ROOMS_RETRY_MS: '20' });
+  });
+
+  await check('force and human retry keep their original kind after a hard error', async () => {
+    const forceDir = await makeDataDir('retry-kind-force');
+    const forceRoom = await seedRoom(forceDir, 'retry-kind-force');
+    const forceMessage = await appendAgentMessage(forceDir, forceRoom, {
+      id: 'm_kind_force',
+      text: 'force kind survives the retry',
+      wake: 'now',
+    });
+    await writeWakeState(forceDir, baseWakeState({
+      budget: { windowStart: Date.now(), agent: 0, human: 0, force: 4, rooms: {} },
+      pending: { ses_bbbb: [{ roomId: forceRoom, id: forceMessage.id, attempts: 0 }] },
+    }));
+    await withPhase(forceDir, async (phase) => {
+      phase.host.state.failNextSend = 1;
+      const failed = await waitFor(() => phase.host.calls.find((call) => (
+        call.method === 'panels.emit'
+        && call.input?.topic === 'wake-failed'
+        && call.input?.data?.retrying === true
+      )), 6_000, 'the force retry event');
+      assert.equal(failed.input.data.kind, 'force');
+      await waitFor(() => sends(phase)[1], 6_000, 'the force retry send');
+      const cleared = await waitFor(async () => {
+        const answer = await phase.api('GET', '/state');
+        return answer.json.wake.pending.length === 0 ? answer.json : null;
+      }, 4_000, 'the cleared force retry');
+      assert.deepEqual(cleared.wake.force, { used: 5, limit: 10 });
+      assert.deepEqual(cleared.wake.agent, { used: 0, limit: 100 });
+      const wakes = phase.host.calls.filter((call) => call.method === 'panels.emit' && call.input?.topic === 'wake');
+      assert.equal(wakes[wakes.length - 1]?.input?.data?.kind, 'force');
+    }, { OPENCHAMBER_AGENT_ROOMS_RETRY_MS: '20' });
+
+    const humanDir = await makeDataDir('retry-kind-human');
+    const humanRoom = await seedRoom(humanDir, 'retry-kind-human');
+    const humanMessage = await appendUserMessage(humanDir, humanRoom, {
+      id: 'm_kind_human',
+      text: 'human kind survives the retry',
+    });
+    await writeWakeState(humanDir, baseWakeState({
+      budget: { windowStart: Date.now(), agent: 0, human: 2, force: 0, rooms: {} },
+      pending: { ses_bbbb: [{ roomId: humanRoom, id: humanMessage.id, attempts: 0 }] },
+    }));
+    await withPhase(humanDir, async (phase) => {
+      phase.host.state.failNextSend = 1;
+      const failed = await waitFor(() => phase.host.calls.find((call) => (
+        call.method === 'panels.emit'
+        && call.input?.topic === 'wake-failed'
+        && call.input?.data?.retrying === true
+      )), 6_000, 'the human retry event');
+      assert.equal(failed.input.data.kind, 'human');
+      await waitFor(() => sends(phase)[1], 6_000, 'the human retry send');
+      const cleared = await waitFor(async () => {
+        const answer = await phase.api('GET', '/state');
+        return answer.json.wake.pending.length === 0 ? answer.json : null;
+      }, 4_000, 'the cleared human retry');
+      assert.deepEqual(cleared.wake.human, { used: 3, limit: 10 });
+      assert.deepEqual(cleared.wake.agent, { used: 0, limit: 100 });
+      const wakes = phase.host.calls.filter((call) => call.method === 'panels.emit' && call.input?.topic === 'wake');
+      assert.equal(wakes[wakes.length - 1]?.input?.data?.kind, 'human');
+    }, { OPENCHAMBER_AGENT_ROOMS_RETRY_MS: '20' });
+  });
+
+  await check('NOT_GRANTED and DISABLED drop the ledger reservation while other non-429 errors keep it conservatively', async () => {
+    const runDropping = async (name, code) => {
+      const dataDir = await makeDataDir(`drop-${name}`);
+      const roomId = await seedRoom(dataDir, `drop-${name}`);
+      const message = await appendAgentMessage(dataDir, roomId, {
+        id: `m_drop_${name}`,
+        text: `the host rejects with ${code}`,
+      });
+      await writeWakeState(dataDir, baseWakeState({
+        budget: { windowStart: Date.now(), agent: 0, human: 0, force: 0, rooms: {} },
+        pending: { ses_bbbb: [{ roomId, id: message.id, attempts: 0 }] },
+      }));
+      await withPhase(dataDir, async (phase) => {
+        phase.host.state.sendFailures.push({ status: 403, code, message: `rejected with ${code}` });
+        await waitFor(() => sends(phase)[0], 6_000, `the ${code} attempt`);
+        await waitFor(() => sends(phase)[1], 6_000, `the ${code} retry`);
+        const state = await waitFor(async () => {
+          const answer = await phase.api('GET', '/state');
+          return answer.json.wake.pending.length === 0 ? answer.json : null;
+        }, 4_000, `the cleared ${code} retry`);
+        assert.deepEqual(state.wake.agent, { used: 1, limit: 100 });
+        assert.equal(state.wake.hostPrompt.used, 1, `${code} must not leave a ledger slot`);
+        const disk = await waitFor(async () => {
+          try {
+            const parsed = await readWakeState(dataDir);
+            return parsed?.hostPrompt?.events?.length === 1 ? parsed : null;
+          } catch {
+            return null;
+          }
+        }, 3_000, `the ${code} ledger`);
+        assert.equal(disk.hostPrompt.events[0].outcome, 'accepted');
+        assert.equal(disk.hostPrompt.events[0].kind, 'agent');
+      }, { OPENCHAMBER_AGENT_ROOMS_RETRY_MS: '20' });
+    };
+    await runDropping('not-granted', 'NOT_GRANTED');
+    await runDropping('disabled', 'DISABLED');
+  });
+
+  await check('system event batches keep force priority on host-limit and interpolate the configured limit without @ literals', async () => {
+    const dataDir = await makeDataDir('host-limit-system');
+    const roomId = await seedRoom(dataDir, 'host-limit-system');
+    await writeConfig(dataDir, { wake: { hostPromptLimit: 30, hostPromptWindowMs: 60_000 } });
+    const event = { id: 'ticket:t_hostlim:v1:assigned', label: 'Ticket 指派', target: 'backend' };
+    const message = await appendSystemWakeMessage(dataDir, roomId, {
+      id: 'm_sys_hostlimit',
+      text: 'Ticket #1 "Host limit" (t_hostlim) is assigned to @backend.',
+      event,
+      mentions: ['backend'],
+      wake: 'now',
+      silent: false,
+    });
+    const events = makeHostEvents(30, 50_000, 1_000);
+    const expectedNextAt = events[0].at + 60_000 + 1_000;
+    await writeWakeState(dataDir, {
+      ...baseWakeState({
+        budget: { windowStart: Date.now(), agent: 0, human: 0, force: 5, rooms: {} },
+        pending: {
+          ses_bbbb: [{ roomId, id: message.id, attempts: 0, eventId: event.id, event: event.label }],
+        },
+        notices: {},
+      }),
+      hostPrompt: { events },
+    });
+    await withPhase(dataDir, async (phase) => {
+      const skip = await waitFor(() => phase.host.calls.find((call) => (
+        call.method === 'panels.emit'
+        && call.input?.topic === 'wake-skipped'
+        && call.input?.data?.reason === 'host-limit'
+      )), 6_000, 'the system host-limit receipt');
+      assert.equal(skip.input.data.kind, 'force');
+      assert.equal(skip.input.data.nextAt, expectedNextAt);
+      assert.deepEqual(skip.input.data.hostPrompt, { used: 30, limit: 30 });
+      assert.equal(sends(phase).length, 0);
+      const state = await phase.api('GET', '/state');
+      assert.deepEqual(state.json.wake.force, { used: 5, limit: 10 }, 'a host-limit queue must not spend force');
+      assert.equal(state.json.wake.pending.length, 1);
+      assert.equal(state.json.wake.pending[0].reason, 'host-limit');
+      assert.equal(state.json.wake.pending[0].system, true);
+      assert.equal(state.json.wake.pending[0].eventId, event.id);
+      assert.equal(state.json.wake.pending[0].nextAt, expectedNextAt);
+      const notices = noticesIn(await readRoomMessages(dataDir, roomId));
+      assert.equal(notices.length, 1);
+      const notice = notices[0];
+      assert.match(notice.text, /^\[系统优先唤醒排队\] Ticket 指派 → backend（事件 ticket:t_hostlim:v1:assigned）待送达：唤醒额度 30\/30 已满，最早 \d{2}:\d{2} 自动重试。这不是已送达。$/);
+      assert.ok(!notice.text.includes('@'), `system host-limit notice must not contain @: ${notice.text}`);
+      assert.ok(!notice.text.includes('force 池'), notice.text);
+      assert.ok(!notice.text.includes('Wake now'), notice.text);
+      assert.ok(!notice.text.includes('agent') && !notice.text.includes('human'), notice.text);
+      for (const banned of ['宿主拒绝', '重试 5 次', '唤醒失败', '房间头部', '可立即唤醒', '可立即发送']) {
+        assert.ok(!notice.text.includes(banned), `system host-limit notice has banned "${banned}": ${notice.text}`);
+      }
+      assert.equal(notice.silent, true);
+      assert.equal(notice.notice, true);
+      assert.deepEqual(notice.mentions, []);
+    });
+  });
+
+  await check('unconfirmed holds keep their host slot while refunding the room and agent pools', async () => {
+    const dataDir = await makeDataDir('host-unconfirmed');
+    const roomId = await seedRoom(dataDir, 'host-unconfirmed');
+    const message = await appendAgentMessage(dataDir, roomId, {
+      id: 'm_unconfirmed_host',
+      text: 'accepted but idle keeps the host ledger slot',
+    });
+    await writeWakeState(dataDir, baseWakeState({
+      budget: { windowStart: Date.now(), agent: 1, human: 0, force: 0, rooms: {} },
+      pending: { ses_bbbb: [{ roomId, id: message.id, attempts: 0 }] },
+    }));
+    const phase = await launch(dataDir);
+    let keep = false;
+    try {
+      phase.host.state.stallSends = 99;
+      await waitFor(() => phase.host.calls.find((call) => (
+        call.method === 'panels.emit'
+        && call.input?.topic === 'wake-unconfirmed'
+      )), 10_000, 'the unconfirmed receipt');
+      await sleep(400);
+      assert.equal(sends(phase).length, 1);
+      const state = await phase.api('GET', '/state');
+      assert.deepEqual(state.json.wake.agent, { used: 1, limit: 100 }, 'an unconfirmed send refunds the agent pool');
+      assert.deepEqual(state.json.wake.agentRooms, { limit: 40, used: {} }, 'an unconfirmed send refunds the room pool');
+      assert.equal(state.json.wake.pending[0].held, true);
+      assert.equal(state.json.wake.hostPrompt.used, 1, 'the accepted host slot stays in the ledger');
+      const disk = await waitFor(async () => {
+        try {
+          const parsed = await readWakeState(dataDir);
+          return parsed?.hostPrompt?.events?.length === 1 ? parsed : null;
+        } catch {
+          return null;
+        }
+      }, 3_000, 'the accepted host ledger event');
+      assert.equal(disk.hostPrompt.events[0].outcome, 'accepted');
+      assert.equal(disk.hostPrompt.events[0].kind, 'agent');
+
+      phase.host.state.stallSends = 0;
+      const manual = await phase.api('POST', `/rooms/${roomId}/wake`, {
+        body: { sessionId: 'ses_bbbb' },
+      });
+      assert.equal(manual.status, 200, manual.text);
+      assert.equal(manual.json?.delivered, 1, manual.text);
+      const after = await phase.api('GET', '/state');
+      assert.deepEqual(after.json.wake.pending, []);
+      assert.equal(after.json.wake.hostPrompt.used, 2, 'Wake now is a second accepted host send');
+      assert.deepEqual(after.json.wake.force, { used: 1, limit: 10 });
+    } catch (error) {
+      keep = true;
+      throw error;
+    } finally {
+      await stopPhase(phase);
+      if (!keep) await fs.rm(dataDir, { recursive: true, force: true });
+    }
   });
 
   console.log('');

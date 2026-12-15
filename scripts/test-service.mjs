@@ -876,7 +876,12 @@ const main = async () => {
           hostPromptWindowMs: 3_600_000,
           quotaWarnPercent: 80,
         });
-        assert.deepEqual(wake.hostPrompt, { events: [] });
+        // Every dummy-host send fails without a NOT_GRANTED/DISABLED code, so
+        // the T2 ledger conservatively keeps three uncertain slots.
+        assert.equal(Array.isArray(wake.hostPrompt?.events), true, 'hostPrompt.events is not an array');
+        assert.equal(wake.hostPrompt.events.length, 3, 'three failed sends must keep three uncertain host slots');
+        assert.deepEqual(wake.hostPrompt.events.map((event) => event.outcome), ['uncertain', 'uncertain', 'uncertain']);
+        assert.deepEqual(wake.hostPrompt.events.map((event) => event.kind).sort(), ['agent', 'force', 'human']);
         assert.deepEqual(wake.quotaNotices, {});
         assert.ok(wake.cursors && typeof wake.cursors === 'object', 'wake-state.json has no cursors object');
         assert.ok(Number.isFinite(wake.skipped), 'wake-state.json skipped is not a number');
