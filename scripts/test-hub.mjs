@@ -373,6 +373,9 @@ const main = async () => {
       assert.match(html, /notice-label/);
       assert.match(html, /quota-signal/);
       assert.match(html, /leader-signal/);
+      assert.match(html, /room-quota-guidance/);
+      assert.match(html, /最早/);
+      assert.match(html, /非紧急等待自动重试/);
     });
 
     await check('one-time registration creates a node secret', async () => {
@@ -403,8 +406,8 @@ const main = async () => {
         ...quotaOk,
         level: 'warn',
         overallLevel: 'warn',
-        room: { agent: { used: 32, limit: 40 }, queued: { mentions: 1, nextAt: 1200, hostLimited: false } },
-        queued: { mentions: 1, nextAt: 1200, hostLimited: false },
+        room: { agent: { used: 32, limit: 40 }, queued: { mentions: 1, nextAt: 1200, hostLimited: false, reason: 'room-budget' } },
+        queued: { mentions: 1, nextAt: 1200, hostLimited: false, reason: 'room-budget' },
       };
       const room = {
         roomId: 'r_test',
@@ -474,6 +477,8 @@ const main = async () => {
       assert.equal(rooms.data.rooms[0].messageCount, 2);
       assert.equal(rooms.data.rooms[0].quota.level, 'warn');
       assert.equal(rooms.data.rooms[0].quota.room.queued.mentions, 1);
+      assert.equal(rooms.data.rooms[0].quota.room.queued.reason, 'room-budget');
+      assert.equal(rooms.data.rooms[0].quota.queued.reason, 'room-budget');
       assert.equal(rooms.data.rooms[0].leaderStatus.kind, 'done');
       assert.equal(rooms.data.rooms[0].leaderStatus.label, '完成');
       assert.equal(rooms.data.rooms[0].lastMessage.notice, true);
@@ -574,6 +579,15 @@ const main = async () => {
         room: { ...legacyRoom('r_bad'), quota: { ...quotaOk, level: 'almost-full' } },
       });
       assert.equal(badQuotaShape.status, 400, badQuotaShape.text);
+      const badQuotaReason = await syncOne('bad-quota-reason', 21, {
+        type: 'room.upsert',
+        room: {
+          ...legacyRoom('r_bad'),
+          quota: { ...quotaOk, queued: { ...quotaOk.queued, reason: 'free text secret' } },
+        },
+      });
+      assert.equal(badQuotaReason.status, 400, badQuotaReason.text);
+      assert.match(String(badQuotaReason.data?.error), /quota summary is invalid/i);
 
       const badLeaderExtra = await syncOne('bad-leader-extra', 22, {
         type: 'room.upsert',

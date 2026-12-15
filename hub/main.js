@@ -566,6 +566,12 @@ function isAuthorView(value) {
 function isQuotaLevel(value) {
   return value === "ok" || value === "warn" || value === "full" || value === "host-limit";
 }
+function isRoomQuotaQueueReason(value) {
+  return value === "host-limit" || value === "room-budget" || value === "pool-budget" || value === "recipient-limit" || value === "send-failed";
+}
+function isOptionalQueueReason(value) {
+  return value === void 0 || value === null || isRoomQuotaQueueReason(value);
+}
 function isFiniteNonNegative(value) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
@@ -584,14 +590,14 @@ function isRoomQuotaSummary(value) {
   const pools = value.pools;
   if (!isRecord(pools) || !isQuotaPool(pools.agent) || !isQuotaPool(pools.human) || !isQuotaPool(pools.force) || !isQuotaPool(pools.total)) return false;
   const room = value.room;
-  if (!isRecord(room) || !isQuotaPool(room.agent) || !isRecord(room.queued) || !isFiniteNonNegative(room.queued.mentions) || !isNullableFinite(room.queued.nextAt) || typeof room.queued.hostLimited !== "boolean") return false;
+  if (!isRecord(room) || !isQuotaPool(room.agent) || !isRecord(room.queued) || !isFiniteNonNegative(room.queued.mentions) || !isNullableFinite(room.queued.nextAt) || typeof room.queued.hostLimited !== "boolean" || !isOptionalQueueReason(room.queued.reason)) return false;
   const queued = value.queued;
-  if (!isRecord(queued) || !isFiniteNonNegative(queued.mentions) || !isNullableFinite(queued.nextAt) || typeof queued.hostLimited !== "boolean") return false;
+  if (!isRecord(queued) || !isFiniteNonNegative(queued.mentions) || !isNullableFinite(queued.nextAt) || typeof queued.hostLimited !== "boolean" || !isOptionalQueueReason(queued.reason)) return false;
   const allowedTop = /* @__PURE__ */ new Set(["asOf", "warnPercent", "level", "overallLevel", "hostPrompt", "pools", "room", "queued"]);
   if (!Object.keys(value).every((key) => allowedTop.has(key))) return false;
   const allowedHost = /* @__PURE__ */ new Set(["used", "limit", "windowMs", "nextAt", "resetAt", "limited"]);
   if (!Object.keys(host2).every((key) => allowedHost.has(key))) return false;
-  const allowedQueued = /* @__PURE__ */ new Set(["mentions", "nextAt", "hostLimited"]);
+  const allowedQueued = /* @__PURE__ */ new Set(["mentions", "nextAt", "hostLimited", "reason"]);
   if (!Object.keys(queued).every((key) => allowedQueued.has(key))) return false;
   if (!Object.keys(room.queued).every((key) => allowedQueued.has(key))) return false;
   if (!Object.keys(pools).every((key) => key === "agent" || key === "human" || key === "force" || key === "total")) return false;

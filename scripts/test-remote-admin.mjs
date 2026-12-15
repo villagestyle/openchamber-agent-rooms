@@ -110,8 +110,8 @@ const quota = {
     force: { used: 0, limit: 10 },
     total: { used: 0, limit: 120 },
   },
-  room: { agent: { used: 32, limit: 40 }, queued: { mentions: 1, nextAt: now + 30_000, hostLimited: false } },
-  queued: { mentions: 1, nextAt: now + 30_000, hostLimited: false },
+  room: { agent: { used: 32, limit: 40 }, queued: { mentions: 1, nextAt: now + 30_000, hostLimited: false, reason: 'room-budget' } },
+  queued: { mentions: 1, nextAt: now + 30_000, hostLimited: false, reason: 'room-budget' },
 };
 const leaderStatus = { handle: 'builder', state: 'reported', kind: 'done', label: '完成', at: now };
 const noticeMessage = {
@@ -477,6 +477,7 @@ const main = async () => {
       assert.equal(rooms.data.rooms[0].roomId, ROOM_ID);
       assert.equal(rooms.data.rooms[0].quota.level, 'warn');
       assert.equal(rooms.data.rooms[0].quota.room.queued.mentions, 1);
+      assert.equal(rooms.data.rooms[0].quota.room.queued.reason, 'room-budget');
       assert.equal(rooms.data.rooms[0].leaderStatus.kind, 'done');
       assert.equal(rooms.data.rooms[0].lastMessage.notice, true);
       const detail = await api('GET', `/hub/admin/rooms/${NODE_ID}/${ROOM_ID}?limit=50`);

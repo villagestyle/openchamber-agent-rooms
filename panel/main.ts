@@ -2,8 +2,11 @@ import { connectHost, type GuestSessionRecord } from '@openchamber/sdk';
 import { applyHostReady } from '@openchamber/sdk/ui';
 import {
   HOST_LIMIT_SETTLE_NEXT,
+  QUOTA_GUIDANCE_TEXT,
   aggregateWakeEntries,
+  earliestQuotaRetryAt,
   findLatestStatusLine,
+  formatClock,
   hostLimitBannerText,
   hostLimitReasonText,
   hostLimitSettleText,
@@ -11,6 +14,7 @@ import {
   quotaAriaLabel,
   quotaDetailModel,
   quotaLevel,
+  quotaQueueReasonLabel,
   quotaWarnPercent,
   resolveMemberStatus,
   wakeBannerText,
@@ -151,6 +155,7 @@ type RemoteNode = {
 };
 type RemoteMember = { handle: string; joinedAt: number; runtime: string; runtimeAt?: number };
 type RemoteQuotaLevel = 'ok' | 'warn' | 'full' | 'host-limit';
+type RemoteQuotaQueueReason = 'host-limit' | 'room-budget' | 'pool-budget';
 type RemoteQuotaPool = { used: number; limit: number };
 type RemoteQuotaSummary = {
   asOf: number;
@@ -159,8 +164,8 @@ type RemoteQuotaSummary = {
   overallLevel: RemoteQuotaLevel;
   hostPrompt: { used: number; limit: number; windowMs: number; nextAt: number | null; resetAt: number | null; limited: boolean };
   pools: { agent: RemoteQuotaPool; human: RemoteQuotaPool; force: RemoteQuotaPool; total: RemoteQuotaPool };
-  room: { agent: RemoteQuotaPool; queued: { mentions: number; nextAt: number | null; hostLimited: boolean } };
-  queued: { mentions: number; nextAt: number | null; hostLimited: boolean };
+  room: { agent: RemoteQuotaPool; queued: { mentions: number; nextAt: number | null; hostLimited: boolean; reason?: RemoteQuotaQueueReason | null } };
+  queued: { mentions: number; nextAt: number | null; hostLimited: boolean; reason?: RemoteQuotaQueueReason | null };
 };
 type RemoteLeaderStatus = {
   handle: string;
@@ -438,6 +443,7 @@ const remoteBackBtn = $<HTMLButtonElement>('#remote-back');
 const remoteRoomNameEl = $<HTMLSpanElement>('#remote-room-name');
 const remoteRoomMetaEl = $<HTMLSpanElement>('#remote-room-meta');
 const remoteRoomSignalsEl = $<HTMLDivElement>('#remote-room-signals');
+const remoteQuotaGuidanceEl = $<HTMLParagraphElement>('#remote-quota-guidance');
 const remoteRoomRefreshBtn = $<HTMLButtonElement>('#remote-room-refresh');
 const remoteRoomPurgeBtn = $<HTMLButtonElement>('#remote-room-purge');
 const remoteReceiptEl = $<HTMLDivElement>('#remote-receipt');
@@ -6488,32 +6494,44 @@ function remoteSignalChip(label: string, text: string, tone: string): HTMLSpanEl
 function renderRemoteSignals(room: RemoteRoom): void {
   const nodes: HTMLElement[] = [];
   const quota = room.quota;
+  let quotaState = 'unknown';
   if (quota && typeof quota === 'object') {
     const roomQueued = Number(quota.room?.queued?.mentions) || 0;
     const totalQueued = Number(quota.queued?.mentions) || 0;
+    const queuedCount = roomQueued || totalQueued;
     let state = 'ok';
     if (quota.hostPrompt?.limited || quota.overallLevel === 'host-limit' || quota.level === 'host-limit') state = 'host-limit';
     else if (quota.level === 'full' || quota.overallLevel === 'full') state = 'full';
-    else if (roomQueued > 0 || totalQueued > 0) state = 'queued';
+    else if (queuedCount > 0) state = 'queued';
     else if (quota.level === 'warn' || quota.overallLevel === 'warn') state = 'warn';
+    quotaState = state;
     const tone = state === 'ok' ? 'ok' : state === 'full' || state === 'host-limit' ? 'error' : 'warn';
     const stateLabel = state === 'ok' ? '正常'
       : state === 'warn' ? '预警'
         : state === 'full' ? '已满'
           : state === 'host-limit' ? '唤醒额度已满（限流）'
-            : `${roomQueued || totalQueued} 条排队`;
+            : `${queuedCount} 条排队`;
     const host = quota.hostPrompt;
     const roomAgent = quota.room?.agent;
     const agent = quota.pools?.agent;
     const detail = `宿主 ${Number(host?.used) || 0}/${Number(host?.limit) || 0}`
       + ` · 本房 ${Number(roomAgent?.used) || 0}/${Number(roomAgent?.limit) || 0}`
       + ` · 全局 agent ${Number(agent?.used) || 0}/${Number(agent?.limit) || 0}`
-      + ((roomQueued || totalQueued) ? ` · 排队 ${roomQueued || totalQueued}` : '');
-    const chip = remoteSignalChip('唤醒额度', `${stateLabel} · ${detail}`, tone);
+      + (queuedCount ? ` · 排队 ${queuedCount}` : '');
+    const reason = quota.room?.queued?.reason ?? quota.queued?.reason ?? null;
+    const reasonLabel = quotaQueueReasonLabel(reason);
+    const retryAt = earliestQuotaRetryAt(quota);
+    const needsRetry = state === 'queued' || state === 'host-limit' || queuedCount > 0;
+    const retryText = retryAt ? `最早 ${formatClock(retryAt)} 自动重试`
+      : needsRetry ? '自动重试时间未同步' : '';
+    const parts = [stateLabel, detail];
+    if (queuedCount > 0) parts.push(reasonLabel ? `原因 ${reasonLabel}` : '排队原因未同步');
+    if (retryText) parts.push(retryText);
+    const chip = remoteSignalChip('唤醒额度', parts.join(' · '), tone);
     chip.classList.add('quota-signal');
     chip.dataset.signal = 'quota';
     chip.dataset.state = state;
-    chip.title = '只读唤醒额度摘要，来自所属机器同步';
+    chip.title = `只读唤醒额度摘要，来自所属机器同步${retryText ? ` · ${retryText}` : ''}`;
     nodes.push(chip);
   } else {
     const chip = remoteSignalChip('唤醒额度', '未同步', 'neutral');
@@ -6523,6 +6541,11 @@ function renderRemoteSignals(room: RemoteRoom): void {
     chip.title = '该机器尚未同步唤醒额度摘要（旧节点或同步暂停）';
     nodes.push(chip);
   }
+  const showGuidance = quotaState === 'warn' || quotaState === 'full'
+    || quotaState === 'host-limit' || quotaState === 'queued';
+  remoteQuotaGuidanceEl.textContent = showGuidance ? QUOTA_GUIDANCE_TEXT : '';
+  remoteQuotaGuidanceEl.dataset.state = quotaState;
+  remoteQuotaGuidanceEl.classList.toggle('hidden', !showGuidance);
   const leader = room.leaderStatus && typeof room.leaderStatus === 'object'
     ? room.leaderStatus
     : (room.leadHandle ? { handle: room.leadHandle, state: 'unknown', kind: 'unknown', label: '', at: null } : null);

@@ -601,6 +601,12 @@ function isCommandInput(value) {
 function isQuotaLevel(value) {
   return value === "ok" || value === "warn" || value === "full" || value === "host-limit";
 }
+function isRoomQuotaQueueReason(value) {
+  return value === "host-limit" || value === "room-budget" || value === "pool-budget" || value === "recipient-limit" || value === "send-failed";
+}
+function isOptionalQueueReason(value) {
+  return value === void 0 || value === null || isRoomQuotaQueueReason(value);
+}
 function isFiniteNonNegative(value) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
 }
@@ -619,14 +625,14 @@ function isRoomQuotaSummary(value) {
   const pools = value.pools;
   if (!isRecord(pools) || !isQuotaPool(pools.agent) || !isQuotaPool(pools.human) || !isQuotaPool(pools.force) || !isQuotaPool(pools.total)) return false;
   const room = value.room;
-  if (!isRecord(room) || !isQuotaPool(room.agent) || !isRecord(room.queued) || !isFiniteNonNegative(room.queued.mentions) || !isNullableFinite(room.queued.nextAt) || typeof room.queued.hostLimited !== "boolean") return false;
+  if (!isRecord(room) || !isQuotaPool(room.agent) || !isRecord(room.queued) || !isFiniteNonNegative(room.queued.mentions) || !isNullableFinite(room.queued.nextAt) || typeof room.queued.hostLimited !== "boolean" || !isOptionalQueueReason(room.queued.reason)) return false;
   const queued = value.queued;
-  if (!isRecord(queued) || !isFiniteNonNegative(queued.mentions) || !isNullableFinite(queued.nextAt) || typeof queued.hostLimited !== "boolean") return false;
+  if (!isRecord(queued) || !isFiniteNonNegative(queued.mentions) || !isNullableFinite(queued.nextAt) || typeof queued.hostLimited !== "boolean" || !isOptionalQueueReason(queued.reason)) return false;
   const allowedTop = /* @__PURE__ */ new Set(["asOf", "warnPercent", "level", "overallLevel", "hostPrompt", "pools", "room", "queued"]);
   if (!Object.keys(value).every((key) => allowedTop.has(key))) return false;
   const allowedHost = /* @__PURE__ */ new Set(["used", "limit", "windowMs", "nextAt", "resetAt", "limited"]);
   if (!Object.keys(host2).every((key) => allowedHost.has(key))) return false;
-  const allowedQueued = /* @__PURE__ */ new Set(["mentions", "nextAt", "hostLimited"]);
+  const allowedQueued = /* @__PURE__ */ new Set(["mentions", "nextAt", "hostLimited", "reason"]);
   if (!Object.keys(queued).every((key) => allowedQueued.has(key))) return false;
   if (!Object.keys(room.queued).every((key) => allowedQueued.has(key))) return false;
   if (!Object.keys(pools).every((key) => key === "agent" || key === "human" || key === "force" || key === "total")) return false;
@@ -6199,6 +6205,17 @@ async function syncRoomRuntime(roomId) {
   }));
   return { roomId: room.id, members };
 }
+function sanitizedQueueReason(reasons) {
+  const list = Array.isArray(reasons) ? reasons : [];
+  if (list.includes("host-limit")) return "host-limit";
+  if (list.includes("room-budget")) return "room-budget";
+  if (list.includes("agent-budget") || list.includes("human-budget") || list.includes("force-budget")) {
+    return "pool-budget";
+  }
+  if (list.includes("recipient-limit")) return "recipient-limit";
+  if (list.includes("send-failed")) return "send-failed";
+  return null;
+}
 function sanitizedRoomQuota(roomId) {
   const snapshot = quotaSnapshotFor({ roomIds: [roomId], now: Date.now() });
   const entry = snapshot.rooms?.[roomId];
@@ -6206,6 +6223,7 @@ function sanitizedRoomQuota(roomId) {
   const roomQueued = entry?.queued ?? { mentions: 0, nextAt: null, reasons: [] };
   const pool = (value) => ({ used: value.used, limit: value.limit });
   const roomHostLimited = roomQueued.reasons.includes("host-limit") || entry?.level === "host-limit";
+  const queueReason = sanitizedQueueReason(roomQueued.reasons);
   return {
     asOf: snapshot.asOf,
     warnPercent: snapshot.warnPercent,
@@ -6230,13 +6248,15 @@ function sanitizedRoomQuota(roomId) {
       queued: {
         mentions: roomQueued.mentions,
         nextAt: roomQueued.nextAt,
-        hostLimited: roomHostLimited
+        hostLimited: roomHostLimited,
+        reason: queueReason
       }
     },
     queued: {
       mentions: snapshot.queued.mentions,
       nextAt: snapshot.queued.nextAt,
-      hostLimited: snapshot.queued.hostLimited
+      hostLimited: snapshot.queued.hostLimited,
+      reason: queueReason
     }
   };
 }

@@ -278,6 +278,8 @@ const main = async () => {
       assert.equal(typeof quota.room.queued.mentions, 'number');
       assert.ok(quota.room.queued.mentions >= 0);
       assert.equal(typeof quota.queued.mentions, 'number');
+      assert.equal(quota.room.queued.reason, null);
+      assert.equal(quota.queued.reason, null);
       assert.deepEqual(
         Object.keys(quota).sort(),
         ['asOf', 'hostPrompt', 'level', 'overallLevel', 'pools', 'queued', 'room', 'warnPercent'],
@@ -288,6 +290,10 @@ const main = async () => {
       }
       assert.ok(blob.includes('"leadHandle":"alpha"'));
       assert.equal(detail.data.room.leaderStatus, undefined, 'shareRuntime defaults off; leader status must not sync');
+      const consolePage = await request(hubBase, 'GET', '/');
+      assert.equal(consolePage.status, 200);
+      assert.match(consolePage.text, /room-quota-guidance/);
+      assert.match(consolePage.text, /非紧急等待自动重试/);
     });
 
     await check('session ids never leave the machine', async () => {

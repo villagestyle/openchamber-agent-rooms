@@ -472,10 +472,20 @@ GET  /v1/admin/...                      console: nodes, rooms, docs, commands
   「再试」 actions stay on the owning machine's panel.
 - Each shared room's snapshot carries a read-only wake-quota summary
   (`quota`) with only counts, times and state enums: host prompt window, global
-  agent/human/force/total pools, the room's agent pool and queued mentions. The
-  Hub console and remote panel render it in the room header as
-  ok / warn / full / host-limit / queued; it is never a control and cannot spend
-  or reset quota. Older nodes that do not send it (or a paused room) show
+  agent/human/force/total pools, the room's agent pool and queued mentions, plus
+  an optional sanitized queue-reason enum (`host-limit` / `room-budget` /
+  `pool-budget` / `recipient-limit` / `send-failed`; never free text, room
+  names or ids). The Hub console and remote panel render it in the room header
+  as ok / warn / full / host-limit / queued; when queued they show the reason
+  and the earliest auto-retry time (`最早 HH:MM 自动重试`, computed client-side
+  from the earliest `hostPrompt.nextAt` / queue `nextAt` candidate, in the
+  viewer's local time), with `自动重试时间未同步` when an old node sends no
+  candidate time. In warn/full/host-limit/queued states both surfaces also show
+  read-only direct-chat guidance (the T6 wording: urgent items can switch to a
+  direct chat with the owner; non-urgent items wait for automatic retry; the
+  room keeps ticket/doc records); it is hidden in the normal state and has no
+  buttons or write controls. The summary is never a control and cannot spend or
+  reset quota. Older nodes that do not send it (or a paused room) show
   `唤醒额度 未同步` instead.
 - Leader work-status (`leaderStatus`) follows #25 `状态：` line parsing over the
   room's messages for the leader handle, skipping notices. Only the parsed kind

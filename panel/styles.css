@@ -2744,6 +2744,18 @@ textarea::placeholder,
   display: none;
 }
 
+.remote-quota-guidance {
+  margin: 4px 0 0;
+  padding: 5px 8px;
+  border-left: 3px solid var(--oc-warning, #d69e2e);
+  border-radius: 6px;
+  background: color-mix(in oklab, var(--oc-warning, #d69e2e) 11%, transparent);
+  color: var(--oc-warning-text, var(--oc-warning, #b7791f));
+  font-size: 0.6875rem;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
 .remote-signal {
   display: inline-flex;
   flex-wrap: wrap;

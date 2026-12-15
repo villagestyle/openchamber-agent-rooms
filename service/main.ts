@@ -24,7 +24,7 @@ import {
 } from '../shared/approval-protocol.ts';
 import { startRemote } from './remote.ts';
 import { findLatestStatusLine } from '../panel/status.ts';
-import type { LeaderStatusKind, LeaderStatusView, RoomQuotaSummary } from '../shared/remote-protocol.ts';
+import type { LeaderStatusKind, LeaderStatusView, RoomQuotaQueueReason, RoomQuotaSummary } from '../shared/remote-protocol.ts';
 import {
   HubAdminError,
   hubAdminApprovalDetail,
@@ -5550,6 +5550,18 @@ async function syncRoomRuntime(roomId: string) {
   return { roomId: room.id, members };
 }
 
+function sanitizedQueueReason(reasons: string[] | undefined): RoomQuotaQueueReason | null {
+  const list = Array.isArray(reasons) ? reasons : [];
+  if (list.includes('host-limit')) return 'host-limit';
+  if (list.includes('room-budget')) return 'room-budget';
+  if (list.includes('agent-budget') || list.includes('human-budget') || list.includes('force-budget')) {
+    return 'pool-budget';
+  }
+  if (list.includes('recipient-limit')) return 'recipient-limit';
+  if (list.includes('send-failed')) return 'send-failed';
+  return null;
+}
+
 // Read-only wake-quota summary for one shared room. Built from the same
 // desensitized quotaSnapshotFor() the panel reads, then reduced again to the
 // wire allow-list: counts, times and state enums only.
@@ -5560,6 +5572,7 @@ function sanitizedRoomQuota(roomId: string): RoomQuotaSummary {
   const roomQueued = entry?.queued ?? { mentions: 0, nextAt: null, reasons: [] as string[] };
   const pool = (value: QuotaPool) => ({ used: value.used, limit: value.limit });
   const roomHostLimited = roomQueued.reasons.includes('host-limit') || entry?.level === 'host-limit';
+  const queueReason = sanitizedQueueReason(roomQueued.reasons);
   return {
     asOf: snapshot.asOf,
     warnPercent: snapshot.warnPercent,
@@ -5585,12 +5598,14 @@ function sanitizedRoomQuota(roomId: string): RoomQuotaSummary {
         mentions: roomQueued.mentions,
         nextAt: roomQueued.nextAt,
         hostLimited: roomHostLimited,
+        reason: queueReason,
       },
     },
     queued: {
       mentions: snapshot.queued.mentions,
       nextAt: snapshot.queued.nextAt,
       hostLimited: snapshot.queued.hostLimited,
+      reason: queueReason,
     },
   };
 }

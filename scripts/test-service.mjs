@@ -968,6 +968,8 @@ const main = async () => {
       assert.equal(q.room.agent.limit, 40);
       assert.equal(typeof q.queued.mentions, 'number');
       assert.equal(typeof q.room.queued.mentions, 'number');
+      assert.equal(q.queued.reason, null);
+      assert.equal(q.room.queued.reason, null);
       const quotaText = JSON.stringify(q);
       for (const forbidden of ['ses_', TOKEN, 'build-2', 'guidance', 'reasons', 'roomId']) {
         assert.equal(quotaText.includes(forbidden), false, `quota leaked ${forbidden}`);
@@ -1070,6 +1072,8 @@ const main = async () => {
         assert.equal(ok.json?.overallLevel, 'ok');
         assert.equal(ok.json?.hostPrompt?.used, 0);
         assert.equal(ok.json?.queued?.mentions, 0);
+        assert.equal(ok.json?.queued?.reason, null);
+        assert.equal(ok.json?.room?.queued?.reason, null);
         assertSanitized(ok.json);
 
         const leader = await tempService.client('GET', '/sync/rooms/r_sync/leader-status');
@@ -1147,6 +1151,23 @@ const main = async () => {
               assert.equal(q.room.queued.mentions, 1);
               assert.equal(q.room.queued.hostLimited, false);
               assert.equal(q.queued.hostLimited, false);
+              assert.equal(q.room.queued.reason, 'pool-budget');
+              assert.equal(q.queued.reason, 'pool-budget');
+            },
+          },
+          {
+            name: 'room-budget',
+            wake: {
+              v: 1,
+              budget: { windowStart: now, agent: 0, human: 0, force: 0, rooms: {} },
+              pending: {
+                ses_lead: [{ roomId: 'r_sync', id: 'm_hold_room', attempts: 0, queuedAt: now - 1_000, hold: true, reason: 'room-budget' }],
+              },
+            },
+            expect: (q) => {
+              assert.equal(q.queued.mentions, 1);
+              assert.equal(q.room.queued.reason, 'room-budget');
+              assert.equal(q.queued.reason, 'room-budget');
             },
           },
           {
@@ -1165,6 +1186,8 @@ const main = async () => {
               assert.equal(q.room.queued.mentions, 1);
               assert.equal(q.room.queued.hostLimited, true);
               assert.equal(q.queued.hostLimited, true);
+              assert.equal(q.room.queued.reason, 'host-limit');
+              assert.equal(q.queued.reason, 'host-limit');
             },
           },
         ];

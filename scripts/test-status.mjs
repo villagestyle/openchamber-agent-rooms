@@ -13,6 +13,7 @@ import {
   normalizeActivity,
   parseStatusLine,
   QUOTA_GUIDANCE_TEXT,
+  earliestQuotaRetryAt,
   queueReasonLabel,
   quotaAriaLabel,
   quotaBadgeText,
@@ -20,6 +21,7 @@ import {
   quotaGuidanceFor,
   quotaLevel,
   quotaLimitDetailText,
+  quotaQueueReasonLabel,
   resolveMemberStatus,
   wakeBannerText,
   wakeFailedBannerText,
@@ -894,6 +896,38 @@ test('card strings never contain the session id', () => {
   assert.equal(haystack.includes('ses_secret_123'), false);
   assert.equal(result.tooltipTitle.includes('最后活动'), true);
   assert.equal(result.ariaLabel, '查看 @dev 的状态与最近结论，空闲，空闲 · 1 分钟前');
+});
+
+// ---------------------------------------------------------------------------
+// H2 remote quota helpers
+// ---------------------------------------------------------------------------
+
+test('quota queue reason helper maps only the sanitized enum and leaves unknown/legacy blank', () => {
+  assert.equal(quotaQueueReasonLabel('host-limit'), '唤醒额度已满（限流）');
+  assert.equal(quotaQueueReasonLabel('room-budget'), '本房额度已满');
+  assert.equal(quotaQueueReasonLabel('pool-budget'), '全局唤醒池已满');
+  assert.equal(quotaQueueReasonLabel('recipient-limit'), '接收方达到上限');
+  assert.equal(quotaQueueReasonLabel('send-failed'), '发送失败待重试');
+  assert.equal(quotaQueueReasonLabel(null), '');
+  assert.equal(quotaQueueReasonLabel(undefined), '');
+  assert.equal(quotaQueueReasonLabel('free text secret'), '');
+});
+
+test('earliestQuotaRetryAt picks the earliest positive candidate and degrades to null', () => {
+  assert.equal(earliestQuotaRetryAt({
+    hostPrompt: { nextAt: 5000 },
+    room: { queued: { nextAt: 3000 } },
+    queued: { nextAt: 4000 },
+  }), 3000);
+  assert.equal(earliestQuotaRetryAt({
+    hostPrompt: { nextAt: null },
+    room: { queued: { nextAt: 7000 } },
+    queued: { nextAt: 9000 },
+  }), 7000);
+  assert.equal(earliestQuotaRetryAt({ hostPrompt: { nextAt: null }, room: { queued: { nextAt: null } }, queued: { nextAt: null } }), null);
+  assert.equal(earliestQuotaRetryAt({ hostPrompt: { nextAt: 0 }, queued: { nextAt: -5 } }), null);
+  assert.equal(earliestQuotaRetryAt(null), null);
+  assert.equal(earliestQuotaRetryAt(undefined), null);
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

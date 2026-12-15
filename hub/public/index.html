@@ -218,6 +218,11 @@
   .signal-chip[data-tone="warn"] strong,
   .signal-chip[data-tone="error"] strong,
   .signal-chip[data-tone="info"] strong { color: inherit; }
+  .signal-guidance {
+    margin: 6px 0 0; padding: 6px 9px; border-left: 3px solid var(--warning);
+    border-radius: 6px; background: var(--warning-soft); color: var(--warning);
+    font-size: 11.5px; line-height: 1.45; overflow-wrap: anywhere;
+  }
   .members { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 11px; }
   .member {
     display: inline-flex; align-items: center; gap: 6px; background: var(--panel);
@@ -798,6 +803,7 @@
           <h1 id="room-name"></h1>
           <div class="room-meta" id="room-meta"></div>
           <div class="room-signals" id="room-signals"></div>
+          <p class="signal-guidance hidden" id="room-quota-guidance" role="note"></p>
           <div class="members" id="members"></div>
           <button class="room-approvals-badge hidden" id="room-approvals-badge" type="button">待批 <b id="room-approvals-count">0</b></button>
           <div class="cmd-status hidden" id="cmd-status"></div>
@@ -978,6 +984,30 @@
     }
     return date.toLocaleDateString([], { month: 'short', day: 'numeric' });
   };
+  const fmtClock = (ts) => {
+    const value = Number(ts);
+    if (!Number.isFinite(value) || value <= 0) return '';
+    const date = new Date(value);
+    return String(date.getHours()).padStart(2, '0') + ':' + String(date.getMinutes()).padStart(2, '0');
+  };
+  const earliestQuotaRetryAt = (quota) => {
+    if (!quota || typeof quota !== 'object') return null;
+    const candidates = [
+      quota.hostPrompt?.nextAt,
+      quota.room?.queued?.nextAt,
+      quota.queued?.nextAt,
+    ].map(Number).filter((value) => Number.isFinite(value) && value > 0);
+    return candidates.length ? Math.min(...candidates) : null;
+  };
+  const quotaQueueReasonLabel = (reason) => {
+    if (reason === 'host-limit') return '唤醒额度已满（限流）';
+    if (reason === 'room-budget') return '本房额度已满';
+    if (reason === 'pool-budget') return '全局唤醒池已满';
+    if (reason === 'recipient-limit') return '接收方达到上限';
+    if (reason === 'send-failed') return '发送失败待重试';
+    return '';
+  };
+  const QUOTA_GUIDANCE_TEXT = '唤醒额度不足时：紧急事项可改为直接私聊对方负责人；非紧急等待自动重试；房间保留工单/文档记录。';
   const fmtFull = (ts) => ts ? new Date(ts).toLocaleString() : '';
   const fmtBytes = (bytes) => bytes < 1024 ? bytes + ' B' : bytes < 1024 * 1024 ? (bytes / 1024).toFixed(1) + ' KB' : (bytes / 1024 / 1024).toFixed(1) + ' MB';
   const initials = (handle) => String(handle || '?').replace(/^@/, '').slice(0, 2).toUpperCase();
@@ -1594,35 +1624,47 @@
     ].filter(Boolean).join('<span>·</span>');
     const signals = [];
     const quota = room.quota;
+    let quotaState = 'unknown';
     if (quota && typeof quota === 'object') {
       const roomQueued = Number(quota.room?.queued?.mentions) || 0;
       const totalQueued = Number(quota.queued?.mentions) || 0;
-      let quotaState = 'ok';
-      if (quota.hostPrompt?.limited || quota.overallLevel === 'host-limit' || quota.level === 'host-limit') quotaState = 'host-limit';
-      else if (quota.level === 'full' || quota.overallLevel === 'full') quotaState = 'full';
-      else if (roomQueued > 0 || totalQueued > 0) quotaState = 'queued';
-      else if (quota.level === 'warn' || quota.overallLevel === 'warn') quotaState = 'warn';
-      const quotaTone = quotaState === 'ok' ? 'ok'
-        : quotaState === 'full' || quotaState === 'host-limit' ? 'error'
-          : quotaState === 'unknown' ? 'neutral' : 'warn';
+      const queuedCount = roomQueued || totalQueued;
+      let signalState = 'ok';
+      if (quota.hostPrompt?.limited || quota.overallLevel === 'host-limit' || quota.level === 'host-limit') signalState = 'host-limit';
+      else if (quota.level === 'full' || quota.overallLevel === 'full') signalState = 'full';
+      else if (queuedCount > 0) signalState = 'queued';
+      else if (quota.level === 'warn' || quota.overallLevel === 'warn') signalState = 'warn';
+      quotaState = signalState;
+      const quotaTone = signalState === 'ok' ? 'ok'
+        : signalState === 'full' || signalState === 'host-limit' ? 'error'
+          : signalState === 'unknown' ? 'neutral' : 'warn';
       const stateLabel = {
         ok: '正常',
         warn: '预警',
         full: '已满',
         'host-limit': '唤醒额度已满（限流）',
-        queued: (roomQueued || totalQueued) + ' 条排队',
-      }[quotaState] || '正常';
+        queued: queuedCount + ' 条排队',
+      }[signalState] || '正常';
       const host = quota.hostPrompt || {};
       const pools = quota.pools || {};
       const roomAgent = quota.room?.agent || {};
       const detail = '宿主 ' + (Number(host.used) || 0) + '/' + (Number(host.limit) || 0)
         + ' · 本房 ' + (Number(roomAgent.used) || 0) + '/' + (Number(roomAgent.limit) || 0)
         + ' · 全局 agent ' + (Number(pools.agent?.used) || 0) + '/' + (Number(pools.agent?.limit) || 0)
-        + ((roomQueued || totalQueued) ? ' · 排队 ' + (roomQueued || totalQueued) : '');
+        + (queuedCount ? ' · 排队 ' + queuedCount : '');
+      const reason = quota.room?.queued?.reason ?? quota.queued?.reason ?? null;
+      const reasonLabel = quotaQueueReasonLabel(reason);
+      const retryAt = earliestQuotaRetryAt(quota);
+      const needsRetry = signalState === 'queued' || signalState === 'host-limit' || queuedCount > 0;
+      const retryText = retryAt ? '最早 ' + fmtClock(retryAt) + ' 自动重试'
+        : needsRetry ? '自动重试时间未同步' : '';
+      let quotaText = stateLabel + ' · ' + detail;
+      if (queuedCount > 0) quotaText += ' · ' + (reasonLabel ? '原因 ' + reasonLabel : '排队原因未同步');
+      if (retryText) quotaText += ' · ' + retryText;
       signals.push(
-        '<span class="signal-chip quota-signal" data-signal="quota" data-state="' + esc(quotaState) + '" data-tone="' + quotaTone + '" role="status"'
-        + ' title="只读唤醒额度摘要，来自所属机器同步">'
-        + '<strong>唤醒额度</strong> ' + esc(stateLabel) + ' · ' + esc(detail) + '</span>'
+        '<span class="signal-chip quota-signal" data-signal="quota" data-state="' + esc(signalState) + '" data-tone="' + quotaTone + '" role="status"'
+        + ' title="只读唤醒额度摘要，来自所属机器同步' + (retryText ? ' · ' + esc(retryText) : '') + '">'
+        + '<strong>唤醒额度</strong> ' + esc(quotaText) + '</span>'
       );
     } else {
       signals.push(
@@ -1630,6 +1672,14 @@
         + ' title="该机器尚未同步唤醒额度摘要（旧节点或同步暂停）">'
         + '<strong>唤醒额度</strong> 未同步</span>'
       );
+    }
+    const quotaGuidance = $('#room-quota-guidance');
+    if (quotaGuidance) {
+      const showGuidance = quotaState === 'warn' || quotaState === 'full'
+        || quotaState === 'host-limit' || quotaState === 'queued';
+      quotaGuidance.textContent = showGuidance ? QUOTA_GUIDANCE_TEXT : '';
+      quotaGuidance.dataset.state = quotaState;
+      quotaGuidance.classList.toggle('hidden', !showGuidance);
     }
     const leader = room.leaderStatus && typeof room.leaderStatus === 'object'
       ? room.leaderStatus
