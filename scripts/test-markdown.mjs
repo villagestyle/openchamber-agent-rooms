@@ -763,6 +763,46 @@ test('pathological unclosed brackets and emphasis stay responsive and literal', 
   console.log(`      pathological inline: ${source.length} chars in ${duration.toFixed(1)}ms`);
 });
 
+test('panel room messages, system messages and tokens use the shared renderer', () => {
+  assert.ok(panelMain.includes("import { renderMarkdown } from '../shared/markdown-render'"));
+  const richStart = panelMain.indexOf('function renderRichText(');
+  assert.ok(richStart >= 0);
+  const richEnd = panelMain.indexOf('\n}', richStart);
+  const richBody = panelMain.slice(richStart, richEnd);
+  assert.ok(richBody.includes("renderMarkdown(container, text, { mode: 'message', textHook: renderPanelMarkdownTokens })"));
+  const hookStart = panelMain.indexOf('function renderPanelMarkdownTokens(');
+  assert.ok(hookStart >= 0);
+  const hookEnd = panelMain.indexOf('\n}', hookStart);
+  const hookBody = panelMain.slice(hookStart, hookEnd);
+  assert.ok(hookBody.includes("mention.className = 'mention'"));
+  assert.ok(hookBody.includes("mention.className = 'mention mention-you'"));
+  assert.ok(hookBody.includes("insertMention(handle)"));
+  assert.ok(hookBody.includes("docReferenceButton(token, doc, 'doc-ref-inline')"));
+  assert.ok(panelMain.includes('renderMarkdown(text, readableSystemText(message.text), { mode: \'message\' })'));
+  assert.equal(panelMain.includes('text.textContent = readableSystemText'), false);
+  assert.equal(panelMain.includes('function renderEventInline('), false);
+  assert.equal(panelMain.includes('function renderEventList('), false);
+});
+
+test('panel event notes and approval bodies keep collapse and token hooks', () => {
+  const noteStart = panelMain.indexOf('function renderEventNote(');
+  assert.ok(noteStart >= 0);
+  const noteEnd = panelMain.indexOf('function applyEventNoteCollapse(', noteStart);
+  const noteBody = panelMain.slice(noteStart, noteEnd);
+  assert.ok(noteBody.includes("renderMarkdown(content, text, { mode: 'event', autolinkBare: true })"));
+  assert.ok(noteBody.includes("content.className = 'event-note-content'"));
+  assert.ok(noteBody.includes("toggle.className = 'event-note-toggle'"));
+  const approvalStart = panelMain.indexOf('function renderApprovalBody(');
+  assert.ok(approvalStart >= 0);
+  const approvalEnd = panelMain.indexOf('\n}', approvalStart);
+  const approvalBody = panelMain.slice(approvalStart, approvalEnd);
+  assert.ok(approvalBody.includes("renderMarkdown(content, text, { mode: 'event', textHook: renderPanelMarkdownTokens })"));
+  assert.ok(approvalBody.includes('applyEventNoteCollapse(container)'));
+  assert.ok(panelMain.includes('function applyEventNoteCollapse('));
+  assert.ok(panelMain.includes('applyEventNoteCollapse(messagesEl)'));
+  assert.ok(panelMain.includes("content.classList.add('is-collapsed')"));
+});
+
 test('panel Markdown CSS normalizes system pre-wrap and keeps 44px expand target', () => {
   const styles = readFileSync(path.join(ROOT, 'panel/styles.css'), 'utf8');
   assert.match(styles, /\.md-rendered,\s*\.msg\.system \.text\.md-rendered\s*\{[^}]*white-space:\s*normal/);
@@ -773,6 +813,44 @@ test('panel Markdown CSS normalizes system pre-wrap and keeps 44px expand target
   assert.ok(styles.includes('.md-table-wrap'));
   assert.ok(styles.includes('.md-task-checked'));
   assert.ok(styles.includes('.md-truncated'));
+});
+
+test('Hub room messages are DOM-built with the shared renderer, mentions, docrefs and approval jump', () => {
+  const tokenStart = hubHtml.indexOf('const renderMarkdownTokens =');
+  assert.ok(tokenStart >= 0);
+  const tokenEnd = hubHtml.indexOf('const renderMessages =', tokenStart);
+  assert.ok(tokenEnd > tokenStart);
+  const tokenSource = hubHtml.slice(tokenStart, tokenEnd);
+  assert.ok(tokenSource.includes("span.className = 'mention'"));
+  assert.ok(tokenSource.includes('window.AgentRoomsMarkdown.renderMarkdown(container, text, { mode, textHook: renderMarkdownTokens })'));
+
+  const messagesStart = hubHtml.indexOf('const renderMessages =');
+  const messagesEnd = hubHtml.indexOf('const statusOrder =', messagesStart);
+  assert.ok(messagesStart >= 0 && messagesEnd > messagesStart);
+  const messagesSource = hubHtml.slice(messagesStart, messagesEnd);
+  assert.ok(messagesSource.includes('const nodes = messages.map((message) => {'));
+  assert.ok(messagesSource.includes('renderText(bubble, message.text)'));
+  assert.ok(messagesSource.includes('host.replaceChildren(...nodes)'));
+  assert.ok(messagesSource.includes("action.className = 'secondary approval-jump'"));
+  assert.ok(messagesSource.includes("action.dataset.approvalJump = '1'"));
+  assert.ok(messagesSource.includes('openApprovals({ nodeId: current.nodeId, roomId: current.roomId })'));
+  assert.ok(messagesSource.includes("ref.className = 'docref'"));
+  assert.ok(messagesSource.includes('docRefs'));
+  assert.ok(messagesSource.includes('bubble.append(ref)'));
+  assert.equal(messagesSource.includes('innerHTML = messages.map'), false);
+  assert.equal(hubHtml.includes('const renderText = (text) => esc(text)'), false);
+});
+
+test('Hub approval body renders Markdown into a DOM container instead of an escaped string', () => {
+  assert.equal(hubHtml.includes("'<div class=\"approval-body\">' + renderText(approval.body)"), false);
+  const start = hubHtml.indexOf("panel.querySelector('.approval-body')");
+  assert.ok(start >= 0);
+  const snippet = hubHtml.slice(start - 120, start + 160);
+  assert.ok(snippet.includes('if (approval.body) {'));
+  assert.ok(snippet.includes('renderText(body, approval.body)'));
+  const css = hubHtml;
+  assert.match(css, /\.md-rendered\s*\{[^}]*white-space:\s*normal/);
+  assert.match(css, /\.md-expand-btn\s*\{[^}]*min-width:\s*44px/);
 });
 
 if (failed) {

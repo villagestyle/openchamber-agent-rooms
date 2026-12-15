@@ -2407,63 +2407,60 @@ function docReferenceButton(label: string, doc: Doc, className: string): HTMLBut
   return button;
 }
 
-// Messages carry light Markdown from agents (`**bold**`, inline `code`). Draw it
-// with DOM nodes only: message text never becomes HTML. A known @handle is drawn
-// as the member's title and clicking it inserts the real handle. Document ids and
-// exact 《titles》 become links once the room document index is available.
-function renderRichText(container: HTMLElement, text: string): void {
-  const pattern = /(\*\*[^*\n]+\*\*|`[^`\n]+`|@[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}|d_[a-z0-9_]+|《[^》\n]{1,160}》)/g;
-  const lines = text.replace(/\r\n/g, '\n').split('\n');
-  lines.forEach((line, index) => {
-    if (index) container.append(document.createElement('br'));
-    let last = 0;
-    for (const match of line.matchAll(pattern)) {
-      const start = match.index ?? 0;
-      if (start > last) container.append(document.createTextNode(line.slice(last, start)));
-      const token = match[0];
-      if (token.startsWith('**')) {
-        const strong = document.createElement('strong');
-        strong.textContent = token.slice(2, -2);
-        container.append(strong);
-      } else if (token.startsWith('`')) {
-        const code = document.createElement('code');
-        code.textContent = token.slice(1, -1);
-        container.append(code);
-      } else if (token.startsWith('d_') || token.startsWith('《')) {
-        const ref = token.startsWith('《') ? token.slice(1, -1) : token;
-        const doc = findIndexedDoc(ref);
-        if (doc) container.append(docReferenceButton(token, doc, 'doc-ref-inline'));
-        else container.append(document.createTextNode(token));
+// Plain text leaves in messages still get @mention buttons (member title / You)
+// and clickable d_… / 《title》 doc references. The shared Markdown renderer calls
+// this hook for every plain inline text chunk, so tokens keep working inside
+// paragraphs, list items, headings, quotes and table cells.
+function renderPanelMarkdownTokens(container: Element, text: string): boolean {
+  const pattern = /(@[a-zA-Z0-9][a-zA-Z0-9_-]{0,31}|d_[a-z0-9_]+|《[^》\n]{1,160}》)/g;
+  let last = 0;
+  let matched = false;
+  for (const match of text.matchAll(pattern)) {
+    const start = match.index ?? 0;
+    if (start > last) container.append(document.createTextNode(text.slice(last, start)));
+    const token = match[0];
+    matched = true;
+    if (token.startsWith('d_') || token.startsWith('《')) {
+      const ref = token.startsWith('《') ? token.slice(1, -1) : token;
+      const doc = findIndexedDoc(ref);
+      if (doc) container.append(docReferenceButton(token, doc, 'doc-ref-inline'));
+      else container.append(document.createTextNode(token));
+    } else {
+      const handle = token.slice(1);
+      const member = selectedRoom()?.members.find((entry) => entry.handle === handle);
+      const title = member ? sessionTitle(member.sessionId) : '';
+      if (member && title) {
+        const mention = document.createElement('button');
+        mention.type = 'button';
+        mention.className = 'mention';
+        mention.textContent = `@${title}`;
+        mention.title = `Mention ${handleTag(handle)}`;
+        mention.setAttribute('aria-label', `Mention ${handleTag(handle)} (${title})`);
+        mention.addEventListener('click', () => insertMention(handle));
+        container.append(mention);
+      } else if (!member && HUMAN_ALIASES.has(handle)) {
+        const mention = document.createElement('button');
+        mention.type = 'button';
+        mention.className = 'mention mention-you';
+        mention.textContent = 'You';
+        mention.title = `Mention the user (${handleTag(handle)})`;
+        mention.setAttribute('aria-label', `Mention the user (${handleTag(handle)})`);
+        mention.addEventListener('click', () => insertMention(handle));
+        container.append(mention);
       } else {
-        const handle = token.slice(1);
-        const member = selectedRoom()?.members.find((entry) => entry.handle === handle);
-        const title = member ? sessionTitle(member.sessionId) : '';
-        if (member && title) {
-          const mention = document.createElement('button');
-          mention.type = 'button';
-          mention.className = 'mention';
-          mention.textContent = `@${title}`;
-          mention.title = `Mention ${handleTag(handle)}`;
-          mention.setAttribute('aria-label', `Mention ${handleTag(handle)} (${title})`);
-          mention.addEventListener('click', () => insertMention(handle));
-          container.append(mention);
-        } else if (!member && HUMAN_ALIASES.has(handle)) {
-          const mention = document.createElement('button');
-          mention.type = 'button';
-          mention.className = 'mention mention-you';
-          mention.textContent = 'You';
-          mention.title = `Mention the user (${handleTag(handle)})`;
-          mention.setAttribute('aria-label', `Mention the user (${handleTag(handle)})`);
-          mention.addEventListener('click', () => insertMention(handle));
-          container.append(mention);
-        } else {
-          container.append(document.createTextNode(token));
-        }
+        container.append(document.createTextNode(token));
       }
-      last = start + token.length;
     }
-    if (last < line.length) container.append(document.createTextNode(line.slice(last)));
-  });
+    last = start + token.length;
+  }
+  if (!matched) return false;
+  if (last < text.length) container.append(document.createTextNode(text.slice(last)));
+  return true;
+}
+
+// Room messages use the shared safe Markdown renderer with the panel token hook.
+function renderRichText(container: HTMLElement, text: string): void {
+  renderMarkdown(container, text, { mode: 'message', textHook: renderPanelMarkdownTokens });
 }
 
 // System messages name members by handle; add their titles so the history stays
@@ -3374,124 +3371,8 @@ function appendDocRefs(node: HTMLElement, message: RoomMessage): void {
   node.append(row);
 }
 
-function renderEventInline(container: HTMLElement, text: string): void {
-  const pattern = /(`[^`\n]+`|\*\*[^*\n]+\*\*|\[[^\]\n]+\]\(https?:\/\/[^\s)]+\)|https?:\/\/[^\s<>()]+)/g;
-  let last = 0;
-  for (const match of text.matchAll(pattern)) {
-    const start = match.index ?? 0;
-    if (start > last) container.append(document.createTextNode(text.slice(last, start)));
-    const token = match[0];
-    if (token.startsWith('`')) {
-      const code = document.createElement('code');
-      code.className = 'event-code';
-      code.textContent = token.slice(1, -1);
-      container.append(code);
-    } else if (token.startsWith('**')) {
-      const strong = document.createElement('strong');
-      strong.textContent = token.slice(2, -2);
-      container.append(strong);
-    } else {
-      const link = token.startsWith('[')
-        ? token.match(/^\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)$/)
-        : null;
-      const label = link ? link[1]! : token;
-      const href = link ? link[2]! : token;
-      let safe = false;
-      try {
-        const url = new URL(href);
-        safe = url.protocol === 'http:' || url.protocol === 'https:';
-      } catch {
-        safe = false;
-      }
-      if (!safe) {
-        container.append(document.createTextNode(token));
-      } else {
-        const anchor = document.createElement('a');
-        anchor.className = 'event-link';
-        anchor.href = href;
-        anchor.target = '_blank';
-        anchor.rel = 'noopener noreferrer';
-        anchor.textContent = label;
-        container.append(anchor);
-      }
-    }
-    last = start + token.length;
-  }
-  if (last < text.length) container.append(document.createTextNode(text.slice(last)));
-}
-
-type EventListLine = { indent: number; ordered: boolean; text: string };
-
-function eventListLine(line: string): EventListLine | null {
-  const match = line.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
-  if (!match) return null;
-  const indent = match[1]!.replace(/\t/g, '    ').length;
-  return {
-    indent,
-    ordered: /^\d/.test(match[2]!),
-    text: match[3]!,
-  };
-}
-
-function renderEventList(lines: string[], start: number, container: HTMLElement): number {
-  let index = start;
-  const first = eventListLine(lines[index]!)!;
-  const root = document.createElement(first.ordered ? 'ol' : 'ul');
-  root.className = 'event-list';
-  container.append(root);
-  const indentStack = [first.indent];
-  const levelOf = (indent: number): number => {
-    while (indentStack.length > 1 && indent < indentStack[indentStack.length - 1]!) indentStack.pop();
-    if (indent > indentStack[indentStack.length - 1]!) indentStack.push(indent);
-    return indentStack.length - 1;
-  };
-  const stack: { level: number; list: HTMLUListElement | HTMLOListElement; last: HTMLLIElement | null }[] = [
-    { level: 0, list: root, last: null },
-  ];
-  while (index < lines.length) {
-    const line = lines[index]!;
-    if (!line.trim()) {
-      let look = index + 1;
-      while (look < lines.length && !lines[look]!.trim()) look += 1;
-      if (look < lines.length && eventListLine(lines[look]!)) {
-        index = look;
-        continue;
-      }
-      break;
-    }
-    const item = eventListLine(line);
-    if (!item) break;
-    const level = levelOf(item.indent);
-    while (stack.length > 1 && level < stack[stack.length - 1]!.level) stack.pop();
-    let current = stack[stack.length - 1]!;
-    if (level > current.level && current.last) {
-      const nested = document.createElement(item.ordered ? 'ol' : 'ul');
-      nested.className = 'event-list event-list-nested';
-      current.last.append(nested);
-      current = { level, list: nested, last: null };
-      stack.push(current);
-    } else if (item.ordered !== (current.list.tagName === 'OL')) {
-      // A different marker at the same indent starts a sibling list.
-      const sibling = document.createElement(item.ordered ? 'ol' : 'ul');
-      sibling.className = 'event-list';
-      const parent = stack.length > 1
-        ? stack[stack.length - 2]!.last
-        : container;
-      parent?.append(sibling);
-      current = { level: current.level, list: sibling, last: null };
-      stack[stack.length - 1] = current;
-    }
-    const li = document.createElement('li');
-    renderEventInline(li, item.text);
-    current.list.append(li);
-    current.last = li;
-    index += 1;
-  }
-  return index;
-}
-
-// Event notes use a deliberately small Markdown subset: paragraphs, real
-// (nested) lists, inline code, bold and http(s) links. Nothing becomes HTML.
+// Event notes and approval bodies share the same renderer with the compact
+// event class names; the legacy bare-URL autolink is kept for event notes.
 let eventNoteSeq = 0;
 
 function renderEventNote(container: HTMLElement, text: string): void {
@@ -3502,47 +3383,7 @@ function renderEventNote(container: HTMLElement, text: string): void {
   container.dataset.noteLength = String(text.length);
   container.dataset.notePending = 'true';
 
-  const lines = text.replace(/\r\n/g, '\n').split('\n');
-  let index = 0;
-  while (index < lines.length) {
-    const line = lines[index]!;
-    if (!line.trim()) {
-      index += 1;
-      continue;
-    }
-    if (/^```/.test(line)) {
-      index += 1;
-      const code: string[] = [];
-      while (index < lines.length && !/^```\s*$/.test(lines[index]!)) {
-        code.push(lines[index]!);
-        index += 1;
-      }
-      index += 1;
-      const pre = document.createElement('pre');
-      pre.className = 'event-pre';
-      const node = document.createElement('code');
-      node.textContent = code.join('\n');
-      pre.append(node);
-      content.append(pre);
-      continue;
-    }
-    if (eventListLine(line)) {
-      index = renderEventList(lines, index, content);
-      continue;
-    }
-    const paragraph: string[] = [];
-    while (index < lines.length && lines[index]!.trim() && !eventListLine(lines[index]!) && !/^```/.test(lines[index]!)) {
-      paragraph.push(lines[index]!);
-      index += 1;
-    }
-    const node = document.createElement('p');
-    node.className = 'event-p';
-    paragraph.forEach((entry, position) => {
-      if (position) node.append(document.createElement('br'));
-      renderEventInline(node, entry);
-    });
-    content.append(node);
-  }
+  renderMarkdown(content, text, { mode: 'event', autolinkBare: true });
 
   const toggle = document.createElement('button');
   toggle.type = 'button';
@@ -3794,7 +3635,7 @@ function messageNode(message: RoomMessage, grouped: boolean): HTMLElement {
     node.className = message.notice ? 'msg system notice' : 'msg system';
     const text = document.createElement('div');
     text.className = 'text';
-    text.textContent = readableSystemText(message.text);
+    renderMarkdown(text, readableSystemText(message.text), { mode: 'message' });
     node.append(text);
     appendDocRefs(node, message);
     return node;
@@ -4344,7 +4185,7 @@ function renderApprovalBody(container: HTMLElement, text: string): void {
   content.className = 'event-note-content';
   const id = `approval-body-${++eventNoteSeq}`;
   content.id = id;
-  renderRichText(content, text);
+  renderMarkdown(content, text, { mode: 'event', textHook: renderPanelMarkdownTokens });
   const toggle = document.createElement('button');
   toggle.type = 'button';
   toggle.className = 'event-note-toggle';

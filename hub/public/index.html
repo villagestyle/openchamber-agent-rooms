@@ -1664,9 +1664,30 @@ var AgentRoomsMarkdown=(()=>{var x=Object.defineProperty;var A=Object.getOwnProp
     });
   };
 
-  const renderText = (text) => esc(text)
-    .replace(/\n/g, '<br>')
-    .replace(/@([a-z0-9][a-z0-9_-]{0,31})/gi, '<span class="mention">@$1</span>');
+  // Plain text chunks get the Hub's @mention spans. The shared renderer calls
+  // this hook for text only, so code spans and link labels stay untouched.
+  const renderMarkdownTokens = (container, text) => {
+    const pattern = /@[a-z0-9][a-z0-9_-]{0,31}/gi;
+    let last = 0;
+    let matched = false;
+    for (const match of text.matchAll(pattern)) {
+      const start = match.index ?? 0;
+      if (start > last) container.append(document.createTextNode(text.slice(last, start)));
+      const span = document.createElement('span');
+      span.className = 'mention';
+      span.textContent = match[0];
+      container.append(span);
+      matched = true;
+      last = start + match[0].length;
+    }
+    if (!matched) return false;
+    if (last < text.length) container.append(document.createTextNode(text.slice(last)));
+    return true;
+  };
+
+  const renderText = (container, text, mode = 'message') => {
+    window.AgentRoomsMarkdown.renderMarkdown(container, text, { mode, textHook: renderMarkdownTokens });
+  };
 
   const renderMessages = () => {
     const room = currentRoom();
@@ -1678,29 +1699,69 @@ var AgentRoomsMarkdown=(()=>{var x=Object.defineProperty;var A=Object.getOwnProp
       host.innerHTML = '<div class="empty-pane">No messages yet. Start the conversation, or mention an agent with @handle.</div>';
       return;
     }
-    host.innerHTML = messages.map((message) => {
+    const nodes = messages.map((message) => {
       if (message.author?.kind === 'system') {
+        const node = document.createElement('div');
+        node.className = 'msg system';
+        const bubble = document.createElement('div');
+        bubble.className = 'bubble';
+        renderText(bubble, message.text);
         const approvalRequest = /^审批请求[:：]/.test(message.text) || Boolean(message.approvalId);
-        const action = approvalRequest
-          ? '<button class="secondary approval-jump" type="button" data-approval-jump="1">去处理</button>'
-          : '';
-        return '<div class="msg system"><div class="bubble">' + renderText(message.text) + action + '<div class="msg-top" style="justify-content:center"><time>' + fmtTime(message.ts) + '</time></div></div></div>';
+        if (approvalRequest) {
+          const action = document.createElement('button');
+          action.className = 'secondary approval-jump';
+          action.type = 'button';
+          action.dataset.approvalJump = '1';
+          action.textContent = '去处理';
+          action.addEventListener('click', () => {
+            const current = currentRoom();
+            if (current) openApprovals({ nodeId: current.nodeId, roomId: current.roomId });
+          });
+          bubble.append(action);
+        }
+        const top = document.createElement('div');
+        top.className = 'msg-top';
+        top.style.justifyContent = 'center';
+        const time = document.createElement('time');
+        time.textContent = fmtTime(message.ts);
+        top.append(time);
+        bubble.append(top);
+        node.append(bubble);
+        return node;
       }
       const mine = message.author?.kind === 'user';
-      const refs = (message.docRefs || []).map((doc) =>
-        '<span class="docref" title="' + esc(doc.title) + '">▤ <b>' + esc(doc.title) + '</b> rev ' + doc.rev + '</span>'
-      ).join('');
-      return '<div class="msg ' + (mine ? 'user' : 'agent') + '">' +
-        '<span class="avatar">' + esc(initials(message.author?.handle)) + '</span>' +
-        '<div class="msg-body"><div class="msg-top"><b>' + (mine ? esc(message.author?.handle || 'You') : '@' + esc(message.author?.handle)) + '</b><time title="' + esc(fmtFull(message.ts)) + '">' + fmtTime(message.ts) + '</time></div>' +
-        '<div class="bubble">' + renderText(message.text) + refs + '</div></div></div>';
-    }).join('');
-    host.querySelectorAll('[data-approval-jump]').forEach((button) => {
-      button.addEventListener('click', () => {
-        const room = currentRoom();
-        if (room) openApprovals({ nodeId: room.nodeId, roomId: room.roomId });
-      });
+      const node = document.createElement('div');
+      node.className = 'msg ' + (mine ? 'user' : 'agent');
+      const avatar = document.createElement('span');
+      avatar.className = 'avatar';
+      avatar.textContent = String(initials(message.author?.handle) ?? '');
+      const body = document.createElement('div');
+      body.className = 'msg-body';
+      const top = document.createElement('div');
+      top.className = 'msg-top';
+      const who = document.createElement('b');
+      who.textContent = mine ? (message.author?.handle || 'You') : '@' + (message.author?.handle || '');
+      const time = document.createElement('time');
+      time.textContent = fmtTime(message.ts);
+      time.title = fmtFull(message.ts);
+      top.append(who, time);
+      const bubble = document.createElement('div');
+      bubble.className = 'bubble';
+      renderText(bubble, message.text);
+      for (const doc of message.docRefs || []) {
+        const ref = document.createElement('span');
+        ref.className = 'docref';
+        ref.title = doc.title || '';
+        const name = document.createElement('b');
+        name.textContent = doc.title || '';
+        ref.append(document.createTextNode('▤ '), name, document.createTextNode(' rev ' + doc.rev));
+        bubble.append(ref);
+      }
+      body.append(top, bubble);
+      node.append(avatar, body);
+      return node;
     });
+    host.replaceChildren(...nodes);
     if (atBottom) host.scrollTop = host.scrollHeight;
   };
 
@@ -2078,10 +2139,14 @@ var AgentRoomsMarkdown=(()=>{var x=Object.defineProperty;var A=Object.getOwnProp
       '<div class="approval-detail-meta"><span>' + esc(approval.nodeName) + ' · ' + esc(approval.roomName) + '</span>' +
       '<span>发起 @' + esc(approval.requestedBy?.handle || '') + '</span><span>版本 v' + approval.version + '</span>' +
       '<span>截止 ' + esc(fmtFull(approval.expiresAt)) + '</span></div>' +
-      (approval.body ? '<div class="approval-body">' + renderText(approval.body) + '</div>' : '') +
+      (approval.body ? '<div class="approval-body"></div>' : '') +
       formHtml +
       noticeHtml +
       decisionHtml;
+    if (approval.body) {
+      const body = panel.querySelector('.approval-body');
+      if (body) renderText(body, approval.body);
+    }
     $('#approval-back')?.addEventListener('click', () => {
       $('#approvals').classList.remove('detail-open');
       if (window.innerWidth <= 820) {
