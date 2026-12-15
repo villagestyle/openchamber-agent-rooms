@@ -11,6 +11,19 @@ import {
   shouldSuppressStripClick,
   wheelPanDelta,
 } from '../panel/member-strip.ts';
+import {
+  applyMentionTrigger,
+  buildMentionCandidates,
+  computeMentionPopupPlacement,
+  decideMentionKey,
+  filterMentionCandidates,
+  findMentionTrigger,
+  humanMentionHandle,
+  insertMentionText,
+  mentionCandidateAriaLabel,
+  moveMentionActiveIndex,
+  normalizeMentionHandle,
+} from '../panel/composer-mentions.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -271,6 +284,260 @@ test('#43 CSS keeps the 52px strip, native pan-x, drag state and right-edge fade
   assert.match(block, /\.members\.is-dragging/);
   assert.match(block, /\.members\.has-more-right/);
   assert.match(css, /\.members\.is-dragging\s*\{[^}]*scroll-snap-type:\s*none/s);
+});
+
+// ---------------------------------------------------------------------------
+// #44 Composer @mention autocomplete helpers
+// ---------------------------------------------------------------------------
+
+const members = [
+  { handle: 'dev', title: '开发 · dev', role: '负责人' },
+  { handle: 'product', title: '产品负责人 · product', role: '成员' },
+  { handle: 'qa', title: '测试 · qa', role: '成员' },
+];
+
+test('candidates: room members with title/role plus a clearly marked human @user alias', () => {
+  const list = buildMentionCandidates(members);
+  assert.deepEqual(list.map((entry) => entry.handle), ['dev', 'product', 'qa', 'user']);
+  assert.equal(list[0].kind, 'member');
+  assert.equal(list[0].role, '负责人');
+  assert.equal(list[0].title, '开发 · dev');
+  const human = list[3];
+  assert.equal(human.kind, 'human');
+  assert.equal(human.role, '人类');
+  assert.match(human.title, /人类/);
+  assert.match(mentionCandidateAriaLabel(human), /@user，人类/);
+
+  // An owned alias is skipped; the next free alias becomes the human option.
+  assert.equal(humanMentionHandle(['dev', 'user']), 'you');
+  assert.equal(humanMentionHandle(['dev', 'user', 'you', 'human']), null);
+  const noHuman = buildMentionCandidates(
+    [{ handle: 'user', title: 'real user' }, { handle: 'USER' }, { handle: '@Dev', title: 'dup' }],
+    { includeHuman: false },
+  );
+  assert.deepEqual(noHuman.map((entry) => entry.handle), ['user', 'dev']);
+  assert.equal(noHuman.some((entry) => entry.kind === 'human'), false);
+  assert.equal(buildMentionCandidates([{ handle: 'user' }])[1].handle, 'you');
+  assert.equal(normalizeMentionHandle(' @Dev '), 'dev');
+});
+
+test('filtering is case-insensitive over handle/title and ranks handle prefix first', () => {
+  const list = buildMentionCandidates(members);
+  assert.deepEqual(filterMentionCandidates(list, '').map((entry) => entry.handle), ['dev', 'product', 'qa', 'user']);
+  assert.deepEqual(filterMentionCandidates(list, 'DE').map((entry) => entry.handle), ['dev']);
+  assert.deepEqual(filterMentionCandidates(list, '@prod').map((entry) => entry.handle), ['product']);
+  assert.deepEqual(filterMentionCandidates(list, '产品').map((entry) => entry.handle), ['product']);
+  assert.deepEqual(filterMentionCandidates(list, '测试').map((entry) => entry.handle), ['qa']);
+  assert.deepEqual(filterMentionCandidates(list, 'user').map((entry) => entry.handle), ['user']);
+  assert.deepEqual(filterMentionCandidates(list, 'zzzz'), []);
+
+  const ranked = buildMentionCandidates([
+    { handle: 'dev-ops', title: '运维' },
+    { handle: 'dev', title: '开发' },
+    { handle: 'adev', title: 'x' },
+    { handle: 'other', title: 'dev helper' },
+  ]);
+  assert.deepEqual(filterMentionCandidates(ranked, 'dev').map((entry) => entry.handle), ['dev', 'dev-ops', 'adev', 'other']);
+
+  // Metadata such as project/activity detail must not make a query match
+  // every member; only handle and title are searched.
+  const metadata = buildMentionCandidates([
+    { handle: 'lead', title: '房间负责人', detail: '空闲 · Panel UX fixtures' },
+    { handle: 'product', title: '产品负责人', detail: '空闲 · Panel UX fixtures' },
+    { handle: 'support', title: '客户支持', detail: '工作中 · Panel UX fixtures' },
+  ]);
+  assert.deepEqual(filterMentionCandidates(metadata, 'u').map((entry) => entry.handle), ['user', 'product', 'support']);
+  assert.deepEqual(filterMentionCandidates(metadata, 'ux'), []);
+});
+
+test('trigger detection: start of line, whitespace and opening brackets only; not e-mails', () => {
+  assert.deepEqual(findMentionTrigger('@', 1), { start: 0, end: 1, query: '' });
+  assert.deepEqual(findMentionTrigger('hello @', 7), { start: 6, end: 7, query: '' });
+  assert.deepEqual(findMentionTrigger('hello @de', 9), { start: 6, end: 9, query: 'de' });
+  assert.deepEqual(findMentionTrigger('line1\n@dev', 10), { start: 6, end: 10, query: 'dev' });
+  assert.deepEqual(findMentionTrigger('(@dev', 5), { start: 1, end: 5, query: 'dev' });
+  assert.deepEqual(findMentionTrigger('（ @开发', 5), { start: 2, end: 5, query: '开发' });
+  assert.deepEqual(findMentionTrigger('hi\n\t@qa', 7), { start: 4, end: 7, query: 'qa' });
+  assert.equal(findMentionTrigger(`@${'a'.repeat(41)}`, 42), null);
+
+  assert.equal(findMentionTrigger('foo@bar', 7), null);
+  assert.equal(findMentionTrigger('a.b@example', 11), null);
+  assert.equal(findMentionTrigger('hello @de world', 15), null);
+  assert.equal(findMentionTrigger('hello @de', 9, 7), null);
+  assert.equal(findMentionTrigger('hello @de!', 10), null);
+  assert.equal(findMentionTrigger('@x'.repeat(21), 42), null);
+  assert.equal(findMentionTrigger('hello', 5), null);
+  assert.equal(findMentionTrigger('hello@', 6), null);
+});
+
+test('insertion without trigger preserves selection/space behavior and maxLength', () => {
+  const empty = insertMentionText('', 0, 0, 'dev');
+  assert.deepEqual(empty, { value: '@dev ', caret: 5, inserted: true });
+
+  const atEnd = insertMentionText('hello', 5, 5, '@Dev');
+  assert.deepEqual(atEnd, { value: 'hello @dev ', caret: 11, inserted: true });
+
+  const beforeSpace = insertMentionText('hello world', 5, 5, 'dev');
+  assert.equal(beforeSpace.value, 'hello @dev world');
+  assert.equal(beforeSpace.caret, 10);
+
+  const selection = insertMentionText('hello OLD!', 6, 9, 'dev');
+  assert.equal(selection.value, 'hello @dev !');
+  assert.equal(selection.inserted, true);
+
+  const maxed = insertMentionText('12345', 5, 5, 'dev', { maxLength: 8 });
+  assert.deepEqual(maxed, { value: '12345', caret: 5, inserted: false });
+  const invalid = insertMentionText('x', 1, 1, 'bad handle');
+  assert.equal(invalid.inserted, false);
+  assert.equal(invalid.value, 'x');
+});
+
+test('autocomplete insertion replaces the active @query across spaces, lines and existing text', () => {
+  const trigger = findMentionTrigger('hello @de', 9);
+  assert.ok(trigger);
+  assert.deepEqual(
+    applyMentionTrigger('hello @de', trigger, 'dev'),
+    { value: 'hello @dev ', caret: 11, inserted: true },
+  );
+  assert.deepEqual(
+    applyMentionTrigger('hello @de world', trigger, 'dev'),
+    { value: 'hello @dev world', caret: 10, inserted: true },
+  );
+  assert.deepEqual(
+    applyMentionTrigger('(@de', findMentionTrigger('(@de', 4), 'dev'),
+    { value: '(@dev ', caret: 6, inserted: true },
+  );
+  assert.deepEqual(
+    applyMentionTrigger('line1\n@de\nnext', findMentionTrigger('line1\n@de\nnext', 9), 'dev'),
+    { value: 'line1\n@dev\nnext', caret: 10, inserted: true },
+  );
+  assert.deepEqual(
+    applyMentionTrigger('a @de b', findMentionTrigger('a @de b', 5), 'dev'),
+    { value: 'a @dev b', caret: 6, inserted: true },
+  );
+  const tooLong = applyMentionTrigger('hello @de', trigger, 'dev', { maxLength: 10 });
+  assert.equal(tooLong.inserted, false);
+  assert.equal(tooLong.value, 'hello @de');
+  assert.equal(applyMentionTrigger('hello @de', null, 'dev').inserted, false);
+});
+
+test('keyboard decisions: arrows/Enter/Tab/Esc and IME composition never confirm or send', () => {
+  const popup = { open: true, itemCount: 3 };
+  assert.equal(decideMentionKey({ key: 'ArrowDown' }, popup), 'next');
+  assert.equal(decideMentionKey({ key: 'ArrowUp' }, popup), 'prev');
+  assert.equal(decideMentionKey({ key: 'Enter' }, popup), 'confirm');
+  assert.equal(decideMentionKey({ key: 'Tab' }, popup), 'confirm');
+  assert.equal(decideMentionKey({ key: 'Escape' }, popup), 'dismiss');
+  assert.equal(decideMentionKey({ key: 'Enter', shiftKey: true }, popup), 'pass');
+  assert.equal(decideMentionKey({ key: 'Enter', ctrlKey: true }, popup), 'pass');
+  assert.equal(decideMentionKey({ key: 'Tab', shiftKey: true }, popup), 'pass');
+  assert.equal(decideMentionKey({ key: 'Enter', isComposing: true }, popup), 'ignore');
+  assert.equal(decideMentionKey({ key: 'Enter', keyCode: 229 }, popup), 'ignore');
+  assert.equal(decideMentionKey({ key: 'Enter', composing: true }, popup), 'ignore');
+  assert.equal(decideMentionKey({ key: 'Escape', composing: true }, popup), 'ignore');
+  assert.equal(decideMentionKey({ key: 'Enter', isComposing: true }, { open: false, itemCount: 0 }), 'ignore');
+
+  const empty = { open: true, itemCount: 0 };
+  assert.equal(decideMentionKey({ key: 'Enter' }, empty), 'pass');
+  assert.equal(decideMentionKey({ key: 'Tab' }, empty), 'dismiss');
+  assert.equal(decideMentionKey({ key: 'Escape' }, empty), 'dismiss');
+  assert.equal(decideMentionKey({ key: 'ArrowDown' }, empty), 'pass');
+
+  const closed = { open: false, itemCount: 0 };
+  assert.equal(decideMentionKey({ key: 'Enter' }, closed), 'pass');
+  assert.equal(decideMentionKey({ key: 'Escape' }, closed), 'pass');
+  assert.equal(decideMentionKey({ key: 'ArrowDown' }, closed), 'pass');
+});
+
+test('keyboard sequence: wrap selection with arrows then confirm inserts the active candidate', () => {
+  const list = buildMentionCandidates(members);
+  let active = 0;
+  const step = (key) => {
+    const action = decideMentionKey({ key }, { open: true, itemCount: list.length });
+    if (action === 'next') active = moveMentionActiveIndex(active, list.length, 1);
+    else if (action === 'prev') active = moveMentionActiveIndex(active, list.length, -1);
+    return action;
+  };
+  assert.equal(step('ArrowDown'), 'next');
+  assert.equal(active, 1);
+  assert.equal(step('ArrowDown'), 'next');
+  assert.equal(active, 2);
+  assert.equal(step('ArrowDown'), 'next');
+  assert.equal(active, 3);
+  assert.equal(step('ArrowDown'), 'next');
+  assert.equal(active, 0);
+  assert.equal(step('ArrowUp'), 'prev');
+  assert.equal(active, 3);
+  assert.equal(step('ArrowUp'), 'prev');
+  assert.equal(active, 2);
+  assert.equal(step('Enter'), 'confirm');
+  assert.equal(list[active].handle, 'qa');
+  assert.equal(step('Tab'), 'confirm');
+  assert.equal(moveMentionActiveIndex(0, 0, 1), -1);
+  assert.equal(moveMentionActiveIndex(1, 3, -1), 0);
+});
+
+test('popup placement: prefers above the textarea, falls back below, clamps inside 480px viewport', () => {
+  const above = computeMentionPopupPlacement({
+    anchor: { left: 8, top: 760, right: 472, bottom: 820 },
+    viewport: { width: 480, height: 900 },
+    popup: { height: 240 },
+  });
+  assert.equal(above.placement, 'above');
+  assert.equal(above.left, 8);
+  assert.equal(above.width, 360);
+  assert.equal(above.top, 760 - 6 - 240);
+  assert.ok(above.top >= 8);
+  assert.ok(above.maxHeight >= 240);
+
+  const below = computeMentionPopupPlacement({
+    anchor: { left: 20, top: 60, right: 460, bottom: 120 },
+    viewport: { width: 480, height: 900 },
+    popup: { height: 240 },
+  });
+  assert.equal(below.placement, 'below');
+  assert.equal(below.top, 126);
+  assert.ok(below.top + 240 <= 900 - 8);
+
+  const rightEdge = computeMentionPopupPlacement({
+    anchor: { left: 300, top: 400, right: 500, bottom: 460 },
+    viewport: { width: 480, height: 900 },
+    popup: { height: 200 },
+  });
+  assert.ok(rightEdge.left >= 8);
+  assert.ok(rightEdge.left + rightEdge.width <= 480 - 8);
+
+  const cramped = computeMentionPopupPlacement({
+    anchor: { left: 8, top: 520, right: 472, bottom: 580 },
+    viewport: { width: 480, height: 900 },
+    popup: { height: 500 },
+  });
+  assert.ok(cramped.top >= 8);
+  assert.ok(cramped.top + cramped.maxHeight <= 900 - 8 + 0.01);
+  assert.ok(cramped.maxHeight <= 320);
+});
+
+test('#44 UI wiring and CSS: combobox/listbox ARIA, 44px options, composition guards and shared insertMention', () => {
+  const main = readFileSync(path.join(ROOT, 'panel', 'main.ts'), 'utf8');
+  const css = readFileSync(path.join(ROOT, 'panel', 'styles.css'), 'utf8');
+  assert.match(main, /setupMentionAutocomplete\(\{\s*key: 'local'/);
+  assert.match(main, /setupMentionAutocomplete\(\{\s*key: 'remote'/);
+  assert.match(main, /localMentionCandidates\(selectedRoom\(\)\)/);
+  assert.match(main, /remoteMentionCandidates\(remoteDetail\?\.room \?\? null\)/);
+  assert.match(main, /onConfirm: \(candidate, trigger\) => insertMention\(candidate\.handle, inputEl, trigger\)/);
+  assert.match(main, /onConfirm: \(candidate, trigger\) => insertMention\(candidate\.handle, remoteInputEl, trigger\)/);
+  assert.match(main, /setAttribute\('role', 'combobox'\)/);
+  assert.match(main, /setAttribute\('aria-autocomplete', 'list'\)/);
+  assert.match(main, /setAttribute\('aria-expanded', 'false'\)/);
+  assert.match(main, /setAttribute\('aria-activedescendant'/);
+  assert.match(main, /setAttribute\('role', 'listbox'\)/);
+  assert.match(main, /setAttribute\('role', 'option'\)/);
+  assert.match(main, /compositionstart/);
+  assert.match(main, /compositionend/);
+  assert.match(main, /isComposing/);
+  assert.match(main, /没有匹配的成员/);
+  assert.match(css, /\.mention-option\s*\{[^}]*min-height:\s*44px/s);
+  assert.match(css, /\.mention-popup\s*\{[^}]*position:\s*fixed/s);
 });
 
 console.log(`\n${passed} passed, ${failed} failed.`);

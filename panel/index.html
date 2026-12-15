@@ -69,7 +69,7 @@
 
           <div class="composer">
             <div id="mentions" class="mention-row"></div>
-            <textarea id="input" rows="2" placeholder="Message the room... mention @handle to wake an agent"></textarea>
+            <textarea id="input" rows="2" placeholder="Message the room... type @ to mention a member"></textarea>
             <div class="send-row">
               <span id="hint" class="hint">Click a member chip for its status and latest conclusion; click @ to insert its @handle; mentioning wakes it. Messages that mention you (@user) are highlighted. Long documents belong in Docs.</span>
               <button id="send" class="primary">Send</button>
@@ -152,7 +152,7 @@
           <div id="rview-chat" class="view-pane">
             <div id="remote-messages" class="messages" role="log" aria-live="polite"></div>
             <div class="composer">
-              <textarea id="remote-input" rows="2" placeholder="以远程管理员身份发送消息…" maxlength="2000"></textarea>
+              <textarea id="remote-input" rows="2" placeholder="以远程管理员身份发送消息… 输入 @ 提及成员" maxlength="2000"></textarea>
               <div class="send-row">
                 <span id="remote-hint" class="hint">消息经本地 service 代理发送；房间顶部显示命令回执。</span>
                 <button id="remote-send" class="primary" type="button">发送</button>

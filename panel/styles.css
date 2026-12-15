@@ -1833,6 +1833,148 @@ textarea::placeholder,
   font-size: 0.6875rem;
 }
 
+/* Composer @mention autocomplete (#44) ------------------------------------- */
+
+.mention-popup {
+  position: fixed;
+  z-index: 80;
+  display: flex;
+  flex-direction: column;
+  max-height: 320px;
+  min-width: 120px;
+  border: 1px solid var(--oc-border, rgba(127, 127, 127, 0.35));
+  border-radius: var(--oc-radius, 8px);
+  background: var(--oc-elevated, var(--oc-bg, #fff));
+  color: var(--oc-fg, #1f2328);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.16);
+  overflow: hidden;
+  font: inherit;
+  text-align: left;
+}
+
+.mention-popup-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex: 0 0 auto;
+  padding: 6px 10px;
+  border-bottom: 1px solid var(--oc-border, rgba(127, 127, 127, 0.22));
+  font-size: 0.75rem;
+}
+
+.mention-popup-title {
+  flex: 0 0 auto;
+  font-weight: 600;
+}
+
+.mention-popup-count {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: right;
+  color: var(--oc-muted, rgba(127, 127, 127, 0.95));
+  font-size: 0.6875rem;
+}
+
+.mention-listbox {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px;
+}
+
+.mention-option {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 2px;
+  flex: 0 0 auto;
+  min-height: 44px;
+  padding: 6px 8px;
+  border: 1px solid transparent;
+  border-radius: var(--oc-radius, 6px);
+  cursor: pointer;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.mention-option:hover,
+.mention-option[aria-selected="true"] {
+  background: color-mix(in oklab, var(--oc-primary, #4c8eff) 12%, transparent);
+}
+
+.mention-option[aria-selected="true"] {
+  border-color: color-mix(in oklab, var(--oc-primary, #4c8eff) 45%, transparent);
+}
+
+.mention-option-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.mention-option-handle {
+  flex: 0 0 auto;
+  max-width: 20ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.8125rem;
+  font-weight: 600;
+}
+
+.mention-option-role,
+.mention-option-human {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border: 1px solid var(--oc-border, rgba(127, 127, 127, 0.35));
+  border-radius: 999px;
+  color: var(--oc-muted, rgba(127, 127, 127, 0.95));
+  font-size: 0.625rem;
+  line-height: 1.4;
+}
+
+.mention-option[data-kind="human"] .mention-option-role,
+.mention-option-human {
+  border-color: color-mix(in oklab, var(--oc-info, #5b9dff) 45%, transparent);
+  color: var(--oc-info-text, var(--oc-info, #0550ae));
+}
+
+.mention-option-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--oc-muted, rgba(127, 127, 127, 0.95));
+  font-size: 0.6875rem;
+  line-height: 1.3;
+}
+
+.mention-popup-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 10px;
+  color: var(--oc-muted, rgba(127, 127, 127, 0.95));
+  font-size: 0.75rem;
+}
+
+.mention-popup-hint {
+  flex: 0 0 auto;
+  padding: 4px 10px 6px;
+  border-top: 1px solid var(--oc-border, rgba(127, 127, 127, 0.22));
+  color: var(--oc-muted, rgba(127, 127, 127, 0.9));
+  font-size: 0.625rem;
+  line-height: 1.3;
+}
+
 /* Add agent overlay -------------------------------------------------------- */
 
 .overlay {

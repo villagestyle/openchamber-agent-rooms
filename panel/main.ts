@@ -31,6 +31,19 @@ import {
 } from './status';
 import { renderMarkdown } from '../shared/markdown-render';
 import { attachMemberStripPan } from './member-strip';
+import {
+  applyMentionTrigger,
+  buildMentionCandidates,
+  computeMentionPopupPlacement,
+  decideMentionKey,
+  filterMentionCandidates,
+  findMentionTrigger,
+  insertMentionText,
+  mentionCandidateAriaLabel,
+  moveMentionActiveIndex,
+  type MentionCandidate,
+  type MentionTrigger,
+} from './composer-mentions';
 import './styles.css';
 
 type Author = { kind: 'agent' | 'user' | 'system'; sessionId?: string; handle: string };
@@ -554,6 +567,8 @@ let approvalDetailToken = 0;
 let approvalSaving = false;
 let approvalTrigger: HTMLElement | null = null;
 let approvalClockTimer: number | null = null;
+let localMentionUi: MentionAutocompleteUi | null = null;
+let remoteMentionUi: MentionAutocompleteUi | null = null;
 
 // Remote Hub state is separate from the local room state on purpose: switching
 // modes never overwrites selectedId, and a remote room is keyed by
@@ -4548,6 +4563,7 @@ async function cancelApprovalRequest(): Promise<void> {
 
 function openRoom(roomId: string): void {
   if (statusDetail) closeStatusDetail({ restoreFocus: false });
+  localMentionUi?.close();
   rememberSelected(roomId);
   renderRoomSelect();
   renderHeader();
@@ -4578,21 +4594,418 @@ function openRoom(roomId: string): void {
   void loadMessages(roomId).catch((error) => toastError(error));
 }
 
-function insertMention(handle: string): void {
-  const start = inputEl.selectionStart ?? inputEl.value.length;
-  const end = inputEl.selectionEnd ?? start;
-  const before = inputEl.value.slice(0, start);
-  const after = inputEl.value.slice(end);
-  const lead = before && !/\s$/.test(before) ? ' ' : '';
-  // Keep the trailing space that lets the user keep typing, unless the text
-  // after the cursor already starts with whitespace (never insert two).
-  const trail = /^\s/.test(after) ? '' : ' ';
-  const inserted = `${lead}@${handle}${trail}`;
-  inputEl.value = `${before}${inserted}${after}`;
-  const caret = before.length + inserted.length;
-  inputEl.focus();
-  inputEl.setSelectionRange(caret, caret);
-  autosize();
+function mentionLimitFor(target: HTMLTextAreaElement): number | undefined {
+  return target.maxLength > 0 ? target.maxLength : undefined;
+}
+
+// Shared mention insertion (#25/#44). Without a trigger this keeps the
+// original strip/message-chip insertion at the caret or selection; with a
+// trigger it replaces the active @query range (autocomplete confirmation).
+function insertMention(handle: string, target: HTMLTextAreaElement = inputEl, trigger: MentionTrigger | null = null): boolean {
+  const start = target.selectionStart ?? target.value.length;
+  const end = target.selectionEnd ?? start;
+  const limit = mentionLimitFor(target);
+  const result = trigger
+    ? applyMentionTrigger(target.value, trigger, handle, { maxLength: limit })
+    : insertMentionText(target.value, start, end, handle, { maxLength: limit });
+  if (!result.inserted) {
+    target.focus();
+    return false;
+  }
+  target.value = result.value;
+  target.focus();
+  target.setSelectionRange(result.caret, result.caret);
+  if (target === inputEl) autosize();
+  return true;
+}
+
+function localMentionCandidates(room: Room | null): MentionCandidate[] {
+  if (!room) return [];
+  const leadHandle = room.leadSessionId
+    ? room.members.find((member) => member.sessionId === room.leadSessionId)?.handle ?? ''
+    : '';
+  const ownerHandle = String(room.owner ?? '').toLowerCase();
+  const inputs = room.members.map((member) => {
+    const session = sessions.get(member.sessionId);
+    const handle = member.handle.toLowerCase();
+    const isLead = (!!ownerHandle && handle === ownerHandle) || (!!leadHandle && handle === leadHandle.toLowerCase());
+    const activity = session ? (ACTIVITY_LABEL[session.activity] ?? session.activity) : '';
+    return {
+      handle: member.handle,
+      title: session?.title?.trim() || '',
+      role: isLead ? '负责人' : '成员',
+      detail: [activity, session?.projectName].filter(Boolean).join(' · '),
+    };
+  });
+  return buildMentionCandidates(inputs, {
+    includeHuman: true,
+    humanTitle: '你自己（人类）',
+    humanRole: '人类',
+  });
+}
+
+function remoteMentionCandidates(room: RemoteRoom | null): MentionCandidate[] {
+  if (!room) return [];
+  const runtimeLabel: Record<string, string> = {
+    idle: '空闲',
+    busy: '工作中',
+    waiting: '等待中',
+    unknown: '状态未知',
+  };
+  const leadHandle = String(room.leadHandle ?? room.owner ?? '').toLowerCase();
+  const inputs = room.members.map((member) => {
+    const runtime = runtimeLabel[member.runtime] ?? member.runtime ?? '';
+    return {
+      handle: member.handle,
+      title: runtime ? `远程成员 · 状态：${runtime}` : '远程成员',
+      role: leadHandle && member.handle.toLowerCase() === leadHandle ? '负责人' : '成员',
+      detail: '当前远程房间成员',
+    };
+  });
+  return buildMentionCandidates(inputs, {
+    includeHuman: true,
+    humanTitle: '你自己（人类，远程）',
+    humanRole: '人类',
+  });
+}
+
+type MentionAutocompleteUi = {
+  close: () => void;
+  refresh: () => void;
+  isOpen: () => boolean;
+  handleKeydown: (event: KeyboardEvent) => boolean;
+};
+
+type MentionAutocompleteOptions = {
+  key: string;
+  textarea: HTMLTextAreaElement;
+  getCandidates: () => MentionCandidate[];
+  onConfirm: (candidate: MentionCandidate, trigger: MentionTrigger) => boolean;
+};
+
+function setupMentionAutocomplete(options: MentionAutocompleteOptions): MentionAutocompleteUi {
+  const { key, textarea, getCandidates, onConfirm } = options;
+
+  const popup = document.createElement('div');
+  popup.id = `mention-popup-${key}`;
+  popup.className = 'mention-popup hidden';
+  popup.dataset.for = key;
+  const head = document.createElement('div');
+  head.className = 'mention-popup-head';
+  const title = document.createElement('span');
+  title.className = 'mention-popup-title';
+  title.textContent = '提及成员';
+  const countEl = document.createElement('span');
+  countEl.id = `mention-count-${key}`;
+  countEl.className = 'mention-popup-count';
+  countEl.setAttribute('aria-live', 'polite');
+  head.append(title, countEl);
+  const listbox = document.createElement('div');
+  listbox.id = `mention-listbox-${key}`;
+  listbox.className = 'mention-listbox';
+  listbox.setAttribute('role', 'listbox');
+  listbox.setAttribute('aria-label', '成员候选');
+  listbox.tabIndex = -1;
+  const emptyEl = document.createElement('div');
+  emptyEl.id = `mention-empty-${key}`;
+  emptyEl.className = 'mention-popup-empty hidden';
+  emptyEl.setAttribute('role', 'status');
+  emptyEl.textContent = '没有匹配的成员';
+  const hint = document.createElement('div');
+  hint.className = 'mention-popup-hint';
+  hint.textContent = '↑↓ 选择 · Enter/Tab 插入 · Esc 关闭';
+  popup.append(head, listbox, emptyEl, hint);
+  document.body.append(popup);
+
+  textarea.setAttribute('role', 'combobox');
+  textarea.setAttribute('aria-haspopup', 'listbox');
+  textarea.setAttribute('aria-autocomplete', 'list');
+  textarea.setAttribute('aria-expanded', 'false');
+  textarea.setAttribute('aria-controls', listbox.id);
+  if (!textarea.getAttribute('aria-label')) {
+    textarea.setAttribute('aria-label', key === 'local' ? '消息输入框，输入 @ 提及成员' : '远程消息输入框，输入 @ 提及成员');
+  }
+
+  let open = false;
+  let trigger: MentionTrigger | null = null;
+  let candidates: MentionCandidate[] = [];
+  let activeIndex = -1;
+  let composing = false;
+  let optionEls: HTMLElement[] = [];
+
+  function updateActiveUi(scroll = false): void {
+    if (!open) return;
+    for (let index = 0; index < optionEls.length; index += 1) {
+      optionEls[index].setAttribute('aria-selected', index === activeIndex ? 'true' : 'false');
+    }
+    const current = candidates[activeIndex];
+    if (!current) {
+      textarea.removeAttribute('aria-activedescendant');
+      countEl.textContent = candidates.length ? `${candidates.length} 个候选` : '无匹配成员';
+      return;
+    }
+    const activeEl = optionEls[activeIndex];
+    if (activeEl) textarea.setAttribute('aria-activedescendant', activeEl.id);
+    else textarea.removeAttribute('aria-activedescendant');
+    countEl.textContent = `${candidates.length} 个候选 · 当前 @${current.handle}（${current.role}）`;
+    if (scroll && activeEl && typeof activeEl.scrollIntoView === 'function') {
+      activeEl.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  }
+
+  function setActive(index: number, scroll = true): void {
+    if (!candidates.length) return;
+    const next = Math.max(0, Math.min(candidates.length - 1, index));
+    if (next === activeIndex && !scroll) return;
+    activeIndex = next;
+    updateActiveUi(scroll);
+  }
+
+  function positionPopup(): void {
+    if (!open) return;
+    popup.style.visibility = 'hidden';
+    popup.style.maxHeight = '';
+    popup.style.left = '0px';
+    popup.style.top = '0px';
+    const anchor = textarea.getBoundingClientRect();
+    const anchorWidth = Math.max(0, anchor.right - anchor.left);
+    const width = Math.max(120, Math.min(360, Math.max(240, anchorWidth), Math.max(120, window.innerWidth - 16)));
+    popup.style.width = `${Math.round(width)}px`;
+    const measured = popup.getBoundingClientRect();
+    const placement = computeMentionPopupPlacement({
+      anchor: { left: anchor.left, top: anchor.top, right: anchor.right, bottom: anchor.bottom },
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      popup: { height: measured.height },
+    });
+    popup.style.left = `${Math.round(placement.left)}px`;
+    popup.style.top = `${Math.round(placement.top)}px`;
+    popup.style.width = `${Math.round(placement.width)}px`;
+    popup.style.maxHeight = `${Math.round(placement.maxHeight)}px`;
+    popup.dataset.placement = placement.placement;
+    popup.style.visibility = 'visible';
+  }
+
+  function render(): void {
+    optionEls = [];
+    listbox.replaceChildren();
+    if (!candidates.length) {
+      listbox.classList.add('hidden');
+      emptyEl.classList.remove('hidden');
+      listbox.setAttribute('aria-label', '成员候选，无匹配');
+      textarea.setAttribute('aria-expanded', 'true');
+      popup.classList.remove('hidden');
+      updateActiveUi();
+      positionPopup();
+      return;
+    }
+    listbox.classList.remove('hidden');
+    emptyEl.classList.add('hidden');
+    candidates.forEach((candidate, index) => {
+      const option = document.createElement('div');
+      option.className = 'mention-option';
+      option.id = `${listbox.id}-option-${index}`;
+      option.setAttribute('role', 'option');
+      option.dataset.index = String(index);
+      option.dataset.handle = candidate.handle;
+      option.dataset.kind = candidate.kind;
+      option.setAttribute('aria-label', mentionCandidateAriaLabel(candidate));
+      option.setAttribute('aria-selected', index === activeIndex ? 'true' : 'false');
+      const top = document.createElement('span');
+      top.className = 'mention-option-top';
+      const handleEl = document.createElement('span');
+      handleEl.className = 'mention-option-handle';
+      handleEl.textContent = `@${candidate.handle}`;
+      const roleEl = document.createElement('span');
+      roleEl.className = 'mention-option-role';
+      roleEl.textContent = candidate.role;
+      top.append(handleEl, roleEl);
+      if (candidate.kind === 'human') {
+        const humanEl = document.createElement('span');
+        humanEl.className = 'mention-option-human';
+        humanEl.textContent = '你';
+        top.append(humanEl);
+      }
+      const titleEl = document.createElement('span');
+      titleEl.className = 'mention-option-title';
+      titleEl.textContent = candidate.title || candidate.detail || (candidate.kind === 'human' ? '你自己（人类）' : '房间成员');
+      option.append(top, titleEl);
+      option.addEventListener('pointerdown', (event) => {
+        if (event.pointerType !== 'touch') event.preventDefault();
+      });
+      option.addEventListener('pointermove', () => {
+        if (activeIndex !== index) setActive(index, false);
+      });
+      option.addEventListener('click', (event) => {
+        event.preventDefault();
+        choose(index);
+      });
+      optionEls.push(option);
+      listbox.append(option);
+    });
+    listbox.setAttribute('aria-label', `成员候选，共 ${candidates.length} 个`);
+    textarea.setAttribute('aria-expanded', 'true');
+    popup.classList.remove('hidden');
+    updateActiveUi();
+    positionPopup();
+  }
+
+  function close(): void {
+    open = false;
+    trigger = null;
+    candidates = [];
+    activeIndex = -1;
+    optionEls = [];
+    popup.classList.add('hidden');
+    popup.style.visibility = '';
+    listbox.replaceChildren();
+    listbox.classList.remove('hidden');
+    emptyEl.classList.add('hidden');
+    countEl.textContent = '';
+    textarea.setAttribute('aria-expanded', 'false');
+    textarea.removeAttribute('aria-activedescendant');
+  }
+
+  function refresh(): void {
+    if (composing) return;
+    if (textarea.disabled) {
+      close();
+      return;
+    }
+    const value = textarea.value;
+    const selectionStart = textarea.selectionStart ?? value.length;
+    const selectionEnd = textarea.selectionEnd ?? selectionStart;
+    const nextTrigger = findMentionTrigger(value, selectionStart, selectionEnd);
+    if (!nextTrigger) {
+      close();
+      return;
+    }
+    const filtered = filterMentionCandidates(getCandidates(), nextTrigger.query);
+    const triggerChanged = !open
+      || !trigger
+      || trigger.start !== nextTrigger.start
+      || trigger.end !== nextTrigger.end
+      || trigger.query !== nextTrigger.query;
+    open = true;
+    trigger = nextTrigger;
+    candidates = filtered;
+    if (triggerChanged) activeIndex = candidates.length ? 0 : -1;
+    else if (activeIndex >= candidates.length) activeIndex = candidates.length ? 0 : -1;
+    if (candidates.length && activeIndex < 0) activeIndex = 0;
+    render();
+  }
+
+  function choose(index: number): void {
+    if (!open) return;
+    const candidate = candidates[index];
+    if (!candidate) return;
+    const value = textarea.value;
+    const selectionStart = textarea.selectionStart ?? value.length;
+    const selectionEnd = textarea.selectionEnd ?? selectionStart;
+    let currentTrigger = findMentionTrigger(value, selectionStart, selectionEnd);
+    if (!currentTrigger && trigger && trigger.end <= value.length && value.slice(trigger.start, trigger.end) === `@${trigger.query}`) {
+      currentTrigger = trigger;
+    }
+    if (!currentTrigger) {
+      close();
+      textarea.focus();
+      return;
+    }
+    const inserted = onConfirm(candidate, currentTrigger);
+    close();
+    if (inserted) textarea.focus();
+  }
+
+  function handleKeydown(event: KeyboardEvent): boolean {
+    const action = decideMentionKey({
+      key: event.key,
+      shiftKey: event.shiftKey,
+      ctrlKey: event.ctrlKey,
+      metaKey: event.metaKey,
+      altKey: event.altKey,
+      isComposing: event.isComposing,
+      keyCode: event.keyCode,
+      composing,
+    }, { open, itemCount: candidates.length });
+    if (action === 'ignore') return true;
+    if (action === 'next' || action === 'prev') {
+      event.preventDefault();
+      const next = moveMentionActiveIndex(activeIndex, candidates.length, action === 'next' ? 1 : -1);
+      setActive(next, true);
+      return true;
+    }
+    if (action === 'confirm') {
+      event.preventDefault();
+      choose(activeIndex >= 0 ? activeIndex : 0);
+      return true;
+    }
+    if (action === 'dismiss') {
+      if (event.key === 'Escape') event.preventDefault();
+      close();
+      return true;
+    }
+    return false;
+  }
+
+  const onInput = (event: Event): void => {
+    if (composing || (event as InputEvent).isComposing) return;
+    refresh();
+  };
+  const onKeyUp = (event: KeyboardEvent): void => {
+    if (composing || event.isComposing) return;
+    if (open && (event.key === 'ArrowLeft' || event.key === 'ArrowRight' || event.key === 'Home' || event.key === 'End')) {
+      refresh();
+    }
+  };
+  const onClick = (): void => {
+    if (open) refresh();
+  };
+  const onSelect = (): void => {
+    if (open) refresh();
+  };
+  const onCompositionStart = (): void => {
+    composing = true;
+    close();
+  };
+  const onCompositionEnd = (): void => {
+    composing = false;
+    refresh();
+  };
+  const onDocumentPointerDown = (event: PointerEvent): void => {
+    if (!open) return;
+    const target = event.target as Node | null;
+    if (target && (popup.contains(target) || target === textarea)) return;
+    close();
+  };
+  const onFocusOut = (): void => {
+    if (!open) return;
+    // Let a touch tap on an option dispatch its click before closing; mouse and
+    // pen option presses already keep focus on the textarea.
+    window.setTimeout(() => {
+      if (!open) return;
+      const active = document.activeElement;
+      if (active !== textarea && !(active && popup.contains(active))) close();
+    }, 180);
+  };
+  const onResize = (): void => {
+    if (open) positionPopup();
+  };
+
+  textarea.addEventListener('input', onInput);
+  textarea.addEventListener('keyup', onKeyUp);
+  textarea.addEventListener('click', onClick);
+  textarea.addEventListener('select', onSelect);
+  textarea.addEventListener('compositionstart', onCompositionStart);
+  textarea.addEventListener('compositionend', onCompositionEnd);
+  textarea.addEventListener('focusout', onFocusOut);
+  document.addEventListener('pointerdown', onDocumentPointerDown, true);
+  window.addEventListener('resize', onResize);
+
+  return {
+    close,
+    refresh,
+    isOpen: () => open,
+    handleKeydown,
+  };
 }
 
 function autosize(): void {
@@ -4601,6 +5014,7 @@ function autosize(): void {
 }
 
 async function send(): Promise<void> {
+  localMentionUi?.close();
   const text = inputEl.value.trim();
   if (!text || !selectedId || sending) return;
   sending = true;
@@ -5766,6 +6180,8 @@ function applyModeChrome(): void {
 
 function setMode(next: 'local' | 'remote'): void {
   if (mode === next) return;
+  localMentionUi?.close();
+  remoteMentionUi?.close();
   mode = next;
   applyModeChrome();
   if (next === 'remote') {
@@ -6054,6 +6470,7 @@ function renderRemoteBrowser(): void {
 // --- Remote room ------------------------------------------------------------
 
 async function enterRemoteRoom(room: RemoteRoom): Promise<void> {
+  remoteMentionUi?.close();
   remoteNodeId = room.nodeId;
   remoteRoomId = room.roomId;
   remoteKey = `${remoteStatus?.url ?? ''}|${room.nodeId}|${room.roomId}`;
@@ -6074,6 +6491,7 @@ async function enterRemoteRoom(room: RemoteRoom): Promise<void> {
 }
 
 function leaveRemoteRoom(): void {
+  remoteMentionUi?.close();
   remoteKey = '';
   remoteNodeId = '';
   remoteRoomId = '';
@@ -6142,6 +6560,8 @@ function renderRemoteRoom(): void {
   remoteApprovalCountEl.textContent = String(remoteApprovals.filter((entry) => entry.status === 'pending').length || '');
   remoteInputEl.disabled = !room.syncEnabled || remoteSending;
   remoteSendBtn.disabled = !room.syncEnabled || remoteSending;
+  if (remoteInputEl.disabled) remoteMentionUi?.close();
+  else if (remoteMentionUi?.isOpen()) remoteMentionUi.refresh();
   remoteHintEl.textContent = room.syncEnabled
     ? '消息经本地 service 代理发送；房间顶部显示命令回执。'
     : 'Hub 上这个房间的同步已关闭，只能阅读。';
@@ -6215,6 +6635,7 @@ function renderRemoteMessages(): void {
 }
 
 async function sendRemoteMessage(): Promise<void> {
+  remoteMentionUi?.close();
   const text = remoteInputEl.value.trim();
   if (!text || !remoteKey || !remoteDetail?.room.syncEnabled || remoteSending) return;
   remoteSending = true;
@@ -7071,13 +7492,20 @@ forYouEl.addEventListener('change', () => {
 });
 
 sendBtn.addEventListener('click', () => { void send(); });
+inputEl.addEventListener('input', autosize);
+localMentionUi = setupMentionAutocomplete({
+  key: 'local',
+  textarea: inputEl,
+  getCandidates: () => localMentionCandidates(selectedRoom()),
+  onConfirm: (candidate, trigger) => insertMention(candidate.handle, inputEl, trigger),
+});
 inputEl.addEventListener('keydown', (event) => {
+  if (localMentionUi?.handleKeydown(event)) return;
   if (event.key === 'Enter' && !event.shiftKey) {
     event.preventDefault();
     void send();
   }
 });
-inputEl.addEventListener('input', autosize);
 
 tabChatBtn.addEventListener('click', () => setView('chat'));
 tabTicketsBtn.addEventListener('click', () => setView('tickets'));
@@ -7221,7 +7649,14 @@ rtabTicketsBtn.addEventListener('click', () => setRemoteTab('tickets'));
 rtabDocsBtn.addEventListener('click', () => setRemoteTab('docs'));
 rtabApprovalsBtn.addEventListener('click', () => setRemoteTab('approvals'));
 remoteSendBtn.addEventListener('click', () => { void sendRemoteMessage(); });
+remoteMentionUi = setupMentionAutocomplete({
+  key: 'remote',
+  textarea: remoteInputEl,
+  getCandidates: () => remoteMentionCandidates(remoteDetail?.room ?? null),
+  onConfirm: (candidate, trigger) => insertMention(candidate.handle, remoteInputEl, trigger),
+});
 remoteInputEl.addEventListener('keydown', (event) => {
+  if (remoteMentionUi?.handleKeydown(event)) return;
   if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
     event.preventDefault();
     void sendRemoteMessage();
