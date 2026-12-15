@@ -1960,25 +1960,24 @@ function noticeText(input: {
   const who = input.handles.length ? input.handles.join('、') : '有成员';
   const hostLimit = hostPromptLimit();
   if (input.systemEvent) {
+    const target = String(input.systemEvent.target ?? '').replace(/^@+/, '');
+    const prefix = `[系统优先唤醒排队] ${input.systemEvent.label} → ${target}（事件 ${input.systemEvent.id}）`;
+    if (input.reason === 'send-failed') {
+      return `${prefix} 唤醒失败（已重试 ${MAX_WAKE_ATTEMPTS} 次）。点面板「Wake now」会重试（force 池满或唤醒额度满时仍会排队），不保证立即发送；这不是已送达。`;
+    }
     if (input.reason === 'host-limit') {
-      const target = String(input.systemEvent.target ?? '').replace(/^@+/, '');
-      const prefix = `[系统优先唤醒排队] ${input.systemEvent.label} → ${target}（事件 ${input.systemEvent.id}）`;
       const when = formatNoticeClock(input.retryAt ?? hostPromptRetryAt(Date.now()) ?? Date.now());
       return `${prefix}待送达：唤醒额度 ${hostPromptUsed()}/${hostLimit} 已满，最早 ${when} 自动重试。这不是已送达。`;
-    }
-    const prefix = `[系统优先唤醒排队] ${input.systemEvent.label} → @${input.systemEvent.target}（事件 ${input.systemEvent.id}）`;
-    if (input.reason === 'send-failed') {
-      return `${prefix} 唤醒失败（已重试 ${MAX_WAKE_ATTEMPTS} 次）。打开面板房间头部点「Wake now」重试。`;
     }
     const when = formatNoticeClock(input.retryAt ?? budgetView().resetAt);
     const view = budgetView();
     return `${prefix}待送达：force 池 ${view.force.used}/${view.force.limit} 已满，${when} 自动重试；重置后点面板「Wake now」可继续发送。`;
   }
   if (input.reason === 'recipient-limit') {
-    return `[唤醒排队] 超过单条消息 ${MAX_WAKE_TARGETS} 个唤醒目标的上限：${who} 等 ${input.queued} 个提及未排队。请在面板房间头部点「Wake now」，或分别在房间里提及目标。`;
+    return `[唤醒排队] 超过单条消息 ${MAX_WAKE_TARGETS} 个唤醒目标的上限：${who} 等 ${input.queued} 个提及未排队；请拆分消息或分别提及后重发。`;
   }
   if (input.reason === 'send-failed') {
-    return `[唤醒排队] ${who} 的 ${input.queued} 条提及唤醒失败（已重试 ${MAX_WAKE_ATTEMPTS} 次）。打开面板房间头部点「Wake now」重试。`;
+    return `[唤醒排队] ${who} 的 ${input.queued} 条提及唤醒失败（已重试 ${MAX_WAKE_ATTEMPTS} 次）。点面板「Wake now」会重试（force 池满或唤醒额度满时仍会排队），不保证立即发送；这不是已送达。`;
   }
   const when = formatNoticeClock(input.retryAt ?? budgetView().resetAt);
   if (input.reason === 'host-limit') {
@@ -1987,15 +1986,15 @@ function noticeText(input: {
   }
   if (input.reason === 'room-budget') {
     const used = roomAgentUsed(input.room.id);
-    return `[唤醒排队] ${who} 有 ${input.queued} 条提及排队：本房 agent 池 ${used}/${WAKE_ROOM_LIMIT} 已满（全局 agent ${budgetView().agent.used}/${WAKE_AGENT_LIMIT}），${when} 自动重试。打开面板房间头部点「Wake now」可立即唤醒。`;
+    const view = budgetView();
+    return `[唤醒排队] ${who} 有 ${input.queued} 条提及排队：本房额度已满（本房 agent ${used}/${WAKE_ROOM_LIMIT}，全局 agent ${view.agent.used}/${WAKE_AGENT_LIMIT}），最早 ${when} 自动重试。这不是已送达；点面板「Wake now」会改用 force 池尝试（force 池满或唤醒额度满时仍会排队，不是已送达）。紧急事项可改为直接私聊对方负责人，非紧急等待自动重试。`;
   }
   const view = budgetView();
   const pool = view[input.pool];
-  return `[唤醒排队] ${who} 有 ${input.queued} 条提及排队：${POOL_LABEL[input.pool]} 池 ${pool.used}/${pool.limit} 已满，${when} 自动重试。${
-    input.pool === 'force'
-      ? '重置后点面板「Wake now」可继续发送。'
-      : '打开面板房间头部点「Wake now」可立即唤醒。'
-  }`;
+  if (input.reason === 'force-budget') {
+    return `[唤醒排队] ${who} 有 ${input.queued} 条提及排队：全局唤醒池已满（force 池 ${pool.used}/${pool.limit} 已满），最早 ${when} 自动重试。这不是已送达；重置后点面板「Wake now」可继续发送。紧急事项可改为直接私聊对方负责人，非紧急等待自动重试。`;
+  }
+  return `[唤醒排队] ${who} 有 ${input.queued} 条提及排队：全局唤醒池已满（${POOL_LABEL[input.pool]} 池 ${pool.used}/${pool.limit}），最早 ${when} 自动重试。这不是已送达；点面板「Wake now」会改用 force 池尝试（force 池满或唤醒额度满时仍会排队，不是已送达）。紧急事项可改为直接私聊对方负责人，非紧急等待自动重试。`;
 }
 
 async function queueNotice(input: {
@@ -2942,7 +2941,7 @@ function wakeErrorText(error: unknown): string {
       return 'the extension is not approved to send prompts';
     case 'RATE_LIMITED':
     case 'TOO_MANY_PROMPTS':
-      return 'the hourly prompt limit was reached';
+      return `the host prompt limit (${hostPromptLimit()}/hour) was reached`;
     case 'SESSION_NOT_FOUND':
       return 'the session no longer exists';
     case 'HOST_UNAVAILABLE':

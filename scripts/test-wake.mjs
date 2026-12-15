@@ -2325,7 +2325,8 @@ const main = async () => {
       assert.equal(notice.silent, true);
       assert.deepEqual(notice.mentions, []);
       assert.ok(notice.text.includes('Ticket 指派'), notice.text);
-      assert.ok(notice.text.includes('@frontend'), notice.text);
+      assert.ok(notice.text.includes('frontend'), notice.text);
+      assert.ok(!notice.text.includes('@'), `queue notice must not include @ literals: ${notice.text}`);
       assert.ok(notice.text.includes(`（事件 ${eventId}）待送达：force 池 10/10 已满`), notice.text);
       assert.ok(!notice.text.includes('） 待送达'), notice.text);
       assert.ok(notice.text.includes('自动重试'), notice.text);
@@ -2519,7 +2520,8 @@ const main = async () => {
 
       const notice = await waitFor(async () => noticesIn(await readRoomMessages(dataDir, roomId))
         .find((entry) => entry.text.startsWith('[系统优先唤醒排队]') && entry.text.includes(eventId)), 5_000, 'the system-event failure notice');
-      assert.ok(notice.text.includes('@frontend'), notice.text);
+      assert.ok(notice.text.includes('frontend'), notice.text);
+      assert.ok(!notice.text.includes('@'), `queue notice must not include @ literals: ${notice.text}`);
       assert.ok(notice.text.includes('唤醒失败'), notice.text);
       assert.ok(notice.text.includes('已重试 5 次'), notice.text);
       assert.ok(notice.text.includes('Wake now'), notice.text);

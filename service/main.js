@@ -3043,25 +3043,24 @@ function noticeText(input) {
   const who = input.handles.length ? input.handles.join("\u3001") : "\u6709\u6210\u5458";
   const hostLimit = hostPromptLimit();
   if (input.systemEvent) {
-    if (input.reason === "host-limit") {
-      const target = String(input.systemEvent.target ?? "").replace(/^@+/, "");
-      const prefix2 = `[\u7CFB\u7EDF\u4F18\u5148\u5524\u9192\u6392\u961F] ${input.systemEvent.label} \u2192 ${target}\uFF08\u4E8B\u4EF6 ${input.systemEvent.id}\uFF09`;
-      const when3 = formatNoticeClock(input.retryAt ?? hostPromptRetryAt(Date.now()) ?? Date.now());
-      return `${prefix2}\u5F85\u9001\u8FBE\uFF1A\u5524\u9192\u989D\u5EA6 ${hostPromptUsed()}/${hostLimit} \u5DF2\u6EE1\uFF0C\u6700\u65E9 ${when3} \u81EA\u52A8\u91CD\u8BD5\u3002\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\u3002`;
-    }
-    const prefix = `[\u7CFB\u7EDF\u4F18\u5148\u5524\u9192\u6392\u961F] ${input.systemEvent.label} \u2192 @${input.systemEvent.target}\uFF08\u4E8B\u4EF6 ${input.systemEvent.id}\uFF09`;
+    const target = String(input.systemEvent.target ?? "").replace(/^@+/, "");
+    const prefix = `[\u7CFB\u7EDF\u4F18\u5148\u5524\u9192\u6392\u961F] ${input.systemEvent.label} \u2192 ${target}\uFF08\u4E8B\u4EF6 ${input.systemEvent.id}\uFF09`;
     if (input.reason === "send-failed") {
-      return `${prefix} \u5524\u9192\u5931\u8D25\uFF08\u5DF2\u91CD\u8BD5 ${MAX_WAKE_ATTEMPTS} \u6B21\uFF09\u3002\u6253\u5F00\u9762\u677F\u623F\u95F4\u5934\u90E8\u70B9\u300CWake now\u300D\u91CD\u8BD5\u3002`;
+      return `${prefix} \u5524\u9192\u5931\u8D25\uFF08\u5DF2\u91CD\u8BD5 ${MAX_WAKE_ATTEMPTS} \u6B21\uFF09\u3002\u70B9\u9762\u677F\u300CWake now\u300D\u4F1A\u91CD\u8BD5\uFF08force \u6C60\u6EE1\u6216\u5524\u9192\u989D\u5EA6\u6EE1\u65F6\u4ECD\u4F1A\u6392\u961F\uFF09\uFF0C\u4E0D\u4FDD\u8BC1\u7ACB\u5373\u53D1\u9001\uFF1B\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\u3002`;
+    }
+    if (input.reason === "host-limit") {
+      const when3 = formatNoticeClock(input.retryAt ?? hostPromptRetryAt(Date.now()) ?? Date.now());
+      return `${prefix}\u5F85\u9001\u8FBE\uFF1A\u5524\u9192\u989D\u5EA6 ${hostPromptUsed()}/${hostLimit} \u5DF2\u6EE1\uFF0C\u6700\u65E9 ${when3} \u81EA\u52A8\u91CD\u8BD5\u3002\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\u3002`;
     }
     const when2 = formatNoticeClock(input.retryAt ?? budgetView().resetAt);
     const view2 = budgetView();
     return `${prefix}\u5F85\u9001\u8FBE\uFF1Aforce \u6C60 ${view2.force.used}/${view2.force.limit} \u5DF2\u6EE1\uFF0C${when2} \u81EA\u52A8\u91CD\u8BD5\uFF1B\u91CD\u7F6E\u540E\u70B9\u9762\u677F\u300CWake now\u300D\u53EF\u7EE7\u7EED\u53D1\u9001\u3002`;
   }
   if (input.reason === "recipient-limit") {
-    return `[\u5524\u9192\u6392\u961F] \u8D85\u8FC7\u5355\u6761\u6D88\u606F ${MAX_WAKE_TARGETS} \u4E2A\u5524\u9192\u76EE\u6807\u7684\u4E0A\u9650\uFF1A${who} \u7B49 ${input.queued} \u4E2A\u63D0\u53CA\u672A\u6392\u961F\u3002\u8BF7\u5728\u9762\u677F\u623F\u95F4\u5934\u90E8\u70B9\u300CWake now\u300D\uFF0C\u6216\u5206\u522B\u5728\u623F\u95F4\u91CC\u63D0\u53CA\u76EE\u6807\u3002`;
+    return `[\u5524\u9192\u6392\u961F] \u8D85\u8FC7\u5355\u6761\u6D88\u606F ${MAX_WAKE_TARGETS} \u4E2A\u5524\u9192\u76EE\u6807\u7684\u4E0A\u9650\uFF1A${who} \u7B49 ${input.queued} \u4E2A\u63D0\u53CA\u672A\u6392\u961F\uFF1B\u8BF7\u62C6\u5206\u6D88\u606F\u6216\u5206\u522B\u63D0\u53CA\u540E\u91CD\u53D1\u3002`;
   }
   if (input.reason === "send-failed") {
-    return `[\u5524\u9192\u6392\u961F] ${who} \u7684 ${input.queued} \u6761\u63D0\u53CA\u5524\u9192\u5931\u8D25\uFF08\u5DF2\u91CD\u8BD5 ${MAX_WAKE_ATTEMPTS} \u6B21\uFF09\u3002\u6253\u5F00\u9762\u677F\u623F\u95F4\u5934\u90E8\u70B9\u300CWake now\u300D\u91CD\u8BD5\u3002`;
+    return `[\u5524\u9192\u6392\u961F] ${who} \u7684 ${input.queued} \u6761\u63D0\u53CA\u5524\u9192\u5931\u8D25\uFF08\u5DF2\u91CD\u8BD5 ${MAX_WAKE_ATTEMPTS} \u6B21\uFF09\u3002\u70B9\u9762\u677F\u300CWake now\u300D\u4F1A\u91CD\u8BD5\uFF08force \u6C60\u6EE1\u6216\u5524\u9192\u989D\u5EA6\u6EE1\u65F6\u4ECD\u4F1A\u6392\u961F\uFF09\uFF0C\u4E0D\u4FDD\u8BC1\u7ACB\u5373\u53D1\u9001\uFF1B\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\u3002`;
   }
   const when = formatNoticeClock(input.retryAt ?? budgetView().resetAt);
   if (input.reason === "host-limit") {
@@ -3070,11 +3069,15 @@ function noticeText(input) {
   }
   if (input.reason === "room-budget") {
     const used = roomAgentUsed(input.room.id);
-    return `[\u5524\u9192\u6392\u961F] ${who} \u6709 ${input.queued} \u6761\u63D0\u53CA\u6392\u961F\uFF1A\u672C\u623F agent \u6C60 ${used}/${WAKE_ROOM_LIMIT} \u5DF2\u6EE1\uFF08\u5168\u5C40 agent ${budgetView().agent.used}/${WAKE_AGENT_LIMIT}\uFF09\uFF0C${when} \u81EA\u52A8\u91CD\u8BD5\u3002\u6253\u5F00\u9762\u677F\u623F\u95F4\u5934\u90E8\u70B9\u300CWake now\u300D\u53EF\u7ACB\u5373\u5524\u9192\u3002`;
+    const view2 = budgetView();
+    return `[\u5524\u9192\u6392\u961F] ${who} \u6709 ${input.queued} \u6761\u63D0\u53CA\u6392\u961F\uFF1A\u672C\u623F\u989D\u5EA6\u5DF2\u6EE1\uFF08\u672C\u623F agent ${used}/${WAKE_ROOM_LIMIT}\uFF0C\u5168\u5C40 agent ${view2.agent.used}/${WAKE_AGENT_LIMIT}\uFF09\uFF0C\u6700\u65E9 ${when} \u81EA\u52A8\u91CD\u8BD5\u3002\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\uFF1B\u70B9\u9762\u677F\u300CWake now\u300D\u4F1A\u6539\u7528 force \u6C60\u5C1D\u8BD5\uFF08force \u6C60\u6EE1\u6216\u5524\u9192\u989D\u5EA6\u6EE1\u65F6\u4ECD\u4F1A\u6392\u961F\uFF0C\u4E0D\u662F\u5DF2\u9001\u8FBE\uFF09\u3002\u7D27\u6025\u4E8B\u9879\u53EF\u6539\u4E3A\u76F4\u63A5\u79C1\u804A\u5BF9\u65B9\u8D1F\u8D23\u4EBA\uFF0C\u975E\u7D27\u6025\u7B49\u5F85\u81EA\u52A8\u91CD\u8BD5\u3002`;
   }
   const view = budgetView();
   const pool = view[input.pool];
-  return `[\u5524\u9192\u6392\u961F] ${who} \u6709 ${input.queued} \u6761\u63D0\u53CA\u6392\u961F\uFF1A${POOL_LABEL[input.pool]} \u6C60 ${pool.used}/${pool.limit} \u5DF2\u6EE1\uFF0C${when} \u81EA\u52A8\u91CD\u8BD5\u3002${input.pool === "force" ? "\u91CD\u7F6E\u540E\u70B9\u9762\u677F\u300CWake now\u300D\u53EF\u7EE7\u7EED\u53D1\u9001\u3002" : "\u6253\u5F00\u9762\u677F\u623F\u95F4\u5934\u90E8\u70B9\u300CWake now\u300D\u53EF\u7ACB\u5373\u5524\u9192\u3002"}`;
+  if (input.reason === "force-budget") {
+    return `[\u5524\u9192\u6392\u961F] ${who} \u6709 ${input.queued} \u6761\u63D0\u53CA\u6392\u961F\uFF1A\u5168\u5C40\u5524\u9192\u6C60\u5DF2\u6EE1\uFF08force \u6C60 ${pool.used}/${pool.limit} \u5DF2\u6EE1\uFF09\uFF0C\u6700\u65E9 ${when} \u81EA\u52A8\u91CD\u8BD5\u3002\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\uFF1B\u91CD\u7F6E\u540E\u70B9\u9762\u677F\u300CWake now\u300D\u53EF\u7EE7\u7EED\u53D1\u9001\u3002\u7D27\u6025\u4E8B\u9879\u53EF\u6539\u4E3A\u76F4\u63A5\u79C1\u804A\u5BF9\u65B9\u8D1F\u8D23\u4EBA\uFF0C\u975E\u7D27\u6025\u7B49\u5F85\u81EA\u52A8\u91CD\u8BD5\u3002`;
+  }
+  return `[\u5524\u9192\u6392\u961F] ${who} \u6709 ${input.queued} \u6761\u63D0\u53CA\u6392\u961F\uFF1A\u5168\u5C40\u5524\u9192\u6C60\u5DF2\u6EE1\uFF08${POOL_LABEL[input.pool]} \u6C60 ${pool.used}/${pool.limit}\uFF09\uFF0C\u6700\u65E9 ${when} \u81EA\u52A8\u91CD\u8BD5\u3002\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\uFF1B\u70B9\u9762\u677F\u300CWake now\u300D\u4F1A\u6539\u7528 force \u6C60\u5C1D\u8BD5\uFF08force \u6C60\u6EE1\u6216\u5524\u9192\u989D\u5EA6\u6EE1\u65F6\u4ECD\u4F1A\u6392\u961F\uFF0C\u4E0D\u662F\u5DF2\u9001\u8FBE\uFF09\u3002\u7D27\u6025\u4E8B\u9879\u53EF\u6539\u4E3A\u76F4\u63A5\u79C1\u804A\u5BF9\u65B9\u8D1F\u8D23\u4EBA\uFF0C\u975E\u7D27\u6025\u7B49\u5F85\u81EA\u52A8\u91CD\u8BD5\u3002`;
 }
 async function queueNotice(input) {
   const now = Date.now();
@@ -3834,7 +3837,7 @@ function wakeErrorText(error) {
       return "the extension is not approved to send prompts";
     case "RATE_LIMITED":
     case "TOO_MANY_PROMPTS":
-      return "the hourly prompt limit was reached";
+      return `the host prompt limit (${hostPromptLimit()}/hour) was reached`;
     case "SESSION_NOT_FOUND":
       return "the session no longer exists";
     case "HOST_UNAVAILABLE":
