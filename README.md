@@ -548,23 +548,35 @@ GET  /v1/admin/...                      console: nodes, rooms, docs, commands
   {
     "wake": {
       "agentLimit": 100,
-      "roomLimit": 40
+      "roomLimit": 40,
+      "hostPromptLimit": 60,
+      "hostPromptWindowMs": 3600000,
+      "hostPromptProbeOnManual": true
     }
   }
   ```
 
   `wake.agentLimit` defaults to **100** (integer, 1–1000) and `wake.roomLimit`
-  defaults to **40** (integer, 0–1000; `0` disables the per-room cap). An invalid
+  defaults to **40** (integer, 0–1000; `0` disables the per-room cap).
+  `wake.hostPromptLimit` defaults to **60** (integer, 1–10000) and
+  `wake.hostPromptWindowMs` to **3600000** (integer, 60000–86400000); they size
+  the local sliding-window ledger that tracks OpenChamber's shared host prompt
+  cap. Do **not** set `hostPromptLimit` above the host's real limit; the ledger
+  is conservative and the first host 429 corrects the schedule. An invalid
   value falls back to its default and writes a warning to the extension log; a
-  missing or unparseable `config.json` never stops the service. Override either
-  value with `OPENCHAMBER_AGENT_ROOMS_WAKE_AGENT_LIMIT` /
-  `OPENCHAMBER_AGENT_ROOMS_WAKE_ROOM_LIMIT` (the bare `WAKE_AGENT_LIMIT` /
-  `WAKE_ROOM_LIMIT` names are accepted too). Precedence is **env > config.json >
-  default**; an invalid environment value is ignored with a warning and the
-  config/default value applies. Restart the extension to apply a change. To roll
-  back without downgrading, set `agentLimit` to `50` and `roomLimit` to `0` (or
-  delete the keys) and restart; to roll back the release itself, reinstall
-  **v0.3.2**.
+  missing or unparseable `config.json` never stops the service.
+  `wake.hostPromptProbeOnManual` (default `true`) reserves the one-shot manual
+  Wake now probe for the host-limit queue. Override either numeric value with
+  `OPENCHAMBER_AGENT_ROOMS_HOST_PROMPT_LIMIT` /
+  `OPENCHAMBER_AGENT_ROOMS_HOST_PROMPT_WINDOW_MS` (the bare
+  `HOST_PROMPT_LIMIT` / `HOST_PROMPT_WINDOW_MS` names are accepted too), and
+  the existing agent/room values with `OPENCHAMBER_AGENT_ROOMS_WAKE_AGENT_LIMIT`
+  / `OPENCHAMBER_AGENT_ROOMS_WAKE_ROOM_LIMIT` (bare `WAKE_AGENT_LIMIT` /
+  `WAKE_ROOM_LIMIT`). Precedence is **env > config.json > default**; an invalid
+  environment value is ignored with a warning and the config/default value
+  applies. Restart the extension to apply a change. To roll back without
+  downgrading, set `agentLimit` to `50` and `roomLimit` to `0` (or delete the
+  keys) and restart; to roll back the release itself, reinstall **v0.3.2**.
 - At most **12 recipients** are woken per message; the panel says when a
   mention exceeded that cap. `@user` never wakes a session and does not spend
   the agent or human reserve; it only marks the message for the panel.
@@ -590,13 +602,19 @@ Everything lives in one folder, shared by the plugin and the service:
     index.json               document metadata (title, summary, rev, author, size)
     <docId>.md               document body (or <docId>.txt for plain text)
   tickets\<roomId>.json      tickets, per-room numbers and append-only history
-  wake-state.json            cursors, pending wakes, hourly budget (agent/human/force + per-room), 24h metrics, skipped count
-  config.json                optional wake limits: agentLimit (default 100), roomLimit (default 40)
+  wake-state.json            cursors, pending wakes, hourly budget (agent/human/force + per-room), host prompt ledger (hostPrompt), effective wake limits, quotaNotices, 24h metrics, skipped count
+  config.json                optional wake limits: agentLimit (default 100), roomLimit (default 40), hostPromptLimit (default 60), hostPromptWindowMs (default 3600000), hostPromptProbeOnManual (default true)
   hub.json                   optional remote Hub URL, node name, registration token and proxy
   hub-state.json             optional node id/secret, sync cursors, pending events
   rooms.lock                 short-lived directory lock for rooms.json
 ```
 
+- `wake-state.json` keeps the sliding-window host prompt ledger in `hostPrompt`
+  (`events` of `{at, kind, outcome}`, plus optional `lastLimitAt`,
+  `lastLimitUntil` and `probeStep`), the effective `limits` (`agentLimit`,
+  `roomLimit`, `hostPromptLimit`, `hostPromptWindowMs`, `quotaWarnPercent`),
+  and the reserved `quotaNotices` / `quota` fields. Older 0.3.x state files
+  without these fields load with an empty ledger, empty notices and defaults.
 - Readable, plain JSON/JSONL plus Markdown/text files. Back it up or delete it to
   reset.
 - Set `OPENCHAMBER_AGENT_ROOMS_DIR` to move it (the service and the plugin both
@@ -628,8 +646,10 @@ Everything lives in one folder, shared by the plugin and the service:
   ticket is a shared record. Neither transfers a session, a worktree or a pull
   request.
 - The host may cap service prompts per hour; the extension self-limits to
-  100 agent-originated wakes (40 per room) plus 10 human and 10 force wakes, and
-  keeps the counters in `wake-state.json` so a restart does not reset them.
+  100 agent-originated wakes (40 per room) plus 10 human and 10 force wakes,
+  and tracks its host prompt sends in the `hostPrompt` sliding-window ledger
+  (default 60 per hour). Both the counters and the ledger live in
+  `wake-state.json`, so a restart does not reset them.
 - Remote nodes use a node secret issued by the Hub; the Hub admin token is
   separate. Use the included HTTPS + source-IP allowlist deployment and treat
   the Hub database as plaintext room data. The Hub never receives OpenCode session ids, so a stolen

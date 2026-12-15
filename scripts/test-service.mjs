@@ -240,6 +240,15 @@ const main = async () => {
       assert.deepEqual(wake.human, { used: 0, limit: 10 });
       assert.deepEqual(wake.force, { used: 0, limit: 10 });
       assert.deepEqual(wake.total, { used: 0, limit: 120 });
+      assert.deepEqual(wake.hostPrompt, {
+        used: 0,
+        limit: 60,
+        windowMs: 3_600_000,
+        nextAt: null,
+        resetAt: null,
+        limited: false,
+        observedLimitAt: null,
+      });
       assert.deepEqual(wake.pending, []);
       assert.ok(Number.isFinite(wake.resetAt) && wake.resetAt > Date.now(), `unexpected resetAt: ${wake.resetAt}`);
       assert.ok(Array.isArray(response.json?.leads), 'missing leads in /state');
@@ -860,7 +869,15 @@ const main = async () => {
         assert.ok(Number.isFinite(wake.budget.human), 'wake-state.json budget.human is not a number');
         assert.ok(wake.budget.rooms && typeof wake.budget.rooms === 'object', 'wake-state.json has no per-room counts');
         assert.ok(wake.metrics && typeof wake.metrics === 'object', 'wake-state.json has no 24h metrics');
-        assert.deepEqual(wake.limits, { agentLimit: 100, roomLimit: 40 });
+        assert.deepEqual(wake.limits, {
+          agentLimit: 100,
+          roomLimit: 40,
+          hostPromptLimit: 60,
+          hostPromptWindowMs: 3_600_000,
+          quotaWarnPercent: 80,
+        });
+        assert.deepEqual(wake.hostPrompt, { events: [] });
+        assert.deepEqual(wake.quotaNotices, {});
         assert.ok(wake.cursors && typeof wake.cursors === 'object', 'wake-state.json has no cursors object');
         assert.ok(Number.isFinite(wake.skipped), 'wake-state.json skipped is not a number');
       }

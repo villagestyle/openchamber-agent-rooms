@@ -1812,10 +1812,35 @@ var WAKE_ROOM_MIN = 0;
 var WAKE_ROOM_MAX = 1e3;
 var WAKE_HUMAN_LIMIT = 10;
 var WAKE_FORCE_LIMIT = 10;
+var HOST_PROMPT_LIMIT_DEFAULT = 60;
+var HOST_PROMPT_LIMIT_MIN = 1;
+var HOST_PROMPT_LIMIT_MAX = 1e4;
+var HOST_PROMPT_WINDOW_DEFAULT = 36e5;
+var HOST_PROMPT_WINDOW_MIN = 6e4;
+var HOST_PROMPT_WINDOW_MAX = 864e5;
+var HOST_PROMPT_MARGIN_MS = 1e3;
+var HOST_PROMPT_PROBE_MAX_MS = 15 * 6e4;
+var HOST_PROMPT_PROBE_ON_MANUAL_DEFAULT = true;
+var QUOTA_WARN_PERCENT = 80;
+function defaultWakeLimitConfig() {
+  return {
+    agentLimit: WAKE_AGENT_DEFAULT,
+    roomLimit: WAKE_ROOM_DEFAULT,
+    hostPromptLimit: HOST_PROMPT_LIMIT_DEFAULT,
+    hostPromptWindowMs: HOST_PROMPT_WINDOW_DEFAULT,
+    hostPromptProbeOnManual: HOST_PROMPT_PROBE_ON_MANUAL_DEFAULT
+  };
+}
 function configuredWakeLimit(value, min, max, field, fallback) {
   if (value === void 0) return fallback;
   if (typeof value === "number" && Number.isInteger(value) && value >= min && value <= max) return value;
   console.warn(`Agent Rooms: config.json ${field}=${JSON.stringify(value)} is invalid (expected an integer ${min}-${max}); using ${fallback}`);
+  return fallback;
+}
+function configuredWakeBoolean(value, field, fallback) {
+  if (value === void 0) return fallback;
+  if (typeof value === "boolean") return value;
+  console.warn(`Agent Rooms: config.json ${field}=${JSON.stringify(value)} is invalid (expected true or false); using ${fallback}`);
   return fallback;
 }
 function readWakeLimitConfig() {
@@ -1826,22 +1851,41 @@ function readWakeLimitConfig() {
     if (error?.code !== "ENOENT") {
       console.warn(`Agent Rooms: could not read ${CONFIG_FILE2}; using default wake limits:`, error);
     }
-    return { agentLimit: WAKE_AGENT_DEFAULT, roomLimit: WAKE_ROOM_DEFAULT };
+    return defaultWakeLimitConfig();
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     console.warn("Agent Rooms: config.json must be a JSON object; using default wake limits");
-    return { agentLimit: WAKE_AGENT_DEFAULT, roomLimit: WAKE_ROOM_DEFAULT };
+    return defaultWakeLimitConfig();
   }
   const wake = parsed.wake;
-  if (wake === void 0) return { agentLimit: WAKE_AGENT_DEFAULT, roomLimit: WAKE_ROOM_DEFAULT };
+  if (wake === void 0) return defaultWakeLimitConfig();
   if (!wake || typeof wake !== "object" || Array.isArray(wake)) {
     console.warn("Agent Rooms: config.json wake must be an object; using default wake limits");
-    return { agentLimit: WAKE_AGENT_DEFAULT, roomLimit: WAKE_ROOM_DEFAULT };
+    return defaultWakeLimitConfig();
   }
   const values = wake;
   return {
     agentLimit: configuredWakeLimit(values.agentLimit, WAKE_AGENT_MIN, WAKE_AGENT_MAX, "wake.agentLimit", WAKE_AGENT_DEFAULT),
-    roomLimit: configuredWakeLimit(values.roomLimit, WAKE_ROOM_MIN, WAKE_ROOM_MAX, "wake.roomLimit", WAKE_ROOM_DEFAULT)
+    roomLimit: configuredWakeLimit(values.roomLimit, WAKE_ROOM_MIN, WAKE_ROOM_MAX, "wake.roomLimit", WAKE_ROOM_DEFAULT),
+    hostPromptLimit: configuredWakeLimit(
+      values.hostPromptLimit,
+      HOST_PROMPT_LIMIT_MIN,
+      HOST_PROMPT_LIMIT_MAX,
+      "wake.hostPromptLimit",
+      HOST_PROMPT_LIMIT_DEFAULT
+    ),
+    hostPromptWindowMs: configuredWakeLimit(
+      values.hostPromptWindowMs,
+      HOST_PROMPT_WINDOW_MIN,
+      HOST_PROMPT_WINDOW_MAX,
+      "wake.hostPromptWindowMs",
+      HOST_PROMPT_WINDOW_DEFAULT
+    ),
+    hostPromptProbeOnManual: configuredWakeBoolean(
+      values.hostPromptProbeOnManual,
+      "wake.hostPromptProbeOnManual",
+      HOST_PROMPT_PROBE_ON_MANUAL_DEFAULT
+    )
   };
 }
 function envWakeLimit(names, fallback, min, max) {
@@ -1871,7 +1915,22 @@ var WAKE_ROOM_LIMIT = envWakeLimit(
   WAKE_ROOM_MIN,
   WAKE_ROOM_MAX
 );
-console.log(`Agent Rooms: wake limits agent ${WAKE_AGENT_LIMIT}/h, room ${WAKE_ROOM_LIMIT === 0 ? "unlimited" : `${WAKE_ROOM_LIMIT}/h`} (env > config.json > default)`);
+var WAKE_HOST_PROMPT_LIMIT = envWakeLimit(
+  ["OPENCHAMBER_AGENT_ROOMS_HOST_PROMPT_LIMIT", "HOST_PROMPT_LIMIT"],
+  WAKE_CONFIG.hostPromptLimit,
+  HOST_PROMPT_LIMIT_MIN,
+  HOST_PROMPT_LIMIT_MAX
+);
+var WAKE_HOST_PROMPT_WINDOW_MS = envWakeLimit(
+  ["OPENCHAMBER_AGENT_ROOMS_HOST_PROMPT_WINDOW_MS", "HOST_PROMPT_WINDOW_MS"],
+  WAKE_CONFIG.hostPromptWindowMs,
+  HOST_PROMPT_WINDOW_MIN,
+  HOST_PROMPT_WINDOW_MAX
+);
+var WAKE_HOST_PROMPT_PROBE_ON_MANUAL = WAKE_CONFIG.hostPromptProbeOnManual;
+console.log(
+  `Agent Rooms: wake limits agent ${WAKE_AGENT_LIMIT}/h, room ${WAKE_ROOM_LIMIT === 0 ? "unlimited" : `${WAKE_ROOM_LIMIT}/h`}, hostPromptLimit=${WAKE_HOST_PROMPT_LIMIT}/h, hostPromptWindowMs=${WAKE_HOST_PROMPT_WINDOW_MS}, hostPromptProbeOnManual=${WAKE_HOST_PROMPT_PROBE_ON_MANUAL} (env > config.json > default)`
+);
 var WAKE_TOTAL_CEILING = WAKE_AGENT_LIMIT + WAKE_HUMAN_LIMIT + WAKE_FORCE_LIMIT;
 var WAKE_WINDOW_MS = 36e5;
 var WAKE_METRICS_WINDOW_MS = 24 * 60 * 60 * 1e3;
@@ -1961,6 +2020,14 @@ var emptyWakeMetrics = () => ({
   bySession: {},
   byReason: {}
 });
+var defaultWakeLimits = () => ({
+  agentLimit: WAKE_AGENT_LIMIT,
+  roomLimit: WAKE_ROOM_LIMIT,
+  hostPromptLimit: WAKE_HOST_PROMPT_LIMIT,
+  hostPromptWindowMs: WAKE_HOST_PROMPT_WINDOW_MS,
+  quotaWarnPercent: QUOTA_WARN_PERCENT
+});
+var defaultHostPromptLedger = () => ({ events: [] });
 var defaultWakeState = () => ({
   v: VERSION,
   budget: { windowStart: Date.now(), agent: 0, human: 0, force: 0, rooms: {} },
@@ -1970,7 +2037,9 @@ var defaultWakeState = () => ({
   notices: {},
   events: {},
   metrics: emptyWakeMetrics(),
-  limits: { agentLimit: WAKE_AGENT_LIMIT, roomLimit: WAKE_ROOM_LIMIT }
+  limits: defaultWakeLimits(),
+  hostPrompt: defaultHostPromptLedger(),
+  quotaNotices: {}
 });
 async function ensureDirs() {
   await fs3.mkdir(MESSAGES_DIR, { recursive: true });
@@ -2343,6 +2412,51 @@ function readWakeEvents(value) {
   }
   return events;
 }
+function readHostPromptLedger(value) {
+  const ledger = defaultHostPromptLedger();
+  if (!value || typeof value !== "object" || Array.isArray(value)) return ledger;
+  const raw = value;
+  if (Array.isArray(raw.events)) {
+    for (const entry of raw.events) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const event = entry;
+      const at = Number(event.at);
+      const kind = event.kind;
+      const outcome = event.outcome;
+      if (!Number.isFinite(at) || at <= 0) continue;
+      if (kind !== "agent" && kind !== "human" && kind !== "force") continue;
+      if (outcome !== "accepted" && outcome !== "uncertain") continue;
+      ledger.events.push({ at, kind, outcome });
+    }
+  }
+  ledger.events.sort((a, b) => a.at - b.at);
+  const cap = WAKE_HOST_PROMPT_LIMIT + 10;
+  if (ledger.events.length > cap) ledger.events = ledger.events.slice(-cap);
+  const lastLimitAt = Number(raw.lastLimitAt);
+  if (Number.isFinite(lastLimitAt) && lastLimitAt > 0) ledger.lastLimitAt = lastLimitAt;
+  const lastLimitUntil = Number(raw.lastLimitUntil);
+  if (Number.isFinite(lastLimitUntil) && lastLimitUntil > 0) ledger.lastLimitUntil = lastLimitUntil;
+  const probeStep = Number(raw.probeStep);
+  if (Number.isFinite(probeStep) && probeStep >= 0) ledger.probeStep = Math.floor(probeStep);
+  return ledger;
+}
+function readQuotaNotices(value) {
+  const notices = {};
+  if (!value || typeof value !== "object" || Array.isArray(value)) return notices;
+  for (const [key, raw] of Object.entries(value)) {
+    if (!key) continue;
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+    const entry = raw;
+    if (typeof entry.episode !== "string" || !entry.episode) continue;
+    notices[key] = {
+      episode: entry.episode,
+      ...typeof entry.warn80 === "boolean" ? { warn80: entry.warn80 } : {},
+      ...typeof entry.full === "boolean" ? { full: entry.full } : {},
+      ...typeof entry.recovered === "boolean" ? { recovered: entry.recovered } : {}
+    };
+  }
+  return notices;
+}
 async function loadWakeState() {
   try {
     const raw = await fs3.readFile(WAKE_FILE, "utf8");
@@ -2396,8 +2510,12 @@ async function loadWakeState() {
       notices,
       events,
       metrics,
-      limits: { agentLimit: WAKE_AGENT_LIMIT, roomLimit: WAKE_ROOM_LIMIT }
+      limits: defaultWakeLimits(),
+      hostPrompt: readHostPromptLedger(parsed.hostPrompt),
+      quotaNotices: readQuotaNotices(parsed.quotaNotices),
+      ...parsed.quota && typeof parsed.quota === "object" && !Array.isArray(parsed.quota) ? { quota: parsed.quota } : {}
     };
+    pruneHostPromptEvents(Date.now());
   } catch (error) {
     if (error?.code !== "ENOENT") {
       console.warn("Agent Rooms: could not read wake state:", error);
@@ -2440,6 +2558,7 @@ var saveChain = Promise.resolve();
 var saveTimer = null;
 function flushWakeState() {
   saveChain = saveChain.then(async () => {
+    pruneHostPromptEvents(Date.now());
     const payload = JSON.stringify(wakeState, null, 2);
     await ensureDirs();
     const tmp = `${WAKE_FILE}.${process.pid}.${randomBytes3(4).toString("hex")}.tmp`;
@@ -2456,6 +2575,62 @@ function scheduleSave() {
     saveTimer = null;
     void flushWakeState();
   }, 400);
+}
+function hostPromptLimit() {
+  const value = wakeState.limits?.hostPromptLimit;
+  return Number.isInteger(value) && value >= HOST_PROMPT_LIMIT_MIN && value <= HOST_PROMPT_LIMIT_MAX ? value : WAKE_HOST_PROMPT_LIMIT;
+}
+function hostPromptWindow() {
+  const value = wakeState.limits?.hostPromptWindowMs;
+  return Number.isInteger(value) && value >= HOST_PROMPT_WINDOW_MIN && value <= HOST_PROMPT_WINDOW_MAX ? value : WAKE_HOST_PROMPT_WINDOW_MS;
+}
+function ensureHostPromptLedger() {
+  if (!wakeState.hostPrompt || typeof wakeState.hostPrompt !== "object") {
+    wakeState.hostPrompt = defaultHostPromptLedger();
+  }
+  if (!Array.isArray(wakeState.hostPrompt.events)) wakeState.hostPrompt.events = [];
+  return wakeState.hostPrompt;
+}
+function pruneHostPromptEvents(now = Date.now()) {
+  const ledger = ensureHostPromptLedger();
+  const before = ledger.events;
+  const cutoff = now - hostPromptWindow();
+  let next = before.filter((event) => event.at > cutoff);
+  const cap = hostPromptLimit() + 10;
+  if (next.length > cap) next = next.slice(next.length - cap);
+  if (next.some((event, index) => index > 0 && event.at < next[index - 1].at)) {
+    next = [...next].sort((a, b) => a.at - b.at);
+  }
+  const changed = next.length !== before.length || next.some((event, index) => event !== before[index]);
+  if (changed) ledger.events = next;
+  return changed;
+}
+function pruneHostPrompt(now = Date.now()) {
+  if (pruneHostPromptEvents(now)) scheduleSave();
+}
+function hostPromptView(now = Date.now()) {
+  const ledger = ensureHostPromptLedger();
+  pruneHostPrompt(now);
+  const events = ledger.events;
+  const used = events.length;
+  const limit = hostPromptLimit();
+  const windowMs = hostPromptWindow();
+  let nextAt = null;
+  if (used >= limit) {
+    const index = Math.max(0, used - limit);
+    nextAt = events[index].at + windowMs + HOST_PROMPT_MARGIN_MS;
+  } else if ((ledger.lastLimitUntil ?? 0) > now) {
+    nextAt = ledger.lastLimitUntil;
+  }
+  return {
+    used,
+    limit,
+    windowMs,
+    nextAt,
+    resetAt: used > 0 ? events[used - 1].at + windowMs : null,
+    limited: nextAt !== null,
+    observedLimitAt: ledger.lastLimitAt ?? null
+  };
 }
 var MAX_PENDING_PER_SESSION = 50;
 var MAX_WAKE_ATTEMPTS = 5;
@@ -3429,7 +3604,12 @@ async function pendingView(resetAt) {
 }
 async function wakeView() {
   const view = budgetView();
-  return { ...view, pending: await pendingView(view.resetAt), metrics: metricsView() };
+  return {
+    ...view,
+    hostPrompt: hostPromptView(),
+    pending: await pendingView(view.resetAt),
+    metrics: metricsView()
+  };
 }
 async function wakeNow(roomId, sessionId) {
   const store = await readStore();

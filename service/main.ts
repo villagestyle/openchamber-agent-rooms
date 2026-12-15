@@ -77,6 +77,31 @@ const WAKE_ROOM_MIN = 0;
 const WAKE_ROOM_MAX = 1_000;
 const WAKE_HUMAN_LIMIT = 10;
 const WAKE_FORCE_LIMIT = 10;
+// OpenChamber's shared host prompt cap is a sliding window, separate from the
+// fixed hourly agent/human/force pools below. The local ledger conservatively
+// limits the service to this many host sends per window; it must not be set
+// above the host's real limit (the host may still answer 429).
+const HOST_PROMPT_LIMIT_DEFAULT = 60;
+const HOST_PROMPT_LIMIT_MIN = 1;
+const HOST_PROMPT_LIMIT_MAX = 10_000;
+const HOST_PROMPT_WINDOW_DEFAULT = 3_600_000;
+const HOST_PROMPT_WINDOW_MIN = 60_000;
+const HOST_PROMPT_WINDOW_MAX = 86_400_000;
+const HOST_PROMPT_MARGIN_MS = 1_000;
+const HOST_PROMPT_PROBE_BASE_MS = 60_000;
+const HOST_PROMPT_PROBE_MAX_MS = 15 * 60_000;
+const HOST_PROMPT_PROBE_ON_MANUAL_DEFAULT = true;
+const QUOTA_WARN_PERCENT = 80;
+
+function defaultWakeLimitConfig() {
+  return {
+    agentLimit: WAKE_AGENT_DEFAULT,
+    roomLimit: WAKE_ROOM_DEFAULT,
+    hostPromptLimit: HOST_PROMPT_LIMIT_DEFAULT,
+    hostPromptWindowMs: HOST_PROMPT_WINDOW_DEFAULT,
+    hostPromptProbeOnManual: HOST_PROMPT_PROBE_ON_MANUAL_DEFAULT,
+  };
+}
 
 function configuredWakeLimit(value: unknown, min: number, max: number, field: string, fallback: number): number {
   if (value === undefined) return fallback;
@@ -85,7 +110,20 @@ function configuredWakeLimit(value: unknown, min: number, max: number, field: st
   return fallback;
 }
 
-function readWakeLimitConfig(): { agentLimit: number; roomLimit: number } {
+function configuredWakeBoolean(value: unknown, field: string, fallback: boolean): boolean {
+  if (value === undefined) return fallback;
+  if (typeof value === 'boolean') return value;
+  console.warn(`Agent Rooms: config.json ${field}=${JSON.stringify(value)} is invalid (expected true or false); using ${fallback}`);
+  return fallback;
+}
+
+function readWakeLimitConfig(): {
+  agentLimit: number;
+  roomLimit: number;
+  hostPromptLimit: number;
+  hostPromptWindowMs: number;
+  hostPromptProbeOnManual: boolean;
+} {
   let parsed: unknown;
   try {
     parsed = JSON.parse(readFileSync(CONFIG_FILE, 'utf8'));
@@ -95,22 +133,47 @@ function readWakeLimitConfig(): { agentLimit: number; roomLimit: number } {
     if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
       console.warn(`Agent Rooms: could not read ${CONFIG_FILE}; using default wake limits:`, error);
     }
-    return { agentLimit: WAKE_AGENT_DEFAULT, roomLimit: WAKE_ROOM_DEFAULT };
+    return defaultWakeLimitConfig();
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
     console.warn('Agent Rooms: config.json must be a JSON object; using default wake limits');
-    return { agentLimit: WAKE_AGENT_DEFAULT, roomLimit: WAKE_ROOM_DEFAULT };
+    return defaultWakeLimitConfig();
   }
   const wake = (parsed as { wake?: unknown }).wake;
-  if (wake === undefined) return { agentLimit: WAKE_AGENT_DEFAULT, roomLimit: WAKE_ROOM_DEFAULT };
+  if (wake === undefined) return defaultWakeLimitConfig();
   if (!wake || typeof wake !== 'object' || Array.isArray(wake)) {
     console.warn('Agent Rooms: config.json wake must be an object; using default wake limits');
-    return { agentLimit: WAKE_AGENT_DEFAULT, roomLimit: WAKE_ROOM_DEFAULT };
+    return defaultWakeLimitConfig();
   }
-  const values = wake as { agentLimit?: unknown; roomLimit?: unknown };
+  const values = wake as {
+    agentLimit?: unknown;
+    roomLimit?: unknown;
+    hostPromptLimit?: unknown;
+    hostPromptWindowMs?: unknown;
+    hostPromptProbeOnManual?: unknown;
+  };
   return {
     agentLimit: configuredWakeLimit(values.agentLimit, WAKE_AGENT_MIN, WAKE_AGENT_MAX, 'wake.agentLimit', WAKE_AGENT_DEFAULT),
     roomLimit: configuredWakeLimit(values.roomLimit, WAKE_ROOM_MIN, WAKE_ROOM_MAX, 'wake.roomLimit', WAKE_ROOM_DEFAULT),
+    hostPromptLimit: configuredWakeLimit(
+      values.hostPromptLimit,
+      HOST_PROMPT_LIMIT_MIN,
+      HOST_PROMPT_LIMIT_MAX,
+      'wake.hostPromptLimit',
+      HOST_PROMPT_LIMIT_DEFAULT,
+    ),
+    hostPromptWindowMs: configuredWakeLimit(
+      values.hostPromptWindowMs,
+      HOST_PROMPT_WINDOW_MIN,
+      HOST_PROMPT_WINDOW_MAX,
+      'wake.hostPromptWindowMs',
+      HOST_PROMPT_WINDOW_DEFAULT,
+    ),
+    hostPromptProbeOnManual: configuredWakeBoolean(
+      values.hostPromptProbeOnManual,
+      'wake.hostPromptProbeOnManual',
+      HOST_PROMPT_PROBE_ON_MANUAL_DEFAULT,
+    ),
   };
 }
 
@@ -145,7 +208,24 @@ const WAKE_ROOM_LIMIT = envWakeLimit(
   WAKE_ROOM_MIN,
   WAKE_ROOM_MAX,
 );
-console.log(`Agent Rooms: wake limits agent ${WAKE_AGENT_LIMIT}/h, room ${WAKE_ROOM_LIMIT === 0 ? 'unlimited' : `${WAKE_ROOM_LIMIT}/h`} (env > config.json > default)`);
+const WAKE_HOST_PROMPT_LIMIT = envWakeLimit(
+  ['OPENCHAMBER_AGENT_ROOMS_HOST_PROMPT_LIMIT', 'HOST_PROMPT_LIMIT'],
+  WAKE_CONFIG.hostPromptLimit,
+  HOST_PROMPT_LIMIT_MIN,
+  HOST_PROMPT_LIMIT_MAX,
+);
+const WAKE_HOST_PROMPT_WINDOW_MS = envWakeLimit(
+  ['OPENCHAMBER_AGENT_ROOMS_HOST_PROMPT_WINDOW_MS', 'HOST_PROMPT_WINDOW_MS'],
+  WAKE_CONFIG.hostPromptWindowMs,
+  HOST_PROMPT_WINDOW_MIN,
+  HOST_PROMPT_WINDOW_MAX,
+);
+const WAKE_HOST_PROMPT_PROBE_ON_MANUAL = WAKE_CONFIG.hostPromptProbeOnManual;
+console.log(
+  `Agent Rooms: wake limits agent ${WAKE_AGENT_LIMIT}/h, room ${WAKE_ROOM_LIMIT === 0 ? 'unlimited' : `${WAKE_ROOM_LIMIT}/h`}, `
+  + `hostPromptLimit=${WAKE_HOST_PROMPT_LIMIT}/h, hostPromptWindowMs=${WAKE_HOST_PROMPT_WINDOW_MS}, `
+  + `hostPromptProbeOnManual=${WAKE_HOST_PROMPT_PROBE_ON_MANUAL} (env > config.json > default)`,
+);
 const WAKE_TOTAL_CEILING = WAKE_AGENT_LIMIT + WAKE_HUMAN_LIMIT + WAKE_FORCE_LIMIT;
 const WAKE_WINDOW_MS = 3_600_000;
 const WAKE_METRICS_WINDOW_MS = 24 * 60 * 60 * 1_000;
@@ -369,6 +449,10 @@ type PendingRef = {
   // a new mention sends only its own messages, and only an explicit Wake now
   // resends a held prompt. A restart leaves it held.
   hold?: boolean;
+  // Why the ref is waiting. Persisted so a refresh or restart keeps the queue
+  // reason; older state files leave it absent until the next queue event.
+  reason?: WakeQueueReason;
+  queuedAt?: number;
   // Present for a system decision event. Copied from the message so the queue
   // view and the event registry can identify it without reading the room.
   eventId?: string;
@@ -431,7 +515,91 @@ type WakeState = {
   metrics?: WakeMetrics;
   // Effective limits for this process, so the plugin can give an honest tool
   // receipt even when the values come from env or config.json.
-  limits?: { agentLimit: number; roomLimit: number };
+  limits?: WakeLimits;
+  // Sliding-window ledger for the host's shared prompt cap. Older 0.3.x state
+  // files have no field; it loads as an empty ledger.
+  hostPrompt?: HostPromptLedger;
+  // Reserved for the quota snapshot and threshold-notice dedupe (T4/T5). The
+  // snapshot is optional so a T1–T3 process neither invents nor drops one.
+  quota?: QuotaSnapshot;
+  quotaNotices?: Record<string, QuotaNoticeState>;
+};
+
+type HostPromptLedgerEvent = {
+  // When host.sessions.send was attempted (a close approximation of the
+  // host's own booking time).
+  at: number;
+  kind: WakeKind;
+  // accepted = host accepted the call; uncertain = non-429 error where the
+  // host may still have booked the prompt, so the slot stays conservative.
+  outcome: 'accepted' | 'uncertain';
+};
+
+type HostPromptLedger = {
+  events: HostPromptLedgerEvent[];
+  lastLimitAt?: number;
+  lastLimitUntil?: number;
+  probeStep?: number;
+};
+
+type HostPromptReservation = {
+  reservationId: number;
+  at: number;
+  kind: WakeKind;
+  allowOverLimit: boolean;
+};
+
+type WakeLimits = {
+  agentLimit: number;
+  roomLimit: number;
+  hostPromptLimit: number;
+  hostPromptWindowMs: number;
+  quotaWarnPercent: number;
+};
+
+type QuotaPool = {
+  used: number;
+  limit: number;
+  remaining: number;
+  percent: number;
+  full: boolean;
+};
+
+type QuotaSnapshot = {
+  asOf: number;
+  warnPercent: number;
+  hostPrompt: {
+    used: number;
+    limit: number;
+    windowMs: number;
+    remaining: number;
+    nextAt: number | null;
+    resetAt: number | null;
+    limited: boolean;
+    observedLimitAt: number | null;
+  };
+  pools: {
+    agent: QuotaPool;
+    human: QuotaPool;
+    force: QuotaPool;
+    total: { used: number; limit: number };
+  };
+  rooms?: Record<string, {
+    roomId: string;
+    agent: QuotaPool;
+    queued: { mentions: number; nextAt: number | null; reasons: string[] };
+    level: 'ok' | 'warn' | 'full' | 'host-limit';
+  }>;
+  overallLevel: 'ok' | 'warn' | 'full' | 'host-limit';
+  queued: { mentions: number; nextAt: number | null; hostLimited: boolean };
+  guidance: { level: 'normal' | 'near-limit' | 'limited'; text: string | null };
+};
+
+type QuotaNoticeState = {
+  episode: string;
+  warn80?: boolean;
+  full?: boolean;
+  recovered?: boolean;
 };
 
 const HANDLE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
@@ -474,6 +642,16 @@ const emptyWakeMetrics = (): WakeMetrics => ({
   byReason: {},
 });
 
+const defaultWakeLimits = (): WakeLimits => ({
+  agentLimit: WAKE_AGENT_LIMIT,
+  roomLimit: WAKE_ROOM_LIMIT,
+  hostPromptLimit: WAKE_HOST_PROMPT_LIMIT,
+  hostPromptWindowMs: WAKE_HOST_PROMPT_WINDOW_MS,
+  quotaWarnPercent: QUOTA_WARN_PERCENT,
+});
+
+const defaultHostPromptLedger = (): HostPromptLedger => ({ events: [] });
+
 const defaultWakeState = (): WakeState => ({
   v: VERSION,
   budget: { windowStart: Date.now(), agent: 0, human: 0, force: 0, rooms: {} },
@@ -483,7 +661,9 @@ const defaultWakeState = (): WakeState => ({
   notices: {},
   events: {},
   metrics: emptyWakeMetrics(),
-  limits: { agentLimit: WAKE_AGENT_LIMIT, roomLimit: WAKE_ROOM_LIMIT },
+  limits: defaultWakeLimits(),
+  hostPrompt: defaultHostPromptLedger(),
+  quotaNotices: {},
 });
 
 async function ensureDirs(): Promise<void> {
@@ -952,6 +1132,53 @@ function readWakeEvents(value: unknown): Record<string, WakeEventRecord> {
   return events;
 }
 
+function readHostPromptLedger(value: unknown): HostPromptLedger {
+  const ledger = defaultHostPromptLedger();
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return ledger;
+  const raw = value as { events?: unknown; lastLimitAt?: unknown; lastLimitUntil?: unknown; probeStep?: unknown };
+  if (Array.isArray(raw.events)) {
+    for (const entry of raw.events) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      const event = entry as { at?: unknown; kind?: unknown; outcome?: unknown };
+      const at = Number(event.at);
+      const kind = event.kind;
+      const outcome = event.outcome;
+      if (!Number.isFinite(at) || at <= 0) continue;
+      if (kind !== 'agent' && kind !== 'human' && kind !== 'force') continue;
+      if (outcome !== 'accepted' && outcome !== 'uncertain') continue;
+      ledger.events.push({ at, kind, outcome });
+    }
+  }
+  ledger.events.sort((a, b) => a.at - b.at);
+  const cap = WAKE_HOST_PROMPT_LIMIT + 10;
+  if (ledger.events.length > cap) ledger.events = ledger.events.slice(-cap);
+  const lastLimitAt = Number(raw.lastLimitAt);
+  if (Number.isFinite(lastLimitAt) && lastLimitAt > 0) ledger.lastLimitAt = lastLimitAt;
+  const lastLimitUntil = Number(raw.lastLimitUntil);
+  if (Number.isFinite(lastLimitUntil) && lastLimitUntil > 0) ledger.lastLimitUntil = lastLimitUntil;
+  const probeStep = Number(raw.probeStep);
+  if (Number.isFinite(probeStep) && probeStep >= 0) ledger.probeStep = Math.floor(probeStep);
+  return ledger;
+}
+
+function readQuotaNotices(value: unknown): Record<string, QuotaNoticeState> {
+  const notices: Record<string, QuotaNoticeState> = {};
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return notices;
+  for (const [key, raw] of Object.entries(value)) {
+    if (!key) continue;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+    const entry = raw as Partial<QuotaNoticeState>;
+    if (typeof entry.episode !== 'string' || !entry.episode) continue;
+    notices[key] = {
+      episode: entry.episode,
+      ...(typeof entry.warn80 === 'boolean' ? { warn80: entry.warn80 } : {}),
+      ...(typeof entry.full === 'boolean' ? { full: entry.full } : {}),
+      ...(typeof entry.recovered === 'boolean' ? { recovered: entry.recovered } : {}),
+    };
+  }
+  return notices;
+}
+
 async function loadWakeState(): Promise<void> {
   try {
     const raw = await fs.readFile(WAKE_FILE, 'utf8');
@@ -1019,8 +1246,16 @@ async function loadWakeState(): Promise<void> {
       notices,
       events,
       metrics,
-      limits: { agentLimit: WAKE_AGENT_LIMIT, roomLimit: WAKE_ROOM_LIMIT },
+      limits: defaultWakeLimits(),
+      hostPrompt: readHostPromptLedger(parsed.hostPrompt),
+      quotaNotices: readQuotaNotices(parsed.quotaNotices),
+      ...(parsed.quota && typeof parsed.quota === 'object' && !Array.isArray(parsed.quota)
+        ? { quota: parsed.quota as QuotaSnapshot }
+        : {}),
     };
+    // Drop entries that already slid out of the window before anything reads
+    // the ledger. A later view or flush writes the pruned state back to disk.
+    pruneHostPromptEvents(Date.now());
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
       console.warn('Agent Rooms: could not read wake state:', error);
@@ -1083,6 +1318,7 @@ function flushWakeState(): Promise<void> {
   // a later mutation (the queue notice and its dedupe record are separate
   // updates), and writing it last would silently drop that record.
   saveChain = saveChain.then(async () => {
+    pruneHostPromptEvents(Date.now());
     const payload = JSON.stringify(wakeState, null, 2);
     await ensureDirs();
     const tmp = `${WAKE_FILE}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
@@ -1100,6 +1336,185 @@ function scheduleSave(): void {
     saveTimer = null;
     void flushWakeState();
   }, 400);
+}
+
+// ---------------------------------------------------------------------------
+// Host prompt ledger
+//
+// OpenChamber caps the extension's prompts in a shared sliding window. The
+// ledger records each host send attempt so preflight can queue before making
+// another call, and a 429 can release the temporary reservation. The window
+// length and limit come from wakeState.limits (env > config.json > default).
+
+const hostPromptReservations = new Map<number, HostPromptLedgerEvent>();
+let nextHostPromptReservationId = 0;
+
+function hostPromptLimit(): number {
+  const value = wakeState.limits?.hostPromptLimit;
+  return Number.isInteger(value) && (value as number) >= HOST_PROMPT_LIMIT_MIN && (value as number) <= HOST_PROMPT_LIMIT_MAX
+    ? value as number
+    : WAKE_HOST_PROMPT_LIMIT;
+}
+
+function hostPromptWindow(): number {
+  const value = wakeState.limits?.hostPromptWindowMs;
+  return Number.isInteger(value) && (value as number) >= HOST_PROMPT_WINDOW_MIN && (value as number) <= HOST_PROMPT_WINDOW_MAX
+    ? value as number
+    : WAKE_HOST_PROMPT_WINDOW_MS;
+}
+
+function ensureHostPromptLedger(): HostPromptLedger {
+  if (!wakeState.hostPrompt || typeof wakeState.hostPrompt !== 'object') {
+    wakeState.hostPrompt = defaultHostPromptLedger();
+  }
+  if (!Array.isArray(wakeState.hostPrompt.events)) wakeState.hostPrompt.events = [];
+  return wakeState.hostPrompt;
+}
+
+function pruneHostPromptEvents(now = Date.now()): boolean {
+  const ledger = ensureHostPromptLedger();
+  const before = ledger.events;
+  const cutoff = now - hostPromptWindow();
+  let next = before.filter((event) => event.at > cutoff);
+  const cap = hostPromptLimit() + 10;
+  if (next.length > cap) next = next.slice(next.length - cap);
+  if (next.some((event, index) => index > 0 && event.at < next[index - 1].at)) {
+    next = [...next].sort((a, b) => a.at - b.at);
+  }
+  const changed = next.length !== before.length || next.some((event, index) => event !== before[index]);
+  if (changed) ledger.events = next;
+  return changed;
+}
+
+function pruneHostPrompt(now = Date.now()): void {
+  if (pruneHostPromptEvents(now)) scheduleSave();
+}
+
+function hostPromptUsed(now = Date.now()): number {
+  pruneHostPrompt(now);
+  return ensureHostPromptLedger().events.length;
+}
+
+// The earliest moment a full window frees one slot. Returns null while the
+// ledger itself has room (a 429 probe backoff is tracked separately).
+function hostPromptNextAt(now = Date.now()): number | null {
+  pruneHostPrompt(now);
+  const events = ensureHostPromptLedger().events;
+  const limit = hostPromptLimit();
+  if (events.length < limit) return null;
+  const index = Math.max(0, events.length - limit);
+  return events[index].at + hostPromptWindow() + HOST_PROMPT_MARGIN_MS;
+}
+
+// Effective retry time: the ledger's exact slot release when full, otherwise a
+// 429 probe backoff still in force when the ledger looked incomplete.
+function hostPromptRetryAt(now = Date.now()): number | null {
+  const next = hostPromptNextAt(now);
+  if (next !== null) return next;
+  const until = ensureHostPromptLedger().lastLimitUntil;
+  return typeof until === 'number' && until > now ? until : null;
+}
+
+function hostPromptLimited(now = Date.now()): boolean {
+  return hostPromptRetryAt(now) !== null;
+}
+
+function hostPromptView(now = Date.now()) {
+  const ledger = ensureHostPromptLedger();
+  pruneHostPrompt(now);
+  const events = ledger.events;
+  const used = events.length;
+  const limit = hostPromptLimit();
+  const windowMs = hostPromptWindow();
+  let nextAt: number | null = null;
+  if (used >= limit) {
+    const index = Math.max(0, used - limit);
+    nextAt = events[index].at + windowMs + HOST_PROMPT_MARGIN_MS;
+  } else if ((ledger.lastLimitUntil ?? 0) > now) {
+    nextAt = ledger.lastLimitUntil as number;
+  }
+  return {
+    used,
+    limit,
+    windowMs,
+    nextAt,
+    resetAt: used > 0 ? events[used - 1].at + windowMs : null,
+    limited: nextAt !== null,
+    observedLimitAt: ledger.lastLimitAt ?? null,
+  };
+}
+
+// Synchronously take a temporary ledger slot before any await that leads to
+// host.sessions.send. Node's single thread makes this the no-oversubscription
+// gate. `allowOverLimit` is only for the manual Wake now probe (one call).
+function reserveHostPrompt(kind: WakeKind, options: { allowOverLimit?: boolean } = {}): HostPromptReservation | null {
+  const now = Date.now();
+  pruneHostPrompt(now);
+  if (!options.allowOverLimit && hostPromptLimited(now)) return null;
+  const ledger = ensureHostPromptLedger();
+  const event: HostPromptLedgerEvent = { at: now, kind, outcome: 'uncertain' };
+  ledger.events.push(event);
+  if (ledger.events.length > 1 && ledger.events[ledger.events.length - 2].at > now) {
+    ledger.events.sort((a, b) => a.at - b.at);
+  }
+  nextHostPromptReservationId += 1;
+  hostPromptReservations.set(nextHostPromptReservationId, event);
+  scheduleSave();
+  return {
+    reservationId: nextHostPromptReservationId,
+    at: now,
+    kind,
+    allowOverLimit: Boolean(options.allowOverLimit),
+  };
+}
+
+// accepted: keep the slot (the host accepted the call); limit: release the
+// temporary slot and start the 429 backoff/exact nextAt; keep-uncertain: keep
+// the slot conservatively for a non-429 error; drop: release without a 429
+// (NOT_GRANTED/DISABLED never reached the host's prompt accounting).
+function settleHostPrompt(
+  reservation: HostPromptReservation,
+  outcome: 'accepted' | 'limit' | 'keep-uncertain' | 'drop',
+  now = Date.now(),
+): number | null {
+  const ledger = ensureHostPromptLedger();
+  const event = hostPromptReservations.get(reservation.reservationId) ?? null;
+  hostPromptReservations.delete(reservation.reservationId);
+  const release = () => {
+    if (!event) return;
+    const index = ledger.events.indexOf(event);
+    if (index >= 0) ledger.events.splice(index, 1);
+  };
+  if (outcome === 'keep-uncertain') {
+    scheduleSave();
+    return hostPromptRetryAt(now);
+  }
+  if (outcome === 'accepted') {
+    if (event) event.outcome = 'accepted';
+    delete ledger.probeStep;
+    delete ledger.lastLimitUntil;
+    pruneHostPromptEvents(now);
+    scheduleSave();
+    return hostPromptRetryAt(now);
+  }
+  release();
+  if (outcome === 'drop') {
+    scheduleSave();
+    return hostPromptRetryAt(now);
+  }
+  pruneHostPromptEvents(now);
+  ledger.lastLimitAt = now;
+  const exact = hostPromptNextAt(now);
+  if (exact !== null) {
+    ledger.lastLimitUntil = exact;
+  } else {
+    const step = Math.max(0, Math.floor(Number(ledger.probeStep) || 0));
+    const backoff = Math.min(HOST_PROMPT_PROBE_MAX_MS, HOST_PROMPT_PROBE_BASE_MS * 2 ** step);
+    ledger.probeStep = step + 1;
+    ledger.lastLimitUntil = now + backoff;
+  }
+  scheduleSave();
+  return hostPromptRetryAt(now);
 }
 
 // ---------------------------------------------------------------------------
@@ -1455,7 +1870,7 @@ function disarmWake(sessionId: string): void {
 // room and pool get at most one notice per ten minutes, persisted in
 // wake-state.json so a restart neither repeats nor forgets it.
 
-type WakeQueueReason = 'agent-budget' | 'room-budget' | 'human-budget' | 'force-budget' | 'recipient-limit' | 'send-failed';
+type WakeQueueReason = 'agent-budget' | 'human-budget' | 'force-budget' | 'room-budget' | 'host-limit' | 'recipient-limit' | 'send-failed';
 
 const POOL_LABEL: Record<WakeKind, string> = { agent: 'agent', human: 'human', force: 'force' };
 
@@ -2368,7 +2783,12 @@ async function pendingView(resetAt: number): Promise<WakePendingView[]> {
 
 async function wakeView() {
   const view = budgetView();
-  return { ...view, pending: await pendingView(view.resetAt), metrics: metricsView() };
+  return {
+    ...view,
+    hostPrompt: hostPromptView(),
+    pending: await pendingView(view.resetAt),
+    metrics: metricsView(),
+  };
 }
 
 // Wake one session now, on the force pool, regardless of the agent or human

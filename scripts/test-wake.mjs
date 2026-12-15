@@ -58,15 +58,25 @@ const closeServer = async (server) => {
   await new Promise((resolve) => server.close(resolve));
 };
 
-/** A host callback that succeeds and records every call. `failNextSend` can be raised per test. */
+/**
+ * A host callback that succeeds and records every call. Tests can raise
+ * `failNextSend` (HOST_UNAVAILABLE), `rateLimitNextSend` (HTTP 429
+ * TOO_MANY_PROMPTS), or push entries onto `sendFailures` for other codes.
+ */
 const startHost = () => {
   const calls = [];
   const state = {
     failNextSend: 0,
+    rateLimitNextSend: 0,
+    sendFailures: [],
     // A send the host accepts but OpenCode never queues: the target stays idle.
     stallSends: 0,
     status: new Map(),
     busyAfterMs: 120,
+  };
+  const failSend = (res, status, code, message) => {
+    res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
+    res.end(JSON.stringify({ error: { code, message } }));
   };
   const statusOf = (sessionId) => state.status.get(sessionId) ?? 'idle';
   const server = http.createServer((req, res) => {
@@ -87,10 +97,19 @@ const startHost = () => {
         respond({ result: { status: statusOf(input?.sessionId) } });
         return;
       }
+      if (method === 'sessions.send' && state.sendFailures.length > 0) {
+        const failure = state.sendFailures.shift();
+        failSend(res, failure.status ?? 500, failure.code ?? 'HOST_UNAVAILABLE', failure.message ?? 'scheduled failure');
+        return;
+      }
+      if (method === 'sessions.send' && state.rateLimitNextSend > 0) {
+        state.rateLimitNextSend -= 1;
+        failSend(res, 429, 'TOO_MANY_PROMPTS', 'host prompt limit reached');
+        return;
+      }
       if (method === 'sessions.send' && state.failNextSend > 0) {
         state.failNextSend -= 1;
-        res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
-        res.end(JSON.stringify({ error: { code: 'HOST_UNAVAILABLE', message: 'scheduled failure' } }));
+        failSend(res, 500, 'HOST_UNAVAILABLE', 'scheduled failure');
         return;
       }
       if (method === 'sessions.send') {
@@ -1383,6 +1402,354 @@ const main = async () => {
       assert.match(phase.service.logs.stderr, /WAKE_AGENT_LIMIT="0" is invalid/);
       assert.match(phase.service.logs.stderr, /WAKE_ROOM_LIMIT="1001" is invalid/);
     }, { WAKE_AGENT_LIMIT: '0', WAKE_ROOM_LIMIT: '1001' });
+  });
+
+  await check('host prompt config and ledger defaults are exposed and persisted', async () => {
+    const dataDir = await makeDataDir('host-default');
+    await seedRoom(dataDir, 'host-default');
+    await withPhase(dataDir, async (phase) => {
+      const state = await phase.api('GET', '/state');
+      assert.deepEqual(state.json.wake.hostPrompt, {
+        used: 0,
+        limit: 60,
+        windowMs: 3_600_000,
+        nextAt: null,
+        resetAt: null,
+        limited: false,
+        observedLimitAt: null,
+      });
+      assert.match(phase.service.logs.stdout, /hostPromptLimit=60\/h/);
+      assert.match(phase.service.logs.stdout, /hostPromptWindowMs=3600000/);
+      assert.match(phase.service.logs.stdout, /hostPromptProbeOnManual=true/);
+      const disk = await waitFor(async () => {
+        try {
+          const parsed = await readWakeState(dataDir);
+          return parsed?.limits ? parsed : null;
+        } catch {
+          return null;
+        }
+      }, 3_000, 'the persisted wake state');
+      assert.deepEqual(disk.hostPrompt, { events: [] });
+      assert.deepEqual(disk.limits, {
+        agentLimit: 100,
+        roomLimit: 40,
+        hostPromptLimit: 60,
+        hostPromptWindowMs: 3_600_000,
+        quotaWarnPercent: 80,
+      });
+      assert.deepEqual(disk.quotaNotices, {});
+      assert.equal('quota' in disk, false, 'T1 must not populate the reserved quota snapshot');
+    });
+  });
+
+  await check('host prompt limit and window use env > config.json > default', async () => {
+    const configDir = await makeDataDir('hostprompt-config');
+    await seedRoom(configDir, 'hostprompt-config');
+    await writeConfig(configDir, { wake: { hostPromptLimit: 30, hostPromptWindowMs: 120_000 } });
+    await withPhase(configDir, async (phase) => {
+      const state = await phase.api('GET', '/state');
+      assert.equal(state.json.wake.hostPrompt.limit, 30);
+      assert.equal(state.json.wake.hostPrompt.windowMs, 120_000);
+      assert.match(phase.service.logs.stdout, /hostPromptLimit=30\/h/);
+      assert.match(phase.service.logs.stdout, /hostPromptWindowMs=120000/);
+      const disk = await waitFor(async () => {
+        try {
+          const parsed = await readWakeState(phase.dataDir);
+          return parsed?.limits?.hostPromptLimit === 30 ? parsed : null;
+        } catch {
+          return null;
+        }
+      }, 3_000, 'the persisted configured host prompt limits');
+      assert.equal(disk.limits.hostPromptWindowMs, 120_000);
+      assert.equal(disk.limits.quotaWarnPercent, 80);
+    });
+
+    const envDir = await makeDataDir('hostprompt-env');
+    await seedRoom(envDir, 'hostprompt-env');
+    await writeConfig(envDir, { wake: { hostPromptLimit: 30, hostPromptWindowMs: 120_000 } });
+    await withPhase(envDir, async (phase) => {
+      const state = await phase.api('GET', '/state');
+      assert.equal(state.json.wake.hostPrompt.limit, 45);
+      assert.equal(state.json.wake.hostPrompt.windowMs, 180_000);
+      assert.match(phase.service.logs.stdout, /hostPromptLimit=45\/h/);
+      assert.match(phase.service.logs.stdout, /hostPromptWindowMs=180000/);
+    }, {
+      OPENCHAMBER_AGENT_ROOMS_HOST_PROMPT_LIMIT: '45',
+      OPENCHAMBER_AGENT_ROOMS_HOST_PROMPT_WINDOW_MS: '180000',
+      HOST_PROMPT_LIMIT: '50',
+      HOST_PROMPT_WINDOW_MS: '200000',
+    });
+
+    const bareDir = await makeDataDir('hostprompt-bare');
+    await seedRoom(bareDir, 'hostprompt-bare');
+    await writeConfig(bareDir, { wake: { hostPromptLimit: 30, hostPromptWindowMs: 120_000 } });
+    await withPhase(bareDir, async (phase) => {
+      const state = await phase.api('GET', '/state');
+      assert.equal(state.json.wake.hostPrompt.limit, 50);
+      assert.equal(state.json.wake.hostPrompt.windowMs, 200_000);
+    }, { HOST_PROMPT_LIMIT: '50', HOST_PROMPT_WINDOW_MS: '200000' });
+  });
+
+  await check('invalid host prompt config and environment values fall back with warnings', async () => {
+    const configDir = await makeDataDir('hostprompt-invalid-config');
+    await seedRoom(configDir, 'hostprompt-invalid-config');
+    await writeConfig(configDir, {
+      wake: { hostPromptLimit: 0, hostPromptWindowMs: 59_999, hostPromptProbeOnManual: 'yes' },
+    });
+    await withPhase(configDir, async (phase) => {
+      const state = await phase.api('GET', '/state');
+      assert.equal(state.json.wake.hostPrompt.limit, 60);
+      assert.equal(state.json.wake.hostPrompt.windowMs, 3_600_000);
+      assert.match(phase.service.logs.stderr, /wake\.hostPromptLimit=0 is invalid/);
+      assert.match(phase.service.logs.stderr, /wake\.hostPromptWindowMs=59999 is invalid/);
+      assert.match(phase.service.logs.stderr, /wake\.hostPromptProbeOnManual="yes" is invalid/);
+      assert.match(phase.service.logs.stdout, /hostPromptProbeOnManual=true/);
+    });
+
+    const envDir = await makeDataDir('hostprompt-invalid-env');
+    await seedRoom(envDir, 'hostprompt-invalid-env');
+    await writeConfig(envDir, {
+      wake: { hostPromptLimit: 30, hostPromptWindowMs: 120_000, hostPromptProbeOnManual: false },
+    });
+    await withPhase(envDir, async (phase) => {
+      const state = await phase.api('GET', '/state');
+      assert.equal(state.json.wake.hostPrompt.limit, 30, 'an invalid env value falls back to config.json');
+      assert.equal(state.json.wake.hostPrompt.windowMs, 120_000);
+      assert.match(phase.service.logs.stderr, /HOST_PROMPT_LIMIT="0" is invalid/);
+      assert.match(phase.service.logs.stderr, /HOST_PROMPT_WINDOW_MS="abc" is invalid/);
+      assert.match(phase.service.logs.stdout, /hostPromptProbeOnManual=false/);
+    }, { HOST_PROMPT_LIMIT: '0', HOST_PROMPT_WINDOW_MS: 'abc' });
+  });
+
+  await check('host prompt ledger prunes old events, computes the earliest slot release, and survives restart', async () => {
+    const dataDir = await makeDataDir('hostprompt-ledger');
+    await seedRoom(dataDir, 'hostprompt-ledger');
+    await writeConfig(dataDir, { wake: { hostPromptLimit: 5, hostPromptWindowMs: 60_000 } });
+    const now = Date.now();
+    const recent = [
+      { at: now - 50_000, kind: 'agent', outcome: 'accepted' },
+      { at: now - 40_000, kind: 'human', outcome: 'accepted' },
+      { at: now - 30_000, kind: 'force', outcome: 'accepted' },
+      { at: now - 20_000, kind: 'agent', outcome: 'accepted' },
+      { at: now - 10_000, kind: 'agent', outcome: 'accepted' },
+    ];
+    await writeWakeState(dataDir, {
+      v: 1,
+      budget: { windowStart: Date.now(), agent: 0, human: 0, force: 0, rooms: {} },
+      cursors: {},
+      skipped: 0,
+      pending: {},
+      notices: {},
+      hostPrompt: {
+        events: [
+          { at: now - 80_000, kind: 'agent', outcome: 'accepted' },
+          { at: now - 70_000, kind: 'agent', outcome: 'accepted' },
+          ...recent,
+        ],
+        lastLimitAt: now - 5_000,
+        lastLimitUntil: now + 60_000,
+        probeStep: 2,
+      },
+    });
+
+    const first = await launch(dataDir);
+    let keep = false;
+    try {
+      const expected = {
+        used: 5,
+        limit: 5,
+        windowMs: 60_000,
+        nextAt: recent[0].at + 60_000 + 1_000,
+        resetAt: recent[4].at + 60_000,
+        limited: true,
+        observedLimitAt: now - 5_000,
+      };
+      const state = await first.api('GET', '/state');
+      assert.deepEqual(state.json.wake.hostPrompt, expected);
+      const disk = await waitFor(async () => {
+        try {
+          const parsed = await readWakeState(dataDir);
+          return parsed?.hostPrompt?.events?.length === 5 ? parsed : null;
+        } catch {
+          return null;
+        }
+      }, 3_000, 'the pruned host prompt ledger on disk');
+      assert.equal(disk.hostPrompt.events[0].at, recent[0].at);
+      assert.equal(disk.hostPrompt.events[4].at, recent[4].at);
+      assert.equal(disk.hostPrompt.lastLimitAt, now - 5_000);
+      assert.equal(disk.hostPrompt.lastLimitUntil, now + 60_000);
+      assert.equal(disk.hostPrompt.probeStep, 2);
+      assert.deepEqual(disk.limits, {
+        agentLimit: 100,
+        roomLimit: 40,
+        hostPromptLimit: 5,
+        hostPromptWindowMs: 60_000,
+        quotaWarnPercent: 80,
+      });
+    } catch (error) {
+      keep = true;
+      throw error;
+    } finally {
+      await stopPhase(first);
+    }
+
+    const second = await launch(dataDir);
+    try {
+      const state = await second.api('GET', '/state');
+      assert.deepEqual(state.json.wake.hostPrompt, {
+        used: 5,
+        limit: 5,
+        windowMs: 60_000,
+        nextAt: recent[0].at + 60_000 + 1_000,
+        resetAt: recent[4].at + 60_000,
+        limited: true,
+        observedLimitAt: now - 5_000,
+      });
+    } finally {
+      await stopPhase(second);
+      if (!keep) await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  await check('host prompt ledger probe backoff and reserved quota fields persist across restart', async () => {
+    const dataDir = await makeDataDir('hostprompt-probe');
+    await seedRoom(dataDir, 'hostprompt-probe');
+    const now = Date.now();
+    const events = [
+      { at: now - 20_000, kind: 'agent', outcome: 'accepted' },
+      { at: now - 10_000, kind: 'agent', outcome: 'uncertain' },
+    ];
+    const quota = {
+      asOf: now,
+      warnPercent: 80,
+      hostPrompt: {
+        used: 2,
+        limit: 60,
+        windowMs: 3_600_000,
+        remaining: 58,
+        nextAt: null,
+        resetAt: null,
+        limited: false,
+        observedLimitAt: now - 5_000,
+      },
+      pools: {
+        agent: { used: 0, limit: 100, remaining: 100, percent: 0, full: false },
+        human: { used: 0, limit: 10, remaining: 10, percent: 0, full: false },
+        force: { used: 0, limit: 10, remaining: 10, percent: 0, full: false },
+        total: { used: 0, limit: 120 },
+      },
+      overallLevel: 'ok',
+      queued: { mentions: 0, nextAt: null, hostLimited: false },
+      guidance: { level: 'normal', text: null },
+    };
+    await writeWakeState(dataDir, {
+      v: 1,
+      budget: { windowStart: now, agent: 0, human: 0, force: 0, rooms: {} },
+      cursors: {},
+      skipped: 0,
+      pending: {},
+      notices: {},
+      hostPrompt: {
+        events,
+        lastLimitAt: now - 5_000,
+        lastLimitUntil: now + 60_000,
+        probeStep: 2,
+      },
+      quotaNotices: { 'host|episode-1': { episode: 'episode-1', warn80: true, full: false, recovered: true } },
+      quota,
+    });
+
+    const first = await launch(dataDir);
+    try {
+      const state = await first.api('GET', '/state');
+      assert.deepEqual(state.json.wake.hostPrompt, {
+        used: 2,
+        limit: 60,
+        windowMs: 3_600_000,
+        nextAt: now + 60_000,
+        resetAt: now - 10_000 + 3_600_000,
+        limited: true,
+        observedLimitAt: now - 5_000,
+      });
+      const disk = await waitFor(async () => {
+        try {
+          const parsed = await readWakeState(dataDir);
+          return parsed?.hostPrompt?.probeStep === 2 ? parsed : null;
+        } catch {
+          return null;
+        }
+      }, 3_000, 'the persisted probe backoff');
+      assert.deepEqual(disk.hostPrompt, {
+        events,
+        lastLimitAt: now - 5_000,
+        lastLimitUntil: now + 60_000,
+        probeStep: 2,
+      });
+      assert.deepEqual(disk.quotaNotices, {
+        'host|episode-1': { episode: 'episode-1', warn80: true, full: false, recovered: true },
+      });
+      assert.deepEqual(disk.quota, quota);
+    } finally {
+      await stopPhase(first);
+    }
+
+    const second = await launch(dataDir);
+    try {
+      const state = await second.api('GET', '/state');
+      assert.equal(state.json.wake.hostPrompt.nextAt, now + 60_000);
+      assert.equal(state.json.wake.hostPrompt.limited, true);
+      const disk = await readWakeState(dataDir);
+      assert.equal(disk.hostPrompt.probeStep, 2);
+      assert.equal(disk.quota?.overallLevel, 'ok');
+      assert.equal(disk.quotaNotices?.['host|episode-1']?.episode, 'episode-1');
+    } finally {
+      await stopPhase(second);
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  await check('legacy 0.3.0 wake state without hostPrompt loads with an empty ledger and new limits', async () => {
+    const dataDir = await makeDataDir('hostprompt-legacy');
+    await seedRoom(dataDir, 'hostprompt-legacy');
+    await writeWakeState(dataDir, {
+      v: 1,
+      budget: { windowStart: Date.now(), agent: 40, human: 10 },
+      cursors: {},
+      skipped: 0,
+      pending: {},
+    });
+    await withPhase(dataDir, async (phase) => {
+      const state = await phase.api('GET', '/state');
+      assert.deepEqual(state.json.wake.agent, { used: 40, limit: 100 });
+      assert.deepEqual(state.json.wake.human, { used: 10, limit: 10 });
+      assert.deepEqual(state.json.wake.force, { used: 0, limit: 10 });
+      assert.deepEqual(state.json.wake.hostPrompt, {
+        used: 0,
+        limit: 60,
+        windowMs: 3_600_000,
+        nextAt: null,
+        resetAt: null,
+        limited: false,
+        observedLimitAt: null,
+      });
+      const disk = await waitFor(async () => {
+        try {
+          const parsed = await readWakeState(dataDir);
+          return parsed?.limits?.hostPromptLimit === 60 ? parsed : null;
+        } catch {
+          return null;
+        }
+      }, 3_000, 'the migrated wake state');
+      assert.deepEqual(disk.hostPrompt, { events: [] });
+      assert.deepEqual(disk.quotaNotices, {});
+      assert.deepEqual(disk.limits, {
+        agentLimit: 100,
+        roomLimit: 40,
+        hostPromptLimit: 60,
+        hostPromptWindowMs: 3_600_000,
+        quotaWarnPercent: 80,
+      });
+    });
   });
 
   await check('a room at its agent quota queues alone while another room still wakes', async () => {
