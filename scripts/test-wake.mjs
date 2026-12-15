@@ -379,6 +379,18 @@ const writeWakeState = async (dataDir, state) => {
   await fs.writeFile(wakeFile(dataDir), JSON.stringify(state, null, 2), 'utf8');
 };
 
+const setRoomLead = async (dataDir, roomId, leadSessionId = 'ses_aaaa') => {
+  const file = path.join(dataDir, 'rooms.json');
+  const store = JSON.parse(await fs.readFile(file, 'utf8'));
+  const room = store.rooms.find((entry) => entry.id === roomId);
+  if (!room) throw new Error(`room not found: ${roomId}`);
+  const member = room.members.find((entry) => entry.sessionId === leadSessionId);
+  room.createdBy = leadSessionId;
+  room.leadSessionId = leadSessionId;
+  room.owner = member?.handle ?? 'frontend';
+  await fs.writeFile(file, JSON.stringify(store, null, 2), 'utf8');
+};
+
 const writeConfig = async (dataDir, config) => {
   await fs.writeFile(
     path.join(dataDir, 'config.json'),
@@ -3421,6 +3433,295 @@ const main = async () => {
       const raw = JSON.stringify(scoped.json);
       assert.equal(raw.includes(secondRoom) || raw.includes(thirdRoom), false, `scoped quota leaked another room id: ${raw}`);
       assert.equal(raw.includes('quota-tail-trunc-2') || raw.includes('quota-tail-trunc-3'), false, `scoped quota leaked another room name: ${raw}`);
+    });
+  });
+
+  await check('quota threshold notices are silent, interpolate hostPromptLimit, reach only led rooms, and post once per episode', async () => {
+    const dataDir = await makeDataDir('quota-notice-warn');
+    const roomA = await seedRoom(dataDir, 'quota-notice-warn');
+    const roomB = 'r_quota_notice_b';
+    const roomC = 'r_quota_notice_c';
+    await addRoom(dataDir, roomB, 'quota-notice-b');
+    await addRoom(dataDir, roomC, 'quota-notice-c');
+    await setRoomLead(dataDir, roomA, 'ses_aaaa');
+    await setRoomLead(dataDir, roomB, 'ses_bbbb');
+    await writeConfig(dataDir, { wake: { hostPromptLimit: 30, hostPromptWindowMs: 60_000 } });
+    const now = Date.now();
+    const events = Array.from({ length: 24 }, (_, index) => ({
+      at: now - 30_000 + index * 500,
+      kind: 'agent',
+      outcome: 'accepted',
+    }));
+    await writeWakeState(dataDir, {
+      ...baseWakeState({ budget: { windowStart: now, agent: 0, human: 0, force: 0, rooms: {} } }),
+      hostPrompt: { events },
+    });
+    await withPhase(dataDir, async (phase) => {
+      const noticeFor = (roomId) => waitFor(async () => (
+        (await readRoomMessages(dataDir, roomId)).find((message) => (
+          message.notice === true && String(message.text).startsWith('[额度预警]')
+        )) ?? null
+      ), 6_000, `the quota warning in ${roomId}`);
+      const [noticeA, noticeB] = await Promise.all([noticeFor(roomA), noticeFor(roomB)]);
+      for (const notice of [noticeA, noticeB]) {
+        assert.equal(notice.author.kind, 'system');
+        assert.equal(notice.author.handle, 'rooms');
+        assert.equal(notice.silent, true);
+        assert.equal(notice.notice, true);
+        assert.deepEqual(notice.mentions, []);
+        assert.match(notice.text, /^\[额度预警\] 唤醒额度接近上限：宿主 24\/30（80%）；最早 \d{2}:\d{2} 开始释放。/);
+        assert.ok(notice.text.includes('紧急事项可改为直接私聊对方负责人，非紧急等待自动重试；请在房间保留工单/文档记录。'));
+        assert.equal(notice.text.includes('@'), false, `silent notice must not contain @: ${notice.text}`);
+        assert.equal(/房间头部|可立即唤醒|可立即发送|宿主拒绝|重试 5 次|唤醒失败（已重试 5 次）|session\.list|session\.send/.test(notice.text), false, notice.text);
+        assert.equal(notice.text.includes('60'), false, 'configured hostPromptLimit=30 must not render 60');
+      }
+      await sleep(1_500);
+      const noticesA = noticesIn(await readRoomMessages(dataDir, roomA)).filter((entry) => entry.text.startsWith('[额度预警]'));
+      const noticesB = noticesIn(await readRoomMessages(dataDir, roomB)).filter((entry) => entry.text.startsWith('[额度预警]'));
+      const noticesC = noticesIn(await readRoomMessages(dataDir, roomC));
+      assert.equal(noticesA.length, 1, 'warn must post once per scope per episode');
+      assert.equal(noticesB.length, 1);
+      assert.equal(noticesC.length, 0, 'rooms without a lead must not receive quota notices');
+      assert.equal(sends(phase).length, 0, 'quota notices must not wake anyone');
+      assert.equal(phase.host.calls.filter((call) => call.method?.startsWith('sessions.')).length, 0);
+      const state = await phase.api('GET', '/state');
+      assert.deepEqual(state.json.wake.agent, { used: 0, limit: 100 });
+      assert.deepEqual(state.json.wake.force, { used: 0, limit: 10 });
+      assert.equal(state.json.wake.quotaNotices?.host?.warn80, true);
+      assert.equal(state.json.wake.quotaNotices?.host?.full, false);
+      assert.equal(state.json.wake.quotaNotices?.host?.recovered, false);
+      const disk = await waitFor(async () => {
+        const parsed = await readWakeState(dataDir);
+        return parsed.quotaNotices?.host?.warn80 === true ? parsed : null;
+      }, 3_000, 'the persisted host quota notice state');
+      assert.ok(Number.isFinite(disk.quotaNotices.host.at));
+      assert.equal(disk.quotaNotices.host.episode.length > 0, true);
+    });
+  });
+
+  await check('quota full notice marks not-delivered only with queued mentions and recovery honors hysteresis and restart dedupe', async () => {
+    const fullDir = await makeDataDir('quota-notice-full');
+    const fullRoomA = await seedRoom(fullDir, 'quota-notice-full');
+    const fullRoomB = 'r_quota_full_b';
+    await addRoom(fullDir, fullRoomB, 'quota-notice-full-b');
+    await setRoomLead(fullDir, fullRoomA, 'ses_aaaa');
+    await setRoomLead(fullDir, fullRoomB, 'ses_bbbb');
+    await writeConfig(fullDir, { wake: { hostPromptLimit: 30, hostPromptWindowMs: 60_000 } });
+    const now = Date.now();
+    const fullEvents = Array.from({ length: 30 }, (_, index) => ({
+      at: now - 25_000 + index * 500,
+      kind: 'agent',
+      outcome: 'accepted',
+    }));
+    const pendingMessage = await appendAgentMessage(fullDir, fullRoomA, {
+      id: 'm_quota_full_pending',
+      text: 'queued mention for the full quota notice',
+    });
+    await writeWakeState(fullDir, {
+      ...baseWakeState({
+        budget: { windowStart: now, agent: 0, human: 0, force: 0, rooms: {} },
+        pending: { ses_bbbb: [{ roomId: fullRoomA, id: pendingMessage.id, attempts: 0, reason: 'host-limit' }] },
+      }),
+      hostPrompt: { events: fullEvents },
+    });
+    await withPhase(fullDir, async (phase) => {
+      const fullNotice = (roomId) => waitFor(async () => (
+        (await readRoomMessages(fullDir, roomId)).find((message) => (
+          message.notice === true && String(message.text).startsWith('[额度预警] 唤醒额度已满：')
+        )) ?? null
+      ), 6_000, `the quota full notice in ${roomId}`);
+      const [noticeA, noticeB] = await Promise.all([fullNotice(fullRoomA), fullNotice(fullRoomB)]);
+      assert.match(noticeA.text, /^\[额度预警\] 唤醒额度已满：宿主 30\/30（100%）；最早 \d{2}:\d{2} 自动重试。这不是已送达。紧急事项可改为直接私聊对方负责人，非紧急等待自动重试；请在房间保留工单\/文档记录。$/);
+      assert.equal(noticeB.text.includes('这不是已送达'), false, 'no queued mention means no not-delivered sentence');
+      assert.match(noticeB.text, /^\[额度预警\] 唤醒额度已满：宿主 30\/30（100%）；最早 \d{2}:\d{2} 自动重试。紧急事项/);
+      for (const notice of [noticeA, noticeB]) {
+        assert.deepEqual(notice.mentions, []);
+        assert.equal(notice.silent, true);
+        assert.equal(notice.author.kind, 'system');
+        assert.equal(notice.author.handle, 'rooms');
+        assert.equal(notice.text.includes('@'), false, notice.text);
+      }
+      assert.equal(sends(phase).length, 0, 'full host window must not send a prompt for quota notices');
+      const state = await phase.api('GET', '/state');
+      assert.equal(state.json.wake.quotaNotices?.host?.full, true);
+      assert.equal(state.json.wake.quotaNotices?.host?.warn80, true);
+    });
+
+    const recoveryDir = await makeDataDir('quota-notice-recovery');
+    const recoveryRoom = await seedRoom(recoveryDir, 'quota-notice-recovery');
+    await setRoomLead(recoveryDir, recoveryRoom, 'ses_aaaa');
+    const oldWindow = Date.now() - 3_600_000 - 5_000;
+    await writeWakeState(recoveryDir, {
+      ...baseWakeState({ budget: { windowStart: oldWindow, agent: 90, human: 0, force: 0, rooms: {} } }),
+      quotaNotices: {
+        [`pool|agent|${oldWindow}`]: {
+          episode: String(oldWindow),
+          warn80: true,
+          full: true,
+          recovered: false,
+          at: Date.now() - 120_000,
+        },
+      },
+    });
+    const first = await launch(recoveryDir);
+    try {
+      const recovery = await waitFor(async () => (
+        (await readRoomMessages(recoveryDir, recoveryRoom)).find((message) => (
+          message.notice === true && String(message.text).startsWith('[额度恢复]')
+        )) ?? null
+      ), 6_000, 'the quota recovery notice');
+      assert.equal(recovery.text, '[额度恢复] 全局 agent 已回落到预警线以下（当前 0/100）。');
+      assert.deepEqual(recovery.mentions, []);
+      assert.equal(recovery.silent, true);
+      assert.equal(recovery.notice, true);
+      assert.equal(recovery.author.kind, 'system');
+      assert.equal(recovery.author.handle, 'rooms');
+      assert.equal(sends(first).length, 0);
+      const disk = await waitFor(async () => {
+        const parsed = await readWakeState(recoveryDir);
+        return parsed.quotaNotices?.[`pool|agent|${oldWindow}`]?.recovered === true ? parsed : null;
+      }, 3_000, 'the recovery notice persisted state');
+      assert.equal(disk.quotaNotices[`pool|agent|${oldWindow}`].warn80, true);
+      assert.equal(disk.quotaNotices[`pool|agent|${oldWindow}`].full, true);
+      await sleep(1_500);
+      const after = noticesIn(await readRoomMessages(recoveryDir, recoveryRoom)).filter((entry) => entry.text.startsWith('[额度恢复]'));
+      assert.equal(after.length, 1, 'recovery must post once and stay deduplicated');
+    } finally {
+      await stopPhase(first);
+    }
+    const second = await launch(recoveryDir);
+    try {
+      await sleep(2_000);
+      const notices = noticesIn(await readRoomMessages(recoveryDir, recoveryRoom)).filter((entry) => entry.text.startsWith('[额度恢复]'));
+      assert.equal(notices.length, 1, 'restart must not repeat the recovery notice');
+      assert.equal(sends(second).length, 0);
+    } finally {
+      await stopPhase(second);
+    }
+
+    // 5% hysteresis: 80% warn, but 78% is not below 75% so no recovery yet.
+    const holdDir = await makeDataDir('quota-notice-hysteresis');
+    const holdRoom = await seedRoom(holdDir, 'quota-notice-hysteresis');
+    await setRoomLead(holdDir, holdRoom, 'ses_aaaa');
+    const holdWindow = Date.now();
+    await writeWakeState(holdDir, {
+      ...baseWakeState({ budget: { windowStart: holdWindow, agent: 78, human: 0, force: 0, rooms: {} } }),
+      quotaNotices: {
+        [`pool|agent|${holdWindow}`]: {
+          episode: String(holdWindow),
+          warn80: true,
+          full: false,
+          recovered: false,
+          at: holdWindow - 120_000,
+        },
+      },
+    });
+    await withPhase(holdDir, async (phase) => {
+      await sleep(2_200);
+      const notices = noticesIn(await readRoomMessages(holdDir, holdRoom));
+      assert.equal(notices.length, 0, '78% is above the 75% recovery line and must not send');
+      const state = await phase.api('GET', '/state');
+      assert.equal(state.json.wake.quotaNotices?.[`pool|agent|${holdWindow}`]?.recovered, false);
+      assert.equal(sends(phase).length, 0);
+    });
+  });
+
+  await check('quota notice min gap holds a new episode, room scope stays in its own room, and roomLimit=0 is skipped', async () => {
+    const gapDir = await makeDataDir('quota-notice-gap');
+    const gapRoom = await seedRoom(gapDir, 'quota-notice-gap');
+    await setRoomLead(gapDir, gapRoom, 'ses_aaaa');
+    const gapWindow = Date.now();
+    await writeWakeState(gapDir, {
+      ...baseWakeState({ budget: { windowStart: gapWindow, agent: 80, human: 0, force: 0, rooms: {} } }),
+      quotaNotices: {
+        'pool|agent|previous': {
+          episode: 'previous',
+          warn80: true,
+          full: true,
+          recovered: true,
+          at: Date.now() - 30_000,
+        },
+      },
+    });
+    await withPhase(gapDir, async (phase) => {
+      await sleep(2_200);
+      assert.equal(noticesIn(await readRoomMessages(gapDir, gapRoom)).length, 0, 'a new episode within 60s must be held');
+      assert.equal(sends(phase).length, 0);
+    });
+
+    const gapOldDir = await makeDataDir('quota-notice-gap-old');
+    const gapOldRoom = await seedRoom(gapOldDir, 'quota-notice-gap-old');
+    await setRoomLead(gapOldDir, gapOldRoom, 'ses_aaaa');
+    await writeWakeState(gapOldDir, {
+      ...baseWakeState({ budget: { windowStart: Date.now(), agent: 80, human: 0, force: 0, rooms: {} } }),
+      quotaNotices: {
+        'pool|agent|previous': {
+          episode: 'previous',
+          warn80: true,
+          full: true,
+          recovered: true,
+          at: Date.now() - 61_000,
+        },
+      },
+    });
+    await withPhase(gapOldDir, async (phase) => {
+      const notice = await waitFor(async () => (
+        (await readRoomMessages(gapOldDir, gapOldRoom)).find((message) => (
+          message.notice === true && String(message.text).startsWith('[额度预警]')
+        )) ?? null
+      ), 6_000, 'the warning after the 60s gap');
+      assert.match(notice.text, /^\[额度预警\] 唤醒额度接近上限：全局 agent 80\/100；/);
+      assert.equal(notice.text.includes('@'), false);
+      assert.equal(notice.text.includes('60'), false, 'hostPromptLimit=30 must be interpolated if host scope is named');
+    });
+
+    const roomDir = await makeDataDir('quota-notice-room');
+    const roomA = await seedRoom(roomDir, 'quota-notice-room');
+    const roomB = 'r_quota_notice_room_b';
+    await addRoom(roomDir, roomB, 'quota-notice-room-b');
+    await setRoomLead(roomDir, roomA, 'ses_aaaa');
+    await setRoomLead(roomDir, roomB, 'ses_bbbb');
+    const roomWindow = Date.now();
+    await writeWakeState(roomDir, {
+      ...baseWakeState({
+        budget: { windowStart: roomWindow, agent: 0, human: 0, force: 0, rooms: { [roomA]: 32, [roomB]: 10 } },
+      }),
+    });
+    await withPhase(roomDir, async (phase) => {
+      const notice = await waitFor(async () => (
+        (await readRoomMessages(roomDir, roomA)).find((message) => (
+          message.notice === true && String(message.text).startsWith('[额度预警]')
+        )) ?? null
+      ), 6_000, 'the per-room quota warning');
+      assert.match(notice.text, /^\[额度预警\] 唤醒额度接近上限：本房 agent 32\/40；/);
+      assert.equal(notice.text.includes(roomB), false, 'room notice must not leak another room id');
+      assert.equal(notice.text.includes('quota-notice-room-b'), false, 'room notice must not leak another room name');
+      assert.equal(notice.text.includes('10/40'), false, 'room notice must not leak another room usage');
+      assert.equal(notice.text.includes('@'), false);
+      assert.deepEqual(notice.mentions, []);
+      assert.equal(notice.silent, true);
+      assert.equal(notice.notice, true);
+      await sleep(1_500);
+      assert.equal(noticesIn(await readRoomMessages(roomDir, roomB)).length, 0, 'room-level notice must stay in its own room');
+      assert.equal(sends(phase).length, 0);
+      const disk = await readWakeState(roomDir);
+      assert.equal(disk.quotaNotices?.[`room|${roomA}|agent|${roomWindow}`]?.warn80, true);
+      assert.equal(disk.quotaNotices?.[`room|${roomB}|agent|${roomWindow}`], undefined);
+    });
+
+    const unlimitedDir = await makeDataDir('quota-notice-unlimited');
+    const unlimitedRoom = await seedRoom(unlimitedDir, 'quota-notice-unlimited');
+    await setRoomLead(unlimitedDir, unlimitedRoom, 'ses_aaaa');
+    await writeConfig(unlimitedDir, { wake: { roomLimit: 0 } });
+    await writeWakeState(unlimitedDir, baseWakeState({
+      budget: { windowStart: Date.now(), agent: 0, human: 0, force: 0, rooms: { [unlimitedRoom]: 50 } },
+    }));
+    await withPhase(unlimitedDir, async (phase) => {
+      await sleep(2_200);
+      assert.equal(noticesIn(await readRoomMessages(unlimitedDir, unlimitedRoom)).length, 0, 'roomLimit=0 must skip room scopes');
+      const state = await phase.api('GET', '/state');
+      assert.equal(state.json.wake.quotaNotices?.[`room|${unlimitedRoom}|agent|${Math.floor(state.json.wake.windowStart)}`], undefined);
+      assert.equal(sends(phase).length, 0);
     });
   });
 

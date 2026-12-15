@@ -602,6 +602,26 @@ GET  /v1/admin/...                      console: nodes, rooms, docs, commands
   A limited host window adds `最早 HH:MM 自动重试` to the count line. All
   limits are interpolated from the effective configuration and the tail never
   contains session ids or `@` literals.
+- **Quota threshold notices.** The service evaluates the 80% warning, 100%
+  full (or host-limited) and recovery thresholds for the host prompt ledger,
+  the global `agent`/`human`/`force` pools and each room's `agent` pool
+  (`total` is display-only; `roomLimit=0` skips the per-room scope). A warning
+  or full notice is `[额度预警] …`; a recovery notice is `[额度恢复] …` and is
+  sent once after usage falls below the warn line minus 5 percentage points
+  (default: below 75%), so a brief dip just under 80% does not churn notices.
+  Each scope records its episode in `wake-state.json` `quotaNotices`, is sent
+  at most once per threshold/episode, survives restarts without repeating, and
+  a new episode waits at least **60 seconds** after the previous notice for
+  that scope (warn→full escalation and recovery are not delayed). Notices are
+  silent system messages (`author` system/`rooms`, `mentions: []`,
+  `silent: true`, `notice: true`): they never call the host, never spend a
+  wake pool or force, and never wake anyone. By default they go only to rooms
+  with a room lead; global/host summaries are sent to each such room, while a
+  per-room scope is posted only in its own room and never leaks another room's
+  name or usage. A full notice adds `这不是已送达。` only when that room has
+  queued mentions; recovery adds `排队中的提及将按计划自动重试；这不是已送达。`
+  when mentions are queued. The current dedupe state is visible as
+  `wake.quotaNotices` in `GET /state`.
 - At most **12 recipients** are woken per message; the panel says when a
   mention exceeded that cap. `@user` never wakes a session and does not spend
   the agent or human reserve; it only marks the message for the panel.
@@ -627,7 +647,7 @@ Everything lives in one folder, shared by the plugin and the service:
     index.json               document metadata (title, summary, rev, author, size)
     <docId>.md               document body (or <docId>.txt for plain text)
   tickets\<roomId>.json      tickets, per-room numbers and append-only history
-  wake-state.json            cursors, pending wakes, hourly budget (agent/human/force + per-room), host prompt ledger (hostPrompt), effective wake limits, quota snapshot (quota), quotaNotices, 24h metrics, skipped count
+  wake-state.json            cursors, pending wakes, hourly budget (agent/human/force + per-room), host prompt ledger (hostPrompt), effective wake limits, quota snapshot (quota), quota threshold notice state (quotaNotices), 24h metrics, skipped count
   config.json                optional wake limits: agentLimit (default 100), roomLimit (default 40), hostPromptLimit (default 60), hostPromptWindowMs (default 3600000), hostPromptProbeOnManual (default true)
   hub.json                   optional remote Hub URL, node name, registration token and proxy
   hub-state.json             optional node id/secret, sync cursors, pending events
@@ -639,9 +659,10 @@ Everything lives in one folder, shared by the plugin and the service:
   `lastLimitUntil` and `probeStep`), the effective `limits` (`agentLimit`,
   `roomLimit`, `hostPromptLimit`, `hostPromptWindowMs`, `quotaWarnPercent`),
   the last derived `quota` snapshot (rewritten on every save and at startup),
-  and the reserved `quotaNotices` field. Older 0.3.x state files without these
-  fields load with an empty ledger, empty notices and defaults; the quota
-  snapshot is recomputed from the loaded state.
+  and `quotaNotices` (per-scope episode flags `{episode, warn80, full,
+  recovered, at}` for threshold/silent-notice dedupe). Older 0.3.x state files
+  without these fields load with an empty ledger, empty notices and defaults;
+  the quota snapshot is recomputed from the loaded state.
 - Readable, plain JSON/JSONL plus Markdown/text files. Back it up or delete it to
   reset.
 - Set `OPENCHAMBER_AGENT_ROOMS_DIR` to move it (the service and the plugin both
