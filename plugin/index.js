@@ -518,6 +518,18 @@ const HOST_PROMPT_WINDOW_DEFAULT = 3_600_000;
 const HOST_PROMPT_WINDOW_MIN = 60_000;
 const HOST_PROMPT_WINDOW_MAX = 86_400_000;
 const HOST_PROMPT_MARGIN_MS = 1_000;
+const QUOTA_WARN_PERCENT_DEFAULT = 80;
+const QUOTA_OUTPUT_MAX_BYTES = 2_048;
+const QUOTA_REASON_VALUES = new Set([
+  'agent-budget',
+  'human-budget',
+  'force-budget',
+  'room-budget',
+  'host-limit',
+  'recipient-limit',
+  'send-failed',
+  'unconfirmed',
+]);
 
 function configuredWakeLimit(value, min, max, field, fallback) {
   if (value === undefined) return fallback;
@@ -612,7 +624,7 @@ const WAKE_HOST_PROMPT_WINDOW_MS = envWakeLimit(
   HOST_PROMPT_WINDOW_MIN,
   HOST_PROMPT_WINDOW_MAX,
 );
-const WAKE_POOL_LIMITS = { agent: WAKE_AGENT_LIMIT, human: 10, force: 10 };
+const WAKE_POOL_LIMITS = { agent: WAKE_AGENT_LIMIT, human: WAKE_HUMAN_LIMIT, force: WAKE_FORCE_LIMIT };
 const WAKE_RECEIPT_WAIT_MS = (() => {
   const raw = Number(process.env.OPENCHAMBER_AGENT_ROOMS_RECEIPT_MS);
   return Number.isFinite(raw) && raw >= 250 ? Math.min(raw, 30_000) : 6_000;
@@ -663,6 +675,14 @@ function effectiveHostPromptWindowMs(state) {
     : WAKE_HOST_PROMPT_WINDOW_MS;
 }
 
+function effectiveQuotaWarnPercent(state) {
+  const saved = Number(state?.limits?.quotaWarnPercent);
+  if (Number.isInteger(saved) && saved >= 1 && saved <= 100) return saved;
+  const snapshot = Number(state?.quota?.warnPercent);
+  if (Number.isInteger(snapshot) && snapshot >= 1 && snapshot <= 100) return snapshot;
+  return QUOTA_WARN_PERCENT_DEFAULT;
+}
+
 function quotaInt(value, fallback = 0, min = 0, max = Number.MAX_SAFE_INTEGER) {
   const n = Number(value);
   if (!Number.isFinite(n)) return fallback;
@@ -675,6 +695,17 @@ function quotaInt(value, fallback = 0, min = 0, max = Number.MAX_SAFE_INTEGER) {
 function quotaTime(value) {
   const n = Number(value);
   return Number.isFinite(n) && n > 0 ? n : null;
+}
+
+function makeQuotaPool(used, limit, { unlimited = false } = {}) {
+  const u = quotaInt(used, 0, 0);
+  const l = quotaInt(limit, 0, 0);
+  if (unlimited && l <= 0) {
+    return { used: u, limit: 0, remaining: 0, percent: 0, full: false };
+  }
+  const remaining = Math.max(0, l - u);
+  const percent = l > 0 ? Math.min(100, Math.round((u / l) * 100)) : 0;
+  return { used: u, limit: l, remaining, percent, full: l > 0 && u >= l };
 }
 
 function wakePoolFull(state, pool) {
@@ -767,6 +798,282 @@ function hostPromptFromState(state, now = Date.now()) {
     return normalizeHostPrompt(state.quota.hostPrompt, state, now);
   }
   return hostPromptFromLedger(state, now);
+}
+
+function normalizeQuotaSnapshot(state, now = Date.now()) {
+  const warnPercent = effectiveQuotaWarnPercent(state);
+  const hostPrompt = hostPromptFromState(state, now) ?? hostPromptFromLedger(null, now);
+  const budget = state?.budget && typeof state.budget === 'object' ? state.budget : {};
+  const rawPools = state?.quota?.pools && typeof state.quota.pools === 'object' ? state.quota.pools : {};
+  const poolLimits = {
+    agent: effectiveAgentLimit(state),
+    human: WAKE_HUMAN_LIMIT,
+    force: WAKE_FORCE_LIMIT,
+  };
+  const pools = {};
+  for (const name of ['agent', 'human', 'force']) {
+    const raw = rawPools[name] && typeof rawPools[name] === 'object' ? rawPools[name] : null;
+    const used = raw && Number.isFinite(Number(raw.used))
+      ? quotaInt(raw.used, 0, 0)
+      : quotaInt(budget[name], 0, 0);
+    const rawLimit = Number(raw?.limit);
+    const minLimit = name === 'agent' ? 1 : 0;
+    const limit = Number.isInteger(rawLimit) && rawLimit >= minLimit && rawLimit <= 1_000
+      ? rawLimit
+      : poolLimits[name];
+    pools[name] = makeQuotaPool(used, limit);
+  }
+  pools.total = {
+    used: pools.agent.used + pools.human.used + pools.force.used,
+    limit: pools.agent.limit + pools.human.limit + pools.force.limit,
+  };
+  const snapshotRooms = {};
+  const rawRooms = state?.quota?.rooms && typeof state.quota.rooms === 'object' && !Array.isArray(state.quota.rooms)
+    ? state.quota.rooms
+    : null;
+  if (rawRooms) {
+    for (const [roomId, raw] of Object.entries(rawRooms)) {
+      if (!roomId || !raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+      const rawAgent = raw.agent && typeof raw.agent === 'object' ? raw.agent : null;
+      const rawAgentLimit = Number(rawAgent?.limit);
+      const agentLimit = rawAgent
+        && Number.isInteger(rawAgentLimit)
+        && rawAgentLimit >= 0
+        && rawAgentLimit <= WAKE_ROOM_MAX
+        ? rawAgentLimit
+        : effectiveRoomLimit(state);
+      const agent = rawAgent && Number.isFinite(Number(rawAgent.used))
+        ? makeQuotaPool(rawAgent.used, agentLimit, { unlimited: agentLimit === 0 })
+        : null;
+      const rawQueued = raw.queued && typeof raw.queued === 'object' ? raw.queued : {};
+      const reasons = Array.isArray(rawQueued.reasons)
+        ? rawQueued.reasons.filter((reason) => typeof reason === 'string' && QUOTA_REASON_VALUES.has(reason))
+        : [];
+      snapshotRooms[roomId] = {
+        roomId,
+        ...(agent ? { agent } : {}),
+        queued: {
+          mentions: quotaInt(rawQueued.mentions, 0, 0),
+          nextAt: quotaTime(rawQueued.nextAt),
+          reasons,
+        },
+        ...(typeof raw.level === 'string' && ['ok', 'warn', 'full', 'host-limit'].includes(raw.level)
+          ? { level: raw.level }
+          : {}),
+      };
+    }
+  }
+  return {
+    asOf: now,
+    warnPercent,
+    hostPrompt,
+    pools,
+    snapshotRooms,
+  };
+}
+
+function pendingQueuedForRoom(state, roomId) {
+  let mentions = 0;
+  const reasons = new Set();
+  const pending = state?.pending && typeof state.pending === 'object' ? state.pending : {};
+  for (const list of Object.values(pending)) {
+    if (!Array.isArray(list)) continue;
+    for (const ref of list) {
+      if (!ref || ref.roomId !== roomId) continue;
+      mentions += 1;
+      if (typeof ref.reason === 'string' && QUOTA_REASON_VALUES.has(ref.reason)) reasons.add(ref.reason);
+      if (ref.hold === true) reasons.add('unconfirmed');
+    }
+  }
+  return { mentions, reasons: [...reasons] };
+}
+
+function budgetWindowResetAt(state, now) {
+  const start = Number(state?.budget?.windowStart);
+  if (!Number.isFinite(start)) return null;
+  const reset = start + 3_600_000;
+  return reset > now ? reset : null;
+}
+
+function buildRoomEntry(state, snapshot, roomId, now = Date.now()) {
+  const saved = snapshot.snapshotRooms?.[roomId];
+  const savedAgent = saved?.agent ?? null;
+  const limit = savedAgent ? savedAgent.limit : effectiveRoomLimit(state);
+  const used = savedAgent ? savedAgent.used : quotaInt(state?.budget?.rooms?.[roomId], 0, 0);
+  const agent = savedAgent ?? makeQuotaPool(used, limit, { unlimited: limit === 0 });
+  const pending = pendingQueuedForRoom(state, roomId);
+  const savedQueued = saved?.queued ?? { mentions: 0, nextAt: null, reasons: [] };
+  const mentions = Math.max(pending.mentions, savedQueued.mentions);
+  const reasons = [...new Set([...savedQueued.reasons, ...pending.reasons])];
+  if (mentions > 0 && reasons.length === 0) {
+    if (snapshot.hostPrompt.limited) reasons.push('host-limit');
+    else if (agent.full) reasons.push('room-budget');
+  }
+  let nextAt = savedQueued.nextAt && savedQueued.nextAt > now ? savedQueued.nextAt : null;
+  if (mentions > 0 && nextAt === null) {
+    if (snapshot.hostPrompt.nextAt && snapshot.hostPrompt.nextAt > now
+      && (snapshot.hostPrompt.limited || reasons.includes('host-limit'))) {
+      nextAt = snapshot.hostPrompt.nextAt;
+    } else if (reasons.some((reason) => reason.endsWith('-budget'))) {
+      nextAt = budgetWindowResetAt(state, now);
+    }
+  }
+  const hostLimited = reasons.includes('host-limit') || (snapshot.hostPrompt.limited && mentions > 0);
+  const agentWarn = agent.limit > 0 && !agent.full && agent.used * 100 >= agent.limit * snapshot.warnPercent;
+  let level;
+  if (hostLimited) level = 'host-limit';
+  else if (agent.full || (mentions > 0 && reasons.some((reason) => reason.endsWith('-budget')))) level = 'full';
+  else if (mentions > 0 || agentWarn) level = 'warn';
+  else level = 'ok';
+  return {
+    roomId,
+    agent,
+    queued: { mentions, nextAt, reasons },
+    level,
+  };
+}
+
+function computeQuotaView(snapshot, roomEntries, primaryEntry = null) {
+  const entries = roomEntries.filter(Boolean);
+  const host = snapshot.hostPrompt;
+  const pools = snapshot.pools;
+  let queuedMentions = 0;
+  let nextAt = null;
+  let hostLimited = host.limited;
+  for (const entry of entries) {
+    queuedMentions += entry.queued.mentions;
+    if (entry.queued.nextAt && (nextAt === null || entry.queued.nextAt < nextAt)) nextAt = entry.queued.nextAt;
+    if (entry.queued.reasons.includes('host-limit')) hostLimited = true;
+  }
+  if (host.limited && host.nextAt) {
+    nextAt = nextAt === null ? host.nextAt : Math.min(nextAt, host.nextAt);
+  }
+  if (queuedMentions === 0 && !host.limited) nextAt = null;
+  const hostFull = host.limited || host.used >= host.limit;
+  const poolFull = pools.agent.full
+    || pools.human.full
+    || pools.force.full
+    || entries.some((entry) => entry.agent.full);
+  const hostWarn = host.limit > 0 && host.used * 100 >= host.limit * snapshot.warnPercent;
+  const poolWarn = ['agent', 'human', 'force'].some((name) => {
+    const pool = pools[name];
+    return pool.limit > 0 && pool.used * 100 >= pool.limit * snapshot.warnPercent;
+  }) || entries.some((entry) => (
+    entry.agent.limit > 0 && entry.agent.used * 100 >= entry.agent.limit * snapshot.warnPercent
+  ));
+  let overallLevel;
+  if (hostFull || hostLimited) overallLevel = 'host-limit';
+  else if (poolFull) overallLevel = 'full';
+  else if (queuedMentions > 0 || hostWarn || poolWarn) overallLevel = 'warn';
+  else overallLevel = 'ok';
+  const queued = { mentions: queuedMentions, nextAt, hostLimited };
+  let guidanceLevel;
+  if (overallLevel === 'ok' && queuedMentions === 0) guidanceLevel = 'normal';
+  else if (overallLevel === 'warn' && queuedMentions === 0) guidanceLevel = 'near-limit';
+  else guidanceLevel = 'limited';
+  return {
+    snapshot,
+    room: primaryEntry,
+    rooms: entries,
+    queued,
+    overallLevel,
+    guidance: {
+      level: guidanceLevel,
+      text: guidanceLevel === 'normal' ? null : QUOTA_SHORT_GUIDANCE,
+    },
+  };
+}
+
+const QUOTA_SHORT_GUIDANCE = '紧急事项可改为直接私聊对方负责人，非紧急等待自动重试；在房间保留工单/文档记录。';
+
+function formatHostPart(host, warnPercent) {
+  const base = `宿主 ${host.used}/${host.limit}`;
+  if (host.limited || host.used >= host.limit) {
+    const pct = host.limit > 0 ? Math.min(100, Math.round((host.used / host.limit) * 100)) : 100;
+    const when = host.nextAt ? `，最早 ${wakeClock(host.nextAt)} 自动重试` : '';
+    return `${base}（${pct}%，已满${when}）`;
+  }
+  if (host.limit > 0 && host.used * 100 >= host.limit * warnPercent) {
+    const pct = Math.min(100, Math.round((host.used / host.limit) * 100));
+    return `${base}（${pct}%，接近上限）`;
+  }
+  return base;
+}
+
+function formatPoolPart(label, pool, warnPercent) {
+  if (pool.limit <= 0) return `${label} ${pool.used}/不限`;
+  const base = `${label} ${pool.used}/${pool.limit}`;
+  if (pool.full) return `${base}（已满）`;
+  if (pool.used * 100 >= pool.limit * warnPercent) {
+    return `${base}（${pool.percent}%，接近上限）`;
+  }
+  return base;
+}
+
+function formatQuotaBlock(view, options = {}) {
+  const snapshot = view.snapshot;
+  const warnPercent = snapshot.warnPercent;
+  const pools = snapshot.pools;
+  const parts = [
+    formatHostPart(snapshot.hostPrompt, warnPercent),
+    formatPoolPart('agent', pools.agent, warnPercent),
+    formatPoolPart('human', pools.human, warnPercent),
+    formatPoolPart('force', pools.force, warnPercent),
+  ];
+  if (view.room) parts.push(formatPoolPart('本房 agent', view.room.agent, warnPercent));
+  if (Array.isArray(options.roomParts) && options.roomParts.length) {
+    parts.push(`本房 agent：${options.roomParts.join('、')}`);
+  }
+  const line = `唤醒额度：${parts.join(' · ')}；排队 ${view.queued.mentions}。`;
+  return view.guidance.level === 'normal' ? line : `${line}\n${QUOTA_SHORT_GUIDANCE}`;
+}
+
+function hardBoundaryGuidance(snapshot, view) {
+  const next = view?.queued?.nextAt;
+  const wait = next ? `非紧急等待最早 ${wakeClock(next)} 自动重试` : '非紧急等待自动重试';
+  return [
+    '唤醒额度不足时：紧急事项请用 session.list { leads: true } 找到对方负责人会话，再用 session.send 直接私聊对方负责人；同名负责人可能有多份，必须按房间成员、项目或会话上下文核对唯一目标，不能唯一确定时不猜 sessionId、不私聊，改为请用户代转或等自动重试。',
+    '会话 id 只在本会话内使用，不要把会话 id 写进房间、工单、文档或面板；留痕只用裸 handle 名 + HH:MM + 工单/文档号，不写带提及符的名字，避免再次触发唤醒。',
+    `私聊不占扩展 guest 的每小时共享上限（${snapshot.hostPrompt.limit}/h），也不占房间池，但会启动对方正常模型回合、消耗模型额度、受权限与用户设置约束、非保密，不能绕过权限。`,
+    `私聊后不要重复提醒；排队中的提及仍会在恢复后自动重试。${wait}。`,
+  ].join('\n');
+}
+
+function clipQuotaOutput(text, maxBytes = QUOTA_OUTPUT_MAX_BYTES) {
+  if (Buffer.byteLength(text, 'utf8') <= maxBytes) return text;
+  const suffix = '\n… 输出已截断；请用 room_quota 指定单个房间查看完整额度。';
+  const budget = maxBytes - Buffer.byteLength(suffix, 'utf8');
+  let low = 0;
+  let high = text.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (Buffer.byteLength(text.slice(0, mid), 'utf8') <= budget) low = mid;
+    else high = mid - 1;
+  }
+  const cut = low > 0 && /[\uD800-\uDBFF]/.test(text[low - 1]) ? low - 1 : low;
+  return `${text.slice(0, cut)}${suffix}`;
+}
+
+async function readQuotaSnapshot(now = Date.now()) {
+  const state = await readWakeState();
+  return normalizeQuotaSnapshot(state, now);
+}
+
+async function appendQuota(text, room, now = Date.now()) {
+  const state = await readWakeState();
+  const snapshot = normalizeQuotaSnapshot(state, now);
+  const entry = buildRoomEntry(state, snapshot, room.id, now);
+  const view = computeQuotaView(snapshot, [entry], entry);
+  return `${text}\n\n${formatQuotaBlock(view)}`;
+}
+
+async function appendQuotaForRooms(text, rooms, now = Date.now()) {
+  if (rooms.length === 1) return appendQuota(text, rooms[0], now);
+  const state = await readWakeState();
+  const snapshot = normalizeQuotaSnapshot(state, now);
+  const entries = rooms.map((room) => buildRoomEntry(state, snapshot, room.id, now));
+  const view = computeQuotaView(snapshot, entries, null);
+  return `${text}\n\n${formatQuotaBlock(view)}`;
 }
 
 function pendingRefsFor(state, roomId, sessionIds) {
@@ -1572,10 +1879,13 @@ async function cancelApprovalFor(room, member, approvalRef, reasonValue) {
 }
 
 
+const QUOTA_TOOL_GUIDANCE = '唤醒额度不足时的操作口径：紧急事项请用 session.list { leads: true } 找到对方负责人会话，并用 session.send 直接私聊对方负责人；同名负责人可能有多份，必须按房间成员、项目或会话上下文核对唯一目标，不能唯一确定时不猜 sessionId、不私聊，改为请用户代转或等自动重试。会话 id 只在本会话内使用，不写 ses_... 到房间、工单、文档或面板；留痕只用裸 handle 名 + HH:MM + 工单/文档号（不写带提及符的名字，避免再次触发 mention 唤醒）。私聊不占扩展 guest 的每小时共享上限（' + WAKE_HOST_PROMPT_LIMIT + '/h），也不占房间池，但会启动对方正常模型回合、消耗模型额度、受权限与用户设置约束、非保密，不能绕过权限。私聊后不要重复提醒；排队中的提及仍会自动重试。非紧急等待最早 HH:MM 自动重试。不写 lead brief 或 digest；room_quota 只读，不写文件、不会唤醒任何人、不产生额外 host prompt。';
+const ROOM_QUOTA_DESCRIPTION = 'Read-only wake quota snapshot for the caller: returns host wake quota, global agent/human/force pools and per-room agent usage for rooms this session belongs to; pass room (name or id) to read one room, or omit it for all own rooms. Normal state shows one count line; at 80% or more, full, queued or host-limited it adds direct-chat guidance and the hard boundaries. room_quota returns only the caller\'s rooms, never session ids, tokens, secrets, message text, file paths or other rooms; it writes no files, does not edit lead briefs or digests, wakes nobody and makes no host prompt call. ' + QUOTA_TOOL_GUIDANCE;
+
 const tools = [
   {
     name: 'room_list',
-    description: 'List the shared agent rooms this session belongs to, with unread counts, document and active ticket counts, and the latest message. Use it before room_read when you are unsure which rooms exist.',
+    description: 'List the shared agent rooms this session belongs to, with unread counts, document and active ticket counts, and the latest message. Use it before room_read when you are unsure which rooms exist. ' + QUOTA_TOOL_GUIDANCE,
     input: { type: 'object', properties: {}, additionalProperties: false },
     async execute(_input, context) {
       const sessionId = context?.sessionID;
@@ -1613,7 +1923,8 @@ const tools = [
           : 'no messages yet';
         return `- ${roomLine(room, member)} — ${unread} unread, ${docCount} document${docCount === 1 ? '' : 's'}, ${ticketCount} active ticket${ticketCount === 1 ? '' : 's'}\n  latest: ${preview}`;
       });
-      return ok(`${rows.length} room${rows.length === 1 ? '' : 's'}:\n${lines.join('\n')}\n\nRead a room with room_read { "room": "<name or id>" }. Long documents live in room_docs and tasks in room_ticket_list, not in messages.`);
+      const text = `${rows.length} room${rows.length === 1 ? '' : 's'}:\n${lines.join('\n')}\n\nRead a room with room_read { "room": "<name or id>" }. Long documents live in room_docs and tasks in room_ticket_list, not in messages.`;
+      return ok(await appendQuotaForRooms(text, mine));
     },
   },
   {
@@ -1724,7 +2035,7 @@ const tools = [
   },
   {
     name: 'room_post',
-    description: 'Post a short message to a shared agent room. Members mentioned with @handle (or in mentions) are woken with a short prompt telling them to read the room. Mention the human with @user (aliases: @you, @human); their panel highlights the message and no session wake is used. The reply includes a wake receipt (delivered, scheduled or queued with a retry time); tell the user the truth when it is queued, including host-limit (wake quota full), pool-budget, room-budget, send-failed, unconfirmed and recipient-limit receipts. Document ids written in the text are stored as citation snapshots; pass docs for title-only references. Use room_read first to catch up. For documents longer than 2,000 characters, use room_doc_write and post a short note with the document id instead.',
+    description: 'Post a short message to a shared agent room. Members mentioned with @handle (or in mentions) are woken with a short prompt telling them to read the room. Mention the human with @user (aliases: @you, @human); their panel highlights the message and no session wake is used. The reply includes a wake receipt (delivered, scheduled or queued with a retry time); tell the user the truth when it is queued, including host-limit (wake quota full), pool-budget, room-budget, send-failed, unconfirmed and recipient-limit receipts. Document ids written in the text are stored as citation snapshots; pass docs for title-only references. Use room_read first to catch up. For documents longer than 2,000 characters, use room_doc_write and post a short note with the document id instead. ' + QUOTA_TOOL_GUIDANCE,
     input: {
       type: 'object',
       properties: {
@@ -1845,12 +2156,13 @@ const tools = [
         ? `\nNot in the room: ${result.unknown.map((handle) => `@${handle}`).join(', ')}.`
         : '';
       const receiptLine = receipt ? `\nWake receipt: ${JSON.stringify(receipt)}` : '';
-      return ok(`Posted to #${result.room.name} as @${result.member.handle} (message ${result.message.id}).\n${wake}${human}${cited}${unresolved}${unknown}${receiptLine}`);
+      const output = `Posted to #${result.room.name} as @${result.member.handle} (message ${result.message.id}).\n${wake}${human}${cited}${unresolved}${unknown}${receiptLine}`;
+      return ok(await appendQuota(output, result.room));
     },
   },
   {
     name: 'room_read',
-    description: 'Read messages from a shared agent room. By default returns unread messages oldest first and marks the returned ones read; pass since:"start" for history or since:"<message id>" for a cursor.',
+    description: 'Read messages from a shared agent room. By default returns unread messages oldest first and marks the returned ones read; pass since:"start" for history or since:"<message id>" for a cursor. ' + QUOTA_TOOL_GUIDANCE,
     input: {
       type: 'object',
       properties: {
@@ -1893,19 +2205,21 @@ const tools = [
       if (result.missing) return fail(`no room matches "${input?.room}".`);
       if (result.notMember) return fail(`this session is not a member of #${result.room.name}. Ask the room's lead to add it with room_add.`);
       if (!result.shown.length) {
-        return ok(`${roomLine(result.room, result.member)}\nNo ${since && since !== 'start' ? 'newer' : 'unread'} messages.`);
+        const empty = `${roomLine(result.room, result.member)}\nNo ${since && since !== 'start' ? 'newer' : 'unread'} messages.`;
+        return ok(await appendQuota(empty, result.room));
       }
       const skipped = result.selected.length - result.shown.length;
       const next = result.shown[result.shown.length - 1];
       const note = skipped > 0 && next
         ? `\n(${skipped} newer message${skipped === 1 ? '' : 's'} not shown; read them with since:"${next.id}".)`
         : '';
-      return ok(`${roomLine(result.room, result.member)}\n${clipTranscript(formatTranscript(result.shown))}${note}\n\nReply with room_post { "room": ${JSON.stringify(result.room.id)}, "text": "..." }. When you need the user's decision, mention @user so the panel highlights it for them. Long documents belong in room_doc_write; list them with room_docs.`);
+      const text = `${roomLine(result.room, result.member)}\n${clipTranscript(formatTranscript(result.shown))}${note}\n\nReply with room_post { "room": ${JSON.stringify(result.room.id)}, "text": "..." }. When you need the user's decision, mention @user so the panel highlights it for them. Long documents belong in room_doc_write; list them with room_docs.`;
+      return ok(await appendQuota(text, result.room));
     },
   },
   {
     name: 'room_add',
-    description: 'Add another session to a room and wake it. Only the room lead can add members, and only sessions marked as a lead (负责人) in OpenChamber can join. Use session.list to find a peer session id.',
+    description: 'Add another session to a room and wake it. Only the room lead can add members, and only sessions marked as a lead (负责人) in OpenChamber can join. Use session.list to find a peer session id. ' + QUOTA_TOOL_GUIDANCE,
     input: {
       type: 'object',
       properties: {
@@ -2213,7 +2527,7 @@ const tools = [
   },
   {
     name: 'room_ticket_list',
-    description: 'List tickets in a room, with status, priority, assignee and update time. Use it to find work assigned to you or to see what is still open. Tickets are short structured tasks; long documents belong in the room workspace.',
+    description: 'List tickets in a room, with status, priority, assignee and update time. Use it to find work assigned to you or to see what is still open. Tickets are short structured tasks; long documents belong in the room workspace. ' + QUOTA_TOOL_GUIDANCE,
     input: {
       type: 'object',
       properties: {
@@ -2257,19 +2571,21 @@ const tools = [
       }
       tickets.sort(compareTickets);
       if (!tickets.length) {
-        return ok(`${roomLine(room, member)}\nNo matching tickets. Create one with room_ticket_create { "room": ${JSON.stringify(room.id)}, "title": "..." }.`);
+        const empty = `${roomLine(room, member)}\nNo matching tickets. Create one with room_ticket_create { "room": ${JSON.stringify(room.id)}, "title": "..." }.`;
+        return ok(await appendQuota(empty, room));
       }
       const lines = tickets.map((ticket) => {
         const last = ticket.events[ticket.events.length - 1];
         const note = last ? ` — ${last.by?.handle ? `@${last.by.handle}: ` : ''}${last.text}` : '';
         return `- ${ticketLine(ticket)}${note}`;
       });
-      return ok(`${roomLine(room, member)}\n${tickets.length} ticket${tickets.length === 1 ? '' : 's'}:\n${lines.join('\n')}\n\nRead one with room_ticket_read { "room": ${JSON.stringify(room.id)}, "ticket": "<id or #num>" }.`);
+      const text = `${roomLine(room, member)}\n${tickets.length} ticket${tickets.length === 1 ? '' : 's'}:\n${lines.join('\n')}\n\nRead one with room_ticket_read { "room": ${JSON.stringify(room.id)}, "ticket": "<id or #num>" }.`;
+      return ok(await appendQuota(text, room));
     },
   },
   {
     name: 'room_ticket_read',
-    description: 'Read one ticket and its full history: status, priority, assignee, description and every change. 8,000 characters are returned per call; long descriptions are clipped.',
+    description: 'Read one ticket and its full history: status, priority, assignee, description and every change. 8,000 characters are returned per call; long descriptions are clipped. ' + QUOTA_TOOL_GUIDANCE,
     input: {
       type: 'object',
       properties: {
@@ -2300,12 +2616,13 @@ const tools = [
       }).join('\n');
       const more = ticket.events.length > 50 ? `\n(Showing the last 50 of ${ticket.events.length} events.)` : '';
       const text = `${roomLine(room, member)}\n#${ticket.num} "${ticket.title}" (${ticket.id})\nStatus: ${TICKET_STATUS_LABEL[ticket.status] ?? ticket.status}; priority: ${ticket.priority}; assignee: ${ticketAssigneeLabel(ticket.assignee)}; created by ${creator} ${new Date(ticket.createdAt).toLocaleString()}; updated ${new Date(ticket.updatedAt).toLocaleString()}.\n\nDescription:\n${description}\n\nHistory:\n${history}${more}`;
-      return ok(text.length > MAX_TICKET_READ ? `${text.slice(0, MAX_TICKET_READ)}\n… ticket clipped at ${MAX_TICKET_READ} characters.` : text);
+      const clipped = text.length > MAX_TICKET_READ ? `${text.slice(0, MAX_TICKET_READ)}\n… ticket clipped at ${MAX_TICKET_READ} characters.` : text;
+      return ok(await appendQuota(clipped, room));
     },
   },
   {
     name: 'room_ticket_create',
-    description: 'Create a ticket in a room: a short task with an optional assignee, priority and description. Assigning it to another member requests one wake for that member (the room receipt is authoritative; the wake may queue when wake quota is full); "user" assigns it to the human without a wake. Use tickets for work items; long documents belong in room_doc_write.',
+    description: 'Create a ticket in a room: a short task with an optional assignee, priority and description. Assigning it to another member requests one wake for that member (the room receipt is authoritative; the wake may queue when wake quota is full); "user" assigns it to the human without a wake. Use tickets for work items; long documents belong in room_doc_write. ' + QUOTA_TOOL_GUIDANCE,
     input: {
       type: 'object',
       properties: {
@@ -2335,12 +2652,13 @@ const tools = [
       const wake = ticket.assignee?.sessionId && ticket.assignee.sessionId !== sessionId
         ? ` 已请求唤醒 ${ticket.assignee.handle}（以房间回执为准）。`
         : '';
-      return ok(`Created ${ticketLine(ticket)} in #${room.name}.${wake}\nRead it with room_ticket_read { "room": ${JSON.stringify(room.id)}, "ticket": ${JSON.stringify(ticket.id)} }.\nUpdate status, priority, assignee or add a note with room_ticket_update.`);
+      const text = `Created ${ticketLine(ticket)} in #${room.name}.${wake}\nRead it with room_ticket_read { "room": ${JSON.stringify(room.id)}, "ticket": ${JSON.stringify(ticket.id)} }.\nUpdate status, priority, assignee or add a note with room_ticket_update.`;
+      return ok(await appendQuota(text, room));
     },
   },
   {
     name: 'room_ticket_update',
-    description: 'Update a ticket: status, priority, assignee, title, description, or add a history note. Reassigning to another member requests one wake for that member (the room receipt is authoritative; the wake may queue when wake quota is full); "user" assigns it to the human without a wake. Every change is recorded in the ticket history.',
+    description: 'Update a ticket: status, priority, assignee, title, description, or add a history note. Reassigning to another member requests one wake for that member (the room receipt is authoritative; the wake may queue when wake quota is full); "user" assigns it to the human without a wake. Every change is recorded in the ticket history. ' + QUOTA_TOOL_GUIDANCE,
     input: {
       type: 'object',
       properties: {
@@ -2370,12 +2688,74 @@ const tools = [
       if (result.missing) return fail(`no room matches "${input?.room}". Use room_list to see your rooms.`);
       if (result.notMember) return fail(`this session is not a member of #${result.room.name}. Ask the room's lead to add it with room_add.`);
       if (result.update.missing) return fail(`no ticket matches "${input?.ticket}" in #${result.room.name}. Use room_ticket_list to list them.`);
-      if (result.update.unchanged) return ok(`No change: ${ticketLine(result.update.ticket)}`);
+      if (result.update.unchanged) {
+        return ok(await appendQuota(`No change: ${ticketLine(result.update.ticket)}`, result.room));
+      }
       const { ticket, assignmentChanged } = result.update;
       const wake = assignmentChanged && ticket.assignee?.sessionId && ticket.assignee.sessionId !== sessionId
         ? ` 已请求唤醒 ${ticket.assignee.handle}（以房间回执为准）。`
         : '';
-      return ok(`Updated ${ticketLine(ticket)} in #${result.room.name}.${wake}\nRead the full history with room_ticket_read { "room": ${JSON.stringify(result.room.id)}, "ticket": ${JSON.stringify(ticket.id)} }.`);
+      const text = `Updated ${ticketLine(ticket)} in #${result.room.name}.${wake}\nRead the full history with room_ticket_read { "room": ${JSON.stringify(result.room.id)}, "ticket": ${JSON.stringify(ticket.id)} }.`;
+      return ok(await appendQuota(text, result.room));
+    },
+  },
+  {
+    name: 'room_quota',
+    description: ROOM_QUOTA_DESCRIPTION,
+    input: {
+      type: 'object',
+      properties: {
+        room: { type: 'string', description: '可选，房间名或 id；省略返回你所属全部房间的摘要' },
+      },
+      additionalProperties: false,
+    },
+    async execute(input, context) {
+      const sessionId = context?.sessionID;
+      if (!sessionId) return fail('no session context was provided.');
+      const store = await readStore();
+      const state = await readWakeState();
+      const now = Date.now();
+      const snapshot = normalizeQuotaSnapshot(state, now);
+      const mine = store.rooms.filter((room) => memberOf(room, sessionId));
+      const requested = String(input?.room ?? '').trim();
+      if (requested) {
+        const needle = normalize(requested);
+        const room = mine.find((entry) => (
+          entry.id === requested
+          || normalize(entry.name) === needle
+          || slugify(entry.name) === needle
+        ));
+        if (!room) return fail('no matching room among your rooms. Use room_list to see your rooms.');
+        const entry = buildRoomEntry(state, snapshot, room.id, now);
+        const view = computeQuotaView(snapshot, [entry], entry);
+        let text = formatQuotaBlock(view);
+        if (view.guidance.level !== 'normal') text += `\n${hardBoundaryGuidance(snapshot, view)}`;
+        return ok(clipQuotaOutput(text));
+      }
+      if (!mine.length) {
+        const view = computeQuotaView(snapshot, [], null);
+        let text = formatQuotaBlock(view);
+        if (view.guidance.level !== 'normal') text += `\n${hardBoundaryGuidance(snapshot, view)}`;
+        return ok(clipQuotaOutput(text));
+      }
+      const entries = mine.map((room) => ({
+        room,
+        entry: buildRoomEntry(state, snapshot, room.id, now),
+      }));
+      if (entries.length === 1) {
+        const { entry } = entries[0];
+        const view = computeQuotaView(snapshot, [entry], entry);
+        let text = formatQuotaBlock(view);
+        if (view.guidance.level !== 'normal') text += `\n${hardBoundaryGuidance(snapshot, view)}`;
+        return ok(clipQuotaOutput(text));
+      }
+      const aggregate = computeQuotaView(snapshot, entries.map(({ entry }) => entry), null);
+      const roomParts = entries.map(({ room, entry }) => (
+        formatPoolPart(room.name, entry.agent, snapshot.warnPercent)
+      ));
+      let text = formatQuotaBlock(aggregate, { roomParts });
+      if (aggregate.guidance.level !== 'normal') text += `\n${hardBoundaryGuidance(snapshot, aggregate)}`;
+      return ok(clipQuotaOutput(text));
     },
   },
   {

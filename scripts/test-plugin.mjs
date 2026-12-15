@@ -11,6 +11,7 @@
 // dir is kept for inspection, otherwise it is removed.
 
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -122,6 +123,17 @@ function assertNoMentions(text, label = 'output') {
   assert.deepEqual(mentions, [], `${label} must not contain parseable @handle mentions:\n${text}`);
 }
 
+function assertNoSensitive(text, label = 'quota output') {
+  assert.ok(!/ses_[a-z0-9]/i.test(text), `${label} must not contain session ids:\n${text}`);
+  assert.ok(!/sk_[a-z0-9]/i.test(text), `${label} must not contain tokens:\n${text}`);
+}
+
+function quotaSection(text) {
+  const index = text.lastIndexOf('唤醒额度：');
+  assert.ok(index >= 0, `expected a wake quota block in:\n${text}`);
+  return text.slice(index).trim();
+}
+
 function receiptText(content, status) {
   const marker = `Wake receipt: ${status}.`;
   const index = content.indexOf(marker);
@@ -189,6 +201,32 @@ async function readRoomFile(roomId) {
   const lines = raw.split('\n').filter((line) => line.trim());
   const messages = lines.map((line) => JSON.parse(line));
   return { raw, lines, messages };
+}
+
+async function snapshotFiles(root) {
+  const out = {};
+  async function walk(dir, rel) {
+    let entries;
+    try {
+      entries = await fs.readdir(dir, { withFileTypes: true });
+    } catch (error) {
+      if (error?.code === 'ENOENT') return;
+      throw error;
+    }
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      const relPath = rel ? `${rel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        await walk(full, relPath);
+      } else if (entry.isFile()) {
+        const stat = await fs.stat(full);
+        const buf = await fs.readFile(full);
+        out[relPath] = `${stat.size}:${stat.mtimeMs}:${buf.toString('base64')}`;
+      }
+    }
+  }
+  await walk(root, '');
+  return out;
 }
 
 async function call(toolName, input, sessionId) {
@@ -617,6 +655,7 @@ await check('room_ticket_create stores an assigned ticket and wakes the assignee
   assert.ok(!content.includes('@lead was woken'), content);
   assert.ok(!content.includes('was woken'), content);
   assertNoMentions(wakeRequest, 'ticket create wake receipt');
+  assert.ok(content.includes('唤醒额度：'), content);
 
   const ticketsFile = path.join(tempDir, 'tickets', `${roomId}.json`);
   const store = JSON.parse(await fs.readFile(ticketsFile, 'utf8'));
@@ -1132,6 +1171,429 @@ await check('room_post reports queued recipient-limit without pretending deliver
   assertNoBanned(content, 'recipient-limit receipt');
 });
 
+// ---------------------------------------------------------------------------
+// Quota blocks, room_quota, and tool guidance
+
+await check('room_list, room_read, room_post, and ticket tools append the quota block', async () => {
+  await deleteWakeState();
+  await writeWakeState({ budget: { agent: 1, human: 0, force: 0, rooms: { [roomId]: 1 } } });
+  try {
+    const list = await call('room_list', {}, SESSION.lead);
+    assert.ok(list.includes('1 room:'), list);
+    assert.ok(list.includes('唤醒额度：'), list);
+    const listBlock = quotaSection(list);
+    assert.equal(listBlock.split('\n').length, 1, listBlock);
+    assert.ok(listBlock.includes('本房 agent 1/40'), listBlock);
+    assert.ok(!listBlock.includes('紧急事项可改为直接私聊'), listBlock);
+    assertNoBanned(listBlock, 'room_list quota block');
+    assertNoMentions(listBlock, 'room_list quota block');
+
+    const read = await call('room_read', {
+      room: roomId,
+      since: 'start',
+      limit: 1,
+      markRead: false,
+    }, SESSION.lead);
+    assert.ok(read.includes('唤醒额度：'), read);
+    assert.equal(quotaSection(read).split('\n').length, 1);
+    assert.equal(quotaSection(read), listBlock);
+
+    const post = await call('room_post', { room: roomId, text: 'quota tail check' }, SESSION.lead);
+    assert.ok(post.includes('Posted to #harness-room'), post);
+    assert.ok(post.includes('No members were mentioned'), post);
+    assert.ok(post.includes('唤醒额度：'), post);
+    assert.equal(quotaSection(post).split('\n').length, 1);
+
+    const created = await call('room_ticket_create', {
+      room: roomId,
+      title: 'Quota tail ticket',
+      assignee: 'user',
+    }, SESSION.lead);
+    assert.ok(created.includes('Created #'), created);
+    assert.ok(created.includes('the user'), created);
+    assert.ok(created.includes('唤醒额度：'), created);
+    assert.equal(quotaSection(created).split('\n').length, 1);
+    const num = created.match(/#(\d+) "Quota tail ticket"/)[1];
+
+    const updated = await call('room_ticket_update', {
+      room: roomId,
+      ticket: `#${num}`,
+      comment: 'quota tail update',
+    }, SESSION.lead);
+    assert.ok(updated.includes(`Updated #${num} "Quota tail ticket"`), updated);
+    assert.ok(updated.includes('唤醒额度：'), updated);
+    assert.equal(quotaSection(updated).split('\n').length, 1);
+
+    const ticketList = await call('room_ticket_list', { room: roomId }, SESSION.lead);
+    assert.ok(ticketList.includes('Quota tail ticket'), ticketList);
+    assert.ok(ticketList.includes('唤醒额度：'), ticketList);
+    assert.equal(quotaSection(ticketList).split('\n').length, 1);
+
+    const ticketRead = await call('room_ticket_read', { room: roomId, ticket: `#${num}` }, SESSION.lead);
+    assert.ok(ticketRead.includes('quota tail update'), ticketRead);
+    assert.ok(ticketRead.includes('唤醒额度：'), ticketRead);
+    assert.equal(quotaSection(ticketRead).split('\n').length, 1);
+
+    const multi = await call('room_list', {}, SESSION.backend);
+    assert.ok(multi.includes('2 rooms:'), multi);
+    const multiBlock = quotaSection(multi);
+    assert.equal(multiBlock.split('\n').length, 1, multiBlock);
+    assert.ok(!multiBlock.includes('本房 agent'), multiBlock);
+    assertNoBanned(multiBlock, 'multi-room list quota block');
+    assertNoMentions(multiBlock, 'multi-room list quota block');
+  } finally {
+    await deleteWakeState();
+  }
+});
+
+await check('room_quota normal state is one line without guidance; warn, queued and limited add guidance', async () => {
+  await deleteWakeState();
+  try {
+    await writeWakeState({ budget: { agent: 20, human: 1, force: 0, rooms: { [roomId]: 8 } } });
+    const normal = await call('room_quota', {}, SESSION.lead);
+    assert.equal(normal, '唤醒额度：宿主 0/60 · agent 20/100 · human 1/10 · force 0/10 · 本房 agent 8/40；排队 0。');
+    assert.ok(!normal.includes('紧急事项可改为直接私聊'), normal);
+    assert.ok(!normal.includes('@'), normal);
+    assertNoBanned(normal, 'normal room_quota');
+    assertNoSensitive(normal, 'normal room_quota');
+    assertNoMentions(normal, 'normal room_quota');
+
+    const now = Date.now();
+    const events = (count) => Array.from({ length: count }, (_, index) => ({
+      at: now - (count - 1 - index) * 500,
+      kind: 'agent',
+      outcome: 'accepted',
+    }));
+
+    // Host >= 80%.
+    await writeWakeState({
+      budget: { agent: 20, human: 1, force: 0, rooms: { [roomId]: 8 } },
+      hostPrompt: { events: events(48) },
+    });
+    const warn = await call('room_quota', {}, SESSION.lead);
+    assert.ok(warn.includes('唤醒额度：宿主 48/60（80%，接近上限）'), warn);
+    assert.equal(warn.split('\n')[1], '紧急事项可改为直接私聊对方负责人，非紧急等待自动重试；在房间保留工单/文档记录。');
+    assert.ok(warn.includes('session.list { leads: true }'), warn);
+    assert.ok(warn.includes('session.send'), warn);
+    assert.ok(warn.includes('唯一目标'), warn);
+    assert.ok(warn.includes('不猜 sessionId'), warn);
+    assert.ok(warn.includes('非保密'), warn);
+    assert.ok(warn.includes('不能绕过权限'), warn);
+    assert.ok(warn.includes('不要重复提醒'), warn);
+    assert.ok(warn.includes('排队中的提及仍会在恢复后自动重试'), warn);
+    assert.ok(warn.includes('（60/h）'), warn);
+    assert.ok(!warn.includes('undefined'), warn);
+    assertNoBanned(warn, 'warn room_quota');
+    assertNoMentions(warn, 'warn room_quota');
+    assertNoSensitive(warn, 'warn room_quota');
+    assert.ok(Buffer.byteLength(warn, 'utf8') <= 2048, `room_quota warn output too long: ${Buffer.byteLength(warn, 'utf8')}`);
+
+    // Current room >= 80%.
+    await writeWakeState({ budget: { agent: 10, human: 1, force: 0, rooms: { [roomId]: 32 } } });
+    const roomWarn = await call('room_quota', {}, SESSION.lead);
+    assert.ok(roomWarn.includes('本房 agent 32/40（80%，接近上限）'), roomWarn);
+    assert.ok(roomWarn.includes('紧急事项可改为直接私聊对方负责人'), roomWarn);
+
+    // Queued mention with room full.
+    await writeWakeState({
+      budget: { agent: 60, human: 0, force: 0, rooms: { [roomId]: 40 } },
+      pending: { [SESSION.backend]: [{ roomId, id: 'm_queue_probe', attempts: 0, reason: 'room-budget' }] },
+    });
+    const queued = await call('room_quota', {}, SESSION.lead);
+    assert.ok(queued.includes('本房 agent 40/40（已满）'), queued);
+    assert.ok(queued.includes('；排队 1。'), queued);
+    assert.ok(queued.includes('紧急事项可改为直接私聊对方负责人'), queued);
+    assert.ok(queued.includes('非紧急等待最早 '), queued);
+
+    // Host full / limited.
+    await writeWakeState({
+      budget: { agent: 20, human: 0, force: 0, rooms: { [roomId]: 8 } },
+      hostPrompt: { events: events(60) },
+    });
+    const full = await call('room_quota', {}, SESSION.lead);
+    assert.match(full, /唤醒额度：宿主 60\/60（100%，已满，最早 \d{2}:\d{2} 自动重试）/);
+    assert.ok(full.includes('紧急事项可改为直接私聊对方负责人'), full);
+    assert.ok(!full.includes('undefined'), full);
+    assertNoBanned(full, 'full room_quota');
+    assertNoMentions(full, 'full room_quota');
+    assertNoSensitive(full, 'full room_quota');
+  } finally {
+    await deleteWakeState();
+  }
+});
+
+await check('room_quota is read-only, returns only rooms the caller belongs to, and accepts an optional room', async () => {
+  await deleteWakeState();
+  const store = await readStore();
+  const leadRoom = store.rooms.find((room) => room.name === 'lead-room');
+  assert.ok(leadRoom, 'lead-room should exist from the earlier hand-off check');
+  const otherId = 'r_othersecret';
+  const now = Date.now();
+  await writeWakeState({
+    budget: { agent: 55, human: 2, force: 3, rooms: { [roomId]: 20, [leadRoom.id]: 39, [otherId]: 40 } },
+    pending: { [SESSION.backend]: [{ roomId: leadRoom.id, id: 'm_secret_pending', attempts: 0, reason: 'room-budget' }] },
+    quota: {
+      asOf: now,
+      warnPercent: 80,
+      hostPrompt: {
+        used: 48,
+        limit: 60,
+        windowMs: 3_600_000,
+        remaining: 12,
+        nextAt: null,
+        resetAt: null,
+        limited: false,
+        observedLimitAt: null,
+      },
+      pools: {
+        agent: { used: 55, limit: 100, remaining: 45, percent: 55, full: false },
+        human: { used: 2, limit: 10, remaining: 8, percent: 20, full: false },
+        force: { used: 3, limit: 10, remaining: 7, percent: 30, full: false },
+        total: { used: 60, limit: 120 },
+      },
+      rooms: {
+        [roomId]: {
+          roomId,
+          agent: { used: 20, limit: 40 },
+          queued: { mentions: 0, nextAt: null, reasons: [] },
+          level: 'ok',
+        },
+        [leadRoom.id]: {
+          roomId: leadRoom.id,
+          agent: { used: 39, limit: 40 },
+          queued: { mentions: 1, nextAt: now + 600_000, reasons: ['room-budget'] },
+          level: 'full',
+        },
+        [otherId]: {
+          roomId: otherId,
+          agent: { used: 40, limit: 40 },
+          queued: { mentions: 9, nextAt: now + 600_000, reasons: ['host-limit'] },
+          level: 'host-limit',
+        },
+      },
+      overallLevel: 'warn',
+      queued: { mentions: 10, nextAt: null, hostLimited: false },
+      guidance: { level: 'near-limit', text: 'must not be echoed verbatim' },
+      secret: 'TOP SECRET SNAPSHOT FIELD',
+    },
+  });
+  try {
+    const beforeFiles = await snapshotFiles(tempDir);
+    const beforeMessages = (await readRoomFile(roomId)).lines.length;
+    let fetchCalls = 0;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => {
+      fetchCalls += 1;
+      throw new Error('room_quota must not call the network');
+    };
+    try {
+      const leadQuota = await call('room_quota', {}, SESSION.lead);
+      const leadRoomQuota = await call('room_quota', { room: roomId }, SESSION.lead);
+      const leadByName = await call('room_quota', { room: ROOM_NAME }, SESSION.lead);
+      const deniedOther = await call('room_quota', { room: leadRoom.id }, SESSION.lead);
+      const backendAll = await call('room_quota', {}, SESSION.backend);
+      const backendOne = await call('room_quota', { room: leadRoom.name }, SESSION.backend);
+      const outsider = await call('room_quota', {}, 'ses_outsider999');
+
+      assert.ok(leadQuota.includes('唤醒额度：宿主 48/60（80%，接近上限）'), leadQuota);
+      assert.ok(leadQuota.includes('本房 agent 20/40'), leadQuota);
+      assert.ok(leadQuota.includes('；排队 0。'), leadQuota);
+      assert.ok(leadQuota.includes('唯一目标'), leadQuota);
+      assert.ok(!leadQuota.includes(leadRoom.name), leadQuota);
+      assert.ok(!leadQuota.includes(leadRoom.id), leadQuota);
+      assert.ok(!leadQuota.includes(otherId), leadQuota);
+      assert.ok(!leadQuota.includes('TOP SECRET'), leadQuota);
+      assert.ok(!leadQuota.includes('must not be echoed verbatim'), leadQuota);
+      assertNoMentions(leadQuota, 'lead room_quota');
+      assertNoBanned(leadQuota, 'lead room_quota');
+      assertNoSensitive(leadQuota, 'lead room_quota');
+
+      assert.equal(leadRoomQuota, leadByName, 'room name and room id should select the same room');
+      assert.equal(leadQuota, leadRoomQuota, 'the only own room should match the all-rooms summary');
+
+      assert.ok(deniedOther.startsWith('Agent Rooms: '), deniedOther);
+      assert.ok(deniedOther.includes('no matching room among your rooms'), deniedOther);
+      assert.ok(!deniedOther.includes(leadRoom.name), deniedOther);
+      assert.ok(!deniedOther.includes(leadRoom.id), deniedOther);
+
+      assert.ok(backendAll.includes('harness-room 20/40'), backendAll);
+      assert.ok(backendAll.includes('lead-room 39/40（98%，接近上限）'), backendAll);
+      assert.ok(backendAll.includes('；排队 1。'), backendAll);
+      assert.ok(backendAll.includes('唯一目标'), backendAll);
+      assert.ok(!backendAll.includes(otherId), backendAll);
+      assert.ok(!backendAll.includes(leadRoom.id), backendAll);
+      assert.ok(Buffer.byteLength(backendAll, 'utf8') <= 2048, `multi-room room_quota too long: ${Buffer.byteLength(backendAll, 'utf8')}`);
+      assertNoMentions(backendAll, 'multi-room room_quota');
+      assertNoBanned(backendAll, 'multi-room room_quota');
+
+      assert.ok(backendOne.includes('本房 agent 39/40（98%，接近上限）'), backendOne);
+      assert.ok(backendOne.includes('；排队 1。'), backendOne);
+      assert.ok(!backendOne.includes(roomId), backendOne);
+      assertNoMentions(backendOne, 'backend single room_quota');
+      assertNoBanned(backendOne, 'backend single room_quota');
+
+      assert.ok(outsider.startsWith('唤醒额度：宿主 48/60'), outsider);
+      assert.ok(!outsider.includes('本房 agent'), outsider);
+      assert.ok(!outsider.includes('harness-room'), outsider);
+      assert.ok(!outsider.includes('lead-room'), outsider);
+      assert.ok(!outsider.includes(otherId), outsider);
+
+      assert.equal(fetchCalls, 0, 'room_quota must not call fetch or a host prompt method');
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    const afterFiles = await snapshotFiles(tempDir);
+    assert.deepEqual(afterFiles, beforeFiles, 'room_quota must not write or change any file');
+    assert.equal((await readRoomFile(roomId)).lines.length, beforeMessages, 'room_quota must not append a message');
+  } finally {
+    await deleteWakeState();
+  }
+});
+
+await check('quota output never includes session ids, secrets, or message text', async () => {
+  await deleteWakeState();
+  const secretText = 'SECRET_BODY_quota_check_9f2a';
+  await call('room_post', { room: roomId, text: secretText }, SESSION.lead);
+  const now = Date.now();
+  const secretPath = 'C:/secret/quota/path';
+  await writeWakeState({
+    budget: { agent: 20, human: 1, force: 0, rooms: { [roomId]: 8 } },
+    pending: { [SESSION.backend]: [{ roomId, id: 'm_pending_secret_77', attempts: 0, reason: 'room-budget' }] },
+    secretToken: 'sk_test_secret_token',
+    quota: {
+      hostPrompt: {
+        used: 0,
+        limit: 60,
+        windowMs: 3_600_000,
+        nextAt: null,
+        resetAt: null,
+        limited: false,
+        observedLimitAt: null,
+        secret: 'sk_snapshot_secret',
+      },
+      pools: {
+        agent: { used: 20, limit: 100, secret: 'token_should_not_leak' },
+        human: { used: 1, limit: 10 },
+        force: { used: 0, limit: 10 },
+        total: { used: 21, limit: 120, message: secretText },
+      },
+      rooms: {
+        [roomId]: {
+          roomId,
+          agent: { used: 8, limit: 40 },
+          queued: { mentions: 1, nextAt: now + 600_000, reasons: ['room-budget'] },
+          level: 'warn',
+          message: secretText,
+        },
+      },
+      message: secretText,
+      token: 'secret-token-value',
+      path: secretPath,
+    },
+  });
+  try {
+    const outputs = {
+      room_quota: await call('room_quota', {}, SESSION.lead),
+      room_quota_room: await call('room_quota', { room: roomId }, SESSION.lead),
+      room_list: quotaSection(await call('room_list', {}, SESSION.lead)),
+      room_read: quotaSection(await call('room_read', { room: roomId, since: 'start', limit: 1, markRead: false }, SESSION.lead)),
+      room_post: quotaSection(await call('room_post', { room: roomId, text: 'quota leak probe' }, SESSION.lead)),
+      ticket_list: quotaSection(await call('room_ticket_list', { room: roomId }, SESSION.lead)),
+      ticket_read: quotaSection(await call('room_ticket_read', { room: roomId, ticket: '#1' }, SESSION.lead)),
+    };
+    for (const [name, text] of Object.entries(outputs)) {
+      assertNoSensitive(text, `${name} quota output`);
+      assert.ok(!text.includes(secretText), `${name} leaked message text:\n${text}`);
+      assert.ok(!text.includes('secret-token-value'), `${name} leaked token:\n${text}`);
+      assert.ok(!text.includes('sk_snapshot_secret'), `${name} leaked snapshot secret:\n${text}`);
+      assert.ok(!text.includes('token_should_not_leak'), `${name} leaked pool extra field:\n${text}`);
+      assert.ok(!text.includes('m_pending_secret_77'), `${name} leaked message id:\n${text}`);
+      assert.ok(!text.includes(tempDir), `${name} leaked store path:\n${text}`);
+      assert.ok(!text.includes(secretPath), `${name} leaked path:\n${text}`);
+      assert.ok(!text.includes('undefined'), `${name} contains undefined:\n${text}`);
+      assertNoMentions(text, `${name} quota output`);
+      assertNoBanned(text, `${name} quota output`);
+    }
+  } finally {
+    await deleteWakeState();
+  }
+});
+
+await check('reading quota calls no host prompt method', async () => {
+  await deleteWakeState();
+  await writeWakeState({ budget: { agent: 20, human: 1, force: 0, rooms: { [roomId]: 8 } } });
+  try {
+    const before = await snapshotFiles(tempDir);
+    let calls = 0;
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async () => {
+      calls += 1;
+      return new Response('{}');
+    };
+    try {
+      const outputs = [
+        await call('room_quota', {}, SESSION.lead),
+        await call('room_quota', { room: roomId }, SESSION.lead),
+        await call('room_list', {}, SESSION.lead),
+        await call('room_ticket_list', { room: roomId }, SESSION.lead),
+        await call('room_ticket_read', { room: roomId, ticket: '#1' }, SESSION.lead),
+      ];
+      for (const output of outputs) assert.ok(output.includes('唤醒额度：'), output);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    assert.equal(calls, 0, 'quota reads must not call host prompt methods or the network');
+    assert.deepEqual(await snapshotFiles(tempDir), before, 'quota reads must not write to the store');
+  } finally {
+    await deleteWakeState();
+  }
+});
+
+await check('tool descriptions include direct-chat boundaries and the room_quota schema', async () => {
+  const guided = [
+    'room_list',
+    'room_post',
+    'room_read',
+    'room_add',
+    'room_ticket_list',
+    'room_ticket_read',
+    'room_ticket_create',
+    'room_ticket_update',
+    'room_quota',
+  ];
+  const expected = [
+    'session.list { leads: true }',
+    'session.send',
+    '唯一目标',
+    '不猜 sessionId',
+    '不私聊',
+    '不写 ses_...',
+    '留痕',
+    '非保密',
+    '不能绕过权限',
+    '不要重复提醒',
+    '排队中的提及仍会自动重试',
+    '非紧急等待最早 HH:MM 自动重试',
+    '60/h',
+  ];
+  for (const name of guided) {
+    const tool = toolByName.get(name);
+    assert.ok(tool, `${name} should be registered`);
+    for (const phrase of expected) {
+      assert.ok(tool.description.includes(phrase), `${name} description missing ${JSON.stringify(phrase)}:\n${tool.description}`);
+    }
+    const guidance = tool.description.slice(tool.description.indexOf('唤醒额度不足时的操作口径'));
+    assertNoMentions(guidance, `${name} new guidance`);
+    assertNoBanned(tool.description, `${name} description`);
+  }
+  const quotaTool = toolByName.get('room_quota');
+  assert.ok(quotaTool.description.includes('Read-only'), quotaTool.description);
+  assert.ok(quotaTool.description.includes('room_quota returns only the caller'), quotaTool.description);
+  assert.equal(quotaTool.input.properties.room.description, '可选，房间名或 id；省略返回你所属全部房间的摘要');
+  assert.deepEqual(quotaTool.input.required ?? [], []);
+  assert.ok(toolByName.get('room_post').description.includes('host-limit'));
+});
+
 await check('wakeReceipt reports host-limit with nextAt and directs urgent matters to direct lead chat', async () => {
   await deleteWakeState();
   const now = Date.now();
@@ -1165,6 +1627,11 @@ await check('wakeReceipt reports host-limit with nextAt and directs urgent matte
     assert.ok(!receiptLine.includes('重试 5 次'), receiptLine);
     assert.ok(!receiptLine.includes('唤醒失败'), receiptLine);
     assert.ok(!receiptLine.includes('send-failed'), receiptLine);
+    const quota = quotaSection(content);
+    assert.ok(quota.includes('宿主 60/60（100%，已满，最早 '), quota);
+    assert.ok(quota.includes('紧急事项可改为直接私聊对方负责人'), quota);
+    assertNoBanned(quota, 'host-limit quota block');
+    assertNoMentions(quota, 'host-limit quota block');
 
     const forceContent = await call('room_post', {
       room: roomId,
@@ -1210,7 +1677,7 @@ await check('wake:"now" polling reports queued host-limit instead of delivered o
   }
 });
 
-await check('effective hostPromptLimit 30 renders 30 in host-limit receipts', async () => {
+await check('effective hostPromptLimit 30 renders 30 in receipts, quota blocks and guidance', async () => {
   await deleteWakeState();
   const now = Date.now();
   const events = Array.from({ length: 30 }, (_, index) => ({
@@ -1225,15 +1692,85 @@ await check('effective hostPromptLimit 30 renders 30 in host-limit receipts', as
   });
   try {
     const content = await call('room_post', { room: roomId, text: 'configured thirty @backend' }, SESSION.lead);
-    const receipt = receiptJson(content);
-    assert.equal(receipt.status, 'queued');
-    assert.equal(receipt.reason, 'host-limit');
-    assert.equal(receipt.hostPrompt.limit, 30);
     const receiptLine = receiptText(content, 'queued');
     assert.ok(receiptLine.includes('原因：唤醒额度已满（30/30，OpenChamber 每小时共享上限）'), receiptLine);
     assert.ok(!receiptLine.includes('60'), receiptLine);
+    const quota = quotaSection(content);
+    assert.ok(quota.includes('宿主 30/30（100%，已满，最早 '), quota);
+    assert.ok(!quota.includes('/60'), quota);
+    const standalone = await call('room_quota', {}, SESSION.lead);
+    assert.ok(standalone.includes('宿主 30/30'), standalone);
+    assert.ok(standalone.includes('（30/h）'), standalone);
+    assert.ok(!standalone.includes('（60/h）'), standalone);
+    assert.ok(!standalone.includes('/60'), standalone);
   } finally {
     await deleteWakeState();
+  }
+});
+
+await check('configured hostPromptLimit 30 via env renders 30 in tool descriptions, receipts and room_quota', async () => {
+  const childRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'agent-rooms-plugin30-'));
+  try {
+    const storeDir = path.join(childRoot, 'store');
+    const leadsDir = path.join(childRoot, 'leads');
+    await fs.mkdir(leadsDir, { recursive: true });
+    await fs.writeFile(path.join(leadsDir, 'ses_thirtylead.md'), '# Lead brief\n', 'utf8');
+    await fs.writeFile(path.join(leadsDir, 'ses_thirtybackend.md'), '# Lead brief\n', 'utf8');
+    const scriptPath = path.join(childRoot, 'run.mjs');
+    const script = [
+      "import { promises as fs } from 'node:fs';",
+      "import path from 'node:path';",
+      "import { pathToFileURL } from 'node:url';",
+      "const plugin = (await import(pathToFileURL(process.env.PLUGIN_PATH).href)).default;",
+      'const tools = [];',
+      'await plugin.setup({ tool: { transform: async (fn) => fn({ add: (tool) => tools.push(tool) }) } });',
+      'const map = new Map(tools.map((tool) => [tool.name, tool]));',
+      "const call = async (name, input, sessionID) => (await map.get(name).execute(input, { sessionID })).content;",
+      "const lead = 'ses_thirtylead';",
+      "const backend = 'ses_thirtybackend';",
+      "const created = await call('room_create', { name: 'thirty-room', handle: 'lead' }, lead);",
+      "const store = JSON.parse(await fs.readFile(path.join(process.env.OPENCHAMBER_AGENT_ROOMS_DIR, 'rooms.json'), 'utf8'));",
+      'const roomId = store.rooms[0].id;',
+      "const added = await call('room_add', { room: roomId, sessionId: backend, handle: 'backend' }, lead);",
+      'const now = Date.now();',
+      "await fs.writeFile(path.join(process.env.OPENCHAMBER_AGENT_ROOMS_DIR, 'wake-state.json'), JSON.stringify({",
+      '  v: 1,',
+      '  budget: { windowStart: now, agent: 30, human: 0, force: 0, rooms: { [roomId]: 15 } },',
+      '  cursors: {}, skipped: 0, pending: {}, notices: {},',
+      '  hostPrompt: { events: Array.from({ length: 30 }, (_, index) => ({ at: now - (29 - index) * 500, kind: "agent", outcome: "accepted" })) },',
+      "}), 'utf8');",
+      "const post = await call('room_post', { room: roomId, text: 'thirty check @backend' }, lead);",
+      "const quota = await call('room_quota', {}, lead);",
+      "console.log(JSON.stringify({ created: created.includes('Created #thirty-room'), added: added.includes('Added'), post, quota, quotaDescription: map.get('room_quota').description, postDescription: map.get('room_post').description }));",
+    ].join('\n');
+    await fs.writeFile(scriptPath, script, 'utf8');
+    const stdout = execFileSync(process.execPath, [scriptPath], {
+      cwd: process.cwd(),
+      env: {
+        ...process.env,
+        OPENCHAMBER_AGENT_ROOMS_DIR: storeDir,
+        OPENCHAMBER_AGENT_ROOMS_LEADS_DIR: leadsDir,
+        OPENCHAMBER_AGENT_ROOMS_HOST_PROMPT_LIMIT: '30',
+        OPENCHAMBER_AGENT_ROOMS_RECEIPT_MS: '1500',
+        PLUGIN_PATH: path.resolve('plugin/index.js'),
+      },
+      encoding: 'utf8',
+    });
+    const result = JSON.parse(stdout.trim().split('\n').filter(Boolean).pop());
+    assert.equal(result.created, true, stdout);
+    assert.equal(result.added, true, stdout);
+    assert.ok(result.quotaDescription.includes('30/h'), result.quotaDescription);
+    assert.ok(result.postDescription.includes('30/h'), result.postDescription);
+    assert.ok(!/\b60\b/.test(result.quotaDescription), result.quotaDescription);
+    assert.ok(!/\b60\b/.test(result.postDescription), result.postDescription);
+    const receiptLine = receiptText(result.post, 'queued');
+    assert.ok(receiptLine.includes('原因：唤醒额度已满（30/30，OpenChamber 每小时共享上限）'), receiptLine);
+    assert.ok(!receiptLine.includes('60'), receiptLine);
+    assert.ok(result.quota.startsWith('唤醒额度：宿主 30/30'), result.quota);
+    assert.ok(result.quota.includes('（30/h）'), result.quota);
+    assert.ok(!result.quota.includes('/60'), result.quota);
+  } finally {
+    await fs.rm(childRoot, { recursive: true, force: true });
   }
 });
 
