@@ -1799,13 +1799,13 @@ var AgentRoomsMarkdown=(()=>{var x=Object.defineProperty;var A=Object.getOwnProp
         node.className = 'msg system' + (notice ? ' notice' : '');
         const bubble = document.createElement('div');
         bubble.className = 'bubble';
+        renderText(bubble, message.text);
         if (notice) {
           const label = document.createElement('span');
           label.className = 'notice-label';
           label.textContent = 'Notice';
-          bubble.append(label);
+          bubble.prepend(label);
         }
-        renderText(bubble, message.text);
         const approvalRequest = /^审批请求[:：]/.test(message.text) || Boolean(message.approvalId);
         if (approvalRequest) {
           const action = document.createElement('button');
@@ -1828,6 +1828,7 @@ var AgentRoomsMarkdown=(()=>{var x=Object.defineProperty;var A=Object.getOwnProp
         bubble.append(top);
         node.append(bubble);
         return node;
+      }
       const mine = message.author?.kind === 'user';
       const node = document.createElement('div');
       node.className = 'msg ' + (mine ? 'user' : 'agent');
