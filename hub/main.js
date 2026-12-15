@@ -578,6 +578,7 @@ function isMessageView(value) {
   }
   if (value.topic !== void 0 && (typeof value.topic !== "string" || value.topic.length > 40)) return false;
   if (value.approvalId !== void 0 && (typeof value.approvalId !== "string" || value.approvalId.length > 64)) return false;
+  if (value.notice !== void 0 && typeof value.notice !== "boolean") return false;
   return true;
 }
 
@@ -702,6 +703,7 @@ db.exec(`
     text TEXT NOT NULL,
     mentions_json TEXT NOT NULL,
     doc_refs_json TEXT,
+    notice INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (node_id, room_id, message_id)
   );
   CREATE INDEX IF NOT EXISTS messages_room_ts ON messages(node_id, room_id, ts);
@@ -797,6 +799,9 @@ db.exec(`
 `);
 if (!db.prepare("PRAGMA table_info(rooms)").all().some((column) => column.name === "sync_enabled")) {
   db.exec("ALTER TABLE rooms ADD COLUMN sync_enabled INTEGER NOT NULL DEFAULT 1");
+}
+if (!db.prepare("PRAGMA table_info(messages)").all().some((column) => column.name === "notice")) {
+  db.exec("ALTER TABLE messages ADD COLUMN notice INTEGER NOT NULL DEFAULT 0");
 }
 var HttpError = class extends Error {
   status;
@@ -894,7 +899,8 @@ function publicMessage(row) {
     author: JSON.parse(row.author_json),
     text: row.text,
     mentions: JSON.parse(row.mentions_json),
-    ...row.doc_refs_json ? { docRefs: JSON.parse(row.doc_refs_json) } : {}
+    ...row.doc_refs_json ? { docRefs: JSON.parse(row.doc_refs_json) } : {},
+    ...row.notice === 1 ? { notice: true } : {}
   };
 }
 function publicDoc(row) {
@@ -1010,7 +1016,7 @@ function validateRoom(value) {
   const members = Array.isArray(value.members) ? value.members.map(validateMember) : [];
   const last = value.lastMessage;
   const lastMessage = last === null || last === void 0 ? null : (() => {
-    if (!isRecord(last) || typeof last.id !== "string" || typeof last.ts !== "number" || !isAuthorView(last.author) || typeof last.text !== "string" || !Array.isArray(last.mentions)) {
+    if (!isRecord(last) || typeof last.id !== "string" || typeof last.ts !== "number" || !isAuthorView(last.author) || typeof last.text !== "string" || !Array.isArray(last.mentions) || last.notice !== void 0 && typeof last.notice !== "boolean") {
       throw new HttpError(400, "lastMessage is invalid.");
     }
     return {
@@ -1018,7 +1024,8 @@ function validateRoom(value) {
       ts: last.ts,
       author: last.author,
       text: last.text,
-      mentions: last.mentions.filter((entry) => typeof entry === "string")
+      mentions: last.mentions.filter((entry) => typeof entry === "string"),
+      ...last.notice === true ? { notice: true } : {}
     };
   })();
   return {
@@ -1186,11 +1193,12 @@ function applyEvent(nodeId, event, pushJobs = []) {
       ensureRoom(nodeId, event.roomId);
       const message = event.message;
       db.prepare(`
-        INSERT INTO messages (node_id, room_id, message_id, ts, author_json, text, mentions_json, doc_refs_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO messages (node_id, room_id, message_id, ts, author_json, text, mentions_json, doc_refs_json, notice)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(node_id, room_id, message_id) DO UPDATE SET
           ts = excluded.ts, author_json = excluded.author_json, text = excluded.text,
-          mentions_json = excluded.mentions_json, doc_refs_json = excluded.doc_refs_json
+          mentions_json = excluded.mentions_json, doc_refs_json = excluded.doc_refs_json,
+          notice = excluded.notice
       `).run(
         nodeId,
         event.roomId,
@@ -1199,7 +1207,8 @@ function applyEvent(nodeId, event, pushJobs = []) {
         JSON.stringify(message.author),
         message.text,
         JSON.stringify(message.mentions),
-        message.docRefs ? JSON.stringify(message.docRefs) : null
+        message.docRefs ? JSON.stringify(message.docRefs) : null,
+        message.notice === true ? 1 : 0
       );
       refreshMessageStats(nodeId, event.roomId);
       return;

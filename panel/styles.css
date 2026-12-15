@@ -2770,6 +2770,30 @@ textarea::placeholder,
   border-bottom: 1px solid color-mix(in oklab, var(--oc-border, rgba(127, 127, 127, 0.28)) 45%, transparent);
 }
 
+.remote-message.notice {
+  padding: 7px 9px;
+  border: 1px solid color-mix(in oklab, var(--oc-warning, #d69e2e) 32%, transparent);
+  border-left-width: 3px;
+  border-radius: var(--oc-radius, 6px);
+  background: color-mix(in oklab, var(--oc-warning, #d69e2e) 11%, transparent);
+}
+
+.remote-message.notice .remote-message-author {
+  color: var(--oc-warning-text, var(--oc-warning, #b7791f));
+  font-size: 0.625rem;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+}
+
+.remote-truncated-hint {
+  padding: 7px 10px;
+  border: 1px dashed var(--oc-border, rgba(127, 127, 127, 0.35));
+  border-radius: var(--oc-radius, 6px);
+  color: var(--oc-muted, rgba(127, 127, 127, 0.95));
+  font-size: 0.6875rem;
+  text-align: center;
+}
+
 .remote-message-head {
   display: flex;
   align-items: baseline;

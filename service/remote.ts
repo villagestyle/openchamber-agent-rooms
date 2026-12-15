@@ -105,6 +105,7 @@ type LocalRoom = {
     author: { kind: 'agent' | 'user' | 'system'; sessionId?: string; handle: string };
     text: string;
     mentions: string[];
+    notice?: boolean;
   } | null;
 };
 
@@ -120,6 +121,7 @@ type LocalMessagePage = {
     docRefs?: Array<{ id: string; title: string; rev: number; bytes: number }>;
     topic?: string;
     approvalId?: string;
+    notice?: boolean;
   }>;
   lastId: string;
   remaining: number;
@@ -518,6 +520,7 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
         author: authorOf(room.lastMessage.author),
         text: room.lastMessage.text,
         mentions: room.lastMessage.mentions,
+        ...(room.lastMessage.notice === true ? { notice: true } : {}),
       }
       : null;
     return {
@@ -576,6 +579,7 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
           ...(Array.isArray(message.docRefs) && message.docRefs.length ? { docRefs: message.docRefs } : {}),
           ...(message.topic ? { topic: message.topic } : {}),
           ...(message.approvalId ? { approvalId: message.approvalId } : {}),
+          ...(message.notice === true ? { notice: true } : {}),
         };
         enqueue(current, { type: 'message.append', roomId: room.id, message: view });
       }

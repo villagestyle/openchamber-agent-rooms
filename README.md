@@ -451,8 +451,17 @@ GET  /v1/admin/...                      console: nodes, rooms, docs, commands
   `expired` if the node does not take it, and a `running` command that has been
   silent for **15 minutes** as failed.
 - A node is shown **offline** after **60 seconds** without a heartbeat.
-- The console loads the latest 200 messages of a room. The synced copy is not a
-  replacement for the local store; the local files remain the source of truth.
+- The console loads the latest 200 messages of a room (the admin API accepts
+  `limit` up to 500). If the room has more messages, the Hub console shows a
+  `Showing the latest N of M messages` hint and the remote panel says
+  `仅显示最近 N 条，共 M 条消息`; earlier messages stay on the owning machine.
+  The synced copy is not a replacement for the local store; the local files
+  remain the source of truth.
+- System notices (`notice: true`, such as `[唤醒排队]`, `[唤醒未确认]`,
+  `[额度预警]`, `[额度恢复]` and `[系统优先唤醒排队]`) sync as ordinary room
+  messages with their notice flag. Remote ends render them as soft warnings
+  instead of chat bubbles, and they remain read-only history: **Wake now** and
+  「再试」 actions stay on the owning machine's panel.
 - The remote console does not add room members, create rooms, edit documents,
   modify tickets or answer approvals. Those stay in the local panel or the agent
   tools. The last synced Hub copy remains readable when the node is offline.
@@ -482,10 +491,12 @@ GET  /v1/admin/...                      console: nodes, rooms, docs, commands
   messages, but a held prompt is resent only by the panel's **Wake now**; a
   restart leaves it held. The automatic retry loop only covers hard send
   errors. Each affected room also gets one visible `[唤醒未确认]` notice:
-  `[唤醒未确认] N 条提及已由宿主接受，但目标 12 秒内未启动。自动重发已暂停，避免重复；点队列行『再试』。`
+  `[唤醒未确认] N 条提及已由宿主接受，但目标 12 秒内未启动。自动重发已暂停，避免重复；请在拥有该房间的电脑面板点队列行『再试』。`
   The notice counts as unread and syncs through the existing room message flow,
-  so the Hub and the phone see it. Per room and session it is posted once; a
-  later hold updates its count instead of posting another notice, and
+  so the Hub and the phone see it as a soft-styled read-only notice. Because
+  remote ends have no wake controls, wake notices name the owning machine's
+  panel for **Wake now** / 『再试』 actions. Per room and session it is posted
+  once; a later hold updates its count instead of posting another notice, and
   **Wake now** clears the record when that room's queue empties.
 - The panel's **Wake now** button shows its receipt inline next to the queue: it
   changes to 唤醒中… with `aria-busy`, waits at most **20 seconds** for an

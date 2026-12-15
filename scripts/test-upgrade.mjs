@@ -19,6 +19,7 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -96,6 +97,17 @@ const fixtureMessage = (roomId, id, ts, text) => ({
   author: { kind: 'agent', sessionId: `ses_${roomId}`, handle: 'alpha' },
   text,
   mentions: [],
+});
+const fixtureNotice = (roomId, id, ts, text) => ({
+  v: 1,
+  id,
+  roomId,
+  ts,
+  author: { kind: 'system', handle: 'rooms' },
+  text,
+  mentions: [],
+  silent: true,
+  notice: true,
 });
 const fixtureApproval = (roomId, id, updatedAt) => ({
   id,
@@ -242,6 +254,17 @@ const main = async () => {
       fixtureRoom('r_upgrade_b', '0.3.0 room'),
       fixtureRoom('r_upgrade_c', 'Torn room'),
       fixtureRoom('r_upgrade_d', 'Room missing from state'),
+      {
+        id: 'r_upgrade_e',
+        name: 'Agent-led 0.3.7 room',
+        createdAt: seededAt,
+        createdBy: 'ses_lead_e',
+        owner: 'alpha',
+        leadSessionId: 'ses_lead_e',
+        notify: 'mentions',
+        remote: true,
+        members: [{ sessionId: 'ses_lead_e', handle: 'alpha', joinedAt: seededAt, lastReadAt: seededAt }],
+      },
     ];
     await writeJson(path.join(upgradedDir, 'rooms.json'), { v: 1, rooms });
     await writeMessages(upgradedDir, 'r_upgrade_a', [
@@ -259,6 +282,11 @@ const main = async () => {
     await writeMessages(upgradedDir, 'r_upgrade_d', [
       fixtureMessage('r_upgrade_d', 'mD1', seededAt + 6, 'D first message'),
       fixtureMessage('r_upgrade_d', 'mD2', seededAt + 7, 'D second message'),
+    ]);
+    await writeMessages(upgradedDir, 'r_upgrade_e', [
+      { ...fixtureMessage('r_upgrade_e', 'mE1', seededAt + 8, 'E first message'), author: { kind: 'agent', sessionId: 'ses_lead_e', handle: 'alpha' } },
+      fixtureNotice('r_upgrade_e', 'mE2', seededAt + 9, '[唤醒排队] 1 条提及排队：这不是已送达；在拥有该房间的电脑面板点「Wake now」会改用 force 池尝试。'),
+      { ...fixtureMessage('r_upgrade_e', 'mE3', seededAt + 10, '**状态：完成（rev2 就绪） | 进展：内部 /Users/private/secret ses_deadbeef | 下一步：明天复验**'), author: { kind: 'agent', sessionId: 'ses_lead_e', handle: 'alpha' } },
     ]);
     await writeApprovals(upgradedDir, 'r_upgrade_a', [approvalA]);
     await writeApprovals(upgradedDir, 'r_upgrade_d', [approvalD]);
@@ -327,6 +355,10 @@ const main = async () => {
       const saved = await readJson(path.join(upgradedDir, 'hub-state.json'));
       return saved?.rooms?.r_upgrade_a?.cursor === 'mA2' ? saved : null;
     }, 10_000);
+    const upgradedWithE = await waitFor('the 0.3.7 fixture room to finish its first sync', async () => {
+      const saved = await readJson(path.join(upgradedDir, 'hub-state.json'));
+      return saved?.rooms?.r_upgrade_e?.cursor === 'mE3' ? saved : null;
+    }, 10_000);
 
     await check('a 0.2.3 room loads, syncs and persists its advanced cursor', async () => {
       const room = upgraded.rooms.r_upgrade_a;
@@ -366,6 +398,29 @@ const main = async () => {
       const room = upgraded.rooms.r_upgrade_d;
       assert.equal(room.cursor, 'mD2');
       assert.equal(room.approvalVersions[approvalD.id], `1:${approvalD.updatedAt}`);
+    });
+
+    await check('the 0.3.7 room advances its cursor from scratch and syncs the H1 notice', async () => {
+      const room = upgradedWithE.rooms.r_upgrade_e;
+      assert.equal(room.cursor, 'mE3');
+      assert.equal(typeof room.fingerprint, 'string');
+      assert.ok(room.fingerprint.length > 0);
+      await waitFor('the 0.3.7 room on the Hub', async () => (
+        hub.state.events.some((event) => event.type === 'room.upsert' && event.room.roomId === 'r_upgrade_e')
+          ? true
+          : null
+      ), 5_000);
+      await waitFor('the H1 notice on the Hub', async () => (
+        hub.state.events.some((event) => (
+          event.type === 'message.append' && event.roomId === 'r_upgrade_e' && event.message.id === 'mE2'
+        ))
+          ? true
+          : null
+      ), 5_000);
+      const noticeEvent = hub.state.events.find((event) => (
+        event.type === 'message.append' && event.roomId === 'r_upgrade_e' && event.message.id === 'mE2'
+      ));
+      assert.equal(noticeEvent.message.notice, true);
     });
 
     await check('top-level state keeps its existing semantics', async () => {
@@ -433,6 +488,128 @@ const main = async () => {
     await check('the fresh install produced no TypeError', async () => {
       assert.equal(logs.fresh.includes('TypeError'), false, logs.fresh);
     });
+
+    // Old Hub database: created before the H1 notice column existed. Starting
+    // the current Hub must add messages.notice and keep old rows readable with
+    // conservative missing optional fields.
+    const oldHubDir = path.join(tempRoot, 'old-hub');
+    await fs.mkdir(oldHubDir, { recursive: true });
+    const legacyDb = new DatabaseSync(path.join(oldHubDir, 'hub.sqlite'));
+    legacyDb.exec(`
+      CREATE TABLE rooms (
+        node_id TEXT NOT NULL,
+        room_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        notify TEXT NOT NULL DEFAULT 'mentions',
+        owner TEXT,
+        lead_handle TEXT,
+        message_count INTEGER NOT NULL DEFAULT 0,
+        doc_count INTEGER NOT NULL DEFAULT 0,
+        ticket_count INTEGER NOT NULL DEFAULT 0,
+        last_message_json TEXT,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (node_id, room_id)
+      );
+      CREATE TABLE messages (
+        node_id TEXT NOT NULL,
+        room_id TEXT NOT NULL,
+        message_id TEXT NOT NULL,
+        ts INTEGER NOT NULL,
+        author_json TEXT NOT NULL,
+        text TEXT NOT NULL,
+        mentions_json TEXT NOT NULL,
+        doc_refs_json TEXT,
+        PRIMARY KEY (node_id, room_id, message_id)
+      );
+    `);
+    legacyDb.prepare(`INSERT INTO rooms
+      (node_id, room_id, name, created_at, notify, owner, lead_handle, message_count, doc_count, ticket_count, last_message_json, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      'node_oldhub',
+      'r_oldhub',
+      'Old Hub room',
+      seededAt,
+      'mentions',
+      'you',
+      'alpha',
+      1,
+      0,
+      0,
+      JSON.stringify({ id: 'm_oldhub', ts: seededAt, author: { kind: 'system', handle: 'rooms' }, text: 'legacy line', mentions: [] }),
+      seededAt,
+    );
+    legacyDb.prepare(`INSERT INTO messages
+      (node_id, room_id, message_id, ts, author_json, text, mentions_json, doc_refs_json)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(
+      'node_oldhub',
+      'r_oldhub',
+      'm_oldhub',
+      seededAt,
+      JSON.stringify({ kind: 'system', handle: 'rooms' }),
+      'legacy line',
+      '[]',
+      null,
+    );
+    legacyDb.close();
+
+    const oldHubPort = await freePort();
+    const oldHubBase = `http://127.0.0.1:${oldHubPort}`;
+    const oldHubAdmin = 'upgrade-test-hub-admin-token-0123456789abcdef';
+    let oldHub = null;
+    let oldHubLogs = '';
+    try {
+      oldHub = spawn(process.execPath, ['hub/main.js'], {
+        cwd: ROOT,
+        env: {
+          ...process.env,
+          HUB_HOST: '127.0.0.1',
+          HUB_PORT: String(oldHubPort),
+          HUB_DATA_DIR: oldHubDir,
+          HUB_ADMIN_TOKEN: oldHubAdmin,
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      oldHub.stdout.setEncoding('utf8');
+      oldHub.stderr.setEncoding('utf8');
+      oldHub.stdout.on('data', (chunk) => { oldHubLogs += chunk; });
+      oldHub.stderr.on('data', (chunk) => { oldHubLogs += chunk; });
+      await waitFor('migrated Hub health', async () => (
+        await request(oldHubBase, 'GET', '/health')
+      ).status === 200, 15_000);
+
+      await check('an old Hub database migrates the H1 notice column and reads legacy rows', async () => {
+        const rooms = await request(oldHubBase, 'GET', '/v1/admin/rooms', { token: oldHubAdmin });
+        assert.equal(rooms.status, 200, rooms.text);
+        assert.equal(rooms.data.rooms.length, 1);
+        const legacyRoom = rooms.data.rooms[0];
+        assert.equal(legacyRoom.roomId, 'r_oldhub');
+        assert.equal(legacyRoom.lastMessage.notice, undefined);
+        const detail = await request(oldHubBase, 'GET', '/v1/admin/rooms/node_oldhub/r_oldhub', { token: oldHubAdmin });
+        assert.equal(detail.status, 200, detail.text);
+        assert.equal(detail.data.messages.length, 1);
+        assert.equal(detail.data.messages[0].id, 'm_oldhub');
+        assert.equal(detail.data.messages[0].notice, undefined);
+        const columns = new DatabaseSync(path.join(oldHubDir, 'hub.sqlite'));
+        try {
+          const roomsCols = columns.prepare('PRAGMA table_info(rooms)').all().map((column) => column.name);
+          const messageCols = columns.prepare('PRAGMA table_info(messages)').all().map((column) => column.name);
+          assert.ok(roomsCols.includes('sync_enabled'), 'rooms.sync_enabled missing after migration');
+          assert.ok(messageCols.includes('notice'), 'messages.notice missing after migration');
+        } finally {
+          columns.close();
+        }
+      });
+    } finally {
+      if (oldHub && oldHub.exitCode === null) {
+        oldHub.kill();
+        await Promise.race([
+          new Promise((resolve) => oldHub.once('exit', resolve)),
+          sleep(2_000),
+        ]);
+      }
+    }
   } finally {
     await stopService(service);
     hub.server.closeAllConnections?.();

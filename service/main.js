@@ -5,7 +5,7 @@ import os from "node:os";
 import path3 from "node:path";
 import { randomBytes as randomBytes3, timingSafeEqual } from "node:crypto";
 
-// node_modules/@openchamber/sdk/dist/scrollbar-style.js
+// ../../../../../work/ar-037-hub-core/node_modules/@openchamber/sdk/dist/scrollbar-style.js
 var GUEST_SCROLLING_ATTRIBUTE = "data-oc-scrolling";
 var GUEST_SCROLLBAR_CSS = `
 :root {
@@ -65,12 +65,12 @@ function installGuestScrollbarActivity(doc) {
 }
 var GUEST_SCROLLBAR_SCRIPT = `(${installGuestScrollbarActivity.toString()})(document);`;
 
-// node_modules/@openchamber/sdk/dist/manifest.js
+// ../../../../../work/ar-037-hub-core/node_modules/@openchamber/sdk/dist/manifest.js
 var GUEST_PROVIDER_LOGO_BYTES_MAX = 1024 * 1024;
 var TRACKER_URL_TOKENS = ["{id}", "{segment}", "{segments+}"];
 var TRACKER_URL_TOKEN_SET = new Set(TRACKER_URL_TOKENS);
 
-// node_modules/@openchamber/sdk/dist/session-events.js
+// ../../../../../work/ar-037-hub-core/node_modules/@openchamber/sdk/dist/session-events.js
 var GUEST_SESSION_EVENT_TYPES = [
   "turn-finished",
   "turn-failed",
@@ -84,7 +84,7 @@ var GUEST_SESSION_EVENT_TYPES = [
 var SESSION_EVENTS_IDLE_MS = 10 * 6e4;
 var EVENT_TYPES = new Set(GUEST_SESSION_EVENT_TYPES);
 
-// node_modules/@openchamber/sdk/dist/service-host.js
+// ../../../../../work/ar-037-hub-core/node_modules/@openchamber/sdk/dist/service-host.js
 var SERVICE_HOST_PATH = "/service/call";
 var OPENCHAMBER_HOST_CALLBACK_URL_ENV = "OPENCHAMBER_HOST_CALLBACK_URL";
 var SERVICE_HOST_TIMEOUT_MS = 3e4;
@@ -145,7 +145,7 @@ var createServiceHost = ({ env }) => {
   };
 };
 
-// node_modules/@openchamber/sdk/dist/contract.js
+// ../../../../../work/ar-037-hub-core/node_modules/@openchamber/sdk/dist/contract.js
 var GUEST_FILE_STAT_KINDS = ["file", "directory", "other", "missing"];
 var GUEST_GENERATE_LATE_KEEP_MS = 60 * 6e4;
 var HOST_REQUEST_ERROR_CODES = [
@@ -176,7 +176,7 @@ var hostRequestErrorCodeSet = new Set(HOST_REQUEST_ERROR_CODES);
 var serviceStatusSet = new Set(SERVICE_STATUS_VALUES);
 var fileStatKindSet = new Set(GUEST_FILE_STAT_KINDS);
 
-// node_modules/@openchamber/sdk/dist/service-providers.js
+// ../../../../../work/ar-037-hub-core/node_modules/@openchamber/sdk/dist/service-providers.js
 var BROWSER_CONTROL_ACTIONS = [
   "browser.open",
   "browser.snapshot",
@@ -198,7 +198,7 @@ var NOTIFICATIONS_PROVIDER_IDLE_MS = 10 * 6e4;
 var TRACKER_PROVIDER_IDLE_MS = 10 * 6e4;
 var QUOTA_PROVIDER_IDLE_MS = 10 * 6e4;
 
-// node_modules/@openchamber/sdk/dist/service-surface.js
+// ../../../../../work/ar-037-hub-core/node_modules/@openchamber/sdk/dist/service-surface.js
 var SURFACE_CONTROLLERS = ["none", "agent", "user"];
 var CONTROLLERS = new Set(SURFACE_CONTROLLERS);
 
@@ -925,7 +925,8 @@ async function startRemote(options) {
       ts: room.lastMessage.ts,
       author: authorOf(room.lastMessage.author),
       text: room.lastMessage.text,
-      mentions: room.lastMessage.mentions
+      mentions: room.lastMessage.mentions,
+      ...room.lastMessage.notice === true ? { notice: true } : {}
     } : null;
     return {
       roomId: room.id,
@@ -979,7 +980,8 @@ async function startRemote(options) {
           mentions: Array.isArray(message.mentions) ? message.mentions : [],
           ...Array.isArray(message.docRefs) && message.docRefs.length ? { docRefs: message.docRefs } : {},
           ...message.topic ? { topic: message.topic } : {},
-          ...message.approvalId ? { approvalId: message.approvalId } : {}
+          ...message.approvalId ? { approvalId: message.approvalId } : {},
+          ...message.notice === true ? { notice: true } : {}
         };
         enqueue(current, { type: "message.append", roomId: room.id, message: view });
       }
@@ -3609,7 +3611,7 @@ function noticeText(input) {
     const target = String(input.systemEvent.target ?? "").replace(/^@+/, "");
     const prefix = `[\u7CFB\u7EDF\u4F18\u5148\u5524\u9192\u6392\u961F] ${input.systemEvent.label} \u2192 ${target}\uFF08\u4E8B\u4EF6 ${input.systemEvent.id}\uFF09`;
     if (input.reason === "send-failed") {
-      return `${prefix} \u5524\u9192\u5931\u8D25\uFF08\u5DF2\u91CD\u8BD5 ${MAX_WAKE_ATTEMPTS} \u6B21\uFF09\u3002\u70B9\u9762\u677F\u300CWake now\u300D\u4F1A\u91CD\u8BD5\uFF08force \u6C60\u6EE1\u6216\u5524\u9192\u989D\u5EA6\u6EE1\u65F6\u4ECD\u4F1A\u6392\u961F\uFF09\uFF0C\u4E0D\u4FDD\u8BC1\u7ACB\u5373\u53D1\u9001\uFF1B\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\u3002`;
+      return `${prefix} \u5524\u9192\u5931\u8D25\uFF08\u5DF2\u91CD\u8BD5 ${MAX_WAKE_ATTEMPTS} \u6B21\uFF09\u3002\u5728\u62E5\u6709\u8BE5\u623F\u95F4\u7684\u7535\u8111\u9762\u677F\u70B9\u300CWake now\u300D\u4F1A\u91CD\u8BD5\uFF08force \u6C60\u6EE1\u6216\u5524\u9192\u989D\u5EA6\u6EE1\u65F6\u4ECD\u4F1A\u6392\u961F\uFF09\uFF0C\u4E0D\u4FDD\u8BC1\u7ACB\u5373\u53D1\u9001\uFF1B\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\u3002`;
     }
     if (input.reason === "host-limit") {
       const when3 = formatNoticeClock(input.retryAt ?? hostPromptRetryAt(Date.now()) ?? Date.now());
@@ -3617,13 +3619,13 @@ function noticeText(input) {
     }
     const when2 = formatNoticeClock(input.retryAt ?? budgetView().resetAt);
     const view2 = budgetView();
-    return `${prefix}\u5F85\u9001\u8FBE\uFF1Aforce \u6C60 ${view2.force.used}/${view2.force.limit} \u5DF2\u6EE1\uFF0C${when2} \u81EA\u52A8\u91CD\u8BD5\uFF1B\u91CD\u7F6E\u540E\u70B9\u9762\u677F\u300CWake now\u300D\u53EF\u7EE7\u7EED\u53D1\u9001\u3002`;
+    return `${prefix}\u5F85\u9001\u8FBE\uFF1Aforce \u6C60 ${view2.force.used}/${view2.force.limit} \u5DF2\u6EE1\uFF0C${when2} \u81EA\u52A8\u91CD\u8BD5\uFF1B\u91CD\u7F6E\u540E\u5728\u62E5\u6709\u8BE5\u623F\u95F4\u7684\u7535\u8111\u9762\u677F\u70B9\u300CWake now\u300D\u53EF\u7EE7\u7EED\u53D1\u9001\u3002`;
   }
   if (input.reason === "recipient-limit") {
     return `[\u5524\u9192\u6392\u961F] \u8D85\u8FC7\u5355\u6761\u6D88\u606F ${MAX_WAKE_TARGETS} \u4E2A\u5524\u9192\u76EE\u6807\u7684\u4E0A\u9650\uFF1A${who} \u7B49 ${input.queued} \u4E2A\u63D0\u53CA\u672A\u6392\u961F\uFF1B\u8BF7\u62C6\u5206\u6D88\u606F\u6216\u5206\u522B\u63D0\u53CA\u540E\u91CD\u53D1\u3002`;
   }
   if (input.reason === "send-failed") {
-    return `[\u5524\u9192\u6392\u961F] ${who} \u7684 ${input.queued} \u6761\u63D0\u53CA\u5524\u9192\u5931\u8D25\uFF08\u5DF2\u91CD\u8BD5 ${MAX_WAKE_ATTEMPTS} \u6B21\uFF09\u3002\u70B9\u9762\u677F\u300CWake now\u300D\u4F1A\u91CD\u8BD5\uFF08force \u6C60\u6EE1\u6216\u5524\u9192\u989D\u5EA6\u6EE1\u65F6\u4ECD\u4F1A\u6392\u961F\uFF09\uFF0C\u4E0D\u4FDD\u8BC1\u7ACB\u5373\u53D1\u9001\uFF1B\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\u3002`;
+    return `[\u5524\u9192\u6392\u961F] ${who} \u7684 ${input.queued} \u6761\u63D0\u53CA\u5524\u9192\u5931\u8D25\uFF08\u5DF2\u91CD\u8BD5 ${MAX_WAKE_ATTEMPTS} \u6B21\uFF09\u3002\u5728\u62E5\u6709\u8BE5\u623F\u95F4\u7684\u7535\u8111\u9762\u677F\u70B9\u300CWake now\u300D\u4F1A\u91CD\u8BD5\uFF08force \u6C60\u6EE1\u6216\u5524\u9192\u989D\u5EA6\u6EE1\u65F6\u4ECD\u4F1A\u6392\u961F\uFF09\uFF0C\u4E0D\u4FDD\u8BC1\u7ACB\u5373\u53D1\u9001\uFF1B\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\u3002`;
   }
   const when = formatNoticeClock(input.retryAt ?? budgetView().resetAt);
   if (input.reason === "host-limit") {
@@ -3633,14 +3635,14 @@ function noticeText(input) {
   if (input.reason === "room-budget") {
     const used = roomAgentUsed(input.room.id);
     const view2 = budgetView();
-    return `[\u5524\u9192\u6392\u961F] ${who} \u6709 ${input.queued} \u6761\u63D0\u53CA\u6392\u961F\uFF1A\u672C\u623F\u989D\u5EA6\u5DF2\u6EE1\uFF08\u672C\u623F agent ${used}/${WAKE_ROOM_LIMIT}\uFF0C\u5168\u5C40 agent ${view2.agent.used}/${WAKE_AGENT_LIMIT}\uFF09\uFF0C\u6700\u65E9 ${when} \u81EA\u52A8\u91CD\u8BD5\u3002\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\uFF1B\u70B9\u9762\u677F\u300CWake now\u300D\u4F1A\u6539\u7528 force \u6C60\u5C1D\u8BD5\uFF08force \u6C60\u6EE1\u6216\u5524\u9192\u989D\u5EA6\u6EE1\u65F6\u4ECD\u4F1A\u6392\u961F\uFF0C\u4E0D\u662F\u5DF2\u9001\u8FBE\uFF09\u3002\u7D27\u6025\u4E8B\u9879\u53EF\u6539\u4E3A\u76F4\u63A5\u79C1\u804A\u5BF9\u65B9\u8D1F\u8D23\u4EBA\uFF0C\u975E\u7D27\u6025\u7B49\u5F85\u81EA\u52A8\u91CD\u8BD5\u3002`;
+    return `[\u5524\u9192\u6392\u961F] ${who} \u6709 ${input.queued} \u6761\u63D0\u53CA\u6392\u961F\uFF1A\u672C\u623F\u989D\u5EA6\u5DF2\u6EE1\uFF08\u672C\u623F agent ${used}/${WAKE_ROOM_LIMIT}\uFF0C\u5168\u5C40 agent ${view2.agent.used}/${WAKE_AGENT_LIMIT}\uFF09\uFF0C\u6700\u65E9 ${when} \u81EA\u52A8\u91CD\u8BD5\u3002\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\uFF1B\u5728\u62E5\u6709\u8BE5\u623F\u95F4\u7684\u7535\u8111\u9762\u677F\u70B9\u300CWake now\u300D\u4F1A\u6539\u7528 force \u6C60\u5C1D\u8BD5\uFF08force \u6C60\u6EE1\u6216\u5524\u9192\u989D\u5EA6\u6EE1\u65F6\u4ECD\u4F1A\u6392\u961F\uFF0C\u4E0D\u662F\u5DF2\u9001\u8FBE\uFF09\u3002\u7D27\u6025\u4E8B\u9879\u53EF\u6539\u4E3A\u76F4\u63A5\u79C1\u804A\u5BF9\u65B9\u8D1F\u8D23\u4EBA\uFF0C\u975E\u7D27\u6025\u7B49\u5F85\u81EA\u52A8\u91CD\u8BD5\u3002`;
   }
   const view = budgetView();
   const pool = view[input.pool];
   if (input.reason === "force-budget") {
-    return `[\u5524\u9192\u6392\u961F] ${who} \u6709 ${input.queued} \u6761\u63D0\u53CA\u6392\u961F\uFF1A\u5168\u5C40\u5524\u9192\u6C60\u5DF2\u6EE1\uFF08force \u6C60 ${pool.used}/${pool.limit} \u5DF2\u6EE1\uFF09\uFF0C\u6700\u65E9 ${when} \u81EA\u52A8\u91CD\u8BD5\u3002\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\uFF1B\u91CD\u7F6E\u540E\u70B9\u9762\u677F\u300CWake now\u300D\u53EF\u7EE7\u7EED\u53D1\u9001\u3002\u7D27\u6025\u4E8B\u9879\u53EF\u6539\u4E3A\u76F4\u63A5\u79C1\u804A\u5BF9\u65B9\u8D1F\u8D23\u4EBA\uFF0C\u975E\u7D27\u6025\u7B49\u5F85\u81EA\u52A8\u91CD\u8BD5\u3002`;
+    return `[\u5524\u9192\u6392\u961F] ${who} \u6709 ${input.queued} \u6761\u63D0\u53CA\u6392\u961F\uFF1A\u5168\u5C40\u5524\u9192\u6C60\u5DF2\u6EE1\uFF08force \u6C60 ${pool.used}/${pool.limit} \u5DF2\u6EE1\uFF09\uFF0C\u6700\u65E9 ${when} \u81EA\u52A8\u91CD\u8BD5\u3002\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\uFF1B\u91CD\u7F6E\u540E\u5728\u62E5\u6709\u8BE5\u623F\u95F4\u7684\u7535\u8111\u9762\u677F\u70B9\u300CWake now\u300D\u53EF\u7EE7\u7EED\u53D1\u9001\u3002\u7D27\u6025\u4E8B\u9879\u53EF\u6539\u4E3A\u76F4\u63A5\u79C1\u804A\u5BF9\u65B9\u8D1F\u8D23\u4EBA\uFF0C\u975E\u7D27\u6025\u7B49\u5F85\u81EA\u52A8\u91CD\u8BD5\u3002`;
   }
-  return `[\u5524\u9192\u6392\u961F] ${who} \u6709 ${input.queued} \u6761\u63D0\u53CA\u6392\u961F\uFF1A\u5168\u5C40\u5524\u9192\u6C60\u5DF2\u6EE1\uFF08${POOL_LABEL[input.pool]} \u6C60 ${pool.used}/${pool.limit}\uFF09\uFF0C\u6700\u65E9 ${when} \u81EA\u52A8\u91CD\u8BD5\u3002\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\uFF1B\u70B9\u9762\u677F\u300CWake now\u300D\u4F1A\u6539\u7528 force \u6C60\u5C1D\u8BD5\uFF08force \u6C60\u6EE1\u6216\u5524\u9192\u989D\u5EA6\u6EE1\u65F6\u4ECD\u4F1A\u6392\u961F\uFF0C\u4E0D\u662F\u5DF2\u9001\u8FBE\uFF09\u3002\u7D27\u6025\u4E8B\u9879\u53EF\u6539\u4E3A\u76F4\u63A5\u79C1\u804A\u5BF9\u65B9\u8D1F\u8D23\u4EBA\uFF0C\u975E\u7D27\u6025\u7B49\u5F85\u81EA\u52A8\u91CD\u8BD5\u3002`;
+  return `[\u5524\u9192\u6392\u961F] ${who} \u6709 ${input.queued} \u6761\u63D0\u53CA\u6392\u961F\uFF1A\u5168\u5C40\u5524\u9192\u6C60\u5DF2\u6EE1\uFF08${POOL_LABEL[input.pool]} \u6C60 ${pool.used}/${pool.limit}\uFF09\uFF0C\u6700\u65E9 ${when} \u81EA\u52A8\u91CD\u8BD5\u3002\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\uFF1B\u5728\u62E5\u6709\u8BE5\u623F\u95F4\u7684\u7535\u8111\u9762\u677F\u70B9\u300CWake now\u300D\u4F1A\u6539\u7528 force \u6C60\u5C1D\u8BD5\uFF08force \u6C60\u6EE1\u6216\u5524\u9192\u989D\u5EA6\u6EE1\u65F6\u4ECD\u4F1A\u6392\u961F\uFF0C\u4E0D\u662F\u5DF2\u9001\u8FBE\uFF09\u3002\u7D27\u6025\u4E8B\u9879\u53EF\u6539\u4E3A\u76F4\u63A5\u79C1\u804A\u5BF9\u65B9\u8D1F\u8D23\u4EBA\uFF0C\u975E\u7D27\u6025\u7B49\u5F85\u81EA\u52A8\u91CD\u8BD5\u3002`;
 }
 async function queueNotice(input) {
   const now = Date.now();
@@ -3685,7 +3687,7 @@ async function unconfirmedNotice(input) {
     scheduleSave();
     return null;
   }
-  const text = `[\u5524\u9192\u672A\u786E\u8BA4] ${input.count} \u6761\u63D0\u53CA\u5DF2\u7531\u5BBF\u4E3B\u63A5\u53D7\uFF0C\u4F46\u76EE\u6807 ${WAKE_RECEIPT_COPY_S} \u79D2\u5185\u672A\u542F\u52A8\u3002\u81EA\u52A8\u91CD\u53D1\u5DF2\u6682\u505C\uFF0C\u907F\u514D\u91CD\u590D\uFF1B\u70B9\u961F\u5217\u884C\u300E\u518D\u8BD5\u300F\u3002`;
+  const text = `[\u5524\u9192\u672A\u786E\u8BA4] ${input.count} \u6761\u63D0\u53CA\u5DF2\u7531\u5BBF\u4E3B\u63A5\u53D7\uFF0C\u4F46\u76EE\u6807 ${WAKE_RECEIPT_COPY_S} \u79D2\u5185\u672A\u542F\u52A8\u3002\u81EA\u52A8\u91CD\u53D1\u5DF2\u6682\u505C\uFF0C\u907F\u514D\u91CD\u590D\uFF1B\u8BF7\u5728\u62E5\u6709\u8BE5\u623F\u95F4\u7684\u7535\u8111\u9762\u677F\u70B9\u961F\u5217\u884C\u300E\u518D\u8BD5\u300F\u3002`;
   const message = messageFor(
     input.room,
     { kind: "system", handle: "rooms" },
@@ -4725,7 +4727,8 @@ function roomView(room, last, messageCount) {
       ts: last.ts,
       author: last.author,
       text: last.text,
-      mentions: last.mentions
+      mentions: last.mentions,
+      ...last.notice === true ? { notice: true } : {}
     } : null
   };
 }

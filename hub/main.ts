@@ -185,6 +185,7 @@ db.exec(`
     text TEXT NOT NULL,
     mentions_json TEXT NOT NULL,
     doc_refs_json TEXT,
+    notice INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (node_id, room_id, message_id)
   );
   CREATE INDEX IF NOT EXISTS messages_room_ts ON messages(node_id, room_id, ts);
@@ -281,6 +282,9 @@ db.exec(`
 if (!(db.prepare('PRAGMA table_info(rooms)').all() as Array<{ name: string }>).some((column) => column.name === 'sync_enabled')) {
   db.exec('ALTER TABLE rooms ADD COLUMN sync_enabled INTEGER NOT NULL DEFAULT 1');
 }
+if (!(db.prepare('PRAGMA table_info(messages)').all() as Array<{ name: string }>).some((column) => column.name === 'notice')) {
+  db.exec('ALTER TABLE messages ADD COLUMN notice INTEGER NOT NULL DEFAULT 0');
+}
 
 type NodeRow = {
   id: string;
@@ -325,6 +329,7 @@ type MessageRow = {
   text: string;
   mentions_json: string;
   doc_refs_json: string | null;
+  notice: number;
 };
 
 type DocRow = {
@@ -524,6 +529,7 @@ function publicMessage(row: MessageRow) {
     text: row.text,
     mentions: JSON.parse(row.mentions_json),
     ...(row.doc_refs_json ? { docRefs: JSON.parse(row.doc_refs_json) } : {}),
+    ...(row.notice === 1 ? { notice: true } : {}),
   };
 }
 
@@ -660,7 +666,8 @@ function validateRoom(value: unknown): RoomSnapshot {
     : (() => {
       if (!isRecord(last) || typeof last.id !== 'string' || typeof last.ts !== 'number'
         || !isAuthorView(last.author) || typeof last.text !== 'string'
-        || !Array.isArray(last.mentions)) {
+        || !Array.isArray(last.mentions)
+        || (last.notice !== undefined && typeof last.notice !== 'boolean')) {
         throw new HttpError(400, 'lastMessage is invalid.');
       }
       return {
@@ -669,6 +676,7 @@ function validateRoom(value: unknown): RoomSnapshot {
         author: last.author,
         text: last.text,
         mentions: last.mentions.filter((entry): entry is string => typeof entry === 'string'),
+        ...(last.notice === true ? { notice: true as const } : {}),
       };
     })();
   return {
@@ -851,11 +859,12 @@ function applyEvent(nodeId: string, event: HubSyncEvent, pushJobs: ApprovalPushJ
       ensureRoom(nodeId, event.roomId);
       const message = event.message;
       db.prepare(`
-        INSERT INTO messages (node_id, room_id, message_id, ts, author_json, text, mentions_json, doc_refs_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO messages (node_id, room_id, message_id, ts, author_json, text, mentions_json, doc_refs_json, notice)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(node_id, room_id, message_id) DO UPDATE SET
           ts = excluded.ts, author_json = excluded.author_json, text = excluded.text,
-          mentions_json = excluded.mentions_json, doc_refs_json = excluded.doc_refs_json
+          mentions_json = excluded.mentions_json, doc_refs_json = excluded.doc_refs_json,
+          notice = excluded.notice
       `).run(
         nodeId,
         event.roomId,
@@ -865,6 +874,7 @@ function applyEvent(nodeId: string, event: HubSyncEvent, pushJobs: ApprovalPushJ
         message.text,
         JSON.stringify(message.mentions),
         message.docRefs ? JSON.stringify(message.docRefs) : null,
+        message.notice === true ? 1 : 0,
       );
       refreshMessageStats(nodeId, event.roomId);
       return;

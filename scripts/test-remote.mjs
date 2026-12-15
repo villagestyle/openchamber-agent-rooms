@@ -6,7 +6,7 @@
 // remote message and a remote ticket, and disappear when sharing is turned off.
 // The test also asserts that OpenCode session ids never reach the Hub.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
@@ -110,19 +110,25 @@ const main = async () => {
   const local = (method, pathname, body) => request(localBase, method, pathname, { token: LOCAL_TOKEN, body });
 
   let service = null;
-
-  try {
-    await waitFor('hub health', async () => (await request(hubBase, 'GET', '/health')).status === 200);
-    const registration = await admin('POST', '/v1/admin/registration-tokens', { ttlSeconds: 900 });
-    assert.equal(registration.status, 200);
-    await fs.writeFile(path.join(dataDir, 'hub.json'), JSON.stringify({
-      url: hubBase,
-      name: 'Remote test node',
-      registrationToken: registration.data.token,
-      allowPrivateHttp: true,
-    }, null, 2));
-
-    service = spawn(process.execPath, ['service/main.js'], {
+  const stopLocalService = async () => {
+    const child = service;
+    service = null;
+    if (!child || child.exitCode !== null || child.signalCode !== null) return;
+    child.kill();
+    const exited = await Promise.race([
+      new Promise((resolve) => child.once('exit', () => resolve(true))),
+      sleep(3_000).then(() => false),
+    ]);
+    if (!exited) {
+      if (process.platform === 'win32') {
+        spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+      } else {
+        child.kill('SIGKILL');
+      }
+    }
+  };
+  const startLocalService = () => {
+    const child = spawn(process.execPath, ['service/main.js'], {
       cwd: ROOT,
       env: {
         ...process.env,
@@ -135,11 +141,33 @@ const main = async () => {
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
     });
-    service.stdout.setEncoding('utf8');
-    service.stderr.setEncoding('utf8');
-    service.stdout.on('data', (chunk) => { logs.service += chunk; });
-    service.stderr.on('data', (chunk) => { logs.service += chunk; });
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    child.stdout.on('data', (chunk) => { logs.service += chunk; });
+    child.stderr.on('data', (chunk) => { logs.service += chunk; });
+    return child;
+  };
+  const appendLocalMessage = async (roomId, message) => {
+    const file = path.join(dataDir, 'messages', `${roomId}.jsonl`);
+    await fs.appendFile(file, `${JSON.stringify(message)}\n`, 'utf8');
+  };
+  const writeHubConfig = async (config) => {
+    await fs.writeFile(path.join(dataDir, 'hub.json'), JSON.stringify(config, null, 2));
+  };
 
+  try {
+    await waitFor('hub health', async () => (await request(hubBase, 'GET', '/health')).status === 200);
+    const registration = await admin('POST', '/v1/admin/registration-tokens', { ttlSeconds: 900 });
+    assert.equal(registration.status, 200);
+    const hubConfig = {
+      url: hubBase,
+      name: 'Remote test node',
+      registrationToken: registration.data.token,
+      allowPrivateHttp: true,
+    };
+    await writeHubConfig(hubConfig);
+
+    service = startLocalService();
     await waitFor('local service health', async () => (await local('GET', '/health')).status === 200);
     const created = await local('POST', '/rooms', { name: 'Remote test room' });
     assert.equal(created.status, 200, created.text);
@@ -163,10 +191,49 @@ const main = async () => {
     const invited = await local('POST', `/rooms/${roomId}/join`, { sessionId: 'ses_remote_test', handle: 'alpha' });
     assert.equal(invited.status, 200, invited.text);
 
-    room = await waitFor('shared room on the Hub', async () => {
-      const rooms = await admin('GET', '/v1/admin/rooms');
-      return rooms.data.rooms.find((entry) => entry.roomId === roomId && entry.messageCount >= 2);
+    // Seed H1 notice messages.
+    const roomsFile = path.join(dataDir, 'rooms.json');
+    const store = JSON.parse(await fs.readFile(roomsFile, 'utf8'));
+    const savedRoom = store.rooms.find((entry) => entry.id === roomId);
+    assert.ok(savedRoom, 'local room missing from rooms.json');
+    savedRoom.createdBy = 'ses_remote_test';
+    savedRoom.leadSessionId = 'ses_remote_test';
+    await fs.writeFile(roomsFile, JSON.stringify(store, null, 2), 'utf8');
+    const syncAt = Date.now();
+    await appendLocalMessage(roomId, {
+      v: 1,
+      id: 'm_notice_remote',
+      roomId,
+      ts: syncAt,
+      author: { kind: 'system', handle: 'rooms' },
+      text: '[唤醒排队] 1 条提及排队：这不是已送达；在拥有该房间的电脑面板点「Wake now」会改用 force 池尝试。',
+      mentions: [],
+      silent: true,
+      notice: true,
     });
+    await appendLocalMessage(roomId, {
+      v: 1,
+      id: 'm_notice_status',
+      roomId,
+      ts: syncAt + 1,
+      author: { kind: 'system', handle: 'rooms' },
+      text: '[唤醒排队] 状态：完成 | 进展：notice 不应采用',
+      mentions: [],
+      silent: true,
+      notice: true,
+    });
+
+    const shared = await waitFor('shared room on the Hub with notice', async () => {
+      const rooms = await admin('GET', '/v1/admin/rooms');
+      const entry = rooms.data.rooms.find((item) => item.roomId === roomId);
+      if (!entry) return null;
+      const detail = await admin('GET', `/v1/admin/rooms/${entry.nodeId}/${roomId}`);
+      const notice = detail.data.messages.find((message) => message.id === 'm_notice_remote');
+      const noticeStatus = detail.data.messages.find((message) => message.id === 'm_notice_status');
+      if (notice?.notice !== true || noticeStatus?.notice !== true) return null;
+      return { entry, detail };
+    });
+    room = shared.entry;
     const nodeId = room.nodeId;
 
     await check('a shared room, messages, docs, tickets and members sync', async () => {
@@ -176,8 +243,24 @@ const main = async () => {
       const detail = await admin('GET', `/v1/admin/rooms/${nodeId}/${roomId}`);
       assert.equal(detail.status, 200, detail.text);
       assert.ok(detail.data.messages.some((message) => message.text === 'private hello'));
+      assert.equal(detail.data.messages.find((message) => message.text === 'private hello').notice, undefined);
       assert.ok(detail.data.docs.some((doc) => doc.title === 'Remote spec'));
       assert.ok(detail.data.tickets.some((ticket) => ticket.title === 'Remote ticket'));
+    });
+
+    await check('H1 notices sync as read-only soft notices and detail truncation carries counts', async () => {
+      const detail = await admin('GET', `/v1/admin/rooms/${nodeId}/${roomId}`);
+      const notice = detail.data.messages.find((message) => message.id === 'm_notice_remote');
+      assert.ok(notice, 'notice message missing on the Hub');
+      assert.equal(notice.notice, true);
+      assert.equal(notice.author.kind, 'system');
+      assert.match(notice.text, /拥有该房间的电脑面板点「Wake now」/);
+      assert.equal(detail.data.room.lastMessage.notice, true);
+      assert.ok(detail.data.room.messageCount >= detail.data.messages.length);
+      const limited = await admin('GET', `/v1/admin/rooms/${nodeId}/${roomId}?limit=2`);
+      assert.equal(limited.status, 200);
+      assert.equal(limited.data.messages.length, 2);
+      assert.ok(limited.data.room.messageCount > limited.data.messages.length);
     });
 
     await check('session ids never leave the machine', async () => {
@@ -247,7 +330,7 @@ const main = async () => {
       assert.ok(Array.isArray(saved.executed));
     });
   } finally {
-    service?.kill();
+    await stopLocalService();
     hub.kill();
     await sleep(300);
     await new Promise((resolve) => host.close(resolve));

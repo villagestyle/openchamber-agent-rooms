@@ -871,7 +871,7 @@ const main = async () => {
         .find((entry) => entry.text.startsWith('[唤醒排队]'));
       assert.ok(notice, 'force budget must leave a queue notice');
       assert.ok(notice.text.includes('force 池 10/10 已满'), notice.text);
-      assert.ok(notice.text.includes('重置后点面板「Wake now」可继续发送'), notice.text);
+      assert.ok(notice.text.includes('重置后在拥有该房间的电脑面板点「Wake now」可继续发送'), notice.text);
       assert.ok(!notice.text.includes('可立即发送') && !notice.text.includes('可立即唤醒'), `force-full notice must not promise an immediate wake: ${notice.text}`);
       assert.ok(!notice.text.includes('房间头部'), notice.text);
     });
@@ -991,7 +991,7 @@ const main = async () => {
       assert.ok(unconfirmed.text.includes('1 条提及已由宿主接受'), unconfirmed.text);
       assert.ok(unconfirmed.text.includes('12 秒内未启动'), unconfirmed.text);
       assert.ok(unconfirmed.text.includes('自动重发已暂停，避免重复'), unconfirmed.text);
-      assert.ok(unconfirmed.text.includes('点队列行『再试』'), unconfirmed.text);
+      assert.ok(unconfirmed.text.includes('请在拥有该房间的电脑面板点队列行『再试』'), unconfirmed.text);
       assert.ok(!unconfirmed.text.includes('Wake now'), 'the notice must point at the queue retry button');
       assert.ok(!unconfirmed.text.includes('@'), `notice must not mention anyone: ${unconfirmed.text}`);
       assert.ok(!/ses_[A-Za-z0-9]/.test(unconfirmed.text), 'notice must not contain a session id');
@@ -1112,7 +1112,7 @@ const main = async () => {
         assert.ok(held[0].text.includes('1 条提及已由宿主接受'), held[0].text);
         assert.ok(held[0].text.includes('12 秒内未启动'), held[0].text);
         assert.ok(held[0].text.includes('自动重发已暂停，避免重复'), held[0].text);
-        assert.ok(held[0].text.includes('点队列行『再试』'), held[0].text);
+        assert.ok(held[0].text.includes('请在拥有该房间的电脑面板点队列行『再试』'), held[0].text);
         assert.ok(!held[0].text.includes('Wake now'), 'the notice must point at the queue retry button');
         assert.ok(!held[0].text.includes('@'), `notice must not mention anyone: ${held[0].text}`);
         const state = await phase.api('GET', '/state');
@@ -2253,7 +2253,7 @@ const main = async () => {
       const notice = noticesIn(await readRoomMessages(dataDir, roomId))
         .find((entry) => entry.text.startsWith('[唤醒排队]') && entry.text.includes('force 池 10/10'));
       assert.ok(notice, 'a refused manual force wake must still leave its ordinary notice');
-      assert.ok(notice.text.includes('重置后点面板「Wake now」可继续发送'), notice.text);
+      assert.ok(notice.text.includes('重置后在拥有该房间的电脑面板点「Wake now」可继续发送'), notice.text);
       assert.ok(!notice.text.includes('可立即发送') && !notice.text.includes('可立即唤醒'), `force-full notice must not promise an immediate wake: ${notice.text}`);
     } finally {
       await stopPhase(second);
@@ -2485,7 +2485,7 @@ const main = async () => {
       assert.ok(!notice.text.includes('） 待送达'), notice.text);
       assert.ok(notice.text.includes('自动重试'), notice.text);
       assert.ok(/\d{2}:\d{2}/.test(notice.text), `retry clock missing: ${notice.text}`);
-      assert.ok(notice.text.includes('重置后点面板「Wake now」可继续发送'), notice.text);
+      assert.ok(notice.text.includes('重置后在拥有该房间的电脑面板点「Wake now」可继续发送'), notice.text);
       assert.ok(!notice.text.includes('可立即发送') && !notice.text.includes('可立即唤醒'), `force-full system notice must not promise an immediate send: ${notice.text}`);
       assert.ok(!notice.text.includes('房间头部'), notice.text);
 

@@ -98,6 +98,14 @@ const approval = {
   createdAt: now,
   updatedAt: now,
 };
+const noticeMessage = {
+  id: 'm_remote3',
+  ts: now,
+  author: { kind: 'system', handle: 'rooms' },
+  text: '仅在所属机器面板可操作。',
+  mentions: [],
+  notice: true,
+};
 const room = {
   nodeId: NODE_ID,
   syncEnabled: true,
@@ -108,20 +116,21 @@ const room = {
   owner: 'you',
   leadHandle: 'builder',
   members: [{ handle: 'builder', joinedAt: now, runtime: 'idle', runtimeAt: now }],
-  messageCount: 2,
+  messageCount: 3,
   docCount: 1,
   ticketCount: 1,
-  lastMessage: {
-    id: 'm_remote2',
-    ts: now,
-    author: { kind: 'agent', handle: 'builder' },
-    text: 'Remote message from the node',
-    mentions: [],
-  },
+  lastMessage: noticeMessage,
   updatedAt: now,
 };
 const messages = [
   { id: 'm_remote1', ts: now - 2_000, author: { kind: 'system', handle: 'system' }, text: '审批请求：Deploy the remote build?（待批）', mentions: [] },
+  {
+    id: 'm_remote2',
+    ts: now - 1_000,
+    author: { kind: 'agent', handle: 'builder' },
+    text: 'Remote message from the node',
+    mentions: [],
+  },
   room.lastMessage,
 ];
 const docs = [{
@@ -448,9 +457,12 @@ const main = async () => {
       const rooms = await api('GET', `/hub/admin/rooms?nodeId=${NODE_ID}`);
       assert.equal(rooms.status, 200, rooms.text);
       assert.equal(rooms.data.rooms[0].roomId, ROOM_ID);
+      assert.equal(rooms.data.rooms[0].lastMessage.notice, true);
       const detail = await api('GET', `/hub/admin/rooms/${NODE_ID}/${ROOM_ID}?limit=50`);
       assert.equal(detail.status, 200, detail.text);
-      assert.equal(detail.data.messages.length, 2);
+      assert.equal(detail.data.messages.length, 3);
+      assert.equal(detail.data.messages[1].notice, undefined);
+      assert.equal(detail.data.messages[2].notice, true);
       assert.equal(detail.data.docs[0].title, 'Remote notes');
       assert.equal(detail.data.tickets[0].title, 'Remote ticket');
       const doc = await api('GET', `/hub/admin/rooms/${NODE_ID}/${ROOM_ID}/docs/d_remote1`);

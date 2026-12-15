@@ -257,6 +257,19 @@
   .msg.user .bubble { background: var(--accent-soft); border-color: transparent; }
   .msg.system { justify-content: center; }
   .msg.system .bubble { background: transparent; border: 0; color: var(--muted); font-size: 12px; text-align: center; padding: 2px 8px; }
+  .msg.system.notice { justify-content: flex-start; }
+  .msg.system.notice .bubble {
+    background: var(--warning-soft); border: 1px solid color-mix(in srgb, var(--warning) 32%, transparent);
+    color: var(--warning); border-radius: 4px 12px 12px 12px; padding: 7px 10px;
+    text-align: left; display: inline-flex; flex-direction: column; align-items: flex-start; gap: 2px;
+    max-width: 100%;
+  }
+  .msg.system.notice .notice-label { font-size: 10px; font-weight: 800; letter-spacing: .05em; text-transform: uppercase; opacity: .85; }
+  .msg.system.notice .bubble .msg-top { color: var(--muted); }
+  .truncated-hint {
+    border: 1px dashed var(--line); border-radius: 9px; padding: 7px 10px;
+    color: var(--muted); font-size: 12px; text-align: center; background: var(--panel);
+  }
   .mention { color: var(--accent); font-weight: 650; }
   .docref { display: inline-flex; gap: 5px; align-items: center; margin: 5px 5px 0 0; padding: 2px 7px; border: 1px solid var(--line); border-radius: 999px; font-size: 11px; background: var(--panel-2); }
   .docref b { font-weight: 600; }
@@ -1605,18 +1618,25 @@
     if (!room) return;
     const host = $('#messages');
     const messages = state.detail?.messages || [];
+    const totalMessages = Math.max(0, Number(room.messageCount) || 0);
+    const truncated = totalMessages > messages.length && messages.length > 0;
+    const truncatedHint = truncated
+      ? '<div class="truncated-hint" id="messages-truncated" role="status">Showing the latest ' + messages.length + ' of ' + totalMessages + ' messages. Earlier messages stay on the owning machine.</div>'
+      : '';
     const atBottom = host.scrollHeight - host.scrollTop - host.clientHeight < 120;
     if (!messages.length) {
-      host.innerHTML = '<div class="empty-pane">No messages yet. Start the conversation, or mention an agent with @handle.</div>';
+      host.innerHTML = truncatedHint + '<div class="empty-pane">No messages yet. Start the conversation, or mention an agent with @handle.</div>';
       return;
     }
-    host.innerHTML = messages.map((message) => {
+    host.innerHTML = truncatedHint + messages.map((message) => {
       if (message.author?.kind === 'system') {
+        const notice = message.notice === true;
         const approvalRequest = /^审批请求[:：]/.test(message.text) || Boolean(message.approvalId);
         const action = approvalRequest
           ? '<button class="secondary approval-jump" type="button" data-approval-jump="1">去处理</button>'
           : '';
-        return '<div class="msg system"><div class="bubble">' + renderText(message.text) + action + '<div class="msg-top" style="justify-content:center"><time>' + fmtTime(message.ts) + '</time></div></div></div>';
+        const label = notice ? '<span class="notice-label">Notice</span>' : '';
+        return '<div class="msg system' + (notice ? ' notice' : '') + '"><div class="bubble">' + label + renderText(message.text) + action + '<div class="msg-top"' + (notice ? '' : ' style="justify-content:center"') + '><time>' + fmtTime(message.ts) + '</time></div></div></div>';
       }
       const mine = message.author?.kind === 'user';
       const refs = (message.docRefs || []).map((doc) =>

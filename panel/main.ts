@@ -6453,12 +6453,13 @@ function renderRemoteRoom(): void {
 
 function remoteMessageRow(message: RoomMessage): HTMLElement {
   const row = document.createElement('div');
-  row.className = 'remote-message';
+  const isNotice = message.author.kind === 'system' && message.notice === true;
+  row.className = isNotice ? 'remote-message notice' : 'remote-message';
   const head = document.createElement('div');
   head.className = 'remote-message-head';
   const author = document.createElement('span');
   author.className = 'remote-message-author';
-  author.textContent = message.author.kind === 'system' ? 'system' : `@${message.author.handle}`;
+  author.textContent = isNotice ? '系统通知' : (message.author.kind === 'system' ? 'system' : `@${message.author.handle}`);
   const time = document.createElement('span');
   time.textContent = formatWhen(message.ts);
   head.append(author, time);
@@ -6498,14 +6499,26 @@ function remoteMessageRow(message: RoomMessage): HTMLElement {
 function renderRemoteMessages(): void {
   const detail = remoteDetail;
   if (!detail) return;
-  const nodes = detail.messages.slice(-200).map(remoteMessageRow);
-  if (!nodes.length) {
+  const messages = detail.messages.slice(-200);
+  const total = Math.max(0, Number(detail.room.messageCount) || 0);
+  const nodes: HTMLElement[] = [];
+  if (total > messages.length) {
+    const hint = document.createElement('div');
+    hint.className = 'remote-truncated-hint';
+    hint.id = 'remote-messages-truncated';
+    hint.setAttribute('role', 'status');
+    hint.textContent = `仅显示最近 ${messages.length} 条，共 ${total} 条消息；更早的消息保留在所属机器上。`;
+    nodes.push(hint);
+  }
+  if (!messages.length) {
     const empty = document.createElement('div');
     empty.className = 'remote-empty';
     empty.textContent = 'Hub 上还没有这个房间的消息。';
-    remoteMessagesEl.replaceChildren(empty);
+    nodes.push(empty);
+    remoteMessagesEl.replaceChildren(...nodes);
     return;
   }
+  nodes.push(...messages.map(remoteMessageRow));
   remoteMessagesEl.replaceChildren(...nodes);
   remoteMessagesEl.scrollTop = remoteMessagesEl.scrollHeight;
 }

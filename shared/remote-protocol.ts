@@ -75,6 +75,9 @@ export type MessageView = {
   docRefs?: DocRefView[];
   topic?: string;
   approvalId?: string;
+  // A room notice (system message the user must see, e.g. a queued wake).
+  // Optional for compatibility with older nodes that never send it.
+  notice?: boolean;
 };
 
 export type MessagePreview = {
@@ -83,6 +86,7 @@ export type MessagePreview = {
   author: AuthorView;
   text: string;
   mentions: string[];
+  notice?: boolean;
 };
 
 export type MemberView = {
@@ -376,5 +380,6 @@ export function isMessageView(value: unknown): value is MessageView {
   }
   if (value.topic !== undefined && (typeof value.topic !== 'string' || value.topic.length > 40)) return false;
   if (value.approvalId !== undefined && (typeof value.approvalId !== 'string' || value.approvalId.length > 64)) return false;
+  if (value.notice !== undefined && typeof value.notice !== 'boolean') return false;
   return true;
 }

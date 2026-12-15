@@ -907,6 +907,46 @@ const main = async () => {
       assert.equal(disk.quota?.overallLevel, wakeQuota.overallLevel);
     });
 
+    await check('H1 notices stay flagged through state, room messages and the sync endpoint', async () => {
+      const notice = {
+        v: 1,
+        id: 'm_notice_service',
+        roomId: roomId(),
+        ts: Date.now(),
+        author: { kind: 'system', handle: 'rooms' },
+        text: '[唤醒排队] 1 条提及排队：这不是已送达；在拥有该房间的电脑面板点「Wake now」会改用 force 池尝试。',
+        mentions: [],
+        silent: true,
+        notice: true,
+      };
+      await fs.appendFile(
+        path.join(dataDir, 'messages', `${roomId()}.jsonl`),
+        `${JSON.stringify(notice)}\n`,
+        'utf8',
+      );
+      const state = await api('GET', '/state');
+      assertStatus(state, 200);
+      const room = state.json?.rooms?.find((entry) => entry.id === roomId());
+      assert.equal(room?.lastMessage?.id, notice.id);
+      assert.equal(room?.lastMessage?.notice, true);
+
+      const messages = await api('GET', `/rooms/${roomId()}/messages?limit=1`);
+      assertStatus(messages, 200);
+      assert.equal(messages.json?.messages?.[0]?.id, notice.id);
+      assert.equal(messages.json?.messages?.[0]?.notice, true);
+
+      const shared = await api('PATCH', `/rooms/${roomId()}`, { body: { remote: true } });
+      assertStatus(shared, 200);
+      const synced = await api('GET', `/sync/rooms/${encodeURIComponent(roomId())}/messages?limit=500`);
+      assertStatus(synced, 200);
+      const syncedNotice = synced.json?.messages?.find((entry) => entry.id === notice.id);
+      assert.ok(syncedNotice, 'notice missing from sync messages');
+      assert.equal(syncedNotice.notice, true);
+      const plain = synced.json.messages.find((entry) => entry.id === created.userMessageId);
+      assert.ok(plain, 'plain user message missing from sync messages');
+      assert.equal(plain.notice, undefined);
+    });
+
     await check('on-disk rooms.json, messages/*.jsonl and wake-state.json parse', async () => {
       const store = JSON.parse(await fs.readFile(path.join(dataDir, 'rooms.json'), 'utf8'));
       assert.equal(store.v, 1);
