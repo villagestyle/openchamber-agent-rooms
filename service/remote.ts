@@ -24,11 +24,13 @@ import {
   MAX_SYNC_EVENTS_PER_BATCH,
   REMOTE_PROTOCOL_VERSION,
   isCommandInput,
+  isLeaderStatusView,
   isRoomQuotaSummary,
   type AuthorView,
   type CommandInput,
   type CommandView,
   type DocSnapshot,
+  type LeaderStatusView,
   type MessageView,
   type RoomQuotaSummary,
   type RoomSnapshot,
@@ -509,6 +511,7 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
     room: LocalRoom,
     runtime: Record<string, string>,
     quota?: RoomQuotaSummary,
+    leaderStatus?: LeaderStatusView,
   ): RoomSnapshot => {
     const members = room.members.map((member) => ({
       handle: member.handle,
@@ -545,6 +548,7 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
       lastMessage: last,
       updatedAt: Math.max(room.createdAt, last?.ts ?? 0),
       ...(quota ? { quota } : {}),
+      ...(leaderStatus ? { leaderStatus } : {}),
     };
   };
 
@@ -569,6 +573,7 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
     createdAt: snapshot.createdAt,
     // asOf ticks every sync; only a real quota change should re-upsert.
     quota: quotaFingerprint(snapshot.quota),
+    leaderStatus: snapshot.leaderStatus ?? null,
   });
 
   const runtimeOf = async (roomId: string): Promise<RuntimeRow[]> => {
@@ -580,6 +585,15 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
     try {
       const answer = await local('GET', `/sync/rooms/${encodeURIComponent(roomId)}/quota`);
       return isRoomQuotaSummary(answer) ? answer : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
+  const leaderStatusOf = async (roomId: string): Promise<LeaderStatusView | undefined> => {
+    try {
+      const answer = await local('GET', `/sync/rooms/${encodeURIComponent(roomId)}/leader-status`);
+      return isLeaderStatusView(answer) ? answer : undefined;
     } catch {
       return undefined;
     }
@@ -727,7 +741,11 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
       for (const room of rooms) {
         const runtime = lastRuntime[room.id] ?? {};
         const quota = await quotaOf(room.id);
-        const snapshot = roomSnapshot(room, runtime, quota);
+        // Leader work-status (status line) is an opt-in exposure guarded by the
+        // existing shareRuntime flag; the default stays off and older nodes
+        // simply omit the field.
+        const leaderStatus = config.shareRuntime === true ? await leaderStatusOf(room.id) : undefined;
+        const snapshot = roomSnapshot(room, runtime, quota, leaderStatus);
         const fingerprint = fingerprintOf(snapshot);
         let known = current.rooms[room.id];
         if (!known) {

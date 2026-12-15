@@ -162,6 +162,13 @@ type RemoteQuotaSummary = {
   room: { agent: RemoteQuotaPool; queued: { mentions: number; nextAt: number | null; hostLimited: boolean } };
   queued: { mentions: number; nextAt: number | null; hostLimited: boolean };
 };
+type RemoteLeaderStatus = {
+  handle: string;
+  state: 'reported' | 'unknown';
+  kind: 'done' | 'waiting' | 'needs-decision' | 'blocked' | 'failed' | 'other' | 'unknown';
+  label: string;
+  at: number | null;
+};
 type RemoteRoom = {
   nodeId: string;
   syncEnabled: boolean;
@@ -178,6 +185,7 @@ type RemoteRoom = {
   lastMessage: RoomMessage | null;
   updatedAt: number;
   quota?: RemoteQuotaSummary;
+  leaderStatus?: RemoteLeaderStatus;
 };
 type RemoteDoc = {
   id: string;
@@ -6513,6 +6521,24 @@ function renderRemoteSignals(room: RemoteRoom): void {
     chip.dataset.signal = 'quota';
     chip.dataset.state = 'unknown';
     chip.title = '该机器尚未同步唤醒额度摘要（旧节点或同步暂停）';
+    nodes.push(chip);
+  }
+  const leader = room.leaderStatus && typeof room.leaderStatus === 'object'
+    ? room.leaderStatus
+    : (room.leadHandle ? { handle: room.leadHandle, state: 'unknown', kind: 'unknown', label: '', at: null } : null);
+  if (leader) {
+    const reported = leader.state === 'reported';
+    const kind = reported ? leader.kind : 'unknown';
+    const tone = kind === 'done' ? 'ok'
+      : kind === 'waiting' ? 'info'
+        : kind === 'needs-decision' ? 'warn'
+          : kind === 'blocked' || kind === 'failed' ? 'error' : 'neutral';
+    const chip = remoteSignalChip('负责人', `@${leader.handle || ''} · ${reported ? leader.label : '状态未知'}`, tone);
+    chip.classList.add('leader-signal');
+    chip.dataset.signal = 'leader';
+    chip.dataset.state = reported ? 'reported' : 'unknown';
+    chip.dataset.kind = kind;
+    chip.title = `只读负责人工作状态摘要（#25 状态行）${reported && leader.at ? ` · ${formatWhen(leader.at)}` : ''}`;
     nodes.push(chip);
   }
   remoteRoomSignalsEl.replaceChildren(...nodes);

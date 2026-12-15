@@ -1631,6 +1631,23 @@
         + '<strong>唤醒额度</strong> 未同步</span>'
       );
     }
+    const leader = room.leaderStatus && typeof room.leaderStatus === 'object'
+      ? room.leaderStatus
+      : (room.leadHandle ? { handle: room.leadHandle, state: 'unknown', kind: 'unknown', label: '', at: null } : null);
+    if (leader) {
+      const reported = leader.state === 'reported';
+      const kind = reported ? leader.kind : 'unknown';
+      const leaderTone = kind === 'done' ? 'ok'
+        : kind === 'waiting' ? 'info'
+          : kind === 'needs-decision' ? 'warn'
+            : kind === 'blocked' || kind === 'failed' ? 'error' : 'neutral';
+      const leaderText = reported ? leader.label : '状态未知';
+      signals.push(
+        '<span class="signal-chip leader-signal" data-signal="leader" data-state="' + (reported ? 'reported' : 'unknown') + '" data-kind="' + esc(kind) + '" data-tone="' + leaderTone + '" role="status"'
+        + ' title="只读负责人工作状态摘要（#25 状态行）' + (reported && leader.at ? ' · ' + esc(fmtTime(leader.at)) : '') + '">'
+        + '<strong>负责人</strong> @' + esc(leader.handle || '') + ' · ' + esc(leaderText) + '</span>'
+      );
+    }
     $('#room-signals').innerHTML = signals.join('');
     $('#members').innerHTML = room.members.map((member) =>
       '<span class="member" title="' + esc(runtimeLabel(member.runtime)) + '"><span class="avatar">' + esc(initials(member.handle)) + '</span>@' + esc(member.handle) +

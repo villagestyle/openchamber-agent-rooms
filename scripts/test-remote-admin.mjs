@@ -113,6 +113,7 @@ const quota = {
   room: { agent: { used: 32, limit: 40 }, queued: { mentions: 1, nextAt: now + 30_000, hostLimited: false } },
   queued: { mentions: 1, nextAt: now + 30_000, hostLimited: false },
 };
+const leaderStatus = { handle: 'builder', state: 'reported', kind: 'done', label: '完成', at: now };
 const noticeMessage = {
   id: 'm_remote3',
   ts: now,
@@ -136,6 +137,7 @@ const room = {
   ticketCount: 1,
   lastMessage: noticeMessage,
   quota,
+  leaderStatus,
   updatedAt: now,
 };
 const messages = [
@@ -475,6 +477,7 @@ const main = async () => {
       assert.equal(rooms.data.rooms[0].roomId, ROOM_ID);
       assert.equal(rooms.data.rooms[0].quota.level, 'warn');
       assert.equal(rooms.data.rooms[0].quota.room.queued.mentions, 1);
+      assert.equal(rooms.data.rooms[0].leaderStatus.kind, 'done');
       assert.equal(rooms.data.rooms[0].lastMessage.notice, true);
       const detail = await api('GET', `/hub/admin/rooms/${NODE_ID}/${ROOM_ID}?limit=50`);
       assert.equal(detail.status, 200, detail.text);
@@ -482,6 +485,8 @@ const main = async () => {
       assert.equal(detail.data.messages[1].notice, undefined);
       assert.equal(detail.data.messages[2].notice, true);
       assert.equal(detail.data.room.quota.overallLevel, 'warn');
+      assert.equal(detail.data.room.leaderStatus.state, 'reported');
+      assert.equal(detail.data.room.leaderStatus.label, '完成');
       assert.equal(detail.data.docs[0].title, 'Remote notes');
       assert.equal(detail.data.tickets[0].title, 'Remote ticket');
       const doc = await api('GET', `/hub/admin/rooms/${NODE_ID}/${ROOM_ID}/docs/d_remote1`);

@@ -140,6 +140,19 @@ export type RoomQuotaSummary = {
   };
 };
 
+// A read-only leader work-status summary (#25 状态行 semantics). Only the
+// parsed kind, a bounded/sanitized label and the source timestamp cross the
+// wire; free-form progress/next text, session ids and paths never do.
+export type LeaderStatusKind = 'done' | 'waiting' | 'needs-decision' | 'blocked' | 'failed' | 'other' | 'unknown';
+
+export type LeaderStatusView = {
+  handle: string;
+  state: 'reported' | 'unknown';
+  kind: LeaderStatusKind;
+  label: string;
+  at: number | null;
+};
+
 export type RoomSnapshot = {
   roomId: string;
   name: string;
@@ -156,8 +169,10 @@ export type RoomSnapshot = {
   lastMessage: MessagePreview | null;
   updatedAt: number;
   // Optional for compatibility with older nodes and Hubs: newer nodes attach
-  // the sanitized quota summary.
+  // the sanitized quota summary; the leader status is only attached when the
+  // node opted in to sharing runtime/status data.
   quota?: RoomQuotaSummary;
+  leaderStatus?: LeaderStatusView;
 };
 
 export type RoomView = RoomSnapshot & { nodeId: string; syncEnabled?: boolean };
@@ -463,6 +478,23 @@ export function isRoomQuotaSummary(value: unknown): value is RoomQuotaSummary {
   if (!Object.keys(pools).every((key) => key === 'agent' || key === 'human' || key === 'force' || key === 'total')) return false;
   if (!Object.keys(room).every((key) => key === 'agent' || key === 'queued')) return false;
   return true;
+}
+
+export function isLeaderStatusKind(value: unknown): value is LeaderStatusKind {
+  return value === 'done' || value === 'waiting' || value === 'needs-decision'
+    || value === 'blocked' || value === 'failed' || value === 'other' || value === 'unknown';
+}
+
+export function isLeaderStatusView(value: unknown): value is LeaderStatusView {
+  if (!isRecord(value)) return false;
+  if (!isHandle(value.handle)) return false;
+  if (value.state !== 'reported' && value.state !== 'unknown') return false;
+  if (!isLeaderStatusKind(value.kind)) return false;
+  if (typeof value.label !== 'string' || value.label.length > 40) return false;
+  if (!isNullableFinite(value.at)) return false;
+  if (value.state === 'unknown' && (value.kind !== 'unknown' || value.label !== '' || value.at !== null)) return false;
+  if (value.state === 'reported' && (value.kind === 'unknown' || !value.label.trim())) return false;
+  return Object.keys(value).every((key) => key === 'handle' || key === 'state' || key === 'kind' || key === 'label' || key === 'at');
 }
 
 export function isMessageView(value: unknown): value is MessageView {

@@ -23,7 +23,8 @@ import {
   MAX_APPROVAL_TITLE,
 } from '../shared/approval-protocol.ts';
 import { startRemote } from './remote.ts';
-import type { RoomQuotaSummary } from '../shared/remote-protocol.ts';
+import { findLatestStatusLine } from '../panel/status.ts';
+import type { LeaderStatusKind, LeaderStatusView, RoomQuotaSummary } from '../shared/remote-protocol.ts';
 import {
   HubAdminError,
   hubAdminApprovalDetail,
@@ -5602,6 +5603,43 @@ async function syncRoomQuota(roomId: string): Promise<RoomQuotaSummary> {
   return sanitizedRoomQuota(room.id);
 }
 
+// Only the status-line kind, a bounded/sanitized label and its timestamp leave
+// the machine. Progress/next free text, session ids and paths stay local.
+function sanitizedLeaderLabel(label: string, kind: LeaderStatusKind): string {
+  if (kind !== 'other' && kind !== 'unknown') {
+    const known = String(label ?? '').trim().slice(0, 40);
+    return known || '状态';
+  }
+  const text = String(label ?? '')
+    .replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!text || text.length > 40) return '其他';
+  if (/[\\/]/.test(text) || /(?:^|[^a-z0-9])ses_[a-z0-9]/i.test(text) || /https?:\/\//i.test(text)) return '其他';
+  return text;
+}
+
+async function syncRoomLeaderStatus(roomId: string): Promise<LeaderStatusView | null> {
+  const store = await readStore();
+  const room = findRoom(store, roomId);
+  if (!room) throw new HttpError(404, 'Room not found.');
+  if (room.remote !== true) throw new HttpError(403, 'This room is not shared to the remote Hub.');
+  const leader = leadMemberOf(room);
+  if (!leader) return null;
+  const messages = await readMessages(room.id);
+  const line = findLatestStatusLine(messages, { handle: leader.handle, sessionId: leader.sessionId });
+  if (!line) {
+    return { handle: leader.handle, state: 'unknown', kind: 'unknown', label: '', at: null };
+  }
+  return {
+    handle: leader.handle,
+    state: 'reported',
+    kind: line.kind,
+    label: sanitizedLeaderLabel(line.label, line.kind),
+    at: line.ts,
+  };
+}
+
 class HttpError extends Error {
   status: number;
   details?: Record<string, unknown>;
@@ -5794,7 +5832,7 @@ async function route(method: string, url: URL, body: string): Promise<JsonValue>
     return postAsUser(decodeURIComponent(remoteMessage[1]!), input, { id: input.commandId, expiresAt: input.expiresAt });
   }
 
-  const syncMatch = pathname.match(/^\/sync\/rooms\/([^/]+)\/(messages|docs|tickets|approvals|runtime|quota)$/);
+  const syncMatch = pathname.match(/^\/sync\/rooms\/([^/]+)\/(messages|docs|tickets|approvals|runtime|quota|leader-status)$/);
   if (syncMatch) {
     if (method !== 'GET') throw new HttpError(404, 'Not found.');
     let roomId: string;
@@ -5808,6 +5846,7 @@ async function route(method: string, url: URL, body: string): Promise<JsonValue>
     if (syncMatch[2] === 'tickets') return syncRoomTickets(roomId);
     if (syncMatch[2] === 'approvals') return syncRoomApprovals(roomId);
     if (syncMatch[2] === 'quota') return syncRoomQuota(roomId);
+    if (syncMatch[2] === 'leader-status') return syncRoomLeaderStatus(roomId);
     return syncRoomRuntime(roomId);
   }
 

@@ -5,7 +5,7 @@ import os from "node:os";
 import path3 from "node:path";
 import { randomBytes as randomBytes3, timingSafeEqual } from "node:crypto";
 
-// ../../../../../work/ar-037-hub-core/node_modules/@openchamber/sdk/dist/scrollbar-style.js
+// node_modules/@openchamber/sdk/dist/scrollbar-style.js
 var GUEST_SCROLLING_ATTRIBUTE = "data-oc-scrolling";
 var GUEST_SCROLLBAR_CSS = `
 :root {
@@ -65,12 +65,12 @@ function installGuestScrollbarActivity(doc) {
 }
 var GUEST_SCROLLBAR_SCRIPT = `(${installGuestScrollbarActivity.toString()})(document);`;
 
-// ../../../../../work/ar-037-hub-core/node_modules/@openchamber/sdk/dist/manifest.js
+// node_modules/@openchamber/sdk/dist/manifest.js
 var GUEST_PROVIDER_LOGO_BYTES_MAX = 1024 * 1024;
 var TRACKER_URL_TOKENS = ["{id}", "{segment}", "{segments+}"];
 var TRACKER_URL_TOKEN_SET = new Set(TRACKER_URL_TOKENS);
 
-// ../../../../../work/ar-037-hub-core/node_modules/@openchamber/sdk/dist/session-events.js
+// node_modules/@openchamber/sdk/dist/session-events.js
 var GUEST_SESSION_EVENT_TYPES = [
   "turn-finished",
   "turn-failed",
@@ -84,7 +84,7 @@ var GUEST_SESSION_EVENT_TYPES = [
 var SESSION_EVENTS_IDLE_MS = 10 * 6e4;
 var EVENT_TYPES = new Set(GUEST_SESSION_EVENT_TYPES);
 
-// ../../../../../work/ar-037-hub-core/node_modules/@openchamber/sdk/dist/service-host.js
+// node_modules/@openchamber/sdk/dist/service-host.js
 var SERVICE_HOST_PATH = "/service/call";
 var OPENCHAMBER_HOST_CALLBACK_URL_ENV = "OPENCHAMBER_HOST_CALLBACK_URL";
 var SERVICE_HOST_TIMEOUT_MS = 3e4;
@@ -145,7 +145,7 @@ var createServiceHost = ({ env }) => {
   };
 };
 
-// ../../../../../work/ar-037-hub-core/node_modules/@openchamber/sdk/dist/contract.js
+// node_modules/@openchamber/sdk/dist/contract.js
 var GUEST_FILE_STAT_KINDS = ["file", "directory", "other", "missing"];
 var GUEST_GENERATE_LATE_KEEP_MS = 60 * 6e4;
 var HOST_REQUEST_ERROR_CODES = [
@@ -176,7 +176,7 @@ var hostRequestErrorCodeSet = new Set(HOST_REQUEST_ERROR_CODES);
 var serviceStatusSet = new Set(SERVICE_STATUS_VALUES);
 var fileStatKindSet = new Set(GUEST_FILE_STAT_KINDS);
 
-// ../../../../../work/ar-037-hub-core/node_modules/@openchamber/sdk/dist/service-providers.js
+// node_modules/@openchamber/sdk/dist/service-providers.js
 var BROWSER_CONTROL_ACTIONS = [
   "browser.open",
   "browser.snapshot",
@@ -198,7 +198,7 @@ var NOTIFICATIONS_PROVIDER_IDLE_MS = 10 * 6e4;
 var TRACKER_PROVIDER_IDLE_MS = 10 * 6e4;
 var QUOTA_PROVIDER_IDLE_MS = 10 * 6e4;
 
-// ../../../../../work/ar-037-hub-core/node_modules/@openchamber/sdk/dist/service-surface.js
+// node_modules/@openchamber/sdk/dist/service-surface.js
 var SURFACE_CONTROLLERS = ["none", "agent", "user"];
 var CONTROLLERS = new Set(SURFACE_CONTROLLERS);
 
@@ -546,8 +546,12 @@ var MAX_MESSAGE_TEXT = 6e3;
 var MAX_TICKET_TITLE = 160;
 var MAX_TICKET_DESCRIPTION = 2e4;
 var MAX_TICKET_COMMENT = 2e3;
+var HANDLE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 function isRecord(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+}
+function isHandle(value) {
+  return typeof value === "string" && HANDLE_RE.test(value);
 }
 function isTicketStatus(value) {
   return value === "open" || value === "doing" || value === "blocked" || value === "done" || value === "cancelled";
@@ -628,6 +632,20 @@ function isRoomQuotaSummary(value) {
   if (!Object.keys(pools).every((key) => key === "agent" || key === "human" || key === "force" || key === "total")) return false;
   if (!Object.keys(room).every((key) => key === "agent" || key === "queued")) return false;
   return true;
+}
+function isLeaderStatusKind(value) {
+  return value === "done" || value === "waiting" || value === "needs-decision" || value === "blocked" || value === "failed" || value === "other" || value === "unknown";
+}
+function isLeaderStatusView(value) {
+  if (!isRecord(value)) return false;
+  if (!isHandle(value.handle)) return false;
+  if (value.state !== "reported" && value.state !== "unknown") return false;
+  if (!isLeaderStatusKind(value.kind)) return false;
+  if (typeof value.label !== "string" || value.label.length > 40) return false;
+  if (!isNullableFinite(value.at)) return false;
+  if (value.state === "unknown" && (value.kind !== "unknown" || value.label !== "" || value.at !== null)) return false;
+  if (value.state === "reported" && (value.kind === "unknown" || !value.label.trim())) return false;
+  return Object.keys(value).every((key) => key === "handle" || key === "state" || key === "kind" || key === "label" || key === "at");
 }
 
 // service/remote.ts
@@ -947,7 +965,7 @@ async function startRemote(options) {
       await persist();
     }
   };
-  const roomSnapshot = (room, runtime, quota) => {
+  const roomSnapshot = (room, runtime, quota, leaderStatus) => {
     const members = room.members.map((member) => ({
       handle: member.handle,
       joinedAt: member.joinedAt,
@@ -978,7 +996,8 @@ async function startRemote(options) {
       ...typeof room.pendingApprovals === "number" ? { pendingApprovals: room.pendingApprovals } : {},
       lastMessage: last,
       updatedAt: Math.max(room.createdAt, last?.ts ?? 0),
-      ...quota ? { quota } : {}
+      ...quota ? { quota } : {},
+      ...leaderStatus ? { leaderStatus } : {}
     };
   };
   const quotaFingerprint = (quota) => {
@@ -1000,7 +1019,8 @@ async function startRemote(options) {
     last: snapshot.lastMessage?.id ?? null,
     createdAt: snapshot.createdAt,
     // asOf ticks every sync; only a real quota change should re-upsert.
-    quota: quotaFingerprint(snapshot.quota)
+    quota: quotaFingerprint(snapshot.quota),
+    leaderStatus: snapshot.leaderStatus ?? null
   });
   const runtimeOf = async (roomId) => {
     const answer = await local("GET", `/sync/rooms/${encodeURIComponent(roomId)}/runtime`);
@@ -1010,6 +1030,14 @@ async function startRemote(options) {
     try {
       const answer = await local("GET", `/sync/rooms/${encodeURIComponent(roomId)}/quota`);
       return isRoomQuotaSummary(answer) ? answer : void 0;
+    } catch {
+      return void 0;
+    }
+  };
+  const leaderStatusOf = async (roomId) => {
+    try {
+      const answer = await local("GET", `/sync/rooms/${encodeURIComponent(roomId)}/leader-status`);
+      return isLeaderStatusView(answer) ? answer : void 0;
     } catch {
       return void 0;
     }
@@ -1145,7 +1173,8 @@ async function startRemote(options) {
       for (const room of rooms) {
         const runtime = lastRuntime[room.id] ?? {};
         const quota = await quotaOf(room.id);
-        const snapshot = roomSnapshot(room, runtime, quota);
+        const leaderStatus = config.shareRuntime === true ? await leaderStatusOf(room.id) : void 0;
+        const snapshot = roomSnapshot(room, runtime, quota, leaderStatus);
         const fingerprint = fingerprintOf(snapshot);
         let known = current.rooms[room.id];
         if (!known) {
@@ -1494,6 +1523,118 @@ async function startRemote(options) {
       stopped = true;
     }
   };
+}
+
+// panel/status.ts
+var KNOWN_LABELS = {
+  "\u5B8C\u6210": { kind: "done", tone: "success" },
+  "\u7B49\u5F85": { kind: "waiting", tone: "info" },
+  "\u9700\u51B3\u7B56": { kind: "needs-decision", tone: "warning" },
+  "\u963B\u585E": { kind: "blocked", tone: "error" },
+  "\u5931\u8D25": { kind: "failed", tone: "error" }
+};
+function stripOuterEmphasis(value) {
+  let text = value.trim();
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const marker of ["**", "__", "*", "_"]) {
+      if (text.length > marker.length * 2 && text.startsWith(marker) && text.endsWith(marker)) {
+        text = text.slice(marker.length, -marker.length).trim();
+        changed = true;
+        break;
+      }
+    }
+  }
+  return text;
+}
+function cleanSegment(value) {
+  let text = stripOuterEmphasis(value);
+  text = text.replace(/^[*_]+/, "").replace(/[*_]+$/, "");
+  return text.trim();
+}
+function splitLabel(segment) {
+  const seg = cleanSegment(segment);
+  const openFull = seg.indexOf("\uFF08");
+  const openHalf = seg.indexOf("(");
+  let open = -1;
+  if (openFull >= 0 && (openHalf < 0 || openFull < openHalf)) open = openFull;
+  else if (openHalf >= 0) open = openHalf;
+  if (open >= 0) {
+    const label = cleanSegment(seg.slice(0, open));
+    const rest = seg.slice(open + 1);
+    const close = Math.max(rest.lastIndexOf("\uFF09"), rest.lastIndexOf(")"));
+    const inside = close >= 0 ? rest.slice(0, close) : rest;
+    const tail = close >= 0 ? rest.slice(close + 1).trim() : "";
+    let supplement = inside.trim();
+    if (tail) supplement = supplement ? `${supplement} ${tail}` : tail;
+    return { label, supplement };
+  }
+  const match = /^([^\s]+)(?:\s+([\s\S]*))?$/.exec(seg);
+  if (!match) return { label: seg, supplement: "" };
+  return { label: cleanSegment(match[1]), supplement: (match[2] ?? "").trim() };
+}
+function parseStatusLine(text) {
+  const lines = String(text ?? "").replace(/\r\n?/g, "\n").split("\n");
+  let parsed = null;
+  for (const line of lines) {
+    const body = parseStatusLineSegment(line);
+    if (body) parsed = body;
+  }
+  return parsed;
+}
+function parseStatusLineSegment(line) {
+  const trimmed = line.trim();
+  if (!trimmed) return null;
+  const unwrapped = stripOuterEmphasis(trimmed);
+  const prefix = /^[*_]{0,3}\s*状态\s*[:：]\s*/.exec(unwrapped);
+  if (!prefix) return null;
+  const rest = unwrapped.slice(prefix[0].length);
+  const parts = rest.split(/[|｜]/);
+  const first = parts[0] ?? "";
+  if (!cleanSegment(first)) return null;
+  const { label, supplement } = splitLabel(first);
+  if (!label) return null;
+  const known = KNOWN_LABELS[label];
+  const progressParts = [];
+  const nextParts = [];
+  for (const raw of parts.slice(1)) {
+    const segment = cleanSegment(raw);
+    if (!segment) continue;
+    const nextMatch = /^下一步\s*[:：]\s*([\s\S]*)$/.exec(segment);
+    if (nextMatch) {
+      const value = stripOuterEmphasis(nextMatch[1].trim());
+      if (value) nextParts.push(value);
+      continue;
+    }
+    const progressMatch = /^进展\s*[:：]\s*([\s\S]*)$/.exec(segment);
+    if (progressMatch) {
+      const value = stripOuterEmphasis(progressMatch[1].trim());
+      if (value) progressParts.push(value);
+      continue;
+    }
+    progressParts.push(segment);
+  }
+  return {
+    label,
+    kind: known ? known.kind : "other",
+    tone: known ? known.tone : "neutral",
+    supplement,
+    progress: progressParts.join(" \xB7 "),
+    next: nextParts.join(" \xB7 ")
+  };
+}
+function findLatestStatusLine(messages, member) {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (!message || message.notice) continue;
+    if (message.author?.kind !== "agent") continue;
+    if (message.author.handle !== member.handle) continue;
+    if (message.author.sessionId && member.sessionId && message.author.sessionId !== member.sessionId) continue;
+    const body = parseStatusLine(message.text);
+    if (body) return { ...body, messageId: message.id, ts: message.ts };
+  }
+  return null;
 }
 
 // service/hub-admin.ts
@@ -2045,7 +2186,7 @@ if (!port || !token) {
   process.exit(1);
 }
 var host = createServiceHost({ env: process.env });
-var HANDLE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+var HANDLE_RE2 = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 var HUMAN_ALIASES = /* @__PURE__ */ new Set(["user", "you", "human"]);
 var sleep2 = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 var normalize = (value) => String(value ?? "").trim().toLowerCase();
@@ -2359,7 +2500,7 @@ async function leadSnapshot() {
 }
 function uniqueHandle(room, desired, sessionId) {
   const wanted = normalize(desired).replace(/^@/, "");
-  const base = (HANDLE_RE.test(wanted) ? wanted : `agent-${sessionId.slice(-4)}`).slice(0, 28);
+  const base = (HANDLE_RE2.test(wanted) ? wanted : `agent-${sessionId.slice(-4)}`).slice(0, 28);
   let candidate = base;
   let suffix = 2;
   while (room.members.some((member) => member.sessionId !== sessionId && member.handle === candidate)) {
@@ -2415,7 +2556,7 @@ function humanMentionHandle(room) {
 }
 function canonicalMention(value, room) {
   const handle = normalize(value).replace(/^@/, "");
-  if (!HANDLE_RE.test(handle)) return null;
+  if (!HANDLE_RE2.test(handle)) return null;
   if (HUMAN_ALIASES.has(handle) && !room.members.some((member) => member.handle === handle)) {
     return humanMentionHandle(room) ?? handle;
   }
@@ -6106,6 +6247,36 @@ async function syncRoomQuota(roomId) {
   if (room.remote !== true) throw new HttpError(403, "This room is not shared to the remote Hub.");
   return sanitizedRoomQuota(room.id);
 }
+function sanitizedLeaderLabel(label, kind) {
+  if (kind !== "other" && kind !== "unknown") {
+    const known = String(label ?? "").trim().slice(0, 40);
+    return known || "\u72B6\u6001";
+  }
+  const text = String(label ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
+  if (!text || text.length > 40) return "\u5176\u4ED6";
+  if (/[\\/]/.test(text) || /(?:^|[^a-z0-9])ses_[a-z0-9]/i.test(text) || /https?:\/\//i.test(text)) return "\u5176\u4ED6";
+  return text;
+}
+async function syncRoomLeaderStatus(roomId) {
+  const store = await readStore();
+  const room = findRoom(store, roomId);
+  if (!room) throw new HttpError(404, "Room not found.");
+  if (room.remote !== true) throw new HttpError(403, "This room is not shared to the remote Hub.");
+  const leader = leadMemberOf(room);
+  if (!leader) return null;
+  const messages = await readMessages(room.id);
+  const line = findLatestStatusLine(messages, { handle: leader.handle, sessionId: leader.sessionId });
+  if (!line) {
+    return { handle: leader.handle, state: "unknown", kind: "unknown", label: "", at: null };
+  }
+  return {
+    handle: leader.handle,
+    state: "reported",
+    kind: line.kind,
+    label: sanitizedLeaderLabel(line.label, line.kind),
+    at: line.ts
+  };
+}
 var HttpError = class extends Error {
   status;
   details;
@@ -6269,7 +6440,7 @@ async function route(method, url, body) {
     }
     return postAsUser(decodeURIComponent(remoteMessage[1]), input, { id: input.commandId, expiresAt: input.expiresAt });
   }
-  const syncMatch = pathname.match(/^\/sync\/rooms\/([^/]+)\/(messages|docs|tickets|approvals|runtime|quota)$/);
+  const syncMatch = pathname.match(/^\/sync\/rooms\/([^/]+)\/(messages|docs|tickets|approvals|runtime|quota|leader-status)$/);
   if (syncMatch) {
     if (method !== "GET") throw new HttpError(404, "Not found.");
     let roomId2;
@@ -6283,6 +6454,7 @@ async function route(method, url, body) {
     if (syncMatch[2] === "tickets") return syncRoomTickets(roomId2);
     if (syncMatch[2] === "approvals") return syncRoomApprovals(roomId2);
     if (syncMatch[2] === "quota") return syncRoomQuota(roomId2);
+    if (syncMatch[2] === "leader-status") return syncRoomLeaderStatus(roomId2);
     return syncRoomRuntime(roomId2);
   }
   if (pathname === "/rooms" && method === "POST") {

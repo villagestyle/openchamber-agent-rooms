@@ -947,7 +947,7 @@ const main = async () => {
       assert.equal(plain.notice, undefined);
     });
 
-    await check('sync quota endpoint is shared-room only and read-only', async () => {
+    await check('sync quota and leader-status endpoints are shared-room only and read-only', async () => {
       const beforeCalls = dummy.calls.length;
       const quota = await api('GET', `/sync/rooms/${encodeURIComponent(roomId())}/quota`);
       assertStatus(quota, 200);
@@ -973,14 +973,20 @@ const main = async () => {
         assert.equal(quotaText.includes(forbidden), false, `quota leaked ${forbidden}`);
       }
 
+      const leader = await api('GET', `/sync/rooms/${encodeURIComponent(roomId())}/leader-status`);
+      assertStatus(leader, 200);
+      assert.equal(leader.json, null, 'a user-led room has no agent leader to report');
+
       assert.equal(dummy.calls.length, beforeCalls, 'sync summary endpoints must not call the host');
       assertStatus(await api('GET', `/sync/rooms/${created.opsRoomId}/quota`), 403);
+      assertStatus(await api('GET', `/sync/rooms/${created.opsRoomId}/leader-status`), 403);
       assertStatus(await api('GET', '/sync/rooms/r_missing/quota'), 404);
+      assertStatus(await api('GET', '/sync/rooms/r_missing/leader-status'), 404);
       assertStatus(await api('POST', `/sync/rooms/${roomId()}/quota`, { body: {} }), 404);
       assertStatus(await api('GET', `/sync/rooms/${roomId()}/quota`, { auth: false }), 401);
     });
 
-    await check('sync fixtures cover abnormal quota states and sanitization', async () => {
+    await check('sync fixtures cover abnormal quota states, #25 leader status and sanitization', async () => {
       const syncDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agent-rooms-sync-fixture-'));
       const now = Date.now();
       const base = now - 60_000;
@@ -1055,11 +1061,42 @@ const main = async () => {
         assert.equal(ok.json?.queued?.mentions, 0);
         assertSanitized(ok.json);
 
+        const leader = await tempService.client('GET', '/sync/rooms/r_sync/leader-status');
+        assertStatus(leader, 200);
+        assert.deepEqual(leader.json, {
+          handle: 'alpha',
+          state: 'reported',
+          kind: 'done',
+          label: '完成',
+          at: statusTs,
+        });
+        assertSanitized(leader.json);
+
+        const unknown = await tempService.client('GET', '/sync/rooms/r_unknown/leader-status');
+        assertStatus(unknown, 200);
+        assert.deepEqual(unknown.json, {
+          handle: 'alpha',
+          state: 'unknown',
+          kind: 'unknown',
+          label: '',
+          at: null,
+        });
+        assertSanitized(unknown.json);
+
+        const other = await tempService.client('GET', '/sync/rooms/r_other/leader-status');
+        assertStatus(other, 200);
+        assert.equal(other.json?.state, 'reported');
+        assert.equal(other.json?.kind, 'other');
+        assert.equal(other.json?.label, '其他');
+        assert.equal(other.json?.at, base + 25_000);
+        assertSanitized(other.json);
+
+        assertStatus(await tempService.client('GET', '/sync/rooms/r_unshared/leader-status'), 403);
         assertStatus(await tempService.client('GET', '/sync/rooms/r_unshared/quota'), 403);
-        assertStatus(await tempService.client('GET', '/sync/rooms/r_missing/quota'), 404);
-        assertStatus(await tempService.client('POST', '/sync/rooms/r_sync/quota', { body: {} }), 404);
+        assertStatus(await tempService.client('GET', '/sync/rooms/r_missing/leader-status'), 404);
+        assertStatus(await tempService.client('POST', '/sync/rooms/r_sync/leader-status', { body: {} }), 404);
         assertStatus(await tempService.client('GET', '/sync/rooms/r_sync/quota', { auth: false }), 401);
-        assert.equal(dummy.calls.length, beforeCalls, 'quota sync summary must be read-only');
+        assert.equal(dummy.calls.length, beforeCalls, 'leader/quota sync summaries must be read-only');
         await stopTemp();
 
         const abnormal = [

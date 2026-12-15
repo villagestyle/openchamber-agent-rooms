@@ -598,6 +598,20 @@ function isRoomQuotaSummary(value) {
   if (!Object.keys(room).every((key) => key === "agent" || key === "queued")) return false;
   return true;
 }
+function isLeaderStatusKind(value) {
+  return value === "done" || value === "waiting" || value === "needs-decision" || value === "blocked" || value === "failed" || value === "other" || value === "unknown";
+}
+function isLeaderStatusView(value) {
+  if (!isRecord(value)) return false;
+  if (!isHandle(value.handle)) return false;
+  if (value.state !== "reported" && value.state !== "unknown") return false;
+  if (!isLeaderStatusKind(value.kind)) return false;
+  if (typeof value.label !== "string" || value.label.length > 40) return false;
+  if (!isNullableFinite(value.at)) return false;
+  if (value.state === "unknown" && (value.kind !== "unknown" || value.label !== "" || value.at !== null)) return false;
+  if (value.state === "reported" && (value.kind === "unknown" || !value.label.trim())) return false;
+  return Object.keys(value).every((key) => key === "handle" || key === "state" || key === "kind" || key === "label" || key === "at");
+}
 function isMessageView(value) {
   if (!isRecord(value)) return false;
   if (typeof value.id !== "string" || !value.id) return false;
@@ -716,6 +730,7 @@ db.exec(`
     ticket_count INTEGER NOT NULL DEFAULT 0,
     last_message_json TEXT,
     quota_json TEXT,
+    leader_status_json TEXT,
     updated_at INTEGER NOT NULL,
     PRIMARY KEY (node_id, room_id)
   );
@@ -842,6 +857,9 @@ if (!db.prepare("PRAGMA table_info(messages)").all().some((column) => column.nam
 if (!db.prepare("PRAGMA table_info(rooms)").all().some((column) => column.name === "quota_json")) {
   db.exec("ALTER TABLE rooms ADD COLUMN quota_json TEXT");
 }
+if (!db.prepare("PRAGMA table_info(rooms)").all().some((column) => column.name === "leader_status_json")) {
+  db.exec("ALTER TABLE rooms ADD COLUMN leader_status_json TEXT");
+}
 var HttpError = class extends Error {
   status;
   constructor(status, message) {
@@ -923,6 +941,7 @@ function parseStoredJson(value) {
 function publicRoom(row) {
   const lastMessage = row.last_message_json ? JSON.parse(row.last_message_json) : null;
   const quota = parseStoredJson(row.quota_json);
+  const leaderStatus = parseStoredJson(row.leader_status_json);
   return {
     nodeId: row.node_id,
     syncEnabled: row.sync_enabled === 1,
@@ -938,7 +957,8 @@ function publicRoom(row) {
     ticketCount: row.ticket_count,
     lastMessage,
     updatedAt: row.updated_at,
-    ...quota && isRoomQuotaSummary(quota) ? { quota } : {}
+    ...quota && isRoomQuotaSummary(quota) ? { quota } : {},
+    ...leaderStatus && isLeaderStatusView(leaderStatus) ? { leaderStatus } : {}
   };
 }
 function publicMessage(row) {
@@ -1081,6 +1101,10 @@ function validateRoom(value) {
     if (!isRoomQuotaSummary(value.quota)) throw new HttpError(400, "The room quota summary is invalid.");
     return value.quota;
   })();
+  const leaderStatus = value.leaderStatus === void 0 || value.leaderStatus === null ? void 0 : (() => {
+    if (!isLeaderStatusView(value.leaderStatus)) throw new HttpError(400, "The room leader status is invalid.");
+    return value.leaderStatus;
+  })();
   return {
     roomId,
     name,
@@ -1094,7 +1118,8 @@ function validateRoom(value) {
     ticketCount: typeof value.ticketCount === "number" ? value.ticketCount : 0,
     lastMessage,
     updatedAt: typeof value.updatedAt === "number" ? value.updatedAt : Date.now(),
-    ...quota ? { quota } : {}
+    ...quota ? { quota } : {},
+    ...leaderStatus ? { leaderStatus } : {}
   };
 }
 function validateDoc(value) {
@@ -1209,7 +1234,7 @@ function applyEvent(nodeId, event, pushJobs = []) {
       db.prepare(`
         UPDATE rooms SET name = ?, created_at = ?, notify = ?, owner = ?, lead_handle = ?,
           message_count = ?, doc_count = ?, ticket_count = ?, last_message_json = ?,
-          quota_json = ?, updated_at = ?
+          quota_json = ?, leader_status_json = ?, updated_at = ?
         WHERE node_id = ? AND room_id = ?
       `).run(
         room.name,
@@ -1222,6 +1247,7 @@ function applyEvent(nodeId, event, pushJobs = []) {
         room.ticketCount,
         room.lastMessage ? JSON.stringify(room.lastMessage) : null,
         room.quota ? JSON.stringify(room.quota) : null,
+        room.leaderStatus ? JSON.stringify(room.leaderStatus) : null,
         room.updatedAt,
         nodeId,
         room.roomId

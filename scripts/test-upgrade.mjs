@@ -400,7 +400,7 @@ const main = async () => {
       assert.equal(room.approvalVersions[approvalD.id], `1:${approvalD.updatedAt}`);
     });
 
-    await check('the 0.3.7 room advances its cursor from scratch and keeps H2 conservative', async () => {
+    await check('the 0.3.7 room advances its cursor from scratch and keeps H2/H3 conservative', async () => {
       const room = upgradedWithE.rooms.r_upgrade_e;
       assert.equal(room.cursor, 'mE3');
       assert.equal(typeof room.fingerprint, 'string');
@@ -430,6 +430,7 @@ const main = async () => {
         Object.keys(upsert.room.quota).sort(),
         ['asOf', 'hostPrompt', 'level', 'overallLevel', 'pools', 'queued', 'room', 'warnPercent'],
       );
+      assert.equal(upsert.room.leaderStatus, undefined, 'shareRuntime defaults off: leaderStatus must be omitted');
       const quotaText = JSON.stringify(upsert.room.quota);
       for (const forbidden of ['ses_', '/Users', 'guidance', 'reasons', 'roomId', '明天复验']) {
         assert.equal(quotaText.includes(forbidden), false, `quota summary leaked ${forbidden}`);
@@ -502,9 +503,9 @@ const main = async () => {
       assert.equal(logs.fresh.includes('TypeError'), false, logs.fresh);
     });
 
-    // Old Hub database: created before H1/H2 columns existed. Starting the
-    // current Hub must add notice/quota_json and keep old rows readable with
-    // conservative missing optional fields.
+    // Old Hub database: created before H1/H2/H3 columns existed. Starting the
+    // current Hub must add notice/quota_json/leader_status_json and keep old
+    // rows readable with conservative missing optional fields.
     const oldHubDir = path.join(tempRoot, 'old-hub');
     await fs.mkdir(oldHubDir, { recursive: true });
     const legacyDb = new DatabaseSync(path.join(oldHubDir, 'hub.sqlite'));
@@ -592,13 +593,14 @@ const main = async () => {
         await request(oldHubBase, 'GET', '/health')
       ).status === 200, 15_000);
 
-      await check('an old Hub database migrates H1/H2 columns and reads legacy rows', async () => {
+      await check('an old Hub database migrates H1/H2/H3 columns and reads legacy rows', async () => {
         const rooms = await request(oldHubBase, 'GET', '/v1/admin/rooms', { token: oldHubAdmin });
         assert.equal(rooms.status, 200, rooms.text);
         assert.equal(rooms.data.rooms.length, 1);
         const legacyRoom = rooms.data.rooms[0];
         assert.equal(legacyRoom.roomId, 'r_oldhub');
         assert.equal(legacyRoom.quota, undefined);
+        assert.equal(legacyRoom.leaderStatus, undefined);
         assert.equal(legacyRoom.lastMessage.notice, undefined);
         const detail = await request(oldHubBase, 'GET', '/v1/admin/rooms/node_oldhub/r_oldhub', { token: oldHubAdmin });
         assert.equal(detail.status, 200, detail.text);
@@ -609,7 +611,7 @@ const main = async () => {
         try {
           const roomsCols = columns.prepare('PRAGMA table_info(rooms)').all().map((column) => column.name);
           const messageCols = columns.prepare('PRAGMA table_info(messages)').all().map((column) => column.name);
-          for (const name of ['sync_enabled', 'quota_json']) {
+          for (const name of ['sync_enabled', 'quota_json', 'leader_status_json']) {
             assert.ok(roomsCols.includes(name), `rooms.${name} missing after migration`);
           }
           assert.ok(messageCols.includes('notice'), 'messages.notice missing after migration');

@@ -191,7 +191,8 @@ const main = async () => {
     const invited = await local('POST', `/rooms/${roomId}/join`, { sessionId: 'ses_remote_test', handle: 'alpha' });
     assert.equal(invited.status, 200, invited.text);
 
-    // Make alpha the room lead and seed H1 notice messages.
+    // Make alpha the room lead and seed H1 notice messages plus a #25 notice
+    // status line that must be ignored when the leader has no real status.
     const roomsFile = path.join(dataDir, 'rooms.json');
     const store = JSON.parse(await fs.readFile(roomsFile, 'utf8'));
     const savedRoom = store.rooms.find((entry) => entry.id === roomId);
@@ -263,7 +264,7 @@ const main = async () => {
       assert.ok(limited.data.room.messageCount > limited.data.messages.length);
     });
 
-    await check('H2 quota summary is synced read-only and desensitized', async () => {
+    await check('H2 quota summary is synced read-only and desensitized; H3 is off by default', async () => {
       const detail = await admin('GET', `/v1/admin/rooms/${nodeId}/${roomId}`);
       const quota = detail.data.room.quota;
       assert.ok(quota, 'quota summary missing on the Hub');
@@ -286,6 +287,7 @@ const main = async () => {
         assert.equal(JSON.stringify(quota).includes(forbidden), false, `quota leaked ${forbidden}`);
       }
       assert.ok(blob.includes('"leadHandle":"alpha"'));
+      assert.equal(detail.data.room.leaderStatus, undefined, 'shareRuntime defaults off; leader status must not sync');
     });
 
     await check('session ids never leave the machine', async () => {
@@ -295,6 +297,46 @@ const main = async () => {
       const blob = JSON.stringify({ nodes: nodes.data, rooms: rooms.data, detail: detail.data });
       assert.equal(blob.includes('ses_remote_test'), false);
       assert.equal(blob.includes('sessionId'), false);
+    });
+
+    await check('H3 opt-in sync reports the parsed #25 status line only, with unknown until reported', async () => {
+      await stopLocalService();
+      await writeHubConfig({ ...hubConfig, shareRuntime: true });
+      service = startLocalService();
+      await waitFor('restarted local service health', async () => (await local('GET', '/health')).status === 200);
+
+      const unknown = await waitFor('leader status unknown on the opt-in Hub snapshot', async () => {
+        const rooms = await admin('GET', '/v1/admin/rooms');
+        const entry = rooms.data.rooms.find((item) => item.roomId === roomId);
+        return entry?.leaderStatus?.state === 'unknown' ? entry : null;
+      });
+      assert.equal(unknown.leaderStatus.handle, 'alpha');
+      assert.equal(unknown.leaderStatus.kind, 'unknown');
+      assert.equal(unknown.leaderStatus.label, '');
+      assert.equal(unknown.leaderStatus.at, null);
+
+      await appendLocalMessage(roomId, {
+        v: 1,
+        id: 'm_status_done',
+        roomId,
+        ts: Date.now(),
+        author: { kind: 'agent', sessionId: 'ses_remote_test', handle: 'alpha' },
+        text: '**状态：完成（rev2 就绪） | 进展：内部细节只在本地 | 下一步：明天复验**',
+        mentions: [],
+      });
+      const reported = await waitFor('leader status reported on the Hub', async () => {
+        const rooms = await admin('GET', '/v1/admin/rooms');
+        const entry = rooms.data.rooms.find((item) => item.roomId === roomId);
+        return entry?.leaderStatus?.state === 'reported' ? entry : null;
+      });
+      assert.equal(reported.leaderStatus.handle, 'alpha');
+      assert.equal(reported.leaderStatus.kind, 'done');
+      assert.equal(reported.leaderStatus.label, '完成');
+      assert.equal(typeof reported.leaderStatus.at, 'number');
+      const statusBlob = JSON.stringify(reported.leaderStatus);
+      for (const forbidden of ['内部细节', '明天复验', '进展', '下一步', 'ses_']) {
+        assert.equal(statusBlob.includes(forbidden), false, `leaderStatus leaked ${forbidden}`);
+      }
     });
 
     await check('a remote message is stored locally and synced back', async () => {
