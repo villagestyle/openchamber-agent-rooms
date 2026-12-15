@@ -486,6 +486,9 @@ async function sendWebPush(subscription, payload, keys) {
   }
 }
 
+// shared/leader-status.ts
+var LEADER_STATUS_TEXT_MAX = 120;
+
 // shared/remote-protocol.ts
 var REMOTE_PROTOCOL_VERSION = 1;
 var MAX_SYNC_EVENTS_PER_BATCH = 200;
@@ -614,9 +617,15 @@ function isLeaderStatusView(value) {
   if (!isLeaderStatusKind(value.kind)) return false;
   if (typeof value.label !== "string" || value.label.length > 40) return false;
   if (!isNullableFinite(value.at)) return false;
-  if (value.state === "unknown" && (value.kind !== "unknown" || value.label !== "" || value.at !== null)) return false;
+  for (const key of ["supplement", "progress", "next"]) {
+    const field = value[key];
+    if (field === void 0) continue;
+    if (typeof field !== "string" || field.length > LEADER_STATUS_TEXT_MAX) return false;
+    if (/[\u0000-\u001f\u007f]/.test(field)) return false;
+  }
+  if (value.state === "unknown" && (value.kind !== "unknown" || value.label !== "" || value.at !== null || value.supplement !== void 0 || value.progress !== void 0 || value.next !== void 0)) return false;
   if (value.state === "reported" && (value.kind === "unknown" || !value.label.trim())) return false;
-  return Object.keys(value).every((key) => key === "handle" || key === "state" || key === "kind" || key === "label" || key === "at");
+  return Object.keys(value).every((key) => key === "handle" || key === "state" || key === "kind" || key === "label" || key === "at" || key === "supplement" || key === "progress" || key === "next");
 }
 function isMessageView(value) {
   if (!isRecord(value)) return false;

@@ -31,6 +31,11 @@ import {
   wakeSkippedRoomBudgetText,
   wakeUnconfirmedBannerText,
 } from '../panel/status.ts';
+import {
+  LEADER_STATUS_TEXT_MAX,
+  sanitizeLeaderStatusLabel,
+  sanitizeLeaderStatusText,
+} from '../shared/leader-status.ts';
 
 let passed = 0;
 let failed = 0;
@@ -899,7 +904,7 @@ test('card strings never contain the session id', () => {
 });
 
 // ---------------------------------------------------------------------------
-// H2 remote quota helpers
+// H2 remote quota helpers / H3 sanitized leader fields
 // ---------------------------------------------------------------------------
 
 test('quota queue reason helper maps only the sanitized enum and leaves unknown/legacy blank', () => {
@@ -928,6 +933,26 @@ test('earliestQuotaRetryAt picks the earliest positive candidate and degrades to
   assert.equal(earliestQuotaRetryAt({ hostPrompt: { nextAt: 0 }, queued: { nextAt: -5 } }), null);
   assert.equal(earliestQuotaRetryAt(null), null);
   assert.equal(earliestQuotaRetryAt(undefined), null);
+});
+
+test('H3 leader status sanitizer keeps safe bounded snippets and rejects paths/ids/secrets', () => {
+  assert.equal(sanitizeLeaderStatusText('  已通过\t12 项检查  '), '已通过 12 项检查');
+  assert.equal(sanitizeLeaderStatusText(''), '');
+  assert.equal(sanitizeLeaderStatusText(null), '');
+  assert.equal(sanitizeLeaderStatusText('看 /Users/private/secret'), '');
+  assert.equal(sanitizeLeaderStatusText('C:\\Users\\private'), '');
+  assert.equal(sanitizeLeaderStatusText('会话 ses_deadbeef'), '');
+  assert.equal(sanitizeLeaderStatusText('见 https://example.com/x'), '');
+  assert.equal(sanitizeLeaderStatusText('Authorization: Bearer abc123'), '');
+  assert.equal(sanitizeLeaderStatusText('token=abc123'), '');
+  assert.equal(sanitizeLeaderStatusText('sk-abcdefghijklmnop'), '');
+  assert.equal(sanitizeLeaderStatusText('ok '.repeat(100)).length, LEADER_STATUS_TEXT_MAX);
+  assert.equal(sanitizeLeaderStatusLabel('完成', 'done'), '完成');
+  assert.equal(sanitizeLeaderStatusLabel('', 'done'), '状态');
+  assert.equal(sanitizeLeaderStatusLabel('进行中', 'other'), '进行中');
+  assert.equal(sanitizeLeaderStatusLabel('ses_deadbeef', 'other'), '其他');
+  assert.equal(sanitizeLeaderStatusLabel('x'.repeat(41), 'other'), '其他');
+  assert.equal(sanitizeLeaderStatusLabel('/Users/private', 'other'), '其他');
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

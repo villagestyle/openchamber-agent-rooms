@@ -1015,7 +1015,7 @@ const main = async () => {
         r_sync: [
           { v: 1, id: 'm_old', roomId: 'r_sync', ts: base + 10_000, author: { kind: 'agent', sessionId: 'ses_lead', handle: 'alpha' }, text: '状态：/Users/private/secret ses_deadbeef | 进展：旧路径', mentions: [] },
           { v: 1, id: 'm_notice', roomId: 'r_sync', ts: base + 20_000, author: { kind: 'system', handle: 'rooms' }, text: '状态：失败 | 进展：notice 不应采用', mentions: [], notice: true, silent: true },
-          { v: 1, id: 'm_done', roomId: 'r_sync', ts: statusTs, author: { kind: 'agent', sessionId: 'ses_lead', handle: 'alpha' }, text: '**状态：完成（rev2 就绪） | 进展：内部路径 /Users/private/secret 会话 ses_deadbeef | 下一步：明天复验**', mentions: [] },
+          { v: 1, id: 'm_done', roomId: 'r_sync', ts: statusTs, author: { kind: 'agent', sessionId: 'ses_lead', handle: 'alpha' }, text: '**状态：完成（rev2 就绪） | 进展：内部路径 /Users/private/secret 会话 ses_deadbeef | 下一步：等待产品验收**', mentions: [] },
           { v: 1, id: 'm_other', roomId: 'r_sync', ts: base + 40_000, author: { kind: 'agent', sessionId: 'ses_other', handle: 'beta' }, text: '状态：阻塞 | 进展：别人的', mentions: [] },
         ],
         r_unknown: [
@@ -1051,7 +1051,7 @@ const main = async () => {
         };
         const assertSanitized = (value) => {
           const text = JSON.stringify(value);
-          for (const forbidden of ['ses_', '/Users', '内部路径', '明天复验', 'Fixture', TOKEN, 'guidance', 'reasons', 'roomId']) {
+          for (const forbidden of ['ses_', '/Users', '内部路径', '明天复验', 'Fixture', TOKEN, 'guidance', 'reasons', 'roomId', 'Bearer ', 'token=']) {
             assert.equal(text.includes(forbidden), false, `sync summary leaked ${forbidden}: ${text}`);
           }
         };
@@ -1084,6 +1084,8 @@ const main = async () => {
           kind: 'done',
           label: '完成',
           at: statusTs,
+          supplement: 'rev2 就绪',
+          next: '等待产品验收',
         });
         assertSanitized(leader.json);
 

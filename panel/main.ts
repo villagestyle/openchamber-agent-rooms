@@ -173,6 +173,9 @@ type RemoteLeaderStatus = {
   kind: 'done' | 'waiting' | 'needs-decision' | 'blocked' | 'failed' | 'other' | 'unknown';
   label: string;
   at: number | null;
+  supplement?: string;
+  progress?: string;
+  next?: string;
 };
 type RemoteRoom = {
   nodeId: string;
@@ -444,6 +447,7 @@ const remoteRoomNameEl = $<HTMLSpanElement>('#remote-room-name');
 const remoteRoomMetaEl = $<HTMLSpanElement>('#remote-room-meta');
 const remoteRoomSignalsEl = $<HTMLDivElement>('#remote-room-signals');
 const remoteQuotaGuidanceEl = $<HTMLParagraphElement>('#remote-quota-guidance');
+const remoteLeaderDetailEl = $<HTMLDivElement>('#remote-leader-detail');
 const remoteRoomRefreshBtn = $<HTMLButtonElement>('#remote-room-refresh');
 const remoteRoomPurgeBtn = $<HTMLButtonElement>('#remote-room-purge');
 const remoteReceiptEl = $<HTMLDivElement>('#remote-receipt');
@@ -6549,6 +6553,8 @@ function renderRemoteSignals(room: RemoteRoom): void {
   const leader = room.leaderStatus && typeof room.leaderStatus === 'object'
     ? room.leaderStatus
     : (room.leadHandle ? { handle: room.leadHandle, state: 'unknown', kind: 'unknown', label: '', at: null } : null);
+  remoteLeaderDetailEl.replaceChildren();
+  let hasLeaderDetail = false;
   if (leader) {
     const reported = leader.state === 'reported';
     const kind = reported ? leader.kind : 'unknown';
@@ -6556,14 +6562,31 @@ function renderRemoteSignals(room: RemoteRoom): void {
       : kind === 'waiting' ? 'info'
         : kind === 'needs-decision' ? 'warn'
           : kind === 'blocked' || kind === 'failed' ? 'error' : 'neutral';
-    const chip = remoteSignalChip('负责人', `@${leader.handle || ''} · ${reported ? leader.label : '状态未知'}`, tone);
+    const activity = reported && leader.at ? `最近活动 ${formatClock(leader.at)}` : '';
+    const chipText = [`@${leader.handle || ''} · ${reported ? leader.label : '状态未知'}`, activity].filter(Boolean).join(' · ');
+    const chip = remoteSignalChip('负责人', chipText, tone);
     chip.classList.add('leader-signal');
     chip.dataset.signal = 'leader';
     chip.dataset.state = reported ? 'reported' : 'unknown';
     chip.dataset.kind = kind;
     chip.title = `只读负责人工作状态摘要（#25 状态行）${reported && leader.at ? ` · ${formatWhen(leader.at)}` : ''}`;
     nodes.push(chip);
+    if (reported) {
+      const rows: Array<[string, string]> = [];
+      if (leader.supplement) rows.push(['补充', leader.supplement]);
+      if (leader.progress) rows.push(['进展', leader.progress]);
+      if (leader.next) rows.push(['下一步', leader.next]);
+      for (const [label, value] of rows) {
+        const row = document.createElement('div');
+        const strong = document.createElement('strong');
+        strong.textContent = label;
+        row.append(strong, document.createTextNode(value));
+        remoteLeaderDetailEl.append(row);
+      }
+      hasLeaderDetail = rows.length > 0;
+    }
   }
+  remoteLeaderDetailEl.classList.toggle('hidden', !hasLeaderDetail);
   remoteRoomSignalsEl.replaceChildren(...nodes);
 }
 

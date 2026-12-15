@@ -13,6 +13,7 @@ import {
   type ApprovalDecidePayload,
   type ApprovalView,
 } from './approval-protocol.ts';
+import { LEADER_STATUS_TEXT_MAX } from './leader-status.ts';
 
 export type {
   ApprovalDecidePayload,
@@ -146,8 +147,9 @@ export type RoomQuotaSummary = {
 };
 
 // A read-only leader work-status summary (#25 状态行 semantics). Only the
-// parsed kind, a bounded/sanitized label and the source timestamp cross the
-// wire; free-form progress/next text, session ids and paths never do.
+// parsed kind, a bounded/sanitized label, bounded/sanitized supplement/progress/
+// next snippets and the source timestamp cross the wire; session ids, paths,
+// URLs and credentials never do.
 export type LeaderStatusKind = 'done' | 'waiting' | 'needs-decision' | 'blocked' | 'failed' | 'other' | 'unknown';
 
 export type LeaderStatusView = {
@@ -156,6 +158,9 @@ export type LeaderStatusView = {
   kind: LeaderStatusKind;
   label: string;
   at: number | null;
+  supplement?: string;
+  progress?: string;
+  next?: string;
 };
 
 export type RoomSnapshot = {
@@ -508,9 +513,17 @@ export function isLeaderStatusView(value: unknown): value is LeaderStatusView {
   if (!isLeaderStatusKind(value.kind)) return false;
   if (typeof value.label !== 'string' || value.label.length > 40) return false;
   if (!isNullableFinite(value.at)) return false;
-  if (value.state === 'unknown' && (value.kind !== 'unknown' || value.label !== '' || value.at !== null)) return false;
+  for (const key of ['supplement', 'progress', 'next'] as const) {
+    const field = value[key];
+    if (field === undefined) continue;
+    if (typeof field !== 'string' || field.length > LEADER_STATUS_TEXT_MAX) return false;
+    if (/[\u0000-\u001f\u007f]/.test(field)) return false;
+  }
+  if (value.state === 'unknown' && (value.kind !== 'unknown' || value.label !== '' || value.at !== null
+    || value.supplement !== undefined || value.progress !== undefined || value.next !== undefined)) return false;
   if (value.state === 'reported' && (value.kind === 'unknown' || !value.label.trim())) return false;
-  return Object.keys(value).every((key) => key === 'handle' || key === 'state' || key === 'kind' || key === 'label' || key === 'at');
+  return Object.keys(value).every((key) => key === 'handle' || key === 'state' || key === 'kind'
+    || key === 'label' || key === 'at' || key === 'supplement' || key === 'progress' || key === 'next');
 }
 
 export function isMessageView(value: unknown): value is MessageView {

@@ -113,7 +113,16 @@ const quota = {
   room: { agent: { used: 32, limit: 40 }, queued: { mentions: 1, nextAt: now + 30_000, hostLimited: false, reason: 'room-budget' } },
   queued: { mentions: 1, nextAt: now + 30_000, hostLimited: false, reason: 'room-budget' },
 };
-const leaderStatus = { handle: 'builder', state: 'reported', kind: 'done', label: '完成', at: now };
+const leaderStatus = {
+  handle: 'builder',
+  state: 'reported',
+  kind: 'done',
+  label: '完成',
+  at: now,
+  supplement: 'rev2 就绪',
+  progress: '已通过 12 项检查',
+  next: '等待验收',
+};
 const noticeMessage = {
   id: 'm_remote3',
   ts: now,
@@ -488,6 +497,9 @@ const main = async () => {
       assert.equal(detail.data.room.quota.overallLevel, 'warn');
       assert.equal(detail.data.room.leaderStatus.state, 'reported');
       assert.equal(detail.data.room.leaderStatus.label, '完成');
+      assert.equal(detail.data.room.leaderStatus.supplement, 'rev2 就绪');
+      assert.equal(detail.data.room.leaderStatus.progress, '已通过 12 项检查');
+      assert.equal(detail.data.room.leaderStatus.next, '等待验收');
       assert.equal(detail.data.docs[0].title, 'Remote notes');
       assert.equal(detail.data.tickets[0].title, 'Remote ticket');
       const doc = await api('GET', `/hub/admin/rooms/${NODE_ID}/${ROOM_ID}/docs/d_remote1`);

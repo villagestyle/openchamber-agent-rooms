@@ -537,6 +537,31 @@ function proxyRequest(url, init, proxy) {
   });
 }
 
+// shared/leader-status.ts
+var LEADER_STATUS_LABEL_MAX = 40;
+var LEADER_STATUS_TEXT_MAX = 120;
+function normalizeLeaderText(value) {
+  return String(value ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
+}
+function hasSensitiveLeaderText(text) {
+  return /[\\/]/.test(text) || /(?:^|[^a-z0-9])ses_[a-z0-9]/i.test(text) || /https?:\/\//i.test(text) || /\bbearer\s+\S+/i.test(text) || /\b(?:api[_-]?key|token|secret|password)\s*[:=]/i.test(text) || /\bsk-[a-z0-9_-]{8,}/i.test(text);
+}
+function sanitizeLeaderStatusText(value, max = LEADER_STATUS_TEXT_MAX) {
+  const text = normalizeLeaderText(value);
+  if (!text || hasSensitiveLeaderText(text)) return "";
+  const cap = Math.max(1, Math.min(LEADER_STATUS_TEXT_MAX, Math.floor(Number(max) || LEADER_STATUS_TEXT_MAX)));
+  return text.length > cap ? text.slice(0, cap) : text;
+}
+function sanitizeLeaderStatusLabel(label, kind) {
+  if (kind !== "other" && kind !== "unknown") {
+    const known = String(label ?? "").trim().slice(0, LEADER_STATUS_LABEL_MAX);
+    return known || "\u72B6\u6001";
+  }
+  const text = normalizeLeaderText(label);
+  if (!text || text.length > LEADER_STATUS_LABEL_MAX || hasSensitiveLeaderText(text)) return "\u5176\u4ED6";
+  return text;
+}
+
 // shared/remote-protocol.ts
 var REMOTE_PROTOCOL_VERSION = 1;
 var MAX_SYNC_EVENTS_PER_BATCH = 200;
@@ -649,9 +674,15 @@ function isLeaderStatusView(value) {
   if (!isLeaderStatusKind(value.kind)) return false;
   if (typeof value.label !== "string" || value.label.length > 40) return false;
   if (!isNullableFinite(value.at)) return false;
-  if (value.state === "unknown" && (value.kind !== "unknown" || value.label !== "" || value.at !== null)) return false;
+  for (const key of ["supplement", "progress", "next"]) {
+    const field = value[key];
+    if (field === void 0) continue;
+    if (typeof field !== "string" || field.length > LEADER_STATUS_TEXT_MAX) return false;
+    if (/[\u0000-\u001f\u007f]/.test(field)) return false;
+  }
+  if (value.state === "unknown" && (value.kind !== "unknown" || value.label !== "" || value.at !== null || value.supplement !== void 0 || value.progress !== void 0 || value.next !== void 0)) return false;
   if (value.state === "reported" && (value.kind === "unknown" || !value.label.trim())) return false;
-  return Object.keys(value).every((key) => key === "handle" || key === "state" || key === "kind" || key === "label" || key === "at");
+  return Object.keys(value).every((key) => key === "handle" || key === "state" || key === "kind" || key === "label" || key === "at" || key === "supplement" || key === "progress" || key === "next");
 }
 
 // service/remote.ts
@@ -6267,16 +6298,6 @@ async function syncRoomQuota(roomId) {
   if (room.remote !== true) throw new HttpError(403, "This room is not shared to the remote Hub.");
   return sanitizedRoomQuota(room.id);
 }
-function sanitizedLeaderLabel(label, kind) {
-  if (kind !== "other" && kind !== "unknown") {
-    const known = String(label ?? "").trim().slice(0, 40);
-    return known || "\u72B6\u6001";
-  }
-  const text = String(label ?? "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim();
-  if (!text || text.length > 40) return "\u5176\u4ED6";
-  if (/[\\/]/.test(text) || /(?:^|[^a-z0-9])ses_[a-z0-9]/i.test(text) || /https?:\/\//i.test(text)) return "\u5176\u4ED6";
-  return text;
-}
 async function syncRoomLeaderStatus(roomId) {
   const store = await readStore();
   const room = findRoom(store, roomId);
@@ -6289,12 +6310,18 @@ async function syncRoomLeaderStatus(roomId) {
   if (!line) {
     return { handle: leader.handle, state: "unknown", kind: "unknown", label: "", at: null };
   }
+  const supplement = sanitizeLeaderStatusText(line.supplement);
+  const progress = sanitizeLeaderStatusText(line.progress);
+  const next = sanitizeLeaderStatusText(line.next);
   return {
     handle: leader.handle,
     state: "reported",
     kind: line.kind,
-    label: sanitizedLeaderLabel(line.label, line.kind),
-    at: line.ts
+    label: sanitizeLeaderStatusLabel(line.label, line.kind),
+    at: line.ts,
+    ...supplement ? { supplement } : {},
+    ...progress ? { progress } : {},
+    ...next ? { next } : {}
   };
 }
 var HttpError = class extends Error {

@@ -24,7 +24,8 @@ import {
 } from '../shared/approval-protocol.ts';
 import { startRemote } from './remote.ts';
 import { findLatestStatusLine } from '../panel/status.ts';
-import type { LeaderStatusKind, LeaderStatusView, RoomQuotaQueueReason, RoomQuotaSummary } from '../shared/remote-protocol.ts';
+import { sanitizeLeaderStatusLabel, sanitizeLeaderStatusText } from '../shared/leader-status.ts';
+import type { LeaderStatusView, RoomQuotaQueueReason, RoomQuotaSummary } from '../shared/remote-protocol.ts';
 import {
   HubAdminError,
   hubAdminApprovalDetail,
@@ -5618,22 +5619,10 @@ async function syncRoomQuota(roomId: string): Promise<RoomQuotaSummary> {
   return sanitizedRoomQuota(room.id);
 }
 
-// Only the status-line kind, a bounded/sanitized label and its timestamp leave
-// the machine. Progress/next free text, session ids and paths stay local.
-function sanitizedLeaderLabel(label: string, kind: LeaderStatusKind): string {
-  if (kind !== 'other' && kind !== 'unknown') {
-    const known = String(label ?? '').trim().slice(0, 40);
-    return known || '状态';
-  }
-  const text = String(label ?? '')
-    .replace(/[\u0000-\u001f\u007f]/g, ' ')
-    .replace(/\s+/g, ' ')
-    .trim();
-  if (!text || text.length > 40) return '其他';
-  if (/[\\/]/.test(text) || /(?:^|[^a-z0-9])ses_[a-z0-9]/i.test(text) || /https?:\/\//i.test(text)) return '其他';
-  return text;
-}
-
+// Only the parsed kind, bounded/sanitized label and optional supplement/
+// progress/next snippets plus timestamp leave the machine. The shared pure
+// helper (shared/leader-status.ts) enforces the same rules across sync,
+// validation and status unit tests.
 async function syncRoomLeaderStatus(roomId: string): Promise<LeaderStatusView | null> {
   const store = await readStore();
   const room = findRoom(store, roomId);
@@ -5646,12 +5635,18 @@ async function syncRoomLeaderStatus(roomId: string): Promise<LeaderStatusView | 
   if (!line) {
     return { handle: leader.handle, state: 'unknown', kind: 'unknown', label: '', at: null };
   }
+  const supplement = sanitizeLeaderStatusText(line.supplement);
+  const progress = sanitizeLeaderStatusText(line.progress);
+  const next = sanitizeLeaderStatusText(line.next);
   return {
     handle: leader.handle,
     state: 'reported',
     kind: line.kind,
-    label: sanitizedLeaderLabel(line.label, line.kind),
+    label: sanitizeLeaderStatusLabel(line.label, line.kind),
     at: line.ts,
+    ...(supplement ? { supplement } : {}),
+    ...(progress ? { progress } : {}),
+    ...(next ? { next } : {}),
   };
 }
 
