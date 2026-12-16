@@ -26,6 +26,12 @@ const capture = (args) => execFileSync(binary, args, {
 });
 
 run([
+  'panel/styles.css',
+  '--minify',
+  '--outfile=panel/main.css',
+]);
+
+run([
   'panel/main.ts',
   '--bundle',
   '--format=iife',

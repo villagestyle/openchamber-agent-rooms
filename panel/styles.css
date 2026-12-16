@@ -2540,6 +2540,7 @@ textarea::placeholder,
 
 .md-table th,
 .md-table td {
+  min-width: 7em;
   padding: 3px 6px;
   border: 1px solid var(--oc-border, rgba(127, 127, 127, 0.35));
   text-align: left;
@@ -2551,6 +2552,7 @@ textarea::placeholder,
 .md-table th {
   background: var(--oc-hover, rgba(127, 127, 127, 0.12));
   font-weight: 600;
+  white-space: nowrap;
 }
 
 .md-table .md-align-center {

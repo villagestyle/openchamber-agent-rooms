@@ -344,7 +344,11 @@ function renderTable(
   const wrap = make(doc, 'div');
   wrap.className = 'md-table-wrap';
   const table = make(doc, 'table');
-  table.className = 'md-table';
+  const columnCount = headerCells.length;
+  // Column count metadata lets both surfaces (panel and Hub) share table
+  // width/scroll rules without inline styles or innerHTML.
+  table.className = `md-table md-table-cols-${columnCount}`;
+  table.setAttribute('data-cols', String(columnCount));
   const thead = make(doc, 'thead');
   const headRow = make(doc, 'tr');
   headerCells.forEach((cell, column) => {
