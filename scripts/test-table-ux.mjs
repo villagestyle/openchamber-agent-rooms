@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { spawn, spawnSync } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import net from 'node:net';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
@@ -249,9 +253,9 @@ function assertSafeTree(root) {
 const LONG_TOKEN = 'long_token_abcdefghijklmnopqrstuvwxyz0123456789';
 
 const WIDE_LEDGER_TABLE = [
-  '| 事项 | 状态 | 负责人 | 进展 | 卡点 | 下一步 |',
+  '| 限制 | 行为 | 作用域·时间窗口·计数口径 | 用户可见影响 | 误判·绕过风险 | 出处 |',
   '| :--- | :---: | :--- | :--- | :--- | ---: |',
-  `| 补丁候选 0.3.8 台账 | doing | villagestyle | 已定位 panel 与 Hub 的 md-table 列宽被 overflow-wrap:anywhere 压到约 1 字竖排 | 无（fixture 边界） | 待老板与产品核验候选回执 |`,
+  `| 补丁候选 0.3.9 台账 | doing | villagestyle | 6 列宽表每列最小宽 11.5em，超宽时在 md-table-wrap 横向滚动 | 无（fixture 边界） | 待老板与产品核验候选回执 |`,
   `| 共享渲染器列数标记 | done | villagestyle | shared/markdown-render.ts 输出 md-table-cols-6 与 data-cols，两端同源构建 | 无 | 面板与 Hub 样式保持一致 |`,
   `| 窄视口横向滚动 | done | villagestyle | 表格超宽时在 md-table-wrap 横向滚动 ${LONG_TOKEN} | 真实活数据未测 | 等待四视口证据脚本复核 |`,
   '| <script>window.__tableXss=1</script> | 安全 | 纯文本 | <img src="https://example.invalid/x.png" onerror="window.__tableXss=2"> | [危险链接](javascript:alert(1)) | 不执行脚本也不加载图片 |',
@@ -269,16 +273,16 @@ const NORMAL_3COL_TABLE = [
   '| 阶段 | 结果 | 备注 |',
   '| --- | --- | --- |',
   '| 根因定位 | 完成 | 列 min-content 被压到约 1 字 |',
-  '| 修复实现 | 完成 | 列最小宽 7em + 表头不换行 |',
+  '| 修复实现 | 完成 | 宽表列最小宽 11.5em + 表头不换行 |',
   '| 四视口证据 | 待验收 | 面板 480/1280，Hub 390/1280 |',
 ].join('\n');
 
 const DOC_FIXTURE = [
-  '# 0.3.8 表格渲染验收',
+  '# 0.3.9 表格渲染验收',
   '',
   '共享安全渲染器同时用于 **Docs** 与房间消息。安全链接 [验收规范](https://example.invalid/table-spec) 保持可点；原始 HTML `<script>window.__tableXss=1</script>` 与图片语法 ![不加载图片](https://example.invalid/doc-tracker.png) 只显示为文本。',
   '',
-  '## 6 列台账长文本表',
+  '## 6 列限制台账长文本表',
   '',
   WIDE_LEDGER_TABLE,
   '',
@@ -300,7 +304,7 @@ const MESSAGE_FIXTURE = [
   '',
   WIDE_LEDGER_TABLE,
   '',
-  '请 @hr 验收，详见文档 d_table_038_fixture。',
+  '请 @hr 验收，详见文档 d_table_039_fixture。',
   '',
   NORMAL_2COL_TABLE,
   '',
@@ -317,7 +321,7 @@ function assertRenderedFixture(root, mode) {
   assert.equal(wraps.length, 3, `${mode}: each table is wrapped in md-table-wrap`);
 
   const expected = [
-    { cols: 6, headers: ['事项', '状态', '负责人', '进展', '卡点', '下一步'], rows: 4, aligns: ['left', 'center', 'left', 'left', 'left', 'right'] },
+    { cols: 6, headers: ['限制', '行为', '作用域·时间窗口·计数口径', '用户可见影响', '误判·绕过风险', '出处'], rows: 4, aligns: ['left', 'center', 'left', 'left', 'left', 'right'] },
     { cols: 2, headers: ['项目', '说明'], rows: 3, aligns: ['left', 'left'] },
     { cols: 3, headers: ['阶段', '结果', '备注'], rows: 3, aligns: ['left', 'left', 'left'] },
   ];
@@ -386,7 +390,7 @@ function assertRenderedFixture(root, mode) {
     assert.ok(text.includes('不加载图片 (https://example.invalid/doc-tracker.png)'), 'doc: image fallback text present');
   } else {
     assert.ok(text.includes('请 @hr 验收'), 'message: mention text stays readable');
-    assert.ok(text.includes('d_table_038_fixture'), 'message: doc reference token stays readable');
+    assert.ok(text.includes('d_table_039_fixture'), 'message: doc reference token stays readable');
   }
 }
 
@@ -455,11 +459,14 @@ function extractCssRule(css, selectorRegex) {
   return match[1];
 }
 
-function parseMinWidthEm(ruleBody, label) {
+function parseMinWidthEm(ruleBody, label, minEm, maxEm) {
   const match = ruleBody.match(/min-width:\s*([0-9.]+)em/);
   assert.ok(match, `${label}: min-width in em missing`);
   const value = Number(match[1]);
-  assert.ok(value >= 5 && value <= 8, `${label}: min-width ${value}em should be between 5em and 8em`);
+  assert.ok(
+    value >= minEm && value <= maxEm,
+    `${label}: min-width ${value}em should be between ${minEm}em and ${maxEm}em`,
+  );
   return value;
 }
 
@@ -482,16 +489,21 @@ test('Hub inline bundle renders the same 6-col ledger and normal tables safely',
   }
 });
 
-test('panel and Hub CSS share readable minimum column width and wrap rules', () => {
+test('panel and Hub CSS share readable wide-table column width and compact normal-table rules', () => {
   const hubStyleMatch = hubHtml.match(/<style>([\s\S]*?)<\/style>/);
   assert.ok(hubStyleMatch, 'Hub inline style block');
   const hubCss = hubStyleMatch[1];
+  const normalSelector = '\\.md-table-cols-2 th,\\s*\\.md-table-cols-2 td,\\s*\\.md-table-cols-3 th,\\s*\\.md-table-cols-3 td';
 
   // Panel source + built output.
   const panelCellRule = extractCssRule(panelCss, /\.md-table th,\s*\.md-table td\s*\{([^}]*)\}/);
+  const panelNormalRule = extractCssRule(panelCss, new RegExp(`${normalSelector}\\s*\\{([^}]*)\\}`));
   const panelThRule = extractCssRule(panelCss, /\.md-table th\s*\{([^}]*)\}/);
   const panelWrapRule = extractCssRule(panelCss, /\.md-table-wrap,[^{]*\{([^}]*)\}/);
-  const panelMin = parseMinWidthEm(panelCellRule, 'panel styles.css');
+  const panelMin = parseMinWidthEm(panelCellRule, 'panel styles.css', 10, 13);
+  const panelNormalMin = parseMinWidthEm(panelNormalRule, 'panel normal tables', 6, 8);
+  assert.ok(panelMin >= 10, `panel wide column min-width ${panelMin}em should be readable (>=10em)`);
+  assert.match(panelCellRule, /max-width:\s*24em/, 'panel caps a single wide column');
   assert.match(panelCellRule, /overflow-wrap:\s*anywhere/, 'panel keeps long-token wrapping');
   assert.match(panelCellRule, /vertical-align:\s*top/, 'panel keeps cell vertical alignment');
   assert.match(panelCellRule, /border:\s*1px solid/, 'panel keeps cell borders');
@@ -501,17 +513,24 @@ test('panel and Hub CSS share readable minimum column width and wrap rules', () 
 
   // Built panel/main.css is minified; verify the same effective declarations.
   assert.ok(panelBuiltCss.includes(`min-width:${panelMin}em`), `built panel CSS contains min-width:${panelMin}em`);
+  assert.ok(panelBuiltCss.includes(`max-width:24em`), 'built panel CSS contains max-width:24em');
+  assert.ok(panelBuiltCss.includes(`min-width:${panelNormalMin}em`), `built panel CSS contains normal min-width:${panelNormalMin}em`);
   assert.ok(panelBuiltCss.includes('white-space:nowrap'), 'built panel CSS contains th nowrap');
   assert.ok(panelBuiltCss.includes('overflow-wrap:anywhere'), 'built panel CSS keeps overflow-wrap:anywhere');
   assert.ok(/\.md-table-wrap[^{]*\{[^}]*overflow-x:auto/.test(panelBuiltCss), 'built panel CSS keeps wrap overflow-x:auto');
+  assert.ok(panelBuiltCss.includes('.md-table-cols-2 th'), 'built panel CSS keeps column-count scoped normal-table override');
 
   // Hub inline CSS.
   const hubCellRule = extractCssRule(hubCss, /\.md-table th,\s*\.md-table td\s*\{([^}]*)\}/);
+  const hubNormalRule = extractCssRule(hubCss, new RegExp(`${normalSelector}\\s*\\{([^}]*)\\}`));
   const hubThMatch = hubCss.match(/\.md-table th\s*\{([^}]*)\}/);
   assert.ok(hubThMatch, 'Hub .md-table th rule');
   const hubWrapRule = extractCssRule(hubCss, /\.md-table-wrap\s*\{([^}]*)\}/);
-  const hubMin = parseMinWidthEm(hubCellRule, 'Hub inline CSS');
-  assert.equal(hubMin, panelMin, 'panel and Hub use the same column min-width');
+  const hubMin = parseMinWidthEm(hubCellRule, 'Hub inline CSS', 10, 13);
+  const hubNormalMin = parseMinWidthEm(hubNormalRule, 'Hub normal tables', 6, 8);
+  assert.equal(hubMin, panelMin, 'panel and Hub use the same wide column min-width');
+  assert.equal(hubNormalMin, panelNormalMin, 'panel and Hub use the same normal-table min-width');
+  assert.match(hubCellRule, /max-width:\s*24em/, 'Hub caps a single wide column');
   assert.match(hubCellRule, /overflow-wrap:\s*anywhere/, 'Hub keeps long-token wrapping');
   assert.match(hubCellRule, /word-break:\s*break-word/, 'Hub keeps long-token word-break safety');
   assert.match(hubCellRule, /vertical-align:\s*top/, 'Hub keeps cell vertical alignment');
@@ -519,9 +538,11 @@ test('panel and Hub CSS share readable minimum column width and wrap rules', () 
   assert.match(hubWrapRule, /max-width:\s*100%/, 'Hub wrap bounded by container');
   assert.match(hubWrapRule, /overflow-x:\s*auto/, 'Hub wrap scrolls horizontally');
 
-  // Neither surface may collapse cells back to min-content.
+  // Neither surface may collapse cells back to min-content or force width:100%.
   assert.equal(/\.md-table\s*\{[^}]*table-layout:\s*fixed/.test(panelCss), false, 'panel must not use fixed table layout');
   assert.equal(/\.md-table\s*\{[^}]*table-layout:\s*fixed/.test(hubCss), false, 'Hub must not use fixed table layout');
+  assert.equal(/\.md-table\s*\{[^}]*[^-]width:\s*100%/.test(panelCss), false, 'panel must not force table width 100%');
+  assert.equal(/\.md-table\s*\{[^}]*[^-]width:\s*100%/.test(hubCss), false, 'Hub must not force table width 100%');
 });
 
 test('CSP and single-script Hub contract are unchanged by table metadata', () => {
@@ -535,6 +556,363 @@ test('CSP and single-script Hub contract are unchanged by table metadata', () =>
   assert.equal(hubHtml.match(/<script\b/gi)?.length, 1, 'Hub keeps a single inline script');
   assert.equal(/<script[^>]*\bsrc=/i.test(hubHtml), false, 'Hub loads no external script');
 });
+
+// ---------------------------------------------------------------------------
+// Real headless-browser layout check at the four evidence viewports. Uses the
+// actual panel/Hub CSS and the boss-screenshot 6-column fixture plus 2/3-column
+// normal tables; skipped with a CSS layout-model fallback if no Chrome exists.
+// ---------------------------------------------------------------------------
+
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function findChrome() {
+  const candidates = [
+    process.env.CHROME_PATH,
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+    process.env.LOCALAPPDATA ? path.join(process.env.LOCALAPPDATA, 'Google', 'Chrome', 'Application', 'chrome.exe') : null,
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  ].filter(Boolean);
+  return candidates.find((candidate) => existsSync(candidate)) || null;
+}
+
+async function freePort() {
+  const server = net.createServer();
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const port = server.address().port;
+  await new Promise((resolve) => server.close(resolve));
+  return port;
+}
+
+async function waitFor(fn, timeoutMs, label) {
+  const started = Date.now();
+  let last;
+  while (Date.now() - started < timeoutMs) {
+    try {
+      const value = await fn();
+      if (value) return value;
+      last = value;
+    } catch (error) {
+      last = error;
+    }
+    await sleep(100);
+  }
+  throw new Error(`timed out waiting for ${label}${last ? `; last=${String(last)}` : ''}`);
+}
+
+let cdpNextId = 0;
+function connectCdp(wsUrl) {
+  return new Promise((resolve, reject) => {
+    const socket = new WebSocket(wsUrl);
+    const pending = new Map();
+    socket.addEventListener('open', () => {
+      resolve({
+        close: () => socket.close(),
+        send(method, params = {}) {
+          const id = ++cdpNextId;
+          return new Promise((resolveCall, rejectCall) => {
+            pending.set(id, { resolve: resolveCall, reject: rejectCall });
+            socket.send(JSON.stringify({ id, method, params }));
+          });
+        },
+      });
+    });
+    socket.addEventListener('message', (event) => {
+      const message = JSON.parse(event.data);
+      if (!message.id) return;
+      const waiter = pending.get(message.id);
+      if (!waiter) return;
+      pending.delete(message.id);
+      if (message.error) waiter.reject(new Error(`${message.error.message} (${message.error.code})`));
+      else waiter.resolve(message.result);
+    });
+    socket.addEventListener('error', reject);
+  });
+}
+
+async function launchChrome(chromePath, profileDir) {
+  const port = await freePort();
+  const child = spawn(chromePath, [
+    '--headless=new',
+    `--remote-debugging-port=${port}`,
+    `--user-data-dir=${profileDir}`,
+    '--window-size=1400,1000',
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-gpu',
+    'about:blank',
+  ], { stdio: 'ignore', windowsHide: true });
+  const wsUrl = await waitFor(async () => {
+    try {
+      const response = await fetch(`http://127.0.0.1:${port}/json/list`);
+      const pages = await response.json();
+      return pages.find((entry) => entry.type === 'page')?.webSocketDebuggerUrl ?? null;
+    } catch {
+      return null;
+    }
+  }, 20_000, 'headless Chrome CDP');
+  const cdp = await connectCdp(wsUrl);
+  await cdp.send('Page.enable');
+  await cdp.send('Runtime.enable');
+  return { child, cdp };
+}
+
+async function stopChrome(chrome) {
+  if (!chrome) return;
+  try { chrome.cdp.close(); } catch { /* ignore */ }
+  if (chrome.child.exitCode === null && chrome.child.signalCode === null) {
+    chrome.child.kill();
+    const exited = await Promise.race([
+      new Promise((resolve) => chrome.child.once('exit', () => resolve(true))),
+      sleep(2_000).then(() => false),
+    ]);
+    if (!exited) spawnSync('taskkill', ['/pid', String(chrome.child.pid), '/T', '/F'], { stdio: 'ignore', windowsHide: true });
+  }
+}
+
+async function evaluateCdp(cdp, expression) {
+  const result = await cdp.send('Runtime.evaluate', {
+    expression,
+    awaitPromise: true,
+    returnByValue: true,
+    timeout: 20_000,
+  });
+  if (result.exceptionDetails) {
+    throw new Error(result.exceptionDetails.exception?.description || result.exceptionDetails.text);
+  }
+  return result.result.value;
+}
+
+const escapeHtml = (value) => String(value)
+  .replace(/&/g, '&amp;')
+  .replace(/</g, '&lt;')
+  .replace(/>/g, '&gt;')
+  .replace(/"/g, '&quot;');
+
+const PROBE_WIDE = {
+  cols: 6,
+  headers: ['限制', '行为', '作用域·时间窗口·计数口径', '用户可见影响', '误判·绕过风险', '出处'],
+  aligns: ['left', 'center', 'left', 'left', 'left', 'right'],
+  rows: [
+    ['任务派发上限', '同一房间每小时最多唤醒 12 次，超限后排队等待下一窗口', '仅统计 agent 房间消息，不含用户私聊；固定 60 分钟窗口按自然整点重置', '房间成员会看到「已排队」提示，重试由调度器自动完成', '多个短消息可能连续触发上限，但不绕过计数；手动触发同样计入', 'docs/system-wake-events-status.md §2.1'],
+    ['单条消息字数', '超过 8,000 字拒绝写入并返回错误提示', '按 UTF-8 字符计数，不含 @ 提及与文档引用占位符，时间窗口为单次请求', '发送方看到红色错误条，消息不会进入列表，草稿保留', '拆分多条短消息可绕过长度限制，但每条仍计入频率配额', 'service/main.ts handlePostMessage'],
+    ['表格列宽与滚动', `6 列宽表每列至少 11.5em，超宽时在 md-table-wrap 内横滑 ${LONG_TOKEN}`, '适用于 Docs 与房间消息的 Markdown 渲染，事件与审批正文同口径，无时间窗口', '窄屏首屏可见约 2 列并显示横向滚动条，1280 宽屏尽量整表展开', '长 token 自动折行，不撑破页面；普通 2/3 列短表不出现滚动条', 'shared/markdown-render.ts + panel/styles.css'],
+    ['外部链接', '[验收规范](https://example.invalid/table-spec) 保持可点且新窗口打开', '仅允许 http/https 协议，javascript: 等危险协议按纯文本显示', '点击外部链接由宿主打开，不携带面板会话凭据', '纯文本展示的恶意协议不可点击，不能通过 Markdown 注入脚本', 'shared/markdown-render.ts sanitizeUrl'],
+  ],
+};
+const PROBE_NORMAL2 = {
+  cols: 2,
+  headers: ['项目', '说明'],
+  aligns: ['left', 'left'],
+  rows: [
+    ['普通表格', '2 列短表自适应，不产生多余滚动条'],
+    ['安全链接', 'https://example.invalid/table-spec'],
+  ],
+};
+const PROBE_NORMAL3 = {
+  cols: 3,
+  headers: ['阶段', '结果', '备注'],
+  aligns: ['left', 'left', 'left'],
+  rows: [
+    ['根因', '完成', '7em 窄屏均摊列宽仍偏挤'],
+    ['修复', '完成', '宽表列最小宽 11.5em + 整表横滚'],
+  ],
+};
+
+function tableMarkup(spec) {
+  const cellClass = (col, tag) => ` class="md-align-${spec.aligns[col]}"`;
+  const head = `<tr>${spec.headers.map((text, col) => `<th${cellClass(col, 'th')}>${escapeHtml(text)}</th>`).join('')}</tr>`;
+  const body = spec.rows.map((row) => `<tr>${row.map((text, col) => `<td${cellClass(col, 'td')}>${escapeHtml(text)}</td>`).join('')}</tr>`).join('');
+  return `<div class="md-table-wrap"><table class="md-table md-table-cols-${spec.cols}" data-cols="${spec.cols}"><thead>${head}</thead><tbody>${body}</tbody></table></div>`;
+}
+
+function probePage(css, rootFont, groups) {
+  const probes = groups.map((group) => `<div class="probe" data-group="${group.id}" style="width:${group.width}px">${tableMarkup(PROBE_WIDE)}${tableMarkup(PROBE_NORMAL2)}${tableMarkup(PROBE_NORMAL3)}</div>`).join('\n');
+  return `<!doctype html><html><head><meta charset="utf-8"><style>${css}</style><style>html,body{overflow:visible!important;height:auto!important;min-height:0!important;margin:0!important}${rootFont ? `html{font-size:${rootFont}px}` : ''}.probe{margin:0}</style></head><body class="doc-content"><div class="md-rendered">${probes}</div></body></html>`;
+}
+
+const PROBE_METRICS_EXPRESSION = `(() => {
+  const round = (value) => Math.round(value * 100) / 100;
+  const groups = [...document.querySelectorAll('.probe')].map((probe) => {
+    const tables = [...probe.querySelectorAll('.md-table')].map((table) => {
+      const wrap = table.closest('.md-table-wrap');
+      const wrapStyle = getComputedStyle(wrap);
+      const wrapBefore = wrap.scrollLeft;
+      wrap.scrollLeft = 0;
+      const maxScroll = Math.max(0, wrap.scrollWidth - wrap.clientWidth);
+      wrap.scrollLeft = maxScroll > 0 ? Math.min(60, maxScroll) : 30;
+      const scrollLeftAfter = wrap.scrollLeft;
+      wrap.scrollLeft = 0;
+      wrap.scrollLeft = wrapBefore;
+      const cells = [...table.querySelectorAll('th, td')].map((cell) => {
+        const rect = cell.getBoundingClientRect();
+        const cs = getComputedStyle(cell);
+        const fontSize = parseFloat(cs.fontSize) || 12;
+        const lineHeight = parseFloat(cs.lineHeight) || fontSize * 1.45;
+        const padL = parseFloat(cs.paddingLeft) || 0;
+        const padR = parseFloat(cs.paddingRight) || 0;
+        return {
+          tag: cell.tagName.toLowerCase(),
+          width: round(rect.width),
+          height: round(rect.height),
+          fontSize: round(fontSize),
+          lineHeight: round(lineHeight),
+          approxCharsPerLine: round(Math.max(0, rect.width - padL - padR) / fontSize),
+          computedMinWidth: cs.minWidth,
+          computedWhiteSpace: cs.whiteSpace,
+        };
+      });
+      return {
+        cols: Number(table.getAttribute('data-cols')),
+        wrap: {
+          clientWidth: wrap.clientWidth,
+          scrollWidth: wrap.scrollWidth,
+          maxScroll: round(maxScroll),
+          scrollLeftAfter: round(scrollLeftAfter),
+          canScrollX: scrollLeftAfter > 0 && maxScroll > 0,
+          scrollbarHeight: Math.max(0, wrap.offsetHeight - wrap.clientHeight),
+          overflowX: wrapStyle.overflowX,
+          maxWidth: wrapStyle.maxWidth,
+        },
+        minCellWidth: round(Math.min(...cells.map((cell) => cell.width))),
+        minApproxCharsPerLine: round(Math.min(...cells.map((cell) => cell.approxCharsPerLine))),
+        cells,
+      };
+    });
+    return { group: probe.getAttribute('data-group'), width: probe.getBoundingClientRect().width, tables };
+  });
+  return {
+    innerWidth,
+    innerHeight,
+    documentScrollWidth: document.documentElement.scrollWidth,
+    documentOverflowX: document.documentElement.scrollWidth > innerWidth + 1,
+    groups,
+  };
+})()`;
+
+async function browserLayoutCheck() {
+  const chromePath = findChrome();
+  const cases = [
+    { surface: 'panel', css: panelCss, rootFont: 14, viewport: [480, 900], groups: [{ id: 'docs', width: 425, wide: 'scroll' }, { id: 'messages', width: 395, wide: 'scroll' }] },
+    { surface: 'panel', css: panelCss, rootFont: 14, viewport: [1280, 900], groups: [{ id: 'docs', width: 1240, wide: 'fit' }, { id: 'messages', width: 1195, wide: 'fit' }] },
+    { surface: 'hub', css: (hubHtml.match(/<style>([\s\S]*?)<\/style>/) || [])[1], rootFont: null, viewport: [390, 844], groups: [{ id: 'docs', width: 319, wide: 'scroll' }, { id: 'messages', width: 288, wide: 'scroll' }] },
+    { surface: 'hub', css: (hubHtml.match(/<style>([\s\S]*?)<\/style>/) || [])[1], rootFont: null, viewport: [1280, 800], groups: [{ id: 'docs', width: 610, wide: 'scroll' }, { id: 'messages', width: 855, wide: 'fit' }] },
+  ];
+  if (!chromePath) {
+    // CSS-derived lower bound fallback when no local Chrome is available.
+    for (const entry of cases) {
+      for (const group of entry.groups) {
+        const fontSize = entry.surface === 'panel' ? 10.5 : 12;
+        const wideMin = 6 * 11.5 * fontSize;
+        const normal3Min = 3 * 7 * fontSize;
+        if (group.wide === 'scroll') {
+          assert.ok(wideMin >= group.width + 120, `${entry.surface} ${group.id} ${entry.viewport[0]}: wide min ${wideMin} not >= ${group.width + 120}`);
+        } else {
+          assert.ok(wideMin <= group.width + 1, `${entry.surface} ${group.id} ${entry.viewport[0]}: wide min ${wideMin} should fit ${group.width}`);
+        }
+        assert.ok(normal3Min <= group.width, `${entry.surface} ${group.id} ${entry.viewport[0]}: normal 3-col min ${normal3Min} > ${group.width}`);
+      }
+    }
+    return { browser: false };
+  }
+  const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'agent-rooms-table-ux-'));
+  let chrome = null;
+  try {
+    await sleep(0);
+    const profileDir = path.join(tmpDir, 'profile');
+    chrome = await launchChrome(chromePath, profileDir);
+    let caseIndex = 0;
+    for (const entry of cases) {
+      const [width, height] = entry.viewport;
+      const pagePath = path.join(tmpDir, `probe-${caseIndex}.html`);
+      caseIndex += 1;
+      await writeFile(pagePath, probePage(entry.css, entry.rootFont, entry.groups), 'utf8');
+      await chrome.cdp.send('Emulation.setDeviceMetricsOverride', {
+        width,
+        height,
+        screenWidth: width,
+        screenHeight: height,
+        deviceScaleFactor: 1,
+        mobile: false,
+      });
+      const url = `file:///${pagePath.replace(/\\/g, '/')}`;
+      await chrome.cdp.send('Page.navigate', { url });
+      await waitFor(async () => {
+        const state = await evaluateCdp(chrome.cdp, `(() => ({ ready: document.readyState, tables: document.querySelectorAll('.md-table').length }))()`);
+        return state && state.ready === 'complete' && state.tables === 6 ? state : null;
+      }, 15_000, `probe ${entry.surface} ${width}x${height}`);
+      await sleep(100);
+      const metrics = await evaluateCdp(chrome.cdp, PROBE_METRICS_EXPRESSION);
+      const tag = `${entry.surface} ${width}x${height}`;
+      assert.equal(metrics.innerWidth, width, `${tag}: innerWidth`);
+      assert.equal(metrics.documentOverflowX, false, `${tag}: documentOverflowX (${metrics.documentScrollWidth})`);
+      assert.ok(metrics.documentScrollWidth <= width + 1, `${tag}: documentScrollWidth ${metrics.documentScrollWidth} > ${width}`);
+      for (const expectedGroup of entry.groups) {
+        const group = metrics.groups.find((item) => item.group === expectedGroup.id);
+        assert.ok(group, `${tag} ${expectedGroup.id}: probe group missing`);
+        assert.equal(group.tables.length, 3, `${tag} ${expectedGroup.id}: 3 tables`);
+        const wide = group.tables.find((table) => table.cols === 6);
+        const normal2 = group.tables.find((table) => table.cols === 2);
+        const normal3 = group.tables.find((table) => table.cols === 3);
+        assert.ok(wide && normal2 && normal3, `${tag} ${expectedGroup.id}: table set`);
+        for (const table of group.tables) {
+          const wideTable = table.cols >= 4;
+          const minEm = wideTable ? 9 : 7;
+          for (const cell of table.cells) {
+            const minPx = minEm * cell.fontSize;
+            assert.ok(cell.width >= minPx - 0.01, `${tag} ${expectedGroup.id} ${table.cols}col: cell width ${cell.width} < ${minEm}em`);
+            assert.ok(parseFloat(cell.computedMinWidth) >= minPx - 0.01, `${tag} ${expectedGroup.id} ${table.cols}col: computed min-width ${cell.computedMinWidth} < ${minEm}em`);
+            if (cell.tag === 'th') {
+              assert.equal(cell.computedWhiteSpace, 'nowrap', `${tag} ${expectedGroup.id}: th nowrap`);
+              assert.ok(cell.height <= cell.lineHeight * 2 + 2, `${tag} ${expectedGroup.id}: th single line`);
+            }
+          }
+          if (wideTable) {
+            assert.ok(table.minApproxCharsPerLine >= 10, `${tag} ${expectedGroup.id}: wide chars/line ${table.minApproxCharsPerLine} < 10`);
+          }
+        }
+        assert.ok(wide.wrap.overflowX === 'auto' || wide.wrap.overflowX === 'scroll', `${tag} ${expectedGroup.id}: wrap overflow-x`);
+        assert.equal(wide.wrap.maxWidth, '100%', `${tag} ${expectedGroup.id}: wrap max-width`);
+        if (expectedGroup.wide === 'scroll') {
+          assert.ok(wide.wrap.scrollWidth > wide.wrap.clientWidth, `${tag} ${expectedGroup.id}: wide must overflow (${wide.wrap.scrollWidth}/${wide.wrap.clientWidth})`);
+          assert.ok(wide.wrap.maxScroll >= 120, `${tag} ${expectedGroup.id}: wide maxScroll ${wide.wrap.maxScroll} < 120`);
+          assert.equal(wide.wrap.canScrollX, true, `${tag} ${expectedGroup.id}: wide canScrollX`);
+          assert.ok(wide.wrap.scrollLeftAfter > 0, `${tag} ${expectedGroup.id}: wide scrollLeftAfter`);
+          assert.ok(wide.wrap.scrollbarHeight > 0, `${tag} ${expectedGroup.id}: wide scrollbar not visible`);
+        } else {
+          assert.ok(wide.wrap.scrollWidth <= wide.wrap.clientWidth + 1, `${tag} ${expectedGroup.id}: wide should fit (${wide.wrap.scrollWidth}/${wide.wrap.clientWidth})`);
+          assert.equal(wide.wrap.maxScroll, 0, `${tag} ${expectedGroup.id}: wide maxScroll`);
+          assert.equal(wide.wrap.canScrollX, false, `${tag} ${expectedGroup.id}: wide canScrollX`);
+        }
+        for (const normal of [normal2, normal3]) {
+          assert.ok(normal.wrap.scrollWidth <= normal.wrap.clientWidth + 1, `${tag} ${expectedGroup.id} ${normal.cols}col: normal overflows`);
+          assert.equal(normal.wrap.maxScroll, 0, `${tag} ${expectedGroup.id} ${normal.cols}col: normal maxScroll`);
+          assert.equal(normal.wrap.canScrollX, false, `${tag} ${expectedGroup.id} ${normal.cols}col: normal canScrollX`);
+        }
+      }
+    }
+    return { browser: true };
+  } finally {
+    await stopChrome(chrome);
+    await rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+try {
+  const browserResult = await browserLayoutCheck();
+  passed += 1;
+  console.log(`ok ${passed} - real layout at 480/390/1280 for 6-col wide scroll and normal no-scroll tables${browserResult.browser ? '' : ' (CSS layout-model fallback: Chrome not found)'}`);
+} catch (error) {
+  failed += 1;
+  console.error(`not ok ${passed + failed} - real layout at 480/390/1280 for 6-col wide scroll and normal no-scroll tables`);
+  console.error(error);
+}
 
 if (failed) {
   console.error(`\n${passed} passed, ${failed} failed.`);
