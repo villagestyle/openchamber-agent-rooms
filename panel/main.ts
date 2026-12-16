@@ -35,6 +35,7 @@ import {
   type WakePendingLike,
 } from './status';
 import { renderMarkdown } from '../shared/markdown-render';
+import { refreshTableLayouts } from '../shared/markdown-render';
 import { attachMemberStripPan } from './member-strip';
 import {
   applyMentionTrigger,
@@ -2561,6 +2562,139 @@ function markSeen(roomId: string): void {
   renderRoomSelect();
 }
 
+type ReadingSize = 'standard' | 'large' | 'xlarge';
+
+const READING_SIZE_KEY = 'ar_reading_size';
+let readingSize: ReadingSize = 'large';
+const readingSizePopoverEl = $<HTMLDivElement>('#reading-size-popover');
+const readingSizeOpenBtn = $<HTMLButtonElement>('#reading-size-open');
+const docReadingSizeBtn = $<HTMLButtonElement>('#doc-reading-size');
+const readingSizeTriggers: HTMLButtonElement[] = [readingSizeOpenBtn, docReadingSizeBtn];
+const readingSizeInputs = Array.from(
+  readingSizePopoverEl.querySelectorAll<HTMLInputElement>('input[name="ar-reading-size"]'),
+);
+let readingSizeOpen = false;
+let readingSizeTrigger: HTMLButtonElement | null = null;
+
+function normalizeReadingSize(value: unknown): ReadingSize {
+  return value === 'standard' || value === 'xlarge' || value === 'large' ? value : 'large';
+}
+
+function applyReadingSize(value: ReadingSize): void {
+  readingSize = value;
+  const app = document.querySelector<HTMLElement>('.app');
+  if (app) app.dataset.readingSize = value;
+  for (const input of readingSizeInputs) input.checked = input.value === value;
+}
+
+function refreshReadingSizeTables(): void {
+  window.requestAnimationFrame(() => { refreshTableLayouts(document); });
+}
+
+function setReadingSize(value: ReadingSize): void {
+  applyReadingSize(value);
+  refreshReadingSizeTables();
+  try {
+    void host.storage.set(READING_SIZE_KEY, value).catch(() => undefined);
+  } catch {
+    // Storage failures keep the in-memory choice for this session.
+  }
+}
+
+function setReadingSizeExpanded(open: boolean): void {
+  for (const trigger of readingSizeTriggers) trigger.setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+
+// The topbar "Aa" entry only exists while a local room's messages are on screen.
+// Empty/loading states and the remote gate keep it hidden (0.3.10 UI spec §4.1).
+function syncReadingSizeEntry(): void {
+  const hasRoom = Boolean(selectedId) && Boolean(selectedRoom());
+  const visible = mode === 'local' && hasRoom && !chatEl.classList.contains('hidden');
+  readingSizeOpenBtn.classList.toggle('hidden', !visible);
+  if (!visible && readingSizeOpen && readingSizeTrigger === readingSizeOpenBtn) {
+    closeReadingSizePopover(false);
+  }
+}
+
+function positionReadingSizePopover(): void {
+  const trigger = readingSizeTrigger;
+  if (!trigger) return;
+  const rect = trigger.getBoundingClientRect();
+  const width = readingSizePopoverEl.offsetWidth;
+  const height = readingSizePopoverEl.offsetHeight;
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  let left = rect.right - width;
+  left = Math.min(Math.max(12, left), Math.max(12, vw - 12 - width));
+  let top = rect.bottom + 6;
+  if (top + height > vh - 12) {
+    const above = rect.top - 6 - height;
+    top = above >= 12 ? above : Math.max(12, vh - 12 - height);
+  }
+  readingSizePopoverEl.style.left = `${Math.round(left)}px`;
+  readingSizePopoverEl.style.top = `${Math.round(top)}px`;
+}
+
+function openReadingSizePopover(trigger: HTMLButtonElement, focusSelected: boolean): void {
+  readingSizeTrigger = trigger;
+  readingSizeOpen = true;
+  for (const input of readingSizeInputs) input.checked = input.value === readingSize;
+  readingSizePopoverEl.classList.remove('hidden');
+  setReadingSizeExpanded(true);
+  positionReadingSizePopover();
+  if (focusSelected) {
+    const selected = readingSizeInputs.find((input) => input.checked) ?? readingSizeInputs[0];
+    selected?.focus({ preventScroll: true });
+  }
+}
+
+function closeReadingSizePopover(restoreFocus: boolean): void {
+  if (!readingSizeOpen) return;
+  readingSizeOpen = false;
+  readingSizePopoverEl.classList.add('hidden');
+  setReadingSizeExpanded(false);
+  if (restoreFocus && readingSizeTrigger) readingSizeTrigger.focus({ preventScroll: true });
+}
+
+for (const trigger of readingSizeTriggers) {
+  trigger.addEventListener('click', () => {
+    if (readingSizeOpen && readingSizeTrigger === trigger) {
+      closeReadingSizePopover(false);
+      return;
+    }
+    openReadingSizePopover(trigger, true);
+  });
+}
+
+for (const input of readingSizeInputs) {
+  input.addEventListener('change', () => {
+    if (!input.checked) return;
+    setReadingSize(normalizeReadingSize(input.value));
+  });
+}
+
+document.addEventListener('pointerdown', (event) => {
+  if (!readingSizeOpen) return;
+  const target = event.target as Node | null;
+  if (target && (readingSizePopoverEl.contains(target) || readingSizeTriggers.some((entry) => entry.contains(target)))) return;
+  closeReadingSizePopover(false);
+}, true);
+
+readingSizePopoverEl.addEventListener('focusout', (event) => {
+  if (!readingSizeOpen) return;
+  const next = event.relatedTarget as Node | null;
+  if (next && (readingSizePopoverEl.contains(next) || readingSizeTriggers.some((entry) => entry.contains(next)))) return;
+  closeReadingSizePopover(false);
+});
+
+window.addEventListener('resize', () => {
+  if (readingSizeOpen) positionReadingSizePopover();
+});
+
+window.addEventListener('scroll', () => {
+  if (readingSizeOpen) positionReadingSizePopover();
+}, true);
+
 async function loadPrefs(): Promise<void> {
   if (prefsLoaded) return;
   try {
@@ -2574,6 +2708,12 @@ async function loadPrefs(): Promise<void> {
     }
   } catch {
     // Preferences are optional; the panel still works without them.
+  }
+  try {
+    const storedSize = await host.storage.get(READING_SIZE_KEY);
+    applyReadingSize(normalizeReadingSize(storedSize));
+  } catch {
+    applyReadingSize('large');
   }
   prefsLoaded = true;
 }
@@ -2670,10 +2810,12 @@ function renderHeader(): void {
   const room = selectedRoom();
   if (!room) {
     chatEl.classList.add('hidden');
+    syncReadingSizeEntry();
     return;
   }
   chatEl.classList.remove('hidden');
   emptyEl.classList.add('hidden');
+  syncReadingSizeEntry();
   roomNameEl.textContent = `#${room.name}`;
   const lead = humanLeads(room)
     ? 'you'
@@ -3783,6 +3925,7 @@ function showEmpty(): void {
   chatEl.classList.add('hidden');
   emptyEl.classList.remove('hidden');
   roomSelect.disabled = true;
+  syncReadingSizeEntry();
 }
 
 function setEmptyCopy(title: string, text: string, showButton: boolean): void {
@@ -3797,6 +3940,7 @@ function showLoading(): void {
   setEmptyCopy('Loading rooms…', 'The local rooms service is starting.', false);
   chatEl.classList.add('hidden');
   emptyEl.classList.remove('hidden');
+  syncReadingSizeEntry();
 }
 
 async function refreshState(): Promise<boolean> {
@@ -5546,6 +5690,7 @@ function resetDeleteConfirm(): void {
 }
 
 function closeDoc(): void {
+  closeReadingSizePopover(false);
   docToken += 1;
   currentDoc = null;
   docOverlayEl.classList.add('hidden');
@@ -5563,6 +5708,7 @@ function closeEditor(): void {
 async function openDoc(docId: string): Promise<void> {
   const room = selectedRoom();
   if (!room) return;
+  closeReadingSizePopover(false);
   const token = ++docToken;
   currentDoc = null;
   docTitleEl.textContent = 'Document';
@@ -6208,10 +6354,12 @@ function applyModeChrome(): void {
     renderHeader();
     if (!selectedId) showEmpty();
     else chatEl.classList.remove('hidden');
+    syncReadingSizeEntry();
     return;
   }
   chatEl.classList.add('hidden');
   emptyEl.classList.add('hidden');
+  syncReadingSizeEntry();
   renderRemoteTopLabel();
 }
 
@@ -7498,6 +7646,7 @@ async function boot(): Promise<void> {
     setEmptyCopy('Rooms are unavailable', 'The rooms service did not answer. Use Retry above.', false);
     emptyEl.classList.remove('hidden');
     chatEl.classList.add('hidden');
+    syncReadingSizeEntry();
     showBanner(errorMessage(error), 'error', () => { void boot(); });
   }
   // Remote status is best-effort: an unconfigured Hub must not affect local rooms.
@@ -7960,6 +8109,11 @@ host.onReady((context) => {
 // The overlay starts hidden; make sure Escape also closes the new-room form.
 document.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape') return;
+  if (readingSizeOpen) {
+    event.preventDefault();
+    closeReadingSizePopover(true);
+    return;
+  }
   if (quotaDetailOpen) {
     closeQuotaDetails();
     return;

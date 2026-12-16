@@ -2530,43 +2530,6 @@ textarea::placeholder,
   -webkit-overflow-scrolling: touch;
 }
 
-.md-table,
-.text .md-table,
-.doc-content .md-table {
-  border-collapse: collapse;
-  font-size: 0.75rem;
-  line-height: 1.45;
-}
-
-.md-table th,
-.md-table td {
-  min-width: 11.5em;
-  max-width: 24em;
-  padding: 3px 6px;
-  border: 1px solid var(--oc-border, rgba(127, 127, 127, 0.35));
-  text-align: left;
-  vertical-align: top;
-  white-space: normal;
-  overflow-wrap: anywhere;
-}
-
-/* Keep compact 2-3 column tables fitting narrow viewports without a useless
-   scrollbar; 4+ column tables keep the readable 11.5em column minimum above
-   (>10 CJK glyphs per line) and scroll as a whole inside .md-table-wrap when
-   they exceed the container. */
-.md-table-cols-2 th,
-.md-table-cols-2 td,
-.md-table-cols-3 th,
-.md-table-cols-3 td {
-  min-width: 7em;
-}
-
-.md-table th {
-  background: var(--oc-hover, rgba(127, 127, 127, 0.12));
-  font-weight: 600;
-  white-space: nowrap;
-}
-
 .md-table .md-align-center {
   text-align: center;
 }
@@ -3651,4 +3614,558 @@ textarea::placeholder,
 .link-btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+/* 0.3.10 reading sizes (#49) -------------------------------------------------
+   Reading content is sized by explicit px tokens attached to the scope
+   attribute data-reading-size on .app. Chrome (topbar, tabs, buttons, chips,
+   notices, composer, popover, scroll hint, scrollbar) never reads these
+   tokens and stays on the host's fixed sizes. Static default = large. */
+
+.app {
+  --ar-doc-fs: 14.5px;
+  --ar-doc-lh: 1.7;
+  --ar-doc-h2: 19px;
+  --ar-doc-h3: 17px;
+  --ar-doc-h45: 15.5px;
+  --ar-doc-head-mt: 18px;
+  --ar-doc-head-mb: 8px;
+  --ar-doc-p-mb: 10px;
+  --ar-doc-list-mt: 6px;
+  --ar-doc-list-mb: 10px;
+  --ar-doc-list-pl: 22px;
+  --ar-doc-li-my: 3px;
+  --ar-doc-hr-my: 12px;
+  --ar-doc-pre-pad: 10px;
+  --ar-code-fs: 13px;
+  --ar-code-lh: 1.55;
+  --ar-msg-fs: 14px;
+  --ar-msg-lh: 1.7;
+  --ar-msg-h1: 16px;
+  --ar-msg-h2: 15px;
+  --ar-msg-h35: 14px;
+  --ar-msg-head-mt: 10px;
+  --ar-msg-head-mb: 5px;
+  --ar-msg-p-mb: 8px;
+  --ar-msg-list-mt: 4px;
+  --ar-msg-list-mb: 8px;
+  --ar-msg-list-pl: 20px;
+  --ar-msg-li-my: 2px;
+  --ar-msg-quote-my: 6px 8px;
+  --ar-msg-quote-pad: 2px 10px;
+  --ar-msg-code-mt: 8px;
+  --ar-msg-code-mb: 12px;
+  --ar-msg-pre-pad: 10px;
+  --ar-table-fs: 13px;
+  --ar-table-lh: 1.55;
+  --ar-table-pad-y: 5px;
+  --ar-table-pad-x: 8px;
+}
+
+/* Standard = real-host 0.3.9 computed values (root 14px: docs/messages 11.375px,
+   table 10.5px) measured in headless Chrome against the 0.3.9 source. */
+.app[data-reading-size="standard"] {
+  --ar-doc-fs: 11.375px;
+  --ar-doc-lh: 1.6;
+  --ar-doc-h2: 14.875px;
+  --ar-doc-h3: 13.125px;
+  --ar-doc-h45: 12.25px;
+  --ar-doc-head-mt: 14px;
+  --ar-doc-head-mb: 6px;
+  --ar-doc-p-mb: 8px;
+  --ar-doc-list-mt: 4px;
+  --ar-doc-list-mb: 8px;
+  --ar-doc-list-pl: 20px;
+  --ar-doc-li-my: 2px;
+  --ar-doc-hr-my: 10px;
+  --ar-doc-pre-pad: 8px;
+  --ar-code-fs: 10.5px;
+  --ar-code-lh: 1.6;
+  --ar-msg-fs: 11.375px;
+  --ar-msg-lh: 1.55;
+  --ar-msg-h1: 13.125px;
+  --ar-msg-h2: 12.25px;
+  --ar-msg-h35: 11.375px;
+  --ar-msg-head-mt: 8px;
+  --ar-msg-head-mb: 4px;
+  --ar-msg-p-mb: 6px;
+  --ar-msg-list-mt: 3px;
+  --ar-msg-list-mb: 6px;
+  --ar-msg-list-pl: 18px;
+  --ar-msg-li-my: 1px;
+  --ar-msg-quote-my: 4px 6px;
+  --ar-msg-quote-pad: 2px 8px;
+  --ar-msg-code-mt: 4px;
+  --ar-msg-code-mb: 6px;
+  --ar-msg-pre-pad: 6px 8px;
+  --ar-table-fs: 10.5px;
+  --ar-table-lh: 1.45;
+  --ar-table-pad-y: 3px;
+  --ar-table-pad-x: 6px;
+}
+
+.app[data-reading-size="xlarge"] {
+  --ar-doc-fs: 16px;
+  --ar-doc-lh: 1.7;
+  --ar-doc-h2: 21px;
+  --ar-doc-h3: 18.5px;
+  --ar-doc-h45: 17px;
+  --ar-doc-head-mt: 20px;
+  --ar-doc-head-mb: 9px;
+  --ar-doc-p-mb: 12px;
+  --ar-doc-list-mt: 7px;
+  --ar-doc-list-mb: 12px;
+  --ar-doc-list-pl: 24px;
+  --ar-doc-li-my: 4px;
+  --ar-doc-hr-my: 14px;
+  --ar-doc-pre-pad: 12px;
+  --ar-code-fs: 14.5px;
+  --ar-code-lh: 1.55;
+  --ar-msg-fs: 15.5px;
+  --ar-msg-lh: 1.7;
+  --ar-msg-h1: 17.5px;
+  --ar-msg-h2: 16.5px;
+  --ar-msg-h35: 15.5px;
+  --ar-msg-head-mt: 12px;
+  --ar-msg-head-mb: 6px;
+  --ar-msg-p-mb: 10px;
+  --ar-msg-list-mt: 5px;
+  --ar-msg-list-mb: 10px;
+  --ar-msg-list-pl: 22px;
+  --ar-msg-li-my: 3px;
+  --ar-msg-quote-my: 7px 10px;
+  --ar-msg-quote-pad: 3px 12px;
+  --ar-msg-code-mt: 10px;
+  --ar-msg-code-mb: 14px;
+  --ar-msg-pre-pad: 12px;
+  --ar-table-fs: 14.5px;
+  --ar-table-lh: 1.55;
+  --ar-table-pad-y: 6px;
+  --ar-table-pad-x: 9px;
+}
+
+.doc-content {
+  font-size: var(--ar-doc-fs);
+  line-height: var(--ar-doc-lh);
+}
+
+.doc-content .md-heading {
+  margin: var(--ar-doc-head-mt) 0 var(--ar-doc-head-mb);
+  line-height: 1.3;
+}
+
+.doc-content .md-h2 {
+  font-size: var(--ar-doc-h2);
+}
+
+.doc-content .md-h3 {
+  font-size: var(--ar-doc-h3);
+}
+
+.doc-content .md-h4,
+.doc-content .md-h5 {
+  font-size: var(--ar-doc-h45);
+}
+
+.doc-content .md-p {
+  margin: 0 0 var(--ar-doc-p-mb);
+}
+
+.doc-content .md-list {
+  margin: var(--ar-doc-list-mt) 0 var(--ar-doc-list-mb);
+  padding-left: var(--ar-doc-list-pl);
+}
+
+.doc-content .md-li {
+  margin: var(--ar-doc-li-my) 0;
+}
+
+.doc-content .md-hr {
+  margin: var(--ar-doc-hr-my) 0;
+}
+
+.doc-content .md-pre {
+  padding: var(--ar-doc-pre-pad);
+}
+
+.doc-content .md-pre code {
+  font-size: var(--ar-code-fs);
+  line-height: var(--ar-code-lh);
+}
+
+.doc-content .md-table {
+  font-size: var(--ar-table-fs);
+  line-height: var(--ar-table-lh);
+}
+
+.text {
+  font-size: var(--ar-msg-fs);
+  line-height: var(--ar-msg-lh);
+}
+
+.text .md-p {
+  margin: 0 0 var(--ar-msg-p-mb);
+}
+
+.text .md-heading {
+  margin: var(--ar-msg-head-mt) 0 var(--ar-msg-head-mb);
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.text .md-h1 {
+  font-size: var(--ar-msg-h1);
+}
+
+.text .md-h2 {
+  font-size: var(--ar-msg-h2);
+}
+
+.text .md-h3,
+.text .md-h4,
+.text .md-h5 {
+  font-size: var(--ar-msg-h35);
+}
+
+.text .md-list {
+  margin: var(--ar-msg-list-mt) 0 var(--ar-msg-list-mb);
+  padding-left: var(--ar-msg-list-pl);
+}
+
+.text .md-li {
+  margin: var(--ar-msg-li-my) 0;
+}
+
+.text .md-quote {
+  margin: var(--ar-msg-quote-my);
+  padding: var(--ar-msg-quote-pad);
+}
+
+.text .md-code-block {
+  margin: var(--ar-msg-code-mt) 0 var(--ar-msg-code-mb);
+}
+
+.text .md-pre {
+  padding: var(--ar-msg-pre-pad);
+}
+
+.text .md-pre code {
+  font-size: var(--ar-code-fs);
+  line-height: var(--ar-code-lh);
+}
+
+.text .md-table {
+  font-size: var(--ar-table-fs);
+  line-height: var(--ar-table-lh);
+}
+
+/* System/notice lines stay chrome-sized regardless of reading size. */
+.msg.system .text {
+  font-size: 0.6875rem;
+  line-height: 1.55;
+}
+
+.msg.system .text .md-p {
+  margin-bottom: 6px;
+}
+
+/* 0.3.10 wide tables (#48 A) ------------------------------------------------ */
+
+.md-table-wrap {
+  position: relative;
+  container-type: inline-size;
+  container-name: ar-table;
+}
+
+.md-table {
+  border-collapse: collapse;
+  width: max-content;
+  table-layout: auto;
+  font-size: var(--ar-table-fs);
+  line-height: var(--ar-table-lh);
+}
+
+.md-table th,
+.md-table td {
+  min-width: 0;
+  max-width: none;
+  padding: var(--ar-table-pad-y) var(--ar-table-pad-x);
+  border: 1px solid var(--oc-border, rgba(127, 127, 127, 0.35));
+  text-align: left;
+  vertical-align: top;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.md-table th {
+  background: var(--oc-hover, rgba(127, 127, 127, 0.12));
+  font-weight: 600;
+  white-space: normal;
+}
+
+.md-table .md-col-s {
+  white-space: nowrap;
+  min-width: 3em;
+  max-width: none;
+}
+
+.md-table .md-col-m {
+  min-width: 8em;
+  max-width: 12em;
+}
+
+.md-table .md-col-l {
+  min-width: 11.5em;
+  max-width: 11.5em;
+}
+
+.md-table .md-col-xl {
+  min-width: 19em;
+  max-width: 19em;
+}
+
+.md-table-cols-2,
+.md-table-cols-3 {
+  width: auto;
+}
+
+.md-table-cols-2 th,
+.md-table-cols-2 td,
+.md-table-cols-3 th,
+.md-table-cols-3 td {
+  min-width: 7em;
+  max-width: none;
+  width: auto;
+}
+
+@container ar-table (min-width: 820px) {
+  .md-table .md-col-m {
+    min-width: 8em;
+    max-width: 16em;
+  }
+
+  .md-table .md-col-l {
+    min-width: 18em;
+    max-width: 18em;
+  }
+
+  .md-table .md-col-xl {
+    min-width: 28em;
+    max-width: 28em;
+  }
+}
+
+/* At xlarge (table 14.5px) three 7em normal-table columns are 304.5px, which
+   exceeds the 288px Hub message column at 390px. Keep those tables fit-only
+   (maxScroll=0) by easing the 3-col floor just inside that narrow container. */
+@container ar-table (max-width: 306px) {
+  [data-reading-size="xlarge"] .md-table-cols-3 th,
+  [data-reading-size="xlarge"] .md-table-cols-3 td {
+    min-width: 6.5em;
+  }
+}
+
+/* 0.3.10 table scroll discoverability + sticky first column (#48 D) --------- */
+
+.md-table-wrap::-webkit-scrollbar {
+  height: 8px;
+  width: 8px;
+}
+
+.md-table-wrap::-webkit-scrollbar-track {
+  background: color-mix(in oklab, var(--oc-fg, #1f2328) 6%, transparent);
+  border-radius: 4px;
+}
+
+.md-table-wrap::-webkit-scrollbar-thumb {
+  background: color-mix(in oklab, var(--oc-fg, #1f2328) 32%, transparent);
+  border-radius: 4px;
+}
+
+.md-table-wrap[data-scrollable="true"]:not([data-at-end="true"]) {
+  -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent 100%);
+  mask-image: linear-gradient(to right, #000 calc(100% - 28px), transparent 100%);
+}
+
+.md-table-scroll-hint {
+  display: none;
+}
+
+.md-table-wrap[data-scrollable="true"] > .md-table-scroll-hint {
+  position: sticky;
+  left: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 22px;
+  margin: 0 0 4px;
+  color: var(--oc-muted, rgba(127, 127, 127, 0.95));
+  font-size: 11.5px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  pointer-events: none;
+  user-select: none;
+}
+
+.md-table-scroll-hint > span {
+  display: inline-flex;
+  align-items: center;
+  height: 22px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: var(--oc-hover, rgba(127, 127, 127, 0.12));
+  font-size: 11.5px;
+  line-height: 1;
+}
+
+.doc-content .md-table-wrap {
+  --ar-sticky-bg: color-mix(in oklab, var(--oc-fg, #1f2328) 3%, var(--oc-bg, #fff));
+}
+
+.text .md-table-wrap {
+  --ar-sticky-bg: color-mix(in oklab, var(--oc-fg, #1f2328) 4%, var(--oc-bg, #fff));
+}
+
+.msg.user .text .md-table-wrap {
+  --ar-sticky-bg: color-mix(in oklab, var(--oc-primary, #4c8eff) 13%, var(--oc-bg, #fff));
+}
+
+.msg.system .text .md-table-wrap {
+  --ar-sticky-bg: color-mix(in oklab, var(--oc-fg, #1f2328) 5%, var(--oc-bg, #fff));
+}
+
+.md-table-wrap[data-sticky-first="true"] .md-table th:first-child,
+.md-table-wrap[data-sticky-first="true"] .md-table td:first-child {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  background: var(--ar-sticky-bg, var(--oc-bg, #fff));
+}
+
+.md-table-wrap[data-sticky-first="true"] .md-table th:first-child {
+  background: color-mix(in oklab, var(--oc-fg, #1f2328) 6%, var(--ar-sticky-bg, var(--oc-bg, #fff)));
+}
+
+.md-table-wrap[data-sticky-first="true"][data-at-start="false"] .md-table th:first-child,
+.md-table-wrap[data-sticky-first="true"][data-at-start="false"] .md-table td:first-child {
+  box-shadow: 6px 0 8px -4px rgba(0, 0, 0, 0.22);
+}
+
+/* 0.3.10 reading size entry + popover (#49) --------------------------------- */
+
+.reading-size-btn {
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  font-size: 15px;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0;
+  touch-action: manipulation;
+}
+
+.overlay-head .reading-size-btn {
+  margin-left: auto;
+}
+
+.reading-size-popover {
+  position: fixed;
+  z-index: 70;
+  box-sizing: border-box;
+  min-width: 236px;
+  max-width: calc(100vw - 24px);
+  padding: 12px;
+  border: 1px solid var(--oc-border, rgba(127, 127, 127, 0.35));
+  border-radius: 10px;
+  background: var(--oc-elevated, var(--oc-bg, #fff));
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.18);
+  color: var(--oc-fg, #1f2328);
+  font-size: 0.75rem;
+  line-height: 1.4;
+  touch-action: manipulation;
+}
+
+.reading-size-title {
+  margin: 0 0 8px;
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.3;
+}
+
+.reading-size-group {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 3px;
+  height: 50px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--oc-hover, rgba(127, 127, 127, 0.12));
+  box-sizing: border-box;
+}
+
+.reading-size-option {
+  position: relative;
+  display: flex;
+  min-width: 0;
+  height: 44px;
+  cursor: pointer;
+  touch-action: manipulation;
+}
+
+.reading-size-option span {
+  flex: 1 1 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 64px;
+  min-height: 44px;
+  height: 44px;
+  padding: 0 8px;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  color: var(--oc-muted, rgba(127, 127, 127, 0.95));
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 1;
+  white-space: nowrap;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.reading-size-option input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+  cursor: pointer;
+}
+
+.reading-size-option input:checked + span {
+  color: var(--oc-primary-text, var(--oc-fg, #1f2328));
+  font-weight: 600;
+  border-color: var(--oc-primary, #4c8eff);
+  background: color-mix(in oklab, var(--oc-primary, #4c8eff) 16%, transparent);
+}
+
+.reading-size-option input:focus-visible + span {
+  outline: 2px solid var(--oc-focus, var(--oc-primary, #4c8eff));
+  outline-offset: -2px;
+}
+
+.reading-size-note {
+  margin: 8px 0 0;
+  color: var(--oc-muted, rgba(127, 127, 127, 0.95));
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .reading-size-option span {
+    transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+  }
 }

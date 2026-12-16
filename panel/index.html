@@ -8,13 +8,14 @@
 </head>
 <body>
   <div id="root">
-    <div class="app">
+    <div class="app" data-reading-size="large">
       <div class="topbar">
         <div class="mode-switch" role="group" aria-label="Connection mode">
           <button id="mode-local" class="mode-btn active" type="button" aria-pressed="true">本地</button>
           <button id="mode-remote" class="mode-btn" type="button" aria-pressed="false">远程 <span id="remote-badge" class="view-count"></span></button>
         </div>
         <select id="room-select" class="room-select" aria-label="Room"></select>
+        <button id="reading-size-open" class="icon-btn reading-size-btn" type="button" aria-label="阅读字号" title="阅读字号" aria-haspopup="dialog" aria-expanded="false" aria-controls="reading-size-popover">Aa</button>
         <button id="new-room" class="icon-btn" title="New room" aria-label="New room">+</button>
         <span id="remote-top-label" class="remote-top-label muted hidden"></span>
         <button id="remote-settings-open" class="icon-btn hidden" type="button" title="远程 Hub 设置" aria-label="Remote Hub settings">&#9881;</button>
@@ -218,6 +219,7 @@
       <div id="doc-overlay" class="overlay hidden" role="dialog" aria-modal="true" aria-label="Document">
         <div class="overlay-head">
           <strong id="doc-title">Document</strong>
+          <button id="doc-reading-size" class="icon-btn reading-size-btn" type="button" aria-label="阅读字号" title="阅读字号" aria-haspopup="dialog" aria-expanded="false" aria-controls="reading-size-popover">Aa</button>
           <button id="doc-close" class="icon-btn" type="button" aria-label="Close">&times;</button>
         </div>
         <div id="doc-meta" class="doc-meta"></div>
@@ -419,6 +421,16 @@
         <input id="agent-search" class="search" placeholder="Search sessions..." autocomplete="off">
         <div id="agent-list" class="agent-list"></div>
         <div class="overlay-note">The agent joins the room and is woken with a short prompt.</div>
+      </div>
+
+      <div id="reading-size-popover" class="reading-size-popover hidden" role="dialog" aria-label="阅读字号" aria-modal="false">
+        <div class="reading-size-title">阅读字号</div>
+        <div class="reading-size-group" role="radiogroup" aria-label="阅读字号">
+          <label class="reading-size-option"><input type="radio" name="ar-reading-size" value="standard"><span>标准</span></label>
+          <label class="reading-size-option"><input type="radio" name="ar-reading-size" value="large" checked><span>大</span></label>
+          <label class="reading-size-option"><input type="radio" name="ar-reading-size" value="xlarge"><span>特大</span></label>
+        </div>
+        <div class="reading-size-note">仅影响文档与消息正文；保存在本机。</div>
       </div>
     </div>
   </div>

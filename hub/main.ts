@@ -64,7 +64,7 @@ import {
   type TicketView,
 } from '../shared/remote-protocol.ts';
 
-const HUB_VERSION = '0.3.9';
+const HUB_VERSION = '0.3.10';
 const port = Number(process.env.HUB_PORT) || 8787;
 const host = process.env.HUB_HOST?.trim() || '127.0.0.1';
 const dataDir = process.env.HUB_DATA_DIR?.trim() || path.join(process.cwd(), 'hub-data');

@@ -318,6 +318,137 @@ function isTableStart(lines: string[], index: number): boolean {
   return delimiterCells.every((cell) => tableAlignment(cell) !== null);
 }
 
+export type TableColumnTier = 's' | 'm' | 'l' | 'xl';
+
+function isFullWidthCodePoint(code: number): boolean {
+  return (code >= 0x1100 && code <= 0x115f)
+    || (code >= 0x2e80 && code <= 0xa4cf)
+    || (code >= 0xac00 && code <= 0xd7a3)
+    || (code >= 0xf900 && code <= 0xfaff)
+    || (code >= 0xfe30 && code <= 0xfe4f)
+    || (code >= 0xff00 && code <= 0xff60)
+    || (code >= 0xffe0 && code <= 0xffe6)
+    || (code >= 0x1f300 && code <= 0x1faff)
+    || (code >= 0x20000 && code <= 0x3fffd);
+}
+
+// Visual character width W: full-width glyphs count 1em, half-width ~0.55em.
+// Column tiers depend on this width, never on pixel font size, so the same
+// column classes work for every reading-size tier and both surfaces.
+function tableCellVisualWidth(cell: string): number {
+  let plain = cell.trim();
+  plain = plain.replace(/!\[([^\]]*)\]\([^)]*\)/g, '$1');
+  plain = plain.replace(/\[([^\]]*)\]\([^)]*\)/g, '$1');
+  plain = plain.replace(/[`*~]/g, '');
+  let width = 0;
+  for (const ch of plain) {
+    if (ch === '\n' || ch === '\r') continue;
+    const code = ch.codePointAt(0) ?? 0;
+    width += isFullWidthCodePoint(code) ? 1 : 0.55;
+  }
+  return width;
+}
+
+export function classifyTableColumns(
+  columnCount: number,
+  headerCells: string[],
+  bodyRows: string[][],
+): (TableColumnTier | null)[] {
+  const tiers: (TableColumnTier | null)[] = [];
+  for (let column = 0; column < columnCount; column += 1) {
+    if (columnCount <= 3) {
+      tiers.push(null);
+      continue;
+    }
+    let width = tableCellVisualWidth(headerCells[column] ?? '');
+    for (const row of bodyRows) {
+      width = Math.max(width, tableCellVisualWidth(row[column] ?? ''));
+    }
+    if (width <= 12) tiers.push('s');
+    else if (width <= 60) tiers.push('m');
+    else if (width <= 200) tiers.push('l');
+    else tiers.push('xl');
+  }
+  return tiers;
+}
+
+type BrowserWindowLike = Window & {
+  ResizeObserver?: typeof ResizeObserver;
+  requestAnimationFrame?: (callback: FrameRequestCallback) => number;
+};
+
+const enhancedTableWraps = new WeakSet<Element>();
+const tableWrapObservers = new WeakMap<object, ResizeObserver>();
+
+// Only scrolling tables get the hint chip, right-edge fade and sticky first
+// column. State attributes are derived from measured layout (never guessed)
+// and stay JS-only evidence; hidden tables re-measure through ResizeObserver.
+function updateTableWrap(wrap: HTMLElement): void {
+  const view = wrap.ownerDocument?.defaultView as BrowserWindowLike | null;
+  const table = wrap.querySelector('table.md-table');
+  if (!view || !table) return;
+  const maxScroll = Math.max(0, wrap.scrollWidth - wrap.clientWidth);
+  const scrollable = maxScroll > 0.5;
+  if (wrap.scrollLeft > maxScroll) wrap.scrollLeft = maxScroll;
+  if (wrap.scrollLeft < 0) wrap.scrollLeft = 0;
+  const left = wrap.scrollLeft;
+  wrap.setAttribute('data-scrollable', scrollable ? 'true' : 'false');
+  wrap.setAttribute('data-at-start', scrollable && left > 0.5 ? 'false' : 'true');
+  wrap.setAttribute('data-at-end', !scrollable || left >= maxScroll - 0.5 ? 'true' : 'false');
+  const cols = Number(table.getAttribute('data-cols')) || table.querySelectorAll('thead th').length;
+  const firstHeader = table.querySelector('thead th');
+  const stickyFirst = scrollable && cols >= 4 && !!firstHeader && firstHeader.classList.contains('md-col-s');
+  if (stickyFirst) wrap.setAttribute('data-sticky-first', 'true');
+  else wrap.removeAttribute('data-sticky-first');
+}
+
+function enhanceTableWrap(wrap: HTMLElement): void {
+  const doc = wrap.ownerDocument;
+  const view = doc?.defaultView as BrowserWindowLike | null;
+  if (!doc || !view || typeof view.requestAnimationFrame !== 'function') return;
+  if (!enhancedTableWraps.has(wrap)) {
+    enhancedTableWraps.add(wrap);
+    if (!wrap.querySelector(':scope > .md-table-scroll-hint')) {
+      const hint = make(doc, 'div');
+      hint.className = 'md-table-scroll-hint';
+      hint.setAttribute('aria-hidden', 'true');
+      const label = make(doc, 'span');
+      label.textContent = '← 左右滑动 →';
+      hint.append(label);
+      wrap.prepend(hint);
+    }
+    wrap.addEventListener('scroll', () => { updateTableWrap(wrap); }, { passive: true });
+    let observer = tableWrapObservers.get(view);
+    if (!observer && typeof view.ResizeObserver === 'function') {
+      observer = new view.ResizeObserver((entries) => {
+        const seen = new Set<Element>();
+        for (const entry of entries) {
+          const target = entry.target;
+          const candidate = (target.closest?.('.md-table-wrap') ?? target) as HTMLElement;
+          if (candidate && !seen.has(candidate)) {
+            seen.add(candidate);
+            updateTableWrap(candidate);
+          }
+        }
+      });
+      tableWrapObservers.set(view, observer);
+    }
+    if (observer) {
+      observer.observe(wrap);
+      const table = wrap.querySelector('table.md-table');
+      if (table) observer.observe(table);
+    }
+  }
+  updateTableWrap(wrap);
+  view.requestAnimationFrame(() => { updateTableWrap(wrap); });
+}
+
+export function refreshTableLayouts(root: ParentNode = globalThis.document): void {
+  if (!root || typeof (root as Document).querySelectorAll !== 'function') return;
+  const wraps = Array.from(root.querySelectorAll('.md-table-wrap')) as HTMLElement[];
+  for (const wrap of wraps) enhanceTableWrap(wrap);
+}
+
 function renderTable(
   doc: Document,
   container: Element,
@@ -349,11 +480,13 @@ function renderTable(
   // width/scroll rules without inline styles or innerHTML.
   table.className = `md-table md-table-cols-${columnCount}`;
   table.setAttribute('data-cols', String(columnCount));
+  const tiers = classifyTableColumns(columnCount, headerCells, bodyRows);
   const thead = make(doc, 'thead');
   const headRow = make(doc, 'tr');
   headerCells.forEach((cell, column) => {
     const th = make(doc, 'th');
-    th.className = `md-align-${alignments[column] ?? 'left'}`;
+    const tier = tiers[column];
+    th.className = `md-align-${alignments[column] ?? 'left'}${tier ? ` md-col-${tier}` : ''}`;
     renderInline(doc, th, cell, options);
     headRow.append(th);
   });
@@ -365,7 +498,8 @@ function renderTable(
       const tr = make(doc, 'tr');
       cells.forEach((cell, column) => {
         const td = make(doc, 'td');
-        td.className = `md-align-${alignments[column] ?? 'left'}`;
+        const tier = tiers[column];
+        td.className = `md-align-${alignments[column] ?? 'left'}${tier ? ` md-col-${tier}` : ''}`;
         renderInline(doc, td, cell, options);
         tr.append(td);
       });
@@ -375,6 +509,7 @@ function renderTable(
   }
   wrap.append(table);
   container.append(wrap);
+  if (doc.defaultView) enhanceTableWrap(wrap);
   return index;
 }
 
