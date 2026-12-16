@@ -2540,13 +2540,25 @@ textarea::placeholder,
 
 .md-table th,
 .md-table td {
-  min-width: 7em;
+  min-width: 11.5em;
+  max-width: 24em;
   padding: 3px 6px;
   border: 1px solid var(--oc-border, rgba(127, 127, 127, 0.35));
   text-align: left;
   vertical-align: top;
   white-space: normal;
   overflow-wrap: anywhere;
+}
+
+/* Keep compact 2-3 column tables fitting narrow viewports without a useless
+   scrollbar; 4+ column tables keep the readable 11.5em column minimum above
+   (>10 CJK glyphs per line) and scroll as a whole inside .md-table-wrap when
+   they exceed the container. */
+.md-table-cols-2 th,
+.md-table-cols-2 td,
+.md-table-cols-3 th,
+.md-table-cols-3 td {
+  min-width: 7em;
 }
 
 .md-table th {
