@@ -417,6 +417,8 @@ test('tables render with alignment, inline markup and escaped pipes', () => {
   assert.ok(wrap);
   const table = byTag(wrap, 'table')[0];
   assert.ok(table.classList.contains('md-table'));
+  assert.ok(table.classList.contains('md-table-cols-3'));
+  assert.equal(table.getAttribute('data-cols'), '3');
   assert.equal(byTag(table, 'th').length, 3);
   assert.ok(byTag(table, 'th')[0].classList.contains('md-align-left'));
   assert.ok(byTag(table, 'th')[1].classList.contains('md-align-center'));
