@@ -2583,11 +2583,24 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
   const AG_NA_LABEL = '不适用（N/A）';
 
   const groupDraftFor = (approval) => {
-    const key = approval.nodeId + '/' + approval.roomId + '/' + approval.id + '/v' + approval.version;
+    // Key the draft by node/room/approval id (not by version) so a pending
+    // entity refreshed to a newer version by the 6s poll keeps the user's
+    // in-progress answers/errors and the version-conflict notice stays useful.
+    const key = approval.nodeId + '/' + approval.roomId + '/' + approval.id;
     if (!state.approvalGroupDraft || state.approvalGroupDraft.key !== key) {
       state.approvalGroupDraft = { key, answers: {}, errors: {}, decisionId: '', payloadKey: '' };
     }
-    return state.approvalGroupDraft;
+    const draft = state.approvalGroupDraft;
+    // Answers and errors are keyed by questionId; when a newer version changes
+    // the question set, keep only ids still present so nothing can misalign.
+    const currentIds = new Set((approval.questions || []).map((question) => question.id));
+    Object.keys(draft.answers).forEach((questionId) => {
+      if (!currentIds.has(questionId)) delete draft.answers[questionId];
+    });
+    Object.keys(draft.errors).forEach((questionId) => {
+      if (!currentIds.has(questionId)) delete draft.errors[questionId];
+    });
+    return draft;
   };
 
   const groupAnswerLabel = (question, answer) => {

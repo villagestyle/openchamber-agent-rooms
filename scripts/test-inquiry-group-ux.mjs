@@ -40,6 +40,7 @@ const HUB_PENDING_ID = 'a_053000000001';
 const SERVICE_TOKEN = randomBytes(16).toString('hex');
 const HUB_ADMIN_TOKEN = randomBytes(24).toString('hex');
 const NOTE_TEXT = '先重跑表格与质询组用例。';
+const HUB_NOTE_TEXT = '版本冲突后备注仍保留。';
 
 const QUESTIONS = [
   {
@@ -1555,7 +1556,7 @@ try {
     }
   }
 
-  // Fill all three fields in Hub UI.
+  // Fill all three fields in Hub UI (plus the optional note).
   await viewport(hubCdp, 390, 844);
   await evaluate(hubCdp, `(() => {
     const select = document.querySelector('[data-ag-question][data-ag-kind="choice"]');
@@ -1566,16 +1567,40 @@ try {
     const textarea = document.querySelector('[data-ag-question][data-ag-kind="text"]');
     textarea.value = ${JSON.stringify(NOTE_TEXT)};
     textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    const note = document.querySelector('#approval-note');
+    note.value = ${JSON.stringify(HUB_NOTE_TEXT)};
+    note.dispatchEvent(new Event('input', { bubbles: true }));
     return true;
   })()`);
   await sleep(200);
   hubSnap = await hubSnapshot(hubCdp);
   assert.equal(hubSnap.choiceValue, 'v:0');
   assert.equal(hubSnap.textareaValue, NOTE_TEXT);
+  assert.equal(hubSnap.noteValue, HUB_NOTE_TEXT);
   assert.equal(hubSnap.radios.find((entry) => entry.value === '__true')?.checked, true);
   assert.equal(hubSnap.progress, '已填 3/3 · 已全部填写', hubSnap.progress);
   assert.ok(hubSnap.errors.every((entry) => !entry.error && !entry.invalid), JSON.stringify(hubSnap.errors));
   evidence.hub.interaction.completeDraft = hubSnap;
+
+  // Record outgoing /decide request bodies so the evidence proves the conflict
+  // request uses v1 and the retry after the v2 refresh uses expectedVersion v2
+  // with a freshly rotated decisionId.
+  await evaluate(hubCdp, `(() => {
+    if (!window.__agDecideLog) {
+      const originalFetch = window.fetch.bind(window);
+      window.__agDecideLog = [];
+      window.fetch = (input, init) => {
+        try {
+          const url = typeof input === 'string' ? input : (input && input.url) || '';
+          if (url.includes('/decide') && init && typeof init.body === 'string') {
+            window.__agDecideLog.push(JSON.parse(init.body));
+          }
+        } catch { /* ignore logging errors */ }
+        return originalFetch(input, init);
+      };
+    }
+    return true;
+  })()`);
 
   // Version conflict in Hub: sync a newer pending v2 snapshot; UI still holds v1.
   hubApprovalVersion = 2;
@@ -1590,50 +1615,39 @@ try {
   hubSnap = await hubSnapshot(hubCdp);
   assert.equal(hubSnap.choiceValue, 'v:0', 'Hub choice draft survives version failure');
   assert.equal(hubSnap.textareaValue, NOTE_TEXT, 'Hub text draft survives version failure');
+  assert.equal(hubSnap.noteValue, HUB_NOTE_TEXT, 'Hub note survives version failure');
   assert.equal(hubSnap.radios.find((entry) => entry.value === '__true')?.checked, true, 'Hub boolean draft survives version failure');
   assert.equal(hubSnap.progress, '已填 3/3 · 已全部填写');
   assert.ok(hubSnap.notice.includes('草稿已保留'), hubSnap.notice);
-  // Wait for the 6s poll to refresh the selected entity to v2. The Hub keys its
-  // group draft by node/room/id/v{version}, so once the poll swaps in v2 the draft
-  // is dropped (the panel keys by approval id and keeps it). Record whichever
-  // behaviour is observed instead of asserting the draft survives.
+  const decideLogAfterConflict = await evaluate(hubCdp, 'window.__agDecideLog');
+  assert.equal(decideLogAfterConflict.length, 1, 'One conflict /decide request recorded');
+  assert.equal(decideLogAfterConflict[0].expectedVersion, 1, 'Conflict submit targets the loaded v1');
+  // Wait for the 6s poll to refresh the selected entity to v2. The group draft is
+  // keyed by node/room/approval id (not by version), so the filled answers, note
+  // and version-conflict notice must all survive the refresh.
   await waitFor(async () => evaluate(hubCdp, `(() => {
     const meta = document.querySelector('#approval-detail-panel .approval-detail-meta');
     return meta && meta.textContent.includes('版本 v2');
   })()`), 12_000, 'Hub v2 refresh after 409');
   hubSnap = await hubSnapshot(hubCdp);
-  const draftSurvivedV2Refresh = hubSnap.choiceValue === 'v:0'
-    && hubSnap.textareaValue === NOTE_TEXT
-    && hubSnap.radios.find((entry) => entry.value === '__true')?.checked === true;
   const draftAfterV2Refresh = {
     choiceValue: hubSnap.choiceValue,
     textareaValue: hubSnap.textareaValue,
     booleanChecked: hubSnap.radios.find((entry) => entry.value === '__true')?.checked === true,
+    noteValue: hubSnap.noteValue,
     progress: hubSnap.progress,
+    notice: hubSnap.notice,
+    noticeKind: hubSnap.noticeKind,
   };
-  if (!draftSurvivedV2Refresh) {
-    (evidence.hub.gaps ||= []).push({
-      id: 'hub-group-draft-resets-on-version-refresh',
-      severity: 'gap',
-      detail: 'Hub group draft key includes /v{version}; after a 409 the 6s poll swaps in the newer pending version and clears the draft even though the 409 notice said 草稿已保留. Panel keeps its draft (keyed by approval id).',
-      observed: draftAfterV2Refresh,
-    });
-    // Re-enter the answers so the successful-submit evidence can continue.
-    await evaluate(hubCdp, `(() => {
-      const select = document.querySelector('[data-ag-question][data-ag-kind="choice"]');
-      select.value = 'v:0';
-      select.dispatchEvent(new Event('change', { bubbles: true }));
-      const radio = document.querySelector('[data-ag-question][data-ag-kind="boolean"] input[value="__true"]');
-      radio.click();
-      const textarea = document.querySelector('[data-ag-question][data-ag-kind="text"]');
-      textarea.value = ${JSON.stringify(NOTE_TEXT)};
-      textarea.dispatchEvent(new Event('input', { bubbles: true }));
-      return true;
-    })()`);
-    await sleep(200);
-    hubSnap = await hubSnapshot(hubCdp);
-  }
-  assert.equal(hubSnap.progress, '已填 3/3 · 已全部填写', 'Hub form is complete again after v2 refresh');
+  const draftSurvivedV2Refresh = draftAfterV2Refresh.choiceValue === 'v:0'
+    && draftAfterV2Refresh.textareaValue === NOTE_TEXT
+    && draftAfterV2Refresh.booleanChecked === true
+    && draftAfterV2Refresh.noteValue === HUB_NOTE_TEXT
+    && draftAfterV2Refresh.progress === '已填 3/3 · 已全部填写';
+  assert.equal(draftSurvivedV2Refresh, true, `Hub draft survives v2 refresh: ${JSON.stringify(draftAfterV2Refresh)}`);
+  assert.ok(hubSnap.notice.includes('草稿已保留'), `Hub version-conflict notice remains after v2 refresh: ${hubSnap.notice}`);
+  assert.ok(hubSnap.noticeKind.includes('error'), `Hub version-conflict notice keeps error style: ${hubSnap.noticeKind}`);
+  assert.ok(hubSnap.errors.every((entry) => !entry.error && !entry.invalid), JSON.stringify(hubSnap.errors));
   evidence.hub.interaction.versionConflict = {
     draftSurvivedV2Refresh,
     draftAfterV2Refresh,
@@ -1644,7 +1658,26 @@ try {
   const hubConflictPng = await shot(hubCdp, 'hub-version-conflict-390x844.png');
   assert.deepEqual([hubConflictPng.width, hubConflictPng.height], [390, 844]);
   evidence.hub.screenshots.push(hubConflictPng);
-  log(`Hub version conflict kept draft through 409; 6s poll refreshed entity to v2 (draftSurvivedV2Refresh=${draftSurvivedV2Refresh})`);
+  await evaluate(hubCdp, `(() => {
+    const notice = document.querySelector('.approval-submit-status');
+    if (notice) notice.scrollIntoView({ block: 'center' });
+    return true;
+  })()`);
+  await sleep(300);
+  const conflictNoticeMetrics = await evaluate(hubCdp, hubMetricsScript('hub-version-conflict-390x844-notice'));
+  assert.equal(conflictNoticeMetrics.overflowX, false, 'Hub version-conflict notice view overflow at 390');
+  assert.equal(conflictNoticeMetrics.notice?.visible, true, 'Hub version-conflict notice visible');
+  assert.equal(conflictNoticeMetrics.notice?.inViewport, true, `Hub version-conflict notice in viewport: ${JSON.stringify(conflictNoticeMetrics.notice)}`);
+  assert.ok(conflictNoticeMetrics.notice?.text.includes('草稿已保留'), JSON.stringify(conflictNoticeMetrics.notice));
+  assert.equal(conflictNoticeMetrics.controls.submit.inViewport, true, 'Hub submit remains reachable in conflict view');
+  evidence.hub.interaction.versionConflictNotice = {
+    snapshot: await hubSnapshot(hubCdp),
+    metrics: conflictNoticeMetrics,
+  };
+  const hubConflictNoticePng = await shot(hubCdp, 'hub-version-conflict-390x844-notice.png');
+  assert.deepEqual([hubConflictNoticePng.width, hubConflictNoticePng.height], [390, 844]);
+  evidence.hub.screenshots.push(hubConflictNoticePng);
+  log(`Hub version conflict kept draft through 409 and v2 refresh (draftSurvivedV2Refresh=${draftSurvivedV2Refresh})`);
 
   // Successful Hub submit: simulate the node picking up the command, syncing the
   // answered snapshot and returning a succeeded command result.
@@ -1720,6 +1753,20 @@ try {
   assert.equal(hubSnap.readonlyAnswers.length, 3);
   assert.deepEqual(hubSnap.readonlyAnswers.map((entry) => entry.text), ['仅测试 Hub', '是', NOTE_TEXT]);
   assert.deepEqual(hubSnap.readonlyAnswers.map((entry) => entry.state), ['value', 'value', 'value']);
+  const decideLog = await evaluate(hubCdp, 'window.__agDecideLog');
+  assert.equal(decideLog.length, 2, `Hub /decide requests: ${JSON.stringify(decideLog)}`);
+  const conflictRequest = decideLog[0];
+  const successRequest = decideLog[1];
+  assert.equal(conflictRequest.expectedVersion, 1, 'Conflict submit targets loaded v1');
+  assert.equal(successRequest.expectedVersion, 2, 'Post-refresh submit uses current approval.version (v2) as expectedVersion');
+  assert.notEqual(successRequest.decisionId, conflictRequest.decisionId, 'decisionId rotates when version/answers/note payload changes');
+  assert.equal(successRequest.message, HUB_NOTE_TEXT, 'Note is sent with the refreshed submit');
+  assert.deepEqual(successRequest.answers, [
+    { questionId: 'scope', state: 'value', value: 'test' },
+    { questionId: 'window', state: 'value', value: true },
+    { questionId: 'notes', state: 'value', value: NOTE_TEXT },
+  ]);
+  evidence.hub.interaction.versionConflict.decideRequests = { conflict: conflictRequest, afterV2Refresh: successRequest };
   evidence.hub.interaction.submit = hubSnap;
   log('Hub one-shot submit delivered via simulated node command; answered card is read-only');
 
