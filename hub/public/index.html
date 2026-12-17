@@ -2860,6 +2860,72 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
     if (submit) submit.addEventListener('click', () => { void submitGroupDecision(); });
   };
 
+  const submitGroupDecision = async () => {
+    if (state.approvalBusy) return;
+    const approval = state.approvalsSelected;
+    if (!approval || approval.kind !== 'inquiry-group' || approval.status !== 'pending') return;
+    const draft = groupDraftFor(approval);
+    const collected = collectGroupAnswers(approval);
+    const errorIds = Object.keys(collected.errors);
+    if (errorIds.length) {
+      state.approvalNotice = { text: '有 ' + errorIds.length + ' 题需要修正，整组尚未提交。', kind: 'error' };
+      renderApprovalDetail();
+      const first = (approval.questions || []).find((question) => collected.errors[question.id]);
+      if (first) {
+        const control = document.querySelector('[data-ag-question="' + first.id + '"]');
+        if (control && typeof control.focus === 'function') control.focus();
+      }
+      return;
+    }
+    const note = ($('#approval-note')?.value || '').trim();
+    state.approvalNote = note;
+    const payloadKey = JSON.stringify({ version: approval.version, answers: collected.answers, note });
+    if (!draft.decisionId || draft.payloadKey !== payloadKey) {
+      draft.decisionId = crypto.randomUUID ? crypto.randomUUID() : String(Date.now()) + '-' + Math.random();
+      draft.payloadKey = payloadKey;
+    }
+    state.approvalBusy = true;
+    state.approvalNotice = { text: '整组提交中，等待机器回执…', kind: '' };
+    renderApprovalDetail();
+    try {
+      const answer = await api(approvalDetailPath(approval) + '/decide', {
+        method: 'POST',
+        body: {
+          value: '',
+          answers: collected.answers,
+          ...(note ? { message: note } : {}),
+          decisionId: draft.decisionId,
+          expectedVersion: approval.version,
+        },
+      });
+      const command = answer && answer.command ? answer.command : null;
+      if (command) {
+        state.approvalNotice = { text: '已提交，等待机器回执…', kind: '', commandId: command.id };
+        renderApprovalDetail();
+        const final = await waitForApprovalCommand(command);
+        if (final.status !== 'succeeded') {
+          throw new Error(final.error || ('命令状态：' + final.status));
+        }
+      }
+      state.approvalGroupDraft = null;
+      state.approvalNotice = { text: '整组回答已送达。', kind: 'ok', commandId: command ? command.id : '' };
+      await refreshApprovals(false);
+      renderApprovalDetail();
+      toast('整组回答已送达。', 'ok');
+    } catch (error) {
+      applyGroupServerErrors(error);
+      state.approvalNotice = {
+        text: (error && error.message ? error.message : '提交失败') + '（草稿已保留）',
+        kind: 'error',
+      };
+      renderApprovalDetail();
+      toast('整组回答未送达；草稿已保留。', 'error');
+    } finally {
+      state.approvalBusy = false;
+      renderApprovalDetail();
+    }
+  };
+
   const approvalValueLabel = (approval, value) => {
     if (value === 'approve') return '批准';
     if (value === 'deny') return '驳回';

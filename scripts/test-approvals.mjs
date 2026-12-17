@@ -708,6 +708,339 @@ await check('the node syncs approval.upsert and applies an approval.decide comma
 });
 
 // ---------------------------------------------------------------------------
+// #53 inquiry-group: one created group, one pending entry, one notification,
+// one atomic answer set and one wake.
+
+const groupQuestionsInput = [
+  {
+    id: 'scope',
+    prompt: 'Does this change touch only the test Hub?',
+    kind: 'choice',
+    required: true,
+    allowNA: false,
+    options: [
+      { value: 'test', label: 'Test Hub only' },
+      { value: 'prod', label: 'Includes production' },
+    ],
+  },
+  { id: 'window', prompt: "Is tonight's window acceptable?", kind: 'boolean', required: true, allowNA: true },
+  { id: 'notes', prompt: 'Anything else to add?', kind: 'text', required: false, allowNA: false },
+];
+
+let groupId = '';
+let groupVersion = 0;
+
+await check('an inquiry group stores one entity with ordered questions and one request message', async () => {
+  const created = await callTool('room_approval_request', {
+    room: ROOM_ID,
+    kind: 'inquiry-group',
+    title: "Confirm tonight's rollout",
+    body: 'Three quick checks before the window.',
+    questions: groupQuestionsInput,
+  }, SESSION.worker);
+  const parsed = JSON.parse(created.match(/Result: (\{.*\})/)[1]);
+  groupId = parsed.id;
+  groupVersion = parsed.version;
+  assert.match(groupId, /^a_[a-f0-9]{12}$/);
+  assert.equal(parsed.status, 'pending');
+  assert.equal(parsed.version, 1);
+
+  const store = await readApprovalFile();
+  const group = store.approvals.filter((entry) => entry.id === groupId);
+  assert.equal(group.length, 1, 'one call must create exactly one entity');
+  assert.equal(group[0].kind, 'inquiry-group');
+  assert.deepEqual(group[0].questions.map((question) => question.id), ['scope', 'window', 'notes']);
+  assert.deepEqual(group[0].options, [], 'a group must not carry flat options');
+  assert.equal(group[0].requestedBy.sessionId, SESSION.worker);
+
+  const messages = (await readMessages()).filter((message) => message.approvalId === groupId);
+  assert.equal(messages.length, 1, 'a group must create one message, not one per question');
+  assert.equal(messages[0].author.kind, 'system');
+
+  const pending = await api('GET', '/approvals?status=pending');
+  assert.equal(pending.status, 200, pending.text);
+  assert.equal(pending.json.counts.pending, 1, 'the badge counts the group once, not its questions');
+  assert.equal(pending.json.approvals[0].id, groupId);
+});
+
+await check('a malformed group is rejected as a whole and never split into single approvals', async () => {
+  const beforeStore = (await readApprovalFile()).approvals.length;
+
+  const duplicate = await api('POST', `/rooms/${ROOM_ID}/approvals`, {
+    kind: 'inquiry-group',
+    title: 'Duplicate ids',
+    questions: [
+      { id: 'same', prompt: 'First?', kind: 'boolean', required: true, allowNA: false },
+      { id: 'same', prompt: 'Second?', kind: 'boolean', required: true, allowNA: false },
+    ],
+  });
+  assert.equal(duplicate.status, 400, duplicate.text);
+  assert.match(duplicate.json.error, /Duplicate question id/);
+
+  const flat = await api('POST', `/rooms/${ROOM_ID}/approvals`, {
+    kind: 'inquiry-group',
+    title: 'Flat options',
+    options: [{ value: 'x', label: 'X' }],
+    questions: groupQuestionsInput,
+  });
+  assert.equal(flat.status, 400, flat.text);
+
+  const missing = await api('POST', `/rooms/${ROOM_ID}/approvals`, {
+    kind: 'inquiry-group',
+    title: 'No questions',
+  });
+  assert.equal(missing.status, 400, missing.text);
+
+  const legacy = await api('POST', `/rooms/${ROOM_ID}/approvals`, {
+    kind: 'approval',
+    title: 'Questions on a legacy approval',
+    questions: groupQuestionsInput,
+  });
+  assert.equal(legacy.status, 400, legacy.text);
+
+  const noOptions = await api('POST', `/rooms/${ROOM_ID}/approvals`, {
+    kind: 'inquiry-group',
+    title: 'Choice without options',
+    questions: [{ id: 'pick', prompt: 'Pick one?', kind: 'choice', required: true, allowNA: false, options: [] }],
+  });
+  assert.equal(noOptions.status, 400, noOptions.text);
+
+  const tooMany = await api('POST', `/rooms/${ROOM_ID}/approvals`, {
+    kind: 'inquiry-group',
+    title: 'Too many questions',
+    questions: Array.from({ length: 13 }, (_, index) => ({
+      id: `q${index}`,
+      prompt: `Question ${index}`,
+      kind: 'text',
+      required: false,
+      allowNA: false,
+    })),
+  });
+  assert.equal(tooMany.status, 400, tooMany.text);
+  assert.match(tooMany.json.error, /limited to 12/);
+
+  const afterStore = (await readApprovalFile()).approvals.length;
+  assert.equal(afterStore, beforeStore, 'rejected groups must not leave entities behind');
+});
+
+await check('a group answer set is validated per question and the whole submission is refused', async () => {
+  const decide = (body) => api('POST', `/rooms/${ROOM_ID}/approvals/${groupId}/decide`, body);
+
+  const noVersion = await decide({ answers: [], decisionId: decisionId() });
+  assert.equal(noVersion.status, 400, noVersion.text);
+  assert.match(noVersion.json.error, /expectedVersion/);
+
+  const stale = await decide({ answers: [], decisionId: decisionId(), expectedVersion: groupVersion + 5 });
+  assert.equal(stale.status, 409, stale.text);
+  assert.equal(stale.json.code, 'version_conflict');
+
+  const missingScope = await decide({
+    decisionId: decisionId(),
+    expectedVersion: groupVersion,
+    answers: [
+      { questionId: 'window', state: 'value', value: true },
+      { questionId: 'notes', state: 'skipped' },
+    ],
+  });
+  assert.equal(missingScope.status, 400, missingScope.text);
+  assert.equal(missingScope.json.questionId, 'scope');
+  assert.equal(missingScope.json.errors[0].code, 'missing_answer');
+
+  const skippedRequired = await decide({
+    decisionId: decisionId(),
+    expectedVersion: groupVersion,
+    answers: [
+      { questionId: 'scope', state: 'value', value: 'test' },
+      { questionId: 'window', state: 'skipped' },
+      { questionId: 'notes', state: 'skipped' },
+    ],
+  });
+  assert.equal(skippedRequired.status, 400, skippedRequired.text);
+  assert.equal(skippedRequired.json.questionId, 'window');
+  assert.equal(skippedRequired.json.errors[0].code, 'required_cannot_be_skipped');
+
+  const wrongNa = await decide({
+    decisionId: decisionId(),
+    expectedVersion: groupVersion,
+    answers: [
+      { questionId: 'scope', state: 'na' },
+      { questionId: 'window', state: 'na' },
+      { questionId: 'notes', state: 'skipped' },
+    ],
+  });
+  assert.equal(wrongNa.status, 400, wrongNa.text);
+  assert.equal(wrongNa.json.questionId, 'scope');
+  assert.equal(wrongNa.json.errors[0].code, 'na_not_allowed');
+
+  const unknown = await decide({
+    decisionId: decisionId(),
+    expectedVersion: groupVersion,
+    answers: [
+      { questionId: 'scope', state: 'value', value: 'test' },
+      { questionId: 'window', state: 'na' },
+      { questionId: 'notes', state: 'skipped' },
+      { questionId: 'ghost', state: 'na' },
+    ],
+  });
+  assert.equal(unknown.status, 400, unknown.text);
+  assert.equal(unknown.json.questionId, 'ghost');
+  assert.equal(unknown.json.errors[0].code, 'unknown_question');
+
+  const duplicate = await decide({
+    decisionId: decisionId(),
+    expectedVersion: groupVersion,
+    answers: [
+      { questionId: 'scope', state: 'value', value: 'test' },
+      { questionId: 'scope', state: 'value', value: 'prod' },
+      { questionId: 'window', state: 'na' },
+      { questionId: 'notes', state: 'skipped' },
+    ],
+  });
+  assert.equal(duplicate.status, 400, duplicate.text);
+  assert.equal(duplicate.json.questionId, 'scope');
+  assert.equal(duplicate.json.errors[0].code, 'duplicate_answer');
+
+  const badOption = await decide({
+    decisionId: decisionId(),
+    expectedVersion: groupVersion,
+    answers: [
+      { questionId: 'scope', state: 'value', value: 'maybe' },
+      { questionId: 'window', state: 'na' },
+      { questionId: 'notes', state: 'skipped' },
+    ],
+  });
+  assert.equal(badOption.status, 400, badOption.text);
+  assert.equal(badOption.json.questionId, 'scope');
+  assert.equal(badOption.json.errors[0].code, 'invalid_option');
+
+  const tooLong = await decide({
+    decisionId: decisionId(),
+    expectedVersion: groupVersion,
+    answers: [
+      { questionId: 'scope', state: 'value', value: 'test' },
+      { questionId: 'window', state: 'na' },
+      { questionId: 'notes', state: 'value', value: 'x'.repeat(501) },
+    ],
+  });
+  assert.equal(tooLong.status, 400, tooLong.text);
+  assert.equal(tooLong.json.questionId, 'notes');
+  assert.equal(tooLong.json.errors[0].code, 'too_long');
+
+  const wrongField = await decide({
+    decisionId: decisionId(),
+    expectedVersion: groupVersion,
+    value: 'approve',
+    answers: [
+      { questionId: 'scope', state: 'value', value: 'test' },
+      { questionId: 'window', state: 'na' },
+      { questionId: 'notes', state: 'skipped' },
+    ],
+  });
+  assert.equal(wrongField.status, 400, wrongField.text);
+
+  const store = await readApprovalFile();
+  const group = store.approvals.find((entry) => entry.id === groupId);
+  assert.equal(group.status, 'pending');
+  assert.equal(group.version, 1, 'a rejected submission must not bump the version');
+  assert.equal(group.decision, undefined);
+  assert.equal(group.events.length, 1, 'a rejected submission must not write an audit event');
+  const messages = (await readMessages()).filter((message) => message.approvalId === groupId);
+  assert.equal(messages.length, 1, 'a rejected submission must not notify');
+});
+
+await check('one atomic group decision writes one decision, one message and one wake', async () => {
+  const beforeSends = sends().length;
+  const okDecisionId = decisionId();
+  const answered = await api('POST', `/rooms/${ROOM_ID}/approvals/${groupId}/decide`, {
+    answers: [
+      { questionId: 'scope', state: 'value', value: 'test' },
+      { questionId: 'window', state: 'na' },
+      { questionId: 'notes', state: 'skipped' },
+    ],
+    message: 'Window confirmed, notes not needed.',
+    decisionId: okDecisionId,
+    expectedVersion: groupVersion,
+  });
+  assert.equal(answered.status, 200, answered.text);
+  assert.equal(answered.json.duplicate, false);
+  const approval = answered.json.approval;
+  assert.equal(approval.status, 'answered');
+  assert.equal(approval.version, 2);
+  assert.equal(approval.decision.decisionId, okDecisionId);
+  assert.deepEqual(
+    approval.decision.answers.map((answer) => [answer.questionId, answer.state, answer.value]),
+    [['scope', 'value', 'test'], ['window', 'na', undefined], ['notes', 'skipped', undefined]],
+    'the stored answer set keeps the question order and the three answer states',
+  );
+  assert.match(approval.decision.value, /^1\/3 answered, 1 N\/A, 1 skipped$/);
+
+  const groupMessages = (await readMessages()).filter((message) => message.approvalId === groupId);
+  assert.equal(groupMessages.length, 2, 'one request and one outcome, never one message per question');
+  const events = approval.events.filter((event) => event.kind === 'decided');
+  assert.equal(events.length, 1, 'a group writes one decision event, not one per question');
+
+  await waitFor(() => sends().length > beforeSends, WAKE_WAIT_MS, 'the one wake for the group decision');
+  assert.equal(sends().length, beforeSends + 1, 'one group decision wakes the requester exactly once');
+
+  const pending = await api('GET', '/approvals?status=pending');
+  assert.equal(pending.json.counts.pending, 0, 'the answered group leaves the pending badge');
+});
+
+await check('repeating the same group decision is idempotent and never wakes twice', async () => {
+  const storeBefore = await readApprovalFile();
+  const groupBefore = storeBefore.approvals.find((entry) => entry.id === groupId);
+  const repliesBefore = (await readMessages()).filter((message) => message.approvalId === groupId).length;
+  const sendsBefore = sends().length;
+
+  const replay = await api('POST', `/rooms/${ROOM_ID}/approvals/${groupId}/decide`, {
+    answers: [
+      { questionId: 'scope', state: 'value', value: 'test' },
+      { questionId: 'window', state: 'na' },
+      { questionId: 'notes', state: 'skipped' },
+    ],
+    message: 'Window confirmed, notes not needed.',
+    decisionId: groupBefore.decision.decisionId,
+    expectedVersion: 1,
+  });
+  assert.equal(replay.status, 200, replay.text);
+  assert.equal(replay.json.duplicate, true);
+  assert.equal(replay.json.approval.version, 2, 'a replay must not bump the version');
+
+  const groupAfter = (await readApprovalFile()).approvals.find((entry) => entry.id === groupId);
+  assert.equal(groupAfter.events.length, groupBefore.events.length, 'a replay must not write a second audit event');
+  const repliesAfter = (await readMessages()).filter((message) => message.approvalId === groupId).length;
+  assert.equal(repliesAfter, repliesBefore, 'a replay must not post a second message');
+  await sleep(600);
+  assert.equal(sends().length, sendsBefore, 'a replay must not wake anyone');
+
+  const conflictId = groupBefore.decision.decisionId;
+  const differentAnswers = await api('POST', `/rooms/${ROOM_ID}/approvals/${groupId}/decide`, {
+    answers: [
+      { questionId: 'scope', state: 'value', value: 'prod' },
+      { questionId: 'window', state: 'value', value: true },
+      { questionId: 'notes', state: 'skipped' },
+    ],
+    decisionId: conflictId,
+    expectedVersion: 1,
+  });
+  assert.equal(differentAnswers.status, 409, differentAnswers.text);
+  assert.equal(differentAnswers.json.code, 'decision_conflict');
+
+  const settled = await api('POST', `/rooms/${ROOM_ID}/approvals/${groupId}/decide`, {
+    answers: [
+      { questionId: 'scope', state: 'value', value: 'test' },
+      { questionId: 'window', state: 'na' },
+      { questionId: 'notes', state: 'skipped' },
+    ],
+    decisionId: decisionId(),
+    expectedVersion: 1,
+  });
+  assert.equal(settled.status, 409, settled.text);
+  assert.equal(settled.json.code, 'already_answered');
+  assert.equal(settled.json.approval.status, 'answered');
+});
+
+// ---------------------------------------------------------------------------
 // Shutdown and report.
 
 await closeServer(host.server);

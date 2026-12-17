@@ -608,6 +608,118 @@ const main = async () => {
       assert.equal(bad.data.command.payload.value, 'another answer');
     });
 
+    await check('inquiry groups sync as one row, validate per question and key commands by decision id', async () => {
+      const now = Date.now();
+      const group = {
+        id: 'a_998877665544',
+        roomId: 'r_hubtest',
+        kind: 'inquiry-group',
+        status: 'pending',
+        title: 'Confirm the rollout',
+        body: 'Three checks before the window.',
+        options: [],
+        questions: [
+          {
+            id: 'scope',
+            prompt: 'Test Hub only?',
+            kind: 'choice',
+            required: true,
+            allowNA: false,
+            options: [{ value: 'test', label: 'Test only' }, { value: 'prod', label: 'Includes production' }],
+          },
+          { id: 'window', prompt: 'Window acceptable?', kind: 'boolean', required: true, allowNA: true, options: [] },
+          { id: 'notes', prompt: 'Anything else?', kind: 'text', required: false, allowNA: false, options: [] },
+        ],
+        requestedBy: { handle: 'alpha' },
+        assignee: { sessionId: null, handle: 'you' },
+        expiresAt: now + 60 * 60 * 1000,
+        version: 1,
+        events: [{ ts: now, kind: 'created', by: 'alpha' }],
+        createdAt: now,
+        updatedAt: now,
+      };
+      const synced = await sync([
+        { eventId: 'group-1', seq: 7, event: { type: 'approval.upsert', roomId: 'r_hubtest', approval: group } },
+      ]);
+      assert.equal(synced.status, 200, synced.text);
+
+      const list = await admin('GET', `/v1/admin/rooms/${nodeId}/r_hubtest/approvals?status=pending`);
+      const row = list.data.approvals.filter((entry) => entry.id === group.id);
+      assert.equal(row.length, 1, 'one group must be one Hub row, never one row per question');
+      assert.deepEqual(row[0].questions.map((question) => question.id), ['scope', 'window', 'notes']);
+
+      const pathname = `/v1/admin/rooms/${nodeId}/r_hubtest/approvals/${group.id}/decide`;
+      const noVersion = await admin('POST', pathname, {
+        answers: [
+          { questionId: 'scope', state: 'value', value: 'test' },
+          { questionId: 'window', state: 'na' },
+          { questionId: 'notes', state: 'skipped' },
+        ],
+        value: '',
+        decisionId: 'dec-group-noversion',
+      });
+      assert.equal(noVersion.status, 400, noVersion.text);
+      assert.match(noVersion.data.error, /expectedVersion/);
+
+      const wrongNa = await admin('POST', pathname, {
+        answers: [
+          { questionId: 'scope', state: 'na' },
+          { questionId: 'window', state: 'na' },
+          { questionId: 'notes', state: 'skipped' },
+        ],
+        value: '',
+        decisionId: 'dec-group-bad',
+        expectedVersion: 1,
+      });
+      assert.equal(wrongNa.status, 400, wrongNa.text);
+      assert.equal(wrongNa.data.questionId, 'scope');
+      assert.equal(wrongNa.data.errors[0].code, 'na_not_allowed');
+
+      const accepted = await admin('POST', pathname, {
+        answers: [
+          { questionId: 'scope', state: 'value', value: 'test' },
+          { questionId: 'window', state: 'na' },
+          { questionId: 'notes', state: 'skipped' },
+        ],
+        value: '',
+        message: 'Window confirmed.',
+        decisionId: 'dec-group-1',
+        expectedVersion: 1,
+      });
+      assert.equal(accepted.status, 200, accepted.text);
+      assert.equal(accepted.data.command.payload.value, '', 'a group command keeps the value empty');
+      assert.deepEqual(
+        accepted.data.command.payload.answers.map((answer) => [answer.questionId, answer.state, answer.value]),
+        [['scope', 'value', 'test'], ['window', 'na', undefined], ['notes', 'skipped', undefined]],
+      );
+
+      const replay = await admin('POST', pathname, {
+        answers: [
+          { questionId: 'scope', state: 'value', value: 'test' },
+          { questionId: 'window', state: 'na' },
+          { questionId: 'notes', state: 'skipped' },
+        ],
+        value: '',
+        message: 'Window confirmed.',
+        decisionId: 'dec-group-1',
+        expectedVersion: 1,
+      });
+      assert.equal(replay.status, 200, replay.text);
+      assert.equal(replay.data.command.id, accepted.data.command.id, 'the same decision id returns the same command');
+
+      const conflict = await admin('POST', pathname, {
+        answers: [
+          { questionId: 'scope', state: 'value', value: 'prod' },
+          { questionId: 'window', state: 'value', value: true },
+          { questionId: 'notes', state: 'skipped' },
+        ],
+        value: '',
+        decisionId: 'dec-group-1',
+        expectedVersion: 1,
+      });
+      assert.equal(conflict.status, 409, conflict.text);
+    });
+
     await check('a paused room rejects new decisions', async () => {
       const paused = await sync([
         { eventId: 'pause-1', seq: 8, event: { type: 'room.pause', roomId: 'r_hubtest' } },
