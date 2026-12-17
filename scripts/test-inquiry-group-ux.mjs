@@ -41,16 +41,19 @@ const SERVICE_TOKEN = randomBytes(16).toString('hex');
 const HUB_ADMIN_TOKEN = randomBytes(24).toString('hex');
 const NOTE_TEXT = '先重跑表格与质询组用例。';
 const HUB_NOTE_TEXT = '版本冲突后备注仍保留。';
+const XSS_PAYLOAD = '<img src="http://127.0.0.1:1/group-xss-probe" onerror="window.__groupXssHit=true">';
+const SCOPE_PROMPT = `这次变更只涉及测试 Hub 吗？ ${XSS_PAYLOAD}`;
+const SCOPE_LABEL = `仅测试 Hub ${XSS_PAYLOAD}`;
 
 const QUESTIONS = [
   {
     id: 'scope',
-    prompt: '这次变更只涉及测试 Hub 吗？',
+    prompt: SCOPE_PROMPT,
     kind: 'choice',
     required: true,
     allowNA: false,
     options: [
-      { value: 'test', label: '仅测试 Hub' },
+      { value: 'test', label: SCOPE_LABEL },
       { value: 'prod', label: '包含生产' },
     ],
   },
@@ -213,6 +216,7 @@ async function launchChrome(profile, label) {
   const cdp = await connectCdp(wsUrl);
   await cdp.send('Page.enable');
   await cdp.send('Runtime.enable');
+  await cdp.send('Network.enable');
   return { child, cdp, port, label };
 }
 
@@ -470,7 +474,6 @@ function panelMetricsScript(label) {
       radios,
       questions: questions.map((node) => {
         const errorEl = node.querySelector('.approval-question-error');
-        const invalidEl = node.querySelector('[aria-invalid="true"]');
         const controlEl = node.querySelector('select, textarea, .approval-boolean-group');
         return {
           id: node.dataset.questionId,
@@ -478,15 +481,23 @@ function panelMetricsScript(label) {
           required: node.dataset.required,
           allowNa: node.dataset.allowNa,
           ...info(node),
+          promptText: node.querySelector('.approval-question-prompt')?.textContent || '',
+          optionTexts: controlEl?.tagName === 'SELECT' ? [...controlEl.options].map((option) => option.textContent) : [],
+          unsafeNodeCount: node.querySelectorAll('img,script,svg,[onerror]').length,
           errorText: errorEl ? errorEl.textContent : '',
           error: info(errorEl),
-          invalid: Boolean(invalidEl),
+          errorId: errorEl?.id || '',
+          errorRole: errorEl?.getAttribute('role') || '',
+          invalid: Boolean(controlEl?.getAttribute('aria-invalid') === 'true'),
+          accessibleName: controlEl?.getAttribute('aria-label') || '',
+          describedBy: controlEl?.getAttribute('aria-describedby') || '',
           value: controlEl ? (controlEl.tagName === 'SELECT' ? controlEl.value : controlEl.tagName === 'TEXTAREA' ? controlEl.value : [...node.querySelectorAll('input[type=radio]')].find((r) => r.checked)?.value ?? '') : '',
         };
       }),
       readonlyAnswers: [...doc.querySelectorAll('.approval-question-answer')].map((node) => ({
         state: node.dataset.answerState || '',
         text: node.textContent,
+        unsafeNodeCount: node.querySelectorAll('img,script,svg,[onerror]').length,
         ...info(node),
       })),
     };
@@ -515,17 +526,26 @@ async function panelSnapshot(cdp) {
       textareaValue: textarea ? textarea.value : null,
       textareaDisabled: textarea ? textarea.disabled : null,
       radios: radios.map((node) => ({ value: node.value, checked: node.checked })),
-      errors: [...doc.querySelectorAll('.approval-question')].map((node) => ({
-        id: node.dataset.questionId,
-        kind: node.dataset.questionKind,
-        error: node.querySelector('.approval-question-error')?.textContent || '',
-        invalid: Boolean(node.querySelector('[aria-invalid="true"]')),
-      })),
+      errors: [...doc.querySelectorAll('.approval-question')].map((node) => {
+        const control = node.querySelector('select, textarea, .approval-boolean-group');
+        const error = node.querySelector('.approval-question-error');
+        return {
+          id: node.dataset.questionId,
+          kind: node.dataset.questionKind,
+          required: node.dataset.required === 'true',
+          error: error?.textContent || '',
+          invalid: Boolean(node.querySelector('[aria-invalid="true"]')),
+          accessibleName: control?.getAttribute('aria-label') || '',
+          describedBy: control?.getAttribute('aria-describedby') || '',
+          errorId: error?.id || '',
+        };
+      }),
       banner: (() => { const el = q('#banner'); return el && !el.classList.contains('hidden') ? el.textContent : ''; })(),
       noteValue: q('#approval-note')?.value || '',
       readonlyAnswers: [...doc.querySelectorAll('.approval-question-answer')].map((node) => ({
         state: node.dataset.answerState || '',
         text: node.textContent,
+        unsafeNodeCount: node.querySelectorAll('img,script,svg,[onerror]').length,
       })),
     };
   })()`);
@@ -624,13 +644,27 @@ function hubMetricsScript(label) {
       questions: questions.map((node) => {
         const errorEl = node.querySelector('.ag-error');
         const controlEl = node.querySelector('[data-ag-question]');
+        const promptEl = node.querySelector('.ag-prompt');
+        const groupNameId = node.getAttribute('aria-labelledby');
         return {
           id: node.dataset.questionId || '',
           kind: node.dataset.questionKind || '',
           ...info(node),
+          promptText: promptEl?.textContent || '',
+          optionTexts: controlEl?.tagName === 'SELECT' ? [...controlEl.options].map((option) => option.textContent) : [],
+          unsafeNodeCount: node.querySelectorAll('img,script,svg,[onerror]').length,
           errorText: errorEl ? errorEl.textContent : '',
           error: info(errorEl),
-          invalid: Boolean(node.querySelector('[aria-invalid="true"]')),
+          errorId: errorEl?.id || '',
+          invalid: Boolean(controlEl?.getAttribute('aria-invalid') === 'true'),
+          accessibleName: controlEl?.getAttribute('aria-label') || '',
+          labelledBy: controlEl?.getAttribute('aria-labelledby') || '',
+          describedBy: controlEl?.getAttribute('aria-describedby') || '',
+          promptId: promptEl?.id || '',
+          groupRole: node.getAttribute('role') || '',
+          groupLabelledBy: groupNameId || '',
+          groupAccessibleName: groupNameId ? document.getElementById(groupNameId)?.textContent || '' : '',
+          errorRole: errorEl?.getAttribute('role') || '',
           value: controlEl ? (controlEl.tagName === 'SELECT' ? controlEl.value : controlEl.tagName === 'TEXTAREA' ? controlEl.value : [...node.querySelectorAll('input[type=radio]')].find((r) => r.checked)?.value ?? '') : '',
         };
       }),
@@ -673,6 +707,7 @@ async function hubSnapshot(cdp) {
       readonlyAnswers: [...document.querySelectorAll('#approval-detail-panel .ag-readonly .ag-answer')].map((node) => ({
         state: node.dataset.answerState || '',
         text: node.textContent,
+        unsafeNodeCount: node.querySelectorAll('img,script,svg,[onerror]').length,
       })),
     };
   })()`);
@@ -1023,6 +1058,13 @@ try {
     assert.ok(view.group.rect.width > 250 && view.group.rect.height > 250, `group card rect useful at ${width}: ${JSON.stringify(view.group.rect)}`);
     assert.equal(view.questionCount, 3, `three questions at ${width}`);
     assert.deepEqual(view.questionKinds, { choice: 1, boolean: 1, text: 1 }, `kinds at ${width}`);
+    const scopeField = view.questions.find((question) => question.id === 'scope');
+    assert.equal(scopeField.promptText, SCOPE_PROMPT, 'Panel renders the XSS prompt literally');
+    assert.ok(scopeField.optionTexts.includes(SCOPE_LABEL), 'Panel renders the XSS option literally');
+    assert.equal(scopeField.unsafeNodeCount, 0, 'Panel does not create executable XSS nodes');
+    assert.equal(await panelEval(panelCdp, 'win.__groupXssHit === true'), false, 'Panel XSS handler did not run');
+    assert.equal(panelChrome.cdp.events.some((event) => event.method === 'Network.requestWillBeSent'
+      && String(event.params?.request?.url || '').includes('/group-xss-probe')), false, 'Panel made no XSS payload request');
     assert.equal(view.progress, '进度 0/3 · 还有 3 题未填', view.progress);
     assert.equal(view.controls.choiceSelect.visible, true, `choice select visible at ${width}`);
     assert.equal(view.controls.booleanGroup.visible, true, `boolean group visible at ${width}`);
@@ -1048,15 +1090,17 @@ try {
   await panelEval(panelCdp, `(() => { doc.querySelector('[data-group-submit]').click(); return true; })()`);
   await sleep(200);
   let snap = await panelSnapshot(panelCdp);
-  assert.ok(snap.status.includes('有 3 题需要修正') && snap.status.includes('整组尚未提交'), snap.status);
+  assert.ok(snap.status.includes('有 2 题需要修正') && snap.status.includes('整组尚未提交'), snap.status);
   assert.equal(snap.progress, '进度 0/3 · 还有 3 题未填', snap.progress);
   assert.equal(snap.errors.length, 3);
+  assert.equal(snap.errors.filter((entry) => entry.error).length, 2, 'only required questions block submit');
   assert.equal(snap.errors.find((entry) => entry.id === 'scope').error, '必答题，请作答。');
   assert.equal(snap.errors.find((entry) => entry.id === 'window').error, '必答题，请作答。');
-  assert.equal(snap.errors.find((entry) => entry.id === 'notes').error, '请作答，或选择“跳过此题”。');
-  assert.ok(snap.errors.every((entry) => entry.invalid), 'all empty fields marked aria-invalid');
+  assert.equal(snap.errors.find((entry) => entry.id === 'notes').error, '', 'blank optional question has no error');
+  assert.equal(snap.errors.find((entry) => entry.id === 'notes').invalid, false);
+  assert.ok(snap.errors.filter((entry) => entry.required === 'true').every((entry) => entry.invalid), 'required fields marked aria-invalid');
   evidence.panel.interaction.emptyValidation = snap;
-  log('panel empty submit shows 3 field errors');
+  log('panel empty submit shows exactly 2 required-field errors; blank optional field is allowed');
 
   for (const [width, height] of [[480, 900], [1280, 900]]) {
     if (width !== 480) await viewport(panelCdp, width, height);
@@ -1072,12 +1116,21 @@ try {
     assert.equal(view.overflowX, false, `panel validation overflow at ${width}`);
     assert.equal(view.group.count, 1);
     assert.equal(view.questions.length, 3);
+    assert.equal(view.questions.filter((question) => question.errorText).length, 2);
     for (const question of view.questions) {
-      assert.ok(question.errorText.length > 0, `error text present for ${question.kind}`);
-      assert.equal(question.error.visible, true, `error visible for ${question.kind} at ${width}`);
-      assert.ok(question.error.rect.height > 0 && question.error.rect.width > 0, `error rect useful for ${question.kind} at ${width}`);
-      assert.equal(question.error.inViewport, true, `error in viewport for ${question.kind} at ${width}: ${JSON.stringify(question.error.rect)}`);
-      assert.equal(question.invalid, true, `aria-invalid for ${question.kind} at ${width}`);
+      assert.ok(question.accessibleName, `Panel ${question.kind} control has an accessible name`);
+      assert.ok(question.errorId, `Panel ${question.kind} error has an id`);
+      assert.equal(question.describedBy, question.errorId, `Panel ${question.kind} control is associated with its error`);
+      assert.equal(question.errorRole, 'alert', `Panel ${question.kind} error is announced`);
+      if (question.errorText) {
+        assert.equal(question.error.visible, true, `error visible for ${question.kind} at ${width}`);
+        assert.ok(question.error.rect.height > 0 && question.error.rect.width > 0, `error rect useful for ${question.kind} at ${width}`);
+        assert.equal(question.error.inViewport, true, `error in viewport for ${question.kind} at ${width}: ${JSON.stringify(question.error.rect)}`);
+        assert.equal(question.invalid, true, `aria-invalid for ${question.kind} at ${width}`);
+      } else {
+        assert.equal(question.id, 'notes', 'only optional notes may have no error');
+        assert.equal(question.invalid, false, `optional notes is not aria-invalid at ${width}`);
+      }
     }
     evidence.panel.interaction[`validationErrors_${width}x${height}`] = { snapshot: await panelSnapshot(panelCdp), metrics: view };
     const png = await shot(panelCdp, `panel-validation-${width}x${height}.png`);
@@ -1200,6 +1253,19 @@ try {
   evidence.panel.screenshots.push(networkPng);
   log('panel injected network failure kept draft and field values');
 
+  // The successful retry leaves the optional text empty; the server must
+  // normalize the omitted answer to skipped for the read-only view/audit.
+  await panelEval(panelCdp, `(() => {
+    const textarea = doc.querySelector('.approval-question[data-question-kind="text"] textarea');
+    textarea.value = '';
+    textarea.dispatchEvent(new win.Event('input', { bubbles: true }));
+    return true;
+  })()`);
+  snap = await panelSnapshot(panelCdp);
+  assert.equal(snap.textareaValue, '', 'optional text is blank for successful submit');
+  assert.equal(snap.errors.find((entry) => entry.id === 'notes').error, '');
+  evidence.panel.interaction.optionalBlankBeforeSubmit = snap;
+
   // Successful one-shot submit.
   await panelEval(panelCdp, `(() => { doc.querySelector('[data-group-submit]').click(); return true; })()`);
   await waitFor(async () => {
@@ -1213,19 +1279,24 @@ try {
   assert.equal(snap.chipStatus, 'answered');
   assert.equal(snap.optionsControlCount, 0, 'no editable controls/buttons after answer');
   assert.equal(snap.questionCount, 3, 'one readonly row per question');
-  assert.equal(snap.progress, '已回答 3/3', snap.progress);
-  assert.equal(snap.metaSummary, '已回答 3/3', snap.metaSummary);
+  assert.equal(snap.progress, '已回答 2/3 · 1 跳过', snap.progress);
+  assert.equal(snap.metaSummary, '已回答 2/3 · 1 跳过', snap.metaSummary);
   assert.equal(snap.readonlyAnswers.length, 3);
-  assert.deepEqual(snap.readonlyAnswers.map((entry) => entry.text), ['仅测试 Hub', '是', NOTE_TEXT]);
-  assert.deepEqual(snap.readonlyAnswers.map((entry) => entry.state), ['value', 'value', 'value']);
+  assert.deepEqual(snap.readonlyAnswers.map((entry) => entry.text), [SCOPE_LABEL, '是', '已跳过']);
+  assert.deepEqual(snap.readonlyAnswers.map((entry) => entry.state), ['value', 'value', 'skipped']);
+  assert.equal(snap.readonlyAnswers[0].unsafeNodeCount, 0, 'Panel XSS answer is rendered as literal text');
+  assert.equal(await panelEval(panelCdp, 'win.__groupXssHit === true'), false, 'Panel answer XSS handler did not run');
+  assert.equal(panelChrome.cdp.events.some((event) => event.method === 'Network.requestWillBeSent'
+    && String(event.params?.request?.url || '').includes('/group-xss-probe')), false, 'Panel made no XSS answer request');
   const settled = await serviceFetch(panelServicePort, 'GET', `/rooms/${encodeURIComponent(ROOM_ID)}/approvals/${panelApprovalId}`);
   assert.equal(settled.status, 200, settled.text);
   assert.equal(settled.json.approval.status, 'answered');
   assert.equal(settled.json.approval.version, 3);
   assert.deepEqual(
     settled.json.approval.decision.answers.map((entry) => [entry.questionId, entry.state, entry.value]),
-    [['scope', 'value', 'test'], ['window', 'value', true], ['notes', 'value', NOTE_TEXT]],
+    [['scope', 'value', 'test'], ['window', 'value', true], ['notes', 'skipped', undefined]],
   );
+  assert.equal(JSON.stringify(settled.json.approval).includes('ses_'), false, 'Panel decision response has no leaked session id');
   const pendingAfter = await serviceFetch(panelServicePort, 'GET', '/approvals?status=pending');
   assert.equal(pendingAfter.json.counts.pending, 0, 'answered group leaves the pending count');
   const allAfter = await serviceFetch(panelServicePort, 'GET', `/rooms/${encodeURIComponent(ROOM_ID)}/approvals?status=all`);
@@ -1250,8 +1321,8 @@ try {
     assert.equal(view.readonly, true);
     assert.equal(view.optionsControlCount, 0, `read-only controls count at ${width}`);
     assert.equal(view.questionCount, 3);
-    assert.equal(view.progress, '已回答 3/3');
-    assert.equal(view.metaSummary, '已回答 3/3');
+    assert.equal(view.progress, '已回答 2/3 · 1 跳过');
+    assert.equal(view.metaSummary, '已回答 2/3 · 1 跳过');
     assert.equal(view.readonlyAnswers.length, 3);
     for (const answer of view.readonlyAnswers) {
       assert.equal(answer.visible, true, `readonly answer visible at ${width}`);
@@ -1358,7 +1429,11 @@ try {
     { type: 'message.append', roomId: HUB_ROOM_ID, message: hubRoomView.lastMessage },
   ]);
   assert.equal(synced.accepted, 3);
-  log('synced one pending inquiry-group approval to local Hub');
+  const hubApprovalResponse = await hubAdmin(hubPort, 'GET', `/v1/admin/rooms/${hubNodeId}/${HUB_ROOM_ID}/approvals/${HUB_PENDING_ID}`);
+  assert.equal(hubApprovalResponse.status, 200, hubApprovalResponse.text);
+  assert.equal(hubApprovalResponse.json.approval.requestedBy.sessionId, undefined, 'Hub approval response has no requester sessionId');
+  assert.equal(JSON.stringify(hubApprovalResponse.json).includes('ses_'), false, 'Hub approval response contains no session id');
+  log('synced one pending inquiry-group approval to local Hub without leaking session ids');
 
   const hubProfile = path.join(TMP_ROOT, 'chrome-hub');
   hubChrome = await launchChrome(hubProfile, 'hub');
@@ -1446,6 +1521,23 @@ try {
     assert.equal(view.list.itemCount, 1, `one group row in Hub list at ${width}`);
     assert.equal(view.group.questionCount, 3, `three questions in Hub card at ${width}`);
     assert.deepEqual(view.group.questionKinds, { choice: 1, boolean: 1, text: 1 });
+    const hubScopeQuestion = view.questions.find((question) => question.id === 'scope');
+    assert.equal(hubScopeQuestion.promptText, SCOPE_PROMPT, 'Hub renders the XSS prompt literally');
+    assert.ok(hubScopeQuestion.optionTexts.includes(SCOPE_LABEL), 'Hub renders the XSS option literally');
+    assert.equal(hubScopeQuestion.unsafeNodeCount, 0, 'Hub does not create executable XSS nodes');
+    assert.equal(await evaluate(hubCdp, 'window.__groupXssHit === true'), false, 'Hub XSS handler did not run');
+    assert.equal(hubChrome.cdp.events.some((event) => event.method === 'Network.requestWillBeSent'
+      && String(event.params?.request?.url || '').includes('/group-xss-probe')), false, 'Hub made no XSS payload request');
+    for (const question of view.questions) {
+      assert.equal(question.groupRole, 'group', `Hub ${question.kind} question has a semantic group`);
+      assert.ok(question.groupAccessibleName, `Hub ${question.kind} group has an accessible name`);
+      assert.ok(question.promptId && question.groupLabelledBy === question.promptId, `Hub ${question.kind} group is named by its prompt`);
+      assert.ok(question.accessibleName || question.labelledBy, `Hub ${question.kind} control has an accessible name`);
+      if (question.labelledBy) assert.equal(question.labelledBy, question.promptId, `Hub ${question.kind} control is named by its prompt`);
+      assert.ok(question.errorId, `Hub ${question.kind} error element has an id`);
+      assert.equal(question.describedBy, question.errorId, `Hub ${question.kind} control is associated with its error`);
+      assert.equal(question.errorRole, 'alert', `Hub ${question.kind} error is announced`);
+    }
     assert.equal(view.group.progress, '已填 0/3', view.group.progress);
     assert.equal(view.group.readonly, false);
     assert.equal(view.controls.choiceSelect.visible, true, `Hub choice visible at ${width}`);
@@ -1499,18 +1591,20 @@ try {
     }
   }
 
-  // Hub field-level validation: empty submit shows 3 errors and keeps progress.
+  // Hub field-level validation: empty submit shows errors for the two required questions only.
   await viewport(hubCdp, 390, 844);
   await evaluate(hubCdp, `(() => { document.querySelector('#ag-submit').click(); return true; })()`);
   await sleep(250);
   let hubSnap = await hubSnapshot(hubCdp);
-  assert.ok(hubSnap.notice.includes('有 3 题需要修正') && hubSnap.notice.includes('整组尚未提交'), hubSnap.notice);
+  assert.ok(hubSnap.notice.includes('有 2 题需要修正') && hubSnap.notice.includes('整组尚未提交'), hubSnap.notice);
   assert.equal(hubSnap.progress, '已填 0/3');
   assert.equal(hubSnap.errors.length, 3);
+  assert.equal(hubSnap.errors.filter((entry) => entry.error).length, 2, 'only required questions block Hub submit');
   assert.equal(hubSnap.errors.find((entry) => entry.id === 'scope').error, '必答题，请作答。');
   assert.equal(hubSnap.errors.find((entry) => entry.id === 'window').error, '必答题，请作答。');
-  assert.equal(hubSnap.errors.find((entry) => entry.id === 'notes').error, '请作答，或选择「跳过此题」。');
-  assert.ok(hubSnap.errors.every((entry) => entry.invalid));
+  assert.equal(hubSnap.errors.find((entry) => entry.id === 'notes').error, '', 'blank optional question has no Hub error');
+  assert.equal(hubSnap.errors.find((entry) => entry.id === 'notes').invalid, false);
+  assert.ok(hubSnap.errors.filter((entry) => entry.id !== 'notes').every((entry) => entry.invalid));
   evidence.hub.interaction.emptyValidation = hubSnap;
   for (const [width, height] of [[390, 844], [1280, 800]]) {
     if (width !== 390) await viewport(hubCdp, width, height);
@@ -1521,12 +1615,25 @@ try {
     assert.equal(view.viewport.innerHeight, height);
     assert.equal(view.overflowX, false, `Hub validation overflow at ${width}`);
     assert.equal(view.group.questionCount, 3);
+    assert.equal(view.questions.filter((question) => question.errorText).length, 2);
     for (const question of view.questions) {
-      assert.ok(question.errorText.length > 0, `Hub error text for ${question.kind}`);
-      assert.equal(question.error.visible, true, `Hub error visible for ${question.kind} at ${width}`);
-      assert.ok(question.error.rect.width > 0 && question.error.rect.height > 0);
-      assert.ok(question.error.rect.left >= -0.5 && question.error.rect.right <= width + 0.5, `Hub error fits horizontally for ${question.kind} at ${width}: ${JSON.stringify(question.error.rect)}`);
-      assert.equal(question.invalid, true);
+      assert.equal(question.groupRole, 'group', `Hub ${question.kind} question has a semantic group`);
+      assert.ok(question.groupAccessibleName, `Hub ${question.kind} group has an accessible name`);
+      assert.ok(question.promptId && question.groupLabelledBy === question.promptId, `Hub ${question.kind} group is labelled by the prompt`);
+      assert.ok(question.accessibleName || question.labelledBy, `Hub ${question.kind} control has an accessible name`);
+      if (question.labelledBy) assert.equal(question.labelledBy, question.promptId);
+      assert.ok(question.errorId);
+      assert.equal(question.describedBy, question.errorId, `Hub ${question.kind} control is associated with the error`);
+      assert.equal(question.errorRole, 'alert');
+      if (question.errorText) {
+        assert.equal(question.error.visible, true, `Hub error visible for ${question.kind} at ${width}`);
+        assert.ok(question.error.rect.width > 0 && question.error.rect.height > 0);
+        assert.ok(question.error.rect.left >= -0.5 && question.error.rect.right <= width + 0.5, `Hub error fits horizontally for ${question.kind} at ${width}: ${JSON.stringify(question.error.rect)}`);
+        assert.equal(question.invalid, true);
+      } else {
+        assert.equal(question.id, 'notes');
+        assert.equal(question.invalid, false, 'optional blank notes has no aria-invalid');
+      }
     }
     evidence.hub.interaction[`validationErrors_${width}x${height}`] = { snapshot: await hubSnapshot(hubCdp), metrics: view };
     const png = await shot(hubCdp, `hub-validation-${width}x${height}.png`);
@@ -1679,12 +1786,25 @@ try {
   evidence.hub.screenshots.push(hubConflictNoticePng);
   log(`Hub version conflict kept draft through 409 and v2 refresh (draftSurvivedV2Refresh=${draftSurvivedV2Refresh})`);
 
+  // Leave the optional notes textarea empty on the successful retry. The Hub
+  // request must omit it; the node's accepted read-only snapshot records skipped.
+  await evaluate(hubCdp, `(() => {
+    const textarea = document.querySelector('[data-ag-question][data-ag-kind="text"]');
+    textarea.value = '';
+    textarea.dispatchEvent(new Event('input', { bubbles: true }));
+    return true;
+  })()`);
+  hubSnap = await hubSnapshot(hubCdp);
+  assert.equal(hubSnap.textareaValue, '', 'Hub optional text is blank for successful submit');
+  assert.equal(hubSnap.errors.find((entry) => entry.id === 'notes').error, '');
+  evidence.hub.interaction.optionalBlankBeforeSubmit = hubSnap;
+
   // Successful Hub submit: simulate the node picking up the command, syncing the
   // answered snapshot and returning a succeeded command result.
   const hubAnsweredAnswers = [
     { questionId: 'scope', state: 'value', value: 'test' },
     { questionId: 'window', state: 'value', value: true },
-    { questionId: 'notes', state: 'value', value: NOTE_TEXT },
+    { questionId: 'notes', state: 'skipped' },
   ];
   let nodeWorkRunning = true;
   const nodeWorker = (async () => {
@@ -1697,18 +1817,22 @@ try {
           await hubNode(hubPort, hubNodeSecret, 'POST', `/v1/node/commands/${encodeURIComponent(command.id)}/ack`, { status: 'running' });
           const commandTime = Date.now();
           const answeredVersion = hubApprovalVersion + 1;
-          const valueText = '3/3 answered';
+          const submittedAnswers = command.payload?.answers ?? hubAnsweredAnswers;
+          const normalizedAnswers = submittedAnswers.some((answer) => answer.questionId === 'notes')
+            ? submittedAnswers
+            : [...submittedAnswers, { questionId: 'notes', state: 'skipped' }];
+          const valueText = '2/3 answered, 1 skipped';
           const answeredApproval = {
             ...hubApproval,
             status: 'answered',
             version: answeredVersion,
             updatedAt: commandTime,
-            answers: command.payload?.answers ?? hubAnsweredAnswers,
+            answers: normalizedAnswers,
             decision: {
               by: { kind: 'remote-admin', handle: 'you' },
               at: commandTime,
               value: valueText,
-              answers: command.payload?.answers ?? hubAnsweredAnswers,
+              answers: normalizedAnswers,
               ...(command.payload?.message ? { message: command.payload.message } : {}),
               source: 'hub',
               ip: '127.0.0.1',
@@ -1749,10 +1873,14 @@ try {
   assert.equal(hubSnap.readonly, true);
   assert.equal(hubSnap.optionsControlCount, 0, 'Hub answered card has no controls');
   assert.equal(hubSnap.questionCount, 3);
-  assert.equal(hubSnap.progress, '已回答 3/3', hubSnap.progress);
+  assert.equal(hubSnap.progress, '已回答 2/3 · 1 跳过', hubSnap.progress);
   assert.equal(hubSnap.readonlyAnswers.length, 3);
-  assert.deepEqual(hubSnap.readonlyAnswers.map((entry) => entry.text), ['仅测试 Hub', '是', NOTE_TEXT]);
-  assert.deepEqual(hubSnap.readonlyAnswers.map((entry) => entry.state), ['value', 'value', 'value']);
+  assert.deepEqual(hubSnap.readonlyAnswers.map((entry) => entry.text), [SCOPE_LABEL, '是', '已跳过']);
+  assert.deepEqual(hubSnap.readonlyAnswers.map((entry) => entry.state), ['value', 'value', 'skipped']);
+  assert.equal(hubSnap.readonlyAnswers[0].unsafeNodeCount, 0, 'Hub XSS answer is rendered as literal text');
+  assert.equal(await evaluate(hubCdp, 'window.__groupXssHit === true'), false, 'Hub answer XSS handler did not run');
+  assert.equal(hubChrome.cdp.events.some((event) => event.method === 'Network.requestWillBeSent'
+    && String(event.params?.request?.url || '').includes('/group-xss-probe')), false, 'Hub made no XSS answer request');
   const decideLog = await evaluate(hubCdp, 'window.__agDecideLog');
   assert.equal(decideLog.length, 2, `Hub /decide requests: ${JSON.stringify(decideLog)}`);
   const conflictRequest = decideLog[0];
@@ -1761,11 +1889,11 @@ try {
   assert.equal(successRequest.expectedVersion, 2, 'Post-refresh submit uses current approval.version (v2) as expectedVersion');
   assert.notEqual(successRequest.decisionId, conflictRequest.decisionId, 'decisionId rotates when version/answers/note payload changes');
   assert.equal(successRequest.message, HUB_NOTE_TEXT, 'Note is sent with the refreshed submit');
+  assert.equal(JSON.stringify(successRequest).includes('ses_'), false, 'Hub decision request contains no session id');
   assert.deepEqual(successRequest.answers, [
     { questionId: 'scope', state: 'value', value: 'test' },
     { questionId: 'window', state: 'value', value: true },
-    { questionId: 'notes', state: 'value', value: NOTE_TEXT },
-  ]);
+  ], 'Hub omits the blank optional notes answer from /decide');
   evidence.hub.interaction.versionConflict.decideRequests = { conflict: conflictRequest, afterV2Refresh: successRequest };
   evidence.hub.interaction.submit = hubSnap;
   log('Hub one-shot submit delivered via simulated node command; answered card is read-only');
@@ -1781,7 +1909,7 @@ try {
     assert.equal(view.group.readonly, true);
     assert.equal(view.optionsControlCount, 0, `Hub answered controls at ${width}`);
     assert.equal(view.group.questionCount, 3);
-    assert.equal(view.group.progress, '已回答 3/3');
+    assert.equal(view.group.progress, '已回答 2/3 · 1 跳过');
     assert.equal(view.list.itemCount, 1);
     for (const answer of view.readonlyAnswers) {
       assert.equal(answer.visible, true, `Hub readonly answer visible at ${width}`);

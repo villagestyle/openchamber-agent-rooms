@@ -16,11 +16,13 @@ import { DatabaseSync } from 'node:sqlite';
 import { addressAllowed, allowsEntireAddressFamily, hubUrl, isLoopbackAddress, parseAddressRanges } from '../shared/vpn.ts';
 import { createBrowserAuth } from './security.ts';
 import {
+  HUB_CAPABILITIES,
   INQUIRY_GROUP_KIND,
   collectInquiryAnswerErrors,
   isApprovalDecidePayload,
   isApprovalStatus,
   isApprovalView,
+  normalizeInquiryAnswers,
   type ApprovalDecidePayload,
   type ApprovalUpsertEvent,
   type ApprovalView,
@@ -1412,15 +1414,9 @@ function hubInquiryAnswers(approval: ApprovalView, raw: unknown): InquiryAnswer[
       { questionId: first.questionId, errors },
     );
   }
-  const byId = new Map((raw as InquiryAnswer[]).map((answer) => [answer.questionId, answer]));
-  return questions.map((question) => {
-    const answer = byId.get(question.id)!;
-    if (answer.state !== 'value') return { questionId: question.id, state: answer.state };
-    if (typeof answer.value === 'string') {
-      return { questionId: question.id, state: 'value', value: answer.value.trim() };
-    }
-    return { questionId: question.id, state: 'value', value: Boolean(answer.value) };
-  });
+  const canonical = normalizeInquiryAnswers(questions, raw);
+  if (!canonical) throw new HttpError(400, 'The answers for this inquiry group are invalid.');
+  return canonical;
 }
 
 function decideApproval(nodeId: string, roomId: string, approvalId: string, req: http.IncomingMessage, body: string) {
@@ -1458,8 +1454,12 @@ function decideApproval(nodeId: string, roomId: string, approvalId: string, req:
     let previous: Record<string, unknown> = {};
     try { previous = JSON.parse(existing.payload_json) as Record<string, unknown>; } catch { /* keep empty */ }
     if (previous.approvalId !== approvalId || previous.value !== value
+      || (previous.message ?? '') !== message
+      || (previous.expectedVersion ?? undefined) !== expectedVersion
       || JSON.stringify(previous.answers ?? null) !== JSON.stringify(answers ?? null)) {
-      throw new HttpError(409, 'This decision id was already used for another approval, value or answer set.');
+      throw new HttpError(409, 'This decision id was already used for another approval, value, answer set or expectedVersion.', {
+        code: 'decision_conflict',
+      });
     }
     return { command: publicCommand(existing), approval: publicApproval(row) };
   }
@@ -1693,6 +1693,7 @@ async function route(req: http.IncomingMessage, res: http.ServerResponse): Promi
       name: 'agent-rooms-hub',
       version: HUB_VERSION,
       protocolVersion: REMOTE_PROTOCOL_VERSION,
+      capabilities: [...HUB_CAPABILITIES],
       now: Date.now(),
     });
     return;

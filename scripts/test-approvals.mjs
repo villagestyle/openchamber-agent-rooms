@@ -25,6 +25,10 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const TOKEN = 'approval-test-token';
 const ROOM_ID = 'r_testapprovals';
 const ROOM_NAME = 'approval-room';
+const LOCAL_ROOM_ID = 'r_testapprovalslocal';
+const LOCAL_ROOM_NAME = 'local-approval-room';
+const NOTIFY_ROOM_ID = 'r_testnotifygroups';
+const NOTIFY_ROOM_NAME = 'notify-merge-room';
 const SESSION = {
   worker: 'ses_worker1111',
   other: 'ses_other2222',
@@ -75,19 +79,39 @@ const room = {
     { sessionId: SESSION.other, handle: 'other', joinedAt: now, lastReadAt: now },
   ],
 };
-await fs.writeFile(path.join(tempDir, 'rooms.json'), JSON.stringify({ v: 1, rooms: [room] }, null, 2), 'utf8');
+const localRoom = {
+  ...room,
+  id: LOCAL_ROOM_ID,
+  name: LOCAL_ROOM_NAME,
+  remote: false,
+};
+const notifyRoom = {
+  ...room,
+  id: NOTIFY_ROOM_ID,
+  name: NOTIFY_ROOM_NAME,
+  remote: false,
+};
+await fs.writeFile(path.join(tempDir, 'rooms.json'), JSON.stringify({ v: 1, rooms: [room, localRoom, notifyRoom] }, null, 2), 'utf8');
 await fs.mkdir(path.join(tempDir, 'messages'), { recursive: true });
 
 const messageFile = path.join(tempDir, 'messages', `${ROOM_ID}.jsonl`);
 const approvalFile = path.join(tempDir, 'approvals', `${ROOM_ID}.json`);
 
-async function readMessages() {
+async function readMessagesFor(roomId) {
   try {
-    const raw = await fs.readFile(messageFile, 'utf8');
+    const raw = await fs.readFile(path.join(tempDir, 'messages', `${roomId}.jsonl`), 'utf8');
     return raw.split('\n').filter((line) => line.trim()).map((line) => JSON.parse(line));
   } catch {
     return [];
   }
+}
+
+async function readMessages() {
+  return readMessagesFor(ROOM_ID);
+}
+
+async function readApprovalFileFor(roomId) {
+  return JSON.parse(await fs.readFile(path.join(tempDir, 'approvals', `${roomId}.json`), 'utf8'));
 }
 
 async function readApprovalFile() {
@@ -106,7 +130,7 @@ async function rewriteApproval(approvalId, patch) {
 // Mock Hub: accepts sync batches, serves queued commands and records results.
 
 const startMockHub = () => {
-  const state = { events: [], results: [], commands: [], syncs: 0 };
+  const state = { events: [], results: [], commands: [], syncs: 0, groupCapability: true };
   const server = http.createServer((req, res) => {
     let raw = '';
     req.setEncoding('utf8');
@@ -119,6 +143,12 @@ const startMockHub = () => {
         res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
         res.end(JSON.stringify(value));
       };
+      if (url.pathname === '/health' && req.method === 'GET') {
+        send(200, state.groupCapability
+          ? { ok: true, name: 'agent-rooms-hub', version: '0.3.11', protocolVersion: 1, capabilities: ['inquiry-group'], now: Date.now() }
+          : { ok: true, name: 'agent-rooms-hub', version: '0.3.10', protocolVersion: 1, now: Date.now() });
+        return;
+      }
       if (url.pathname === '/v1/node/sync' && req.method === 'POST') {
         state.syncs += 1;
         for (const envelope of body?.events ?? []) state.events.push(envelope.event);
@@ -420,6 +450,7 @@ await check('panel approval decides once, writes an audited decision, and wakes 
   assert.equal(answer.json.approval.decision.by.kind, 'user');
   assert.equal(answer.json.approval.decision.source, 'panel');
   assert.ok(answer.json.approval.decision.decisionId);
+  assert.equal(answer.json.approval.decision.expectedVersion, 1, 'the decision keeps the original expectedVersion');
   assert.equal(answer.json.duplicate, false);
 
   const messages = await readMessages();
@@ -1038,6 +1069,374 @@ await check('repeating the same group decision is idempotent and never wakes twi
   assert.equal(settled.status, 409, settled.text);
   assert.equal(settled.json.code, 'already_answered');
   assert.equal(settled.json.approval.status, 'answered');
+});
+
+let optionalGroupId = '';
+let optionalDecisionId = '';
+
+await check('an omitted optional answer is normalized to skipped while explicit na stays na', async () => {
+  const created = await callTool('room_approval_request', {
+    room: ROOM_ID,
+    kind: 'inquiry-group',
+    title: 'Optional omission probe',
+    body: 'Leave notes blank and submit.',
+    questions: groupQuestionsInput,
+  }, SESSION.worker);
+  const parsed = JSON.parse(created.match(/Result: (\{.*\})/)[1]);
+  optionalGroupId = parsed.id;
+  assert.equal(parsed.version, 1);
+
+  const decide = (body) => api('POST', `/rooms/${ROOM_ID}/approvals/${optionalGroupId}/decide`, body);
+
+  // Required questions omitted: still rejected with the questionId + errors[].
+  const missing = await decide({ answers: [], decisionId: decisionId(), expectedVersion: 1 });
+  assert.equal(missing.status, 400, missing.text);
+  assert.equal(missing.json.questionId, 'scope');
+  assert.ok(Array.isArray(missing.json.errors), 'the response carries an errors[] list');
+  assert.deepEqual(
+    missing.json.errors.map((entry) => [entry.questionId, entry.code]),
+    [['scope', 'missing_answer'], ['window', 'missing_answer']],
+    'the optional notes question omitted is not an error',
+  );
+
+  optionalDecisionId = decisionId();
+  const answered = await decide({
+    // notes is optional and omitted; window is explicitly na.
+    answers: [
+      { questionId: 'scope', state: 'value', value: 'test' },
+      { questionId: 'window', state: 'na' },
+    ],
+    message: 'notes left blank',
+    decisionId: optionalDecisionId,
+    expectedVersion: 1,
+  });
+  assert.equal(answered.status, 200, answered.text);
+  assert.equal(answered.json.duplicate, false);
+  assert.deepEqual(
+    answered.json.approval.decision.answers.map((entry) => [entry.questionId, entry.state, entry.value]),
+    [['scope', 'value', 'test'], ['window', 'na', undefined], ['notes', 'skipped', undefined]],
+    'an omitted optional answer is normalized to skipped and explicit na stays na',
+  );
+  assert.deepEqual(answered.json.approval.answers, answered.json.approval.decision.answers);
+  assert.equal(answered.json.approval.decision.decisionId, optionalDecisionId);
+  assert.equal(answered.json.approval.decision.expectedVersion, 1, 'the decision audit keeps expectedVersion');
+  const decidedEvent = answered.json.approval.events.find((event) => event.kind === 'decided');
+  assert.ok(decidedEvent.text.includes('expectedVersion 1'), decidedEvent.text);
+
+  const read = await callTool('room_approval_read', { room: ROOM_ID, approval: optionalGroupId }, SESSION.worker);
+  assert.ok(read.includes('expectedVersion 1'), read);
+  assert.ok(read.includes('notes=skipped'), read);
+});
+
+await check('a group replay requires the same decisionId, answers, expectedVersion and note', async () => {
+  const groupBefore = (await readApprovalFile()).approvals.find((entry) => entry.id === optionalGroupId);
+  const messagesBefore = (await readMessages()).filter((message) => message.approvalId === optionalGroupId).length;
+  const sendsBefore = sends().length;
+  const decide = (body) => api('POST', `/rooms/${ROOM_ID}/approvals/${optionalGroupId}/decide`, body);
+  const submittedAnswers = [
+    { questionId: 'scope', state: 'value', value: 'test' },
+    { questionId: 'window', state: 'na' },
+  ];
+
+  const replay = await decide({
+    answers: submittedAnswers,
+    message: 'notes left blank',
+    decisionId: optionalDecisionId,
+    expectedVersion: 1,
+  });
+  assert.equal(replay.status, 200, replay.text);
+  assert.equal(replay.json.duplicate, true);
+  assert.equal(replay.json.approval.decision.decisionId, optionalDecisionId);
+
+  const wrongVersion = await decide({
+    answers: submittedAnswers,
+    message: 'notes left blank',
+    decisionId: optionalDecisionId,
+    expectedVersion: 2,
+  });
+  assert.equal(wrongVersion.status, 409, wrongVersion.text);
+  assert.equal(wrongVersion.json.code, 'decision_conflict');
+
+  const omittedVersion = await decide({
+    answers: submittedAnswers,
+    message: 'notes left blank',
+    decisionId: optionalDecisionId,
+  });
+  assert.equal(omittedVersion.status, 409, omittedVersion.text);
+  assert.equal(omittedVersion.json.code, 'decision_conflict');
+
+  const wrongNote = await decide({
+    answers: submittedAnswers,
+    message: 'a different note',
+    decisionId: optionalDecisionId,
+    expectedVersion: 1,
+  });
+  assert.equal(wrongNote.status, 409, wrongNote.text);
+  assert.equal(wrongNote.json.code, 'decision_conflict');
+
+  const wrongAnswers = await decide({
+    answers: [
+      { questionId: 'scope', state: 'value', value: 'prod' },
+      { questionId: 'window', state: 'na' },
+    ],
+    message: 'notes left blank',
+    decisionId: optionalDecisionId,
+    expectedVersion: 1,
+  });
+  assert.equal(wrongAnswers.status, 409, wrongAnswers.text);
+  assert.equal(wrongAnswers.json.code, 'decision_conflict');
+
+  await sleep(500);
+  const groupAfter = (await readApprovalFile()).approvals.find((entry) => entry.id === optionalGroupId);
+  assert.equal(groupAfter.events.length, groupBefore.events.length, 'conflicts and replays write no audit event');
+  assert.equal(groupAfter.version, groupBefore.version, 'conflicts and replays do not bump the version');
+  assert.equal(
+    (await readMessages()).filter((message) => message.approvalId === optionalGroupId).length,
+    messagesBefore,
+    'conflicts and replays post no room message',
+  );
+  assert.equal(sends().length, sendsBefore, 'conflicts and replays wake nobody');
+});
+
+await check('a choice question is limited to 6 options in the service and plugin', async () => {
+  const sevenOptions = Array.from({ length: 7 }, (_, index) => ({
+    value: `opt${index}`,
+    label: `Option ${index}`,
+  }));
+  const input = {
+    kind: 'inquiry-group',
+    title: 'Seven options probe',
+    questions: [{
+      id: 'pick',
+      prompt: 'Pick one of seven?',
+      kind: 'choice',
+      required: true,
+      allowNA: false,
+      options: sevenOptions,
+    }],
+  };
+  const approvalsBefore = (await readApprovalFile()).approvals.length;
+  const messagesBefore = (await readMessages()).length;
+
+  const serviceResult = await api('POST', `/rooms/${ROOM_ID}/approvals`, input);
+  assert.equal(serviceResult.status, 400, serviceResult.text);
+  assert.equal(serviceResult.json.questionId, 'pick');
+  assert.equal(serviceResult.json.errors?.[0]?.code, 'too_many_options');
+  assert.ok(serviceResult.json.errors[0].message.includes('6 options'), serviceResult.json.errors[0].message);
+  assert.ok(serviceResult.json.error.includes('question "pick"'), serviceResult.json.error);
+
+  const pluginResult = await callTool('room_approval_request', { room: ROOM_ID, ...input }, SESSION.worker);
+  assert.ok(pluginResult.startsWith('Agent Rooms: '), pluginResult);
+  assert.ok(pluginResult.includes("question 'pick'"), pluginResult);
+  assert.ok(pluginResult.includes('limited to 6 options'), pluginResult);
+
+  assert.equal((await readApprovalFile()).approvals.length, approvalsBefore, 'no entity is written');
+  assert.equal((await readMessages()).length, messagesBefore, 'no request message is written');
+});
+
+await check('a shared-room group is refused before writing when the Hub is 0.3.10, while a local room still works', async () => {
+  hub.state.groupCapability = false;
+  try {
+    const approvalsBefore = (await readApprovalFile()).approvals.length;
+    const messagesBefore = (await readMessages()).length;
+    const eventsBefore = hub.state.events.length;
+
+    const serviceResult = await api('POST', `/rooms/${ROOM_ID}/approvals`, {
+      kind: 'inquiry-group',
+      title: 'Old Hub service group',
+      questions: groupQuestionsInput,
+    });
+    assert.equal(serviceResult.status, 409, serviceResult.text);
+    assert.equal(serviceResult.json.code, 'hub_unsupported');
+    assert.ok(serviceResult.json.error.includes('0.3.10'), serviceResult.json.error);
+    assert.ok(serviceResult.json.error.includes('does not support inquiry-group'), serviceResult.json.error);
+
+    const pluginResult = await callTool('room_approval_request', {
+      room: ROOM_ID,
+      kind: 'inquiry-group',
+      title: 'Old Hub plugin group',
+      questions: groupQuestionsInput,
+    }, SESSION.worker);
+    assert.ok(pluginResult.startsWith('Agent Rooms: '), pluginResult);
+    assert.ok(pluginResult.includes('0.3.10'), pluginResult);
+    assert.ok(pluginResult.includes('does not support inquiry-group'), pluginResult);
+    assert.ok(pluginResult.includes('no request was created'), pluginResult);
+
+    await sleep(900);
+    assert.equal((await readApprovalFile()).approvals.length, approvalsBefore, 'no group entity is written');
+    assert.equal((await readMessages()).length, messagesBefore, 'no group request message is written');
+    const newGroupEvents = hub.state.events.slice(eventsBefore).filter((event) => (
+      event.type === 'approval.upsert' && /^Old Hub /.test(event.approval?.title ?? '')
+    ));
+    assert.equal(newGroupEvents.length, 0, 'no group sync event is queued or sent');
+
+    // A room that is not shared never probes the Hub and keeps working.
+    const local = await api('POST', `/rooms/${LOCAL_ROOM_ID}/approvals`, {
+      kind: 'inquiry-group',
+      title: 'Local room group on old Hub',
+      questions: groupQuestionsInput,
+    });
+    assert.equal(local.status, 200, local.text);
+    const localId = local.json.approval.id;
+    const localDecide = await api('POST', `/rooms/${LOCAL_ROOM_ID}/approvals/${localId}/decide`, {
+      answers: [
+        { questionId: 'scope', state: 'value', value: 'prod' },
+        { questionId: 'window', state: 'value', value: true },
+      ],
+      decisionId: decisionId(),
+      expectedVersion: 1,
+    });
+    assert.equal(localDecide.status, 200, localDecide.text);
+    assert.equal(
+      localDecide.json.approval.decision.answers.find((answer) => answer.questionId === 'notes').state,
+      'skipped',
+    );
+  } finally {
+    hub.state.groupCapability = true;
+  }
+});
+
+await check('1-question and 10-question groups each create one pending row, one request, one receipt and one wake', async () => {
+  const sendsBefore = sends().length;
+  const pendingBefore = (await api('GET', '/approvals?status=pending')).json.counts.pending;
+  const stateBefore = (await api('GET', '/state')).json;
+  const notifyRoomBefore = stateBefore.rooms.find((entry) => entry.id === NOTIFY_ROOM_ID);
+  assert.ok(notifyRoomBefore, 'notify room fixture missing');
+  const messagesBefore = (await readMessagesFor(NOTIFY_ROOM_ID)).length;
+
+  const oneQuestion = [{ id: 'only', prompt: 'Only question?', kind: 'text', required: true, allowNA: false }];
+  const tenQuestions = Array.from({ length: 10 }, (_, index) => ({
+    id: `q${index}`,
+    prompt: `Question ${index}`,
+    kind: 'text',
+    required: false,
+    allowNA: false,
+  }));
+  const createGroup = async (title, questions) => {
+    const content = await callTool('room_approval_request', {
+      room: NOTIFY_ROOM_ID,
+      kind: 'inquiry-group',
+      title,
+      questions,
+    }, SESSION.worker);
+    return JSON.parse(content.match(/Result: (\{.*\})/)[1]);
+  };
+  const one = await createGroup('One-question group', oneQuestion);
+  const ten = await createGroup('Ten-question group', tenQuestions);
+
+  const pending = await api('GET', '/approvals?status=pending');
+  assert.equal(pending.status, 200, pending.text);
+  assert.equal(pending.json.approvals.filter((entry) => entry.id === one.id).length, 1);
+  assert.equal(pending.json.approvals.filter((entry) => entry.id === ten.id).length, 1);
+  assert.equal(
+    pending.json.approvals.filter((entry) => entry.roomId === NOTIFY_ROOM_ID).length,
+    2,
+    'two groups are two rows, never eleven',
+  );
+  assert.equal(pending.json.counts.pending, pendingBefore + 2, 'the badge counts groups, not questions');
+  const stateAfterCreate = (await api('GET', '/state')).json;
+  const notifyRoomAfter = stateAfterCreate.rooms.find((entry) => entry.id === NOTIFY_ROOM_ID);
+  assert.equal(notifyRoomAfter.pendingApprovals, notifyRoomBefore.pendingApprovals + 2, 'the room badge counts groups');
+  const messagesAfterCreate = await readMessagesFor(NOTIFY_ROOM_ID);
+  assert.equal(messagesAfterCreate.length, messagesBefore + 2, 'one request message per group');
+  assert.equal(messagesAfterCreate.filter((message) => message.approvalId === one.id).length, 1);
+  assert.equal(messagesAfterCreate.filter((message) => message.approvalId === ten.id).length, 1);
+
+  const oneDecided = await api('POST', `/rooms/${NOTIFY_ROOM_ID}/approvals/${one.id}/decide`, {
+    answers: [{ questionId: 'only', state: 'value', value: 'ok' }],
+    decisionId: decisionId(),
+    expectedVersion: one.version,
+  });
+  assert.equal(oneDecided.status, 200, oneDecided.text);
+  await waitFor(() => sends().length >= sendsBefore + 1, WAKE_WAIT_MS, 'the one-question group wake');
+  await sleep(250);
+  assert.equal(sends().length, sendsBefore + 1, 'one wake for the 1-question group');
+  const messagesAfterOne = await readMessagesFor(NOTIFY_ROOM_ID);
+  assert.equal(messagesAfterOne.filter((message) => message.approvalId === one.id).length, 2, 'one request + one receipt');
+  assert.equal(messagesAfterOne.filter((message) => message.approvalId === one.id && message.text.includes('审批结果')).length, 1);
+
+  const tenDecided = await api('POST', `/rooms/${NOTIFY_ROOM_ID}/approvals/${ten.id}/decide`, {
+    // Every question is optional and omitted: normalized to ten skipped answers.
+    answers: [],
+    decisionId: decisionId(),
+    expectedVersion: ten.version,
+  });
+  assert.equal(tenDecided.status, 200, tenDecided.text);
+  assert.equal(tenDecided.json.approval.decision.answers.length, 10);
+  assert.ok(tenDecided.json.approval.decision.answers.every((answer) => answer.state === 'skipped'));
+  assert.match(tenDecided.json.approval.decision.value, /^0\/10 answered, 10 skipped$/);
+  assert.equal(tenDecided.json.approval.events.filter((event) => event.kind === 'decided').length, 1);
+  assert.equal(oneDecided.json.approval.events.filter((event) => event.kind === 'decided').length, 1);
+  await waitFor(() => sends().length >= sendsBefore + 2, WAKE_WAIT_MS, 'the ten-question group wake');
+  await sleep(400);
+  assert.equal(sends().length, sendsBefore + 2, 'one wake for the 10-question group, not ten');
+  const messagesAfterTen = await readMessagesFor(NOTIFY_ROOM_ID);
+  assert.equal(messagesAfterTen.filter((message) => message.approvalId === ten.id).length, 2, 'one request + one receipt');
+  assert.equal(messagesAfterTen.filter((message) => message.approvalId === ten.id && message.text.includes('审批结果')).length, 1);
+
+  const finalPending = await api('GET', '/approvals?status=pending');
+  assert.equal(finalPending.json.counts.pending, pendingBefore, 'both groups left the pending badge');
+  const finalState = (await api('GET', '/state')).json;
+  assert.equal(
+    finalState.rooms.find((entry) => entry.id === NOTIFY_ROOM_ID).pendingApprovals,
+    0,
+    'the room badge returns to zero after both groups are answered',
+  );
+});
+
+await check('group prompts, options and answers keep XSS payloads literal without leaking session ids to the Hub', async () => {
+  const payload = '<img src=x onerror="window.__xss=1"><script>window.__xss=1</script>';
+  const created = await callTool('room_approval_request', {
+    room: ROOM_ID,
+    kind: 'inquiry-group',
+    title: `XSS probe ${payload}`,
+    questions: [
+      { id: 'note', prompt: `Prompt ${payload}`, kind: 'text', required: true, allowNA: false },
+      {
+        id: 'pick',
+        prompt: 'Pick a literal label',
+        kind: 'choice',
+        required: false,
+        allowNA: false,
+        options: [{ value: 'a', label: `Label ${payload}` }],
+      },
+    ],
+  }, SESSION.worker);
+  const parsed = JSON.parse(created.match(/Result: (\{.*\})/)[1]);
+  const id = parsed.id;
+
+  const pendingSync = await waitFor(
+    () => hub.state.events.find((event) => event.type === 'approval.upsert' && event.approval?.id === id),
+    12_000,
+    'the XSS group sync event',
+  );
+  assert.equal(pendingSync.approval.title, `XSS probe ${payload}`);
+  assert.equal(pendingSync.approval.questions[0].prompt, `Prompt ${payload}`);
+  assert.equal(pendingSync.approval.questions[1].options[0].label, `Label ${payload}`);
+  assert.equal(pendingSync.approval.requestedBy.sessionId, undefined, 'the requester session id never syncs');
+  const pendingBlob = JSON.stringify(pendingSync);
+  assert.equal(pendingBlob.includes(SESSION.worker), false);
+  assert.equal(pendingBlob.includes('ses_'), false);
+  assert.equal(pendingBlob.includes('"sessionId":"'), false);
+
+  const answered = await api('POST', `/rooms/${ROOM_ID}/approvals/${id}/decide`, {
+    answers: [{ questionId: 'note', state: 'value', value: payload }],
+    decisionId: decisionId(),
+    expectedVersion: parsed.version,
+  });
+  assert.equal(answered.status, 200, answered.text);
+  assert.equal(answered.json.approval.decision.answers[0].value, payload);
+  const answeredSync = await waitFor(
+    () => hub.state.events.find((event) => (
+      event.type === 'approval.upsert' && event.approval?.id === id && event.approval.status === 'answered'
+    )),
+    12_000,
+    'the XSS answered sync event',
+  );
+  assert.equal(answeredSync.approval.decision.answers[0].value, payload);
+  const answeredBlob = JSON.stringify(answeredSync);
+  assert.equal(answeredBlob.includes(SESSION.worker), false);
+  assert.equal(answeredBlob.includes('ses_'), false);
 });
 
 // ---------------------------------------------------------------------------

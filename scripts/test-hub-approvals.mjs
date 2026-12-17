@@ -718,6 +718,217 @@ const main = async () => {
         expectedVersion: 1,
       });
       assert.equal(conflict.status, 409, conflict.text);
+      assert.equal(conflict.data.code, 'decision_conflict');
+
+      const versionConflict = await admin('POST', pathname, {
+        answers: [
+          { questionId: 'scope', state: 'value', value: 'test' },
+          { questionId: 'window', state: 'na' },
+          { questionId: 'notes', state: 'skipped' },
+        ],
+        value: '',
+        decisionId: 'dec-group-1',
+        expectedVersion: 2,
+      });
+      assert.equal(versionConflict.status, 409, versionConflict.text);
+      assert.equal(versionConflict.data.code, 'decision_conflict', 'the same decisionId with another expectedVersion is a conflict');
+
+      const omittedVersion = await admin('POST', pathname, {
+        answers: [
+          { questionId: 'scope', state: 'value', value: 'test' },
+          { questionId: 'window', state: 'na' },
+          { questionId: 'notes', state: 'skipped' },
+        ],
+        value: '',
+        decisionId: 'dec-group-1',
+      });
+      assert.equal(omittedVersion.status, 409, omittedVersion.text);
+      assert.equal(omittedVersion.data.code, 'decision_conflict');
+    });
+
+    await check('Hub normalizes an omitted optional group answer and refuses a 7-option question', async () => {
+      const now = Date.now();
+      const optionalGroup = {
+        id: 'a_776655443322',
+        roomId: 'r_hubtest',
+        kind: 'inquiry-group',
+        status: 'pending',
+        title: 'Omitted optional answer',
+        body: 'notes is optional',
+        options: [],
+        questions: [
+          { id: 'scope', prompt: 'Only test Hub?', kind: 'choice', required: true, allowNA: false, options: [{ value: 'test', label: 'Test' }] },
+          { id: 'notes', prompt: 'Anything else?', kind: 'text', required: false, allowNA: false, options: [] },
+        ],
+        requestedBy: { handle: 'alpha' },
+        assignee: { sessionId: null, handle: 'you' },
+        expiresAt: now + 60 * 60 * 1000,
+        version: 1,
+        events: [{ ts: now, kind: 'created', by: 'alpha' }],
+        createdAt: now,
+        updatedAt: now,
+      };
+      const synced = await sync([{ eventId: 'group-optional-1', seq: 10, event: { type: 'approval.upsert', roomId: 'r_hubtest', approval: optionalGroup } }]);
+      assert.equal(synced.status, 200, synced.text);
+
+      const pathname = `/v1/admin/rooms/${nodeId}/r_hubtest/approvals/${optionalGroup.id}/decide`;
+      const decided = await admin('POST', pathname, {
+        answers: [{ questionId: 'scope', state: 'value', value: 'test' }],
+        value: '',
+        decisionId: 'dec-group-optional',
+        expectedVersion: 1,
+      });
+      assert.equal(decided.status, 200, decided.text);
+      assert.deepEqual(
+        decided.data.command.payload.answers.map((answer) => [answer.questionId, answer.state, answer.value]),
+        [['scope', 'value', 'test'], ['notes', 'skipped', undefined]],
+        'the Hub normalizes the omitted optional answer to skipped',
+      );
+
+      const seven = {
+        ...optionalGroup,
+        id: 'a_665544332211',
+        title: 'Seven options',
+        questions: [{
+          id: 'pick',
+          prompt: 'Pick one?',
+          kind: 'choice',
+          required: true,
+          allowNA: false,
+          options: Array.from({ length: 7 }, (_, index) => ({ value: `opt${index}`, label: `Option ${index}` })),
+        }],
+      };
+      const rejected = await sync([{ eventId: 'group-seven-1', seq: 11, event: { type: 'approval.upsert', roomId: 'r_hubtest', approval: seven } }]);
+      assert.equal(rejected.status, 400, rejected.text);
+      assert.match(rejected.data.error, /approval snapshot is invalid/);
+      const detail = await admin('GET', `/v1/admin/rooms/${nodeId}/r_hubtest/approvals/${seven.id}`);
+      assert.equal(detail.status, 404, 'the invalid snapshot was not stored');
+    });
+
+    await check('Hub group payloads keep XSS literals without session ids and the page keeps one nonce script', async () => {
+      const payload = '<img src=x onerror="window.__xss=1"><script>window.__xss=1</script>';
+      const now = Date.now();
+      const group = {
+        id: 'a_554433221100',
+        roomId: 'r_hubtest',
+        kind: 'inquiry-group',
+        status: 'pending',
+        title: `XSS ${payload}`,
+        body: 'Literal XSS payloads are stored unchanged.',
+        options: [],
+        questions: [{
+          id: 'note',
+          prompt: `Prompt ${payload}`,
+          kind: 'choice',
+          required: false,
+          allowNA: false,
+          options: [{ value: 'a', label: `Label ${payload}` }],
+        }],
+        requestedBy: { handle: 'alpha' },
+        assignee: { sessionId: null, handle: 'you' },
+        expiresAt: now + 60 * 60 * 1000,
+        version: 1,
+        events: [{ ts: now, kind: 'created', by: 'alpha' }],
+        createdAt: now,
+        updatedAt: now,
+      };
+      const synced = await sync([{ eventId: 'group-xss-1', seq: 12, event: { type: 'approval.upsert', roomId: 'r_hubtest', approval: group } }]);
+      assert.equal(synced.status, 200, synced.text);
+
+      const detail = await admin('GET', `/v1/admin/rooms/${nodeId}/r_hubtest/approvals/${group.id}`);
+      assert.equal(detail.status, 200, detail.text);
+      const blob = JSON.stringify(detail.data);
+      assert.equal(detail.data.approval.title, `XSS ${payload}`);
+      assert.equal(detail.data.approval.questions[0].prompt, `Prompt ${payload}`);
+      assert.equal(detail.data.approval.questions[0].options[0].label, `Label ${payload}`);
+      assert.equal(detail.data.approval.requestedBy.sessionId, undefined);
+      assert.equal(detail.data.approval.requestedBy.handle, 'alpha');
+      assert.equal(detail.data.approval.body, 'Literal XSS payloads are stored unchanged.');
+      assert.equal(blob.includes('ses_'), false, 'no session id is stored in the Hub snapshot');
+      const sent = await admin('POST', `/v1/admin/rooms/${nodeId}/r_hubtest/approvals/${group.id}/decide`, {
+        answers: [{ questionId: 'note', state: 'value', value: 'a' }],
+        value: '',
+        decisionId: 'dec-group-xss',
+        expectedVersion: 1,
+      });
+      assert.equal(sent.status, 200, sent.text);
+      assert.equal(sent.data.command.payload.answers[0].value, 'a');
+      const commandBlob = JSON.stringify(sent.data.command);
+      assert.equal(commandBlob.includes('ses_'), false);
+
+      const page = await fetch(base + '/');
+      const html = await page.text();
+      assert.equal(html.match(/<script\b/gi)?.length, 1, 'one inline script');
+      const csp = page.headers.get('content-security-policy') || '';
+      const nonceMatches = csp.match(/'nonce-([^']+)'/g) || [];
+      assert.equal(nonceMatches.length, 1, 'one CSP nonce');
+      assert.match(html, /<script nonce="[^"]+">/, 'the script carries the nonce');
+      assert.equal(/<script[^>]*\son\w+=/i.test(html), false, 'no inline event handler');
+    });
+
+    await check('1-question and 10-question groups each push one pending notification on the Hub', async () => {
+      const groupsBefore = (await admin('GET', '/v1/admin/approvals?status=pending')).data.pendingCount;
+      const pushesBefore = pushRequests.length;
+      const now = Date.now();
+      const makeGroup = (id, title, questions) => ({
+        id,
+        roomId: 'r_hubtest',
+        kind: 'inquiry-group',
+        status: 'pending',
+        title,
+        body: 'Group push probe',
+        options: [],
+        questions,
+        requestedBy: { handle: 'alpha' },
+        assignee: { sessionId: null, handle: 'you' },
+        expiresAt: now + 60 * 60 * 1000,
+        version: 1,
+        events: [{ ts: now, kind: 'created', by: 'alpha' }],
+        createdAt: now,
+        updatedAt: now,
+      });
+      const one = makeGroup('a_443322110099', 'One question', [
+        { id: 'only', prompt: 'Only?', kind: 'text', required: true, allowNA: false, options: [] },
+      ]);
+      const ten = makeGroup('a_332211009988', 'Ten questions', Array.from({ length: 10 }, (_, index) => ({
+        id: `q${index}`, prompt: `Question ${index}`, kind: 'text', required: false, allowNA: false, options: [],
+      })));
+      const synced = await sync([
+        { eventId: 'group-push-1', seq: 13, event: { type: 'approval.upsert', roomId: 'r_hubtest', approval: one } },
+        { eventId: 'group-push-10', seq: 14, event: { type: 'approval.upsert', roomId: 'r_hubtest', approval: ten } },
+      ]);
+      assert.equal(synced.status, 200, synced.text);
+      await waitFor(() => pushRequests.length >= pushesBefore + 2, 4_000, 'two group pending pushes');
+      await sleep(250);
+      assert.equal(pushRequests.length, pushesBefore + 2, 'one push per group, not per question');
+      const groupPushes = pushPayloadLogs()
+        .filter((entry) => entry.type === 'approval.pending' && entry.roomId === 'r_hubtest')
+        .slice(-2);
+      assert.equal(groupPushes.length, 2);
+      assert.ok(groupPushes.every((entry) => Object.keys(entry).sort().join(',') === 'count,nodeId,roomId,roomName,type,v'));
+      const pending = await admin('GET', '/v1/admin/approvals?status=pending');
+      assert.equal(pending.data.pendingCount, groupsBefore + 2, 'badge counts groups, not questions');
+      const rows = pending.data.approvals.filter((entry) => [one.id, ten.id].includes(entry.id));
+      assert.equal(rows.length, 2);
+
+      const decideOne = await admin('POST', `/v1/admin/rooms/${nodeId}/r_hubtest/approvals/${one.id}/decide`, {
+        answers: [{ questionId: 'only', state: 'value', value: 'ok' }],
+        value: '',
+        decisionId: 'dec-group-push-1',
+        expectedVersion: 1,
+      });
+      assert.equal(decideOne.status, 200, decideOne.text);
+      const decideTen = await admin('POST', `/v1/admin/rooms/${nodeId}/r_hubtest/approvals/${ten.id}/decide`, {
+        answers: [],
+        value: '',
+        decisionId: 'dec-group-push-10',
+        expectedVersion: 1,
+      });
+      assert.equal(decideTen.status, 200, decideTen.text);
+      assert.equal(decideTen.data.command.payload.answers.length, 10);
+      assert.ok(decideTen.data.command.payload.answers.every((answer) => answer.state === 'skipped'));
+      await sleep(350);
+      assert.equal(pushRequests.length, pushesBefore + 2, 'a decision does not re-push the pending notification');
     });
 
     await check('a paused room rejects new decisions', async () => {

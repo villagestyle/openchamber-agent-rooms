@@ -908,22 +908,24 @@ test('Hub JS: localStorage key, read/write fallbacks, single script startup, tab
   assert.match(hubHtml, /const clearRoom = \(\) => \{[\s\S]*?closeReadingSizePopover\(false\)/, 'clearRoom closes popover');
 });
 
-test('version 0.3.10 is consistent across package, plugin, service and Hub', () => {
+test('the package version is consistent across package, plugin, service and Hub', () => {
   const pkg = JSON.parse(readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
   const lock = JSON.parse(readFileSync(path.join(ROOT, 'package-lock.json'), 'utf8'));
   const pluginPkg = JSON.parse(readFileSync(path.join(ROOT, 'plugin/package.json'), 'utf8'));
   const serviceMain = readFileSync(path.join(ROOT, 'service/main.ts'), 'utf8');
   const hubMainSrc = readFileSync(path.join(ROOT, 'hub/main.ts'), 'utf8');
-  assert.equal(pkg.version, '0.3.10');
-  assert.equal(lock.version, '0.3.10');
-  assert.equal(lock.packages[''].version, '0.3.10');
-  assert.equal(pluginPkg.version, '0.3.10');
-  assert.match(serviceMain, /SERVICE_VERSION\s*=\s*'0\.3\.10'/);
-  assert.match(hubMainSrc, /HUB_VERSION\s*=\s*'0\.3\.10'/);
+  const version = pkg.version;
+  const escaped = version.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  assert.match(version, /^\d+\.\d+\.\d+$/);
+  assert.equal(lock.version, version);
+  assert.equal(lock.packages[''].version, version);
+  assert.equal(pluginPkg.version, version);
+  assert.match(serviceMain, new RegExp(`SERVICE_VERSION\\s*=\\s*'${escaped}'`));
+  assert.match(hubMainSrc, new RegExp(`HUB_VERSION\\s*=\\s*'${escaped}'`));
   const serviceJs = readFileSync(path.join(ROOT, 'service/main.js'), 'utf8');
   const hubJs = readFileSync(path.join(ROOT, 'hub/main.js'), 'utf8');
-  assert.match(serviceJs, /SERVICE_VERSION = ['"]0\.3\.10['"]/, 'built service/main.js has 0.3.10');
-  assert.match(hubJs, /HUB_VERSION = ['"]0\.3\.10['"]/, 'built hub/main.js has 0.3.10');
+  assert.match(serviceJs, new RegExp(`SERVICE_VERSION = ['"]${escaped}['"]`), `built service/main.js has ${version}`);
+  assert.match(hubJs, new RegExp(`HUB_VERSION = ['"]${escaped}['"]`), `built hub/main.js has ${version}`);
 });
 
 test('CSP and single-script Hub contract are unchanged (nonce script, no inline events)', () => {

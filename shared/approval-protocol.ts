@@ -18,11 +18,16 @@ export const MAX_APPROVAL_EVENTS = 200;
 // reject it, never fold the questions into one body or split them into N
 // single approvals.
 export const INQUIRY_GROUP_KIND = 'inquiry-group' as const;
+export {
+  HUB_CAPABILITY_INQUIRY_GROUP,
+  HUB_CAPABILITIES,
+  hubHealthSupportsInquiryGroup,
+} from './hub-capability.js';
 export const MAX_INQUIRY_QUESTIONS = 12;
 export const MAX_INQUIRY_QUESTION_ID = 64;
 export const INQUIRY_QUESTION_ID_RE = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
 export const MAX_INQUIRY_QUESTION_PROMPT = 400;
-export const MAX_INQUIRY_QUESTION_OPTIONS = 8;
+export const MAX_INQUIRY_QUESTION_OPTIONS = MAX_APPROVAL_OPTIONS;
 export const MAX_INQUIRY_ANSWER_TEXT = 500;
 export const MAX_INQUIRY_ANSWER_MESSAGE = 2_000;
 export const INQUIRY_QUESTION_KINDS = ['choice', 'text', 'boolean'] as const;
@@ -89,6 +94,8 @@ export type ApprovalDecision = {
   ip?: string;
   commandId?: string;
   decisionId: string;
+  /** The version the decider loaded; groups require it and replays must match. */
+  expectedVersion?: number;
 };
 
 export type ApprovalEvent = {
@@ -224,10 +231,11 @@ function isInquiryAnswerShape(value: unknown): value is InquiryAnswer {
 }
 
 /**
- * Validate a complete answer set against the questions. Returns every field
+ * Validate a submitted answer set against the questions. Returns every field
  * error with its questionId so callers can reject the whole submission and
- * point at the offending question. A group is all-or-nothing: every question
- * needs exactly one answer, and omitted optional questions must say "skipped".
+ * point at the offending question. A group is all-or-nothing: every required
+ * question needs an answer; an optional question may be omitted and is
+ * normalized to state "skipped" by normalizeInquiryAnswers().
  */
 export function collectInquiryAnswerErrors(questions: InquiryQuestion[], answers: unknown): InquiryFieldError[] {
   const errors: InquiryFieldError[] = [];
@@ -316,10 +324,11 @@ export function collectInquiryAnswerErrors(questions: InquiryQuestion[], answers
   }
   for (const question of questions) {
     if (answered.has(question.id)) continue;
+    if (!question.required) continue;
     errors.push({
       questionId: question.id,
       code: 'missing_answer',
-      message: `Question "${question.id}" needs an answer (send state "skipped" to leave an optional question unanswered).`,
+      message: `Question "${question.id}" is required and needs an answer.`,
     });
   }
   return errors;
@@ -327,9 +336,37 @@ export function collectInquiryAnswerErrors(questions: InquiryQuestion[], answers
 
 export function isValidInquiryAnswers(questions: InquiryQuestion[], answers: unknown): answers is InquiryAnswer[] {
   return Array.isArray(answers)
-    && answers.length === questions.length
+    && answers.length <= questions.length
     && answers.every(isInquiryAnswerShape)
     && collectInquiryAnswerErrors(questions, answers).length === 0;
+}
+
+/**
+ * Stored answer sets are always canonical: one entry per question after
+ * normalization, with omitted optional questions filled as "skipped". This is
+ * stricter than a submitted set, which may omit optional questions.
+ */
+export function isStoredInquiryAnswers(questions: InquiryQuestion[], answers: unknown): answers is InquiryAnswer[] {
+  return isValidInquiryAnswers(questions, answers) && answers.length === questions.length;
+}
+
+/**
+ * Canonical answer set in question order. Every question has one entry after
+ * normalization: an omitted optional question becomes { state: "skipped" },
+ * while an explicit "na" stays "na" and is never folded into "skipped".
+ */
+export function normalizeInquiryAnswers(questions: InquiryQuestion[], value: unknown): InquiryAnswer[] | null {
+  if (!isValidInquiryAnswers(questions, value)) return null;
+  const byId = new Map((value as InquiryAnswer[]).map((answer) => [answer.questionId, answer]));
+  return questions.map((question) => {
+    const answer = byId.get(question.id);
+    if (!answer) return { questionId: question.id, state: 'skipped' as const };
+    if (answer.state !== 'value') return { questionId: question.id, state: answer.state };
+    if (typeof answer.value === 'string') {
+      return { questionId: question.id, state: 'value', value: answer.value.trim() };
+    }
+    return { questionId: question.id, state: 'value', value: Boolean(answer.value) };
+  });
 }
 
 function isApprovalDecision(value: unknown): value is ApprovalDecision {
@@ -349,6 +386,8 @@ function isApprovalDecision(value: unknown): value is ApprovalDecision {
   if (decision.ip !== undefined && !isBoundedString(decision.ip, 1, 120)) return false;
   if (decision.commandId !== undefined && !isBoundedString(decision.commandId, 1, 80)) return false;
   if (!isBoundedString(decision.decisionId, 1, 120)) return false;
+  if (decision.expectedVersion !== undefined
+    && (!isFiniteNumber(decision.expectedVersion) || !Number.isInteger(decision.expectedVersion) || decision.expectedVersion < 1)) return false;
   return true;
 }
 
@@ -391,7 +430,7 @@ export function isApprovalView(value: unknown): value is ApprovalView {
   }
   const questions = isGroup ? approval.questions as InquiryQuestion[] : [];
   if (approval.answers !== undefined) {
-    if (!isGroup || !isValidInquiryAnswers(questions, approval.answers)) return false;
+    if (!isGroup || !isStoredInquiryAnswers(questions, approval.answers)) return false;
     if (approval.status === 'pending') return false;
   }
   if (isGroup && approval.status === 'answered' && approval.answers === undefined) return false;
@@ -416,7 +455,7 @@ export function isApprovalView(value: unknown): value is ApprovalView {
   if (['approved', 'denied', 'answered'].includes(approval.status) && !approval.decision) return false;
   if (approval.decision) {
     if (isGroup) {
-      if (!isValidInquiryAnswers(questions, approval.decision.answers)) return false;
+      if (!isStoredInquiryAnswers(questions, approval.decision.answers)) return false;
     } else if (approval.decision.answers !== undefined) {
       return false;
     }
@@ -431,12 +470,12 @@ export function isApprovalDecidePayload(value: unknown): value is ApprovalDecide
   const hasAnswers = payload.answers !== undefined;
   if (!isBoundedString(payload.value, hasAnswers ? 0 : 1, MAX_APPROVAL_MESSAGE)) return false;
   if (hasAnswers) {
-    if (!Array.isArray(payload.answers) || payload.answers.length < 1 || payload.answers.length > MAX_INQUIRY_QUESTIONS) return false;
+    if (!Array.isArray(payload.answers) || payload.answers.length > MAX_INQUIRY_QUESTIONS) return false;
     if (!payload.answers.every(isInquiryAnswerShape)) return false;
   }
   if (payload.message !== undefined && !isBoundedString(payload.message, 0, MAX_APPROVAL_MESSAGE)) return false;
   if (!isBoundedString(payload.decisionId, 1, 120)) return false;
-  if (payload.expectedVersion !== undefined && (!isFiniteNumber(payload.expectedVersion) || !Number.isInteger(payload.expectedVersion))) return false;
+  if (payload.expectedVersion !== undefined && (!isFiniteNumber(payload.expectedVersion) || !Number.isInteger(payload.expectedVersion) || payload.expectedVersion < 1)) return false;
   if (payload.sourceIp !== undefined && !isBoundedString(payload.sourceIp, 1, 120)) return false;
   return true;
 }

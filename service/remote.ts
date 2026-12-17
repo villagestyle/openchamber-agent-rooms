@@ -49,6 +49,7 @@ const CONFIG_RETRY_MS = 15_000;
 const COMMAND_POLL_WAIT_SECONDS = 20;
 const MESSAGE_PAGE_SIZE = 200;
 const MAX_PENDING_EVENTS = 20_000;
+const MAX_UNSYNCABLE_EVENTS = 1_000;
 
 type HubConfig = {
   url: string;
@@ -73,6 +74,15 @@ type KnownRoom = {
   approvalVersions: Record<string, string>;
 };
 
+type UnsyncableEvent = {
+  eventId: string;
+  seq: number;
+  type: string;
+  roomId: string;
+  reason: string;
+  at: number;
+};
+
 type HubState = {
   v: 1;
   hubUrl: string;
@@ -81,6 +91,8 @@ type HubState = {
   name: string;
   seq: number;
   pending: SyncEventEnvelope[];
+  /** Events a Hub permanently rejected with HTTP 400 (for example an inquiry-group on 0.3.10). */
+  unsyncable: UnsyncableEvent[];
   rooms: Record<string, KnownRoom>;
   executed: string[];
 };
@@ -184,9 +196,33 @@ function emptyState(hubUrl: string, name: string): HubState {
     name,
     seq: 0,
     pending: [],
+    unsyncable: [],
     rooms: {},
     executed: [],
   };
+}
+
+function unsyncableEvents(value: unknown): UnsyncableEvent[] {
+  if (!Array.isArray(value)) return [];
+  return value.flatMap((entry) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return [];
+    const record = entry as Record<string, unknown>;
+    if (typeof record.eventId !== 'string' || typeof record.type !== 'string') return [];
+    return [{
+      eventId: record.eventId,
+      seq: typeof record.seq === 'number' && Number.isFinite(record.seq) ? record.seq : 0,
+      type: record.type,
+      roomId: typeof record.roomId === 'string' ? record.roomId : '',
+      reason: typeof record.reason === 'string' ? record.reason : 'HTTP 400',
+      at: typeof record.at === 'number' && Number.isFinite(record.at) ? record.at : 0,
+    }];
+  });
+}
+
+function syncEventRoomId(event: SyncEvent): string {
+  if (event.type === 'room.upsert') return event.room.roomId;
+  const roomId = (event as { roomId?: unknown }).roomId;
+  return typeof roomId === 'string' ? roomId : '';
 }
 
 function normalizeUrl(value: unknown): string {
@@ -348,6 +384,7 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
         name: config.name || saved.name,
         seq: Number(saved.seq) || 0,
         pending: Array.isArray(saved.pending) ? saved.pending : [],
+        unsyncable: unsyncableEvents(saved.unsyncable),
         rooms: knownRooms(saved.rooms),
         executed: Array.isArray(saved.executed) ? saved.executed.filter((id) => typeof id === 'string') : [],
       };
@@ -497,13 +534,48 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
     }
   };
 
-  const flush = async (config: HubConfig, current: HubState): Promise<void> => {
-    while (current.pending.length) {
-      const batch = current.pending.slice(0, MAX_SYNC_EVENTS_PER_BATCH);
+  const flushBatch = async (config: HubConfig, current: HubState, batch: SyncEventEnvelope[]): Promise<void> => {
+    try {
       await request(config, 'POST', '/v1/node/sync', { batchId: newId('batch'), events: batch });
       const sent = new Set(batch.map((event) => event.eventId));
       current.pending = current.pending.filter((event) => !sent.has(event.eventId));
       await persist();
+    } catch (error) {
+      if ((error as { status?: number }).status !== 400) throw error;
+      if (batch.length > 1) {
+        // A 0.3.10 Hub rejects the whole batch when one inquiry-group snapshot
+        // is present. Bisect to keep the valid events and isolate only the
+        // rejected one instead of blocking the queue forever.
+        const middle = Math.ceil(batch.length / 2);
+        await flushBatch(config, current, batch.slice(0, middle));
+        await flushBatch(config, current, batch.slice(middle));
+        return;
+      }
+      const rejected = batch[0]!;
+      current.pending = current.pending.filter((event) => event.eventId !== rejected.eventId);
+      current.unsyncable.push({
+        eventId: rejected.eventId,
+        seq: rejected.seq,
+        type: rejected.event.type,
+        roomId: syncEventRoomId(rejected.event),
+        reason: error instanceof Error ? error.message : String(error),
+        at: Date.now(),
+      });
+      if (current.unsyncable.length > MAX_UNSYNCABLE_EVENTS) {
+        current.unsyncable.splice(0, current.unsyncable.length - MAX_UNSYNCABLE_EVENTS);
+      }
+      console.warn(`Agent Rooms Hub: Hub rejected sync event ${rejected.eventId} (${rejected.event.type}${syncEventRoomId(rejected.event) ? ` in ${syncEventRoomId(rejected.event)}` : ''}) with HTTP 400; marked it unsyncable and continuing. ${error instanceof Error ? error.message : String(error)}`);
+      await persist();
+    }
+  };
+
+  const flush = async (config: HubConfig, current: HubState): Promise<void> => {
+    while (current.pending.length) {
+      const batch = current.pending.slice(0, MAX_SYNC_EVENTS_PER_BATCH);
+      await flushBatch(config, current, batch);
+      if (batch.every((event) => current.pending.includes(event))) {
+        throw new Error('The Hub neither accepted nor isolated any event in the sync batch.');
+      }
     }
   };
 

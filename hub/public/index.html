@@ -2636,6 +2636,7 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
 
   const groupQuestionHtml = (approval, question, index, draft) => {
     const controlId = 'ag-q-' + index + '-' + approval.id;
+    const promptId = controlId + '-prompt';
     const errorId = controlId + '-error';
     const current = draft.answers[question.id];
     const error = draft.errors[question.id] || '';
@@ -2663,7 +2664,7 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
         items.push('<option value="__skipped"' + (current && current.state === 'skipped' ? ' selected' : '') + '>跳过此题</option>');
       }
       control = '<select class="ag-control" id="' + controlId + '" data-ag-question="' + esc(question.id) +
-        '" data-ag-kind="choice"' + invalid + describedBy + '>' + items.join('') + '</select>';
+        '" data-ag-kind="choice" aria-labelledby="' + esc(promptId) + '"' + invalid + describedBy + '>' + items.join('') + '</select>';
     } else if (question.kind === 'boolean') {
       const name = 'ag-bool-' + index + '-' + approval.id;
       const choices = [['__true', '是'], ['__false', '否']];
@@ -2673,7 +2674,8 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
       if (current && current.state === 'na') selected = '__na';
       else if (current && current.state === 'skipped') selected = '__skipped';
       else if (current && current.state === 'value') selected = current.value === true ? '__true' : current.value === false ? '__false' : '';
-      control = '<div class="ag-bool" id="' + controlId + '" role="radiogroup" data-ag-question="' + esc(question.id) +
+      control = '<div class="ag-bool" id="' + controlId + '" role="radiogroup" aria-labelledby="' + esc(promptId) +
+        '" data-ag-question="' + esc(question.id) +
         '" data-ag-kind="boolean"' + invalid + describedBy + '>' +
         choices.map((entry) =>
           '<label><input type="radio" name="' + name + '" value="' + entry[0] + '"' +
@@ -2693,14 +2695,16 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
         ? '<select class="ag-control ag-state" data-ag-state="' + esc(question.id) + '" aria-label="' +
           esc(question.prompt) + ' 的状态">' + states.join('') + '</select>'
         : '';
-      control = '<textarea class="ag-control" id="' + controlId + '" rows="3" maxlength="500" data-ag-question="' +
-        esc(question.id) + '" data-ag-kind="text"' + invalid + describedBy + (disabled ? ' disabled' : '') +
+      control = '<textarea class="ag-control" id="' + controlId + '" rows="3" maxlength="500" aria-labelledby="' + esc(promptId) +
+        '" data-ag-question="' + esc(question.id) +
+        '" data-ag-kind="text"' + invalid + describedBy + (disabled ? ' disabled' : '') +
         ' placeholder="输入回答（不超过 500 字）">' + esc(value) + '</textarea>' + stateSelect;
     }
 
-    return '<div class="ag-question" data-question-id="' + esc(question.id) + '" data-question-kind="' + esc(question.kind) + '">' +
+    return '<div class="ag-question" data-question-id="' + esc(question.id) + '" data-question-kind="' + esc(question.kind) +
+      '" role="group" aria-labelledby="' + esc(promptId) + '">' +
       '<div class="ag-question-head"><span class="ag-num">' + (index + 1) + '</span>' +
-      '<span class="ag-prompt">' + esc(question.prompt) + '</span>' +
+      '<span class="ag-prompt" id="' + esc(promptId) + '">' + esc(question.prompt) + '</span>' +
       '<span class="ag-flags">' + flags.join('') + '</span></div>' +
       control +
       '<div class="ag-error" id="' + errorId + '" data-error-for="' + esc(question.id) + '" role="alert">' + esc(error) + '</div>' +
@@ -2736,7 +2740,9 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
     (approval.questions || []).forEach((question) => {
       const answer = draft.answers[question.id];
       if (!answer) {
-        errors[question.id] = question.required ? '必答题，请作答。' : '请作答，或选择「跳过此题」。';
+        // An optional question may be left blank; the server normalizes an
+        // omitted optional answer to state "skipped".
+        if (question.required) errors[question.id] = '必答题，请作答。';
         return;
       }
       if (answer.state === 'na') {
@@ -2761,8 +2767,10 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
         return;
       }
       const text = typeof answer.value === 'string' ? answer.value.trim() : '';
-      if (!text) errors[question.id] = '请输入回答，或选择「跳过此题」。';
-      else if (text.length > 500) errors[question.id] = '回答最多 500 字（当前 ' + text.length + ' 字）。';
+      if (!text) {
+        if (question.required) errors[question.id] = '请输入回答。';
+        // An optional text left blank is omitted and normalized to "skipped".
+      } else if (text.length > 500) errors[question.id] = '回答最多 500 字（当前 ' + text.length + ' 字）。';
       else answers.push({ questionId: question.id, state: 'value', value: text });
     });
     draft.errors = errors;
@@ -3037,6 +3045,7 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
       decisionHtml = '<div class="approval-decision"><b>' + esc(approvalValueLabel(approval, decision.value)) + '</b> · ' +
         esc(by) + ' @' + esc(decision.by?.handle || '') + ' · ' + esc(fmtFull(decision.at)) +
         (decision.message ? '<div>备注：' + esc(decision.message) + '</div>' : '') +
+        (decision.expectedVersion != null ? '<div class="command">expectedVersion ' + esc(decision.expectedVersion) + '</div>' : '') +
         (decision.commandId ? '<div class="command">命令 ' + esc(decision.commandId) + ' · 决定 ' + esc(decision.decisionId) + '</div>' : '') +
         '</div>';
     }

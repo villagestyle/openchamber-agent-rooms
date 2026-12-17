@@ -5096,7 +5096,9 @@ function collectGroupAnswers(approval: Approval, draft: GroupDraft): { answers: 
   for (const question of questions) {
     const answer = draft.answers[question.id];
     if (!answer) {
-      errors[question.id] = question.required ? '必答题，请作答。' : '请作答，或选择“跳过此题”。';
+      // An optional question may be left blank; the server normalizes an
+      // omitted optional answer to state "skipped".
+      if (question.required) errors[question.id] = '必答题，请作答。';
       continue;
     }
     if (answer.state === 'na') {
@@ -5123,8 +5125,10 @@ function collectGroupAnswers(approval: Approval, draft: GroupDraft): { answers: 
       continue;
     }
     const text = typeof answer.value === 'string' ? answer.value.trim() : '';
-    if (!text) errors[question.id] = '请输入回答，或选择“跳过此题”。';
-    else if (text.length > 500) errors[question.id] = `回答最多 500 字（当前 ${text.length} 字）。`;
+    if (!text) {
+      if (question.required) errors[question.id] = '请输入回答。';
+      // An optional text left blank is omitted and normalized to "skipped".
+    } else if (text.length > 500) errors[question.id] = `回答最多 500 字（当前 ${text.length} 字）。`;
     else answers.push({ questionId: question.id, state: 'value', value: text });
   }
   return { answers, errors };

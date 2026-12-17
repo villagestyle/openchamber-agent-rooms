@@ -15,6 +15,11 @@ import { promises as fs, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
+import {
+  HubCapabilityError,
+  inspectHubConfig,
+  inspectHubHealth,
+} from '../shared/hub-capability.js';
 
 const VERSION = 1;
 const DATA_DIR = process.env.OPENCHAMBER_AGENT_ROOMS_DIR?.trim()
@@ -61,7 +66,7 @@ const MAX_INQUIRY_QUESTIONS = 12;
 const MAX_INQUIRY_QUESTION_ID = 64;
 const INQUIRY_QUESTION_ID_RE = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
 const MAX_INQUIRY_QUESTION_PROMPT = 400;
-const MAX_INQUIRY_QUESTION_OPTIONS = 8;
+const MAX_INQUIRY_QUESTION_OPTIONS = 6;
 const MAX_INQUIRY_ANSWER_TEXT = 500;
 const INQUIRY_QUESTION_KINDS = ['choice', 'text', 'boolean'];
 const APPROVAL_KINDS = ['approval', 'inquiry', INQUIRY_GROUP_KIND];
@@ -1904,6 +1909,37 @@ async function appendApprovalMessage(room, approval, text) {
   await appendMessage(room.id, message);
 }
 
+async function assertHubSupportsInquiryGroup() {
+  const hubConfigFile = path.join(DATA_DIR, 'hub.json');
+  let raw;
+  try {
+    raw = JSON.parse(await fs.readFile(hubConfigFile, 'utf8'));
+  } catch (error) {
+    throw new HubCapabilityError(409, error?.code === 'ENOENT'
+      ? 'Cannot verify Hub support for inquiry-group: this shared room has no hub.json configuration.'
+      : 'Cannot verify Hub support for inquiry-group: hub.json could not be read.', 'hub_unconfigured');
+  }
+  const { origin } = inspectHubConfig(raw);
+  let status;
+  let text;
+  try {
+    const response = await fetch(`${origin}/health`, {
+      method: 'GET',
+      headers: { accept: 'application/json' },
+      redirect: 'error',
+      signal: AbortSignal.timeout(5_000),
+    });
+    status = response.status;
+    text = await response.text();
+  } catch (error) {
+    throw new HubCapabilityError(
+      502,
+      `Cannot verify Hub support for inquiry-group: the Hub at ${origin} did not answer /health (${error instanceof Error ? error.message : String(error)}).`,
+      'hub_unavailable',
+    );
+  }
+  inspectHubHealth(status, text, origin);
+}
 async function createApprovalFor(room, member, input) {
   const store = await readApprovalStore(room.id);
   if (store.approvals.length >= MAX_APPROVALS_PER_ROOM) {
@@ -1919,6 +1955,9 @@ async function createApprovalFor(room, member, input) {
   }
   const options = cleanApprovalOptions(input?.options, kind);
   const questions = kind === INQUIRY_GROUP_KIND ? cleanInquiryQuestions(input?.questions) : undefined;
+  if (kind === INQUIRY_GROUP_KIND && room.remote === true) {
+    await assertHubSupportsInquiryGroup();
+  }
   const now = Date.now();
   const approval = {
     id: newApprovalId(),
@@ -2877,7 +2916,7 @@ const tools = [
         title: { type: 'string', description: 'Short request title, 1-200 characters. Do not include secrets.' },
         body: { type: 'string', description: 'Optional Markdown body, up to 4,000 characters. Explain what is being decided. Never include secrets, passwords or tokens.' },
         options: { type: 'array', description: 'For an inquiry: up to 6 answer choices, each { "value": "...", "label": "..." }. Ignored for an approval. Not allowed for inquiry-group.', items: { type: 'object' } },
-        questions: { type: 'array', description: 'For kind "inquiry-group": 1-12 questions, each { "id": "...", "prompt": "...", "kind": "choice" | "text" | "boolean", "required": true|false, "allowNA": true|false, "options": [{ "value": "...", "label": "..." }] }. id must be a stable unique key (letters, digits, _ . -, up to 64 chars); options is required for choice (1-8 entries) and must be omitted for text and boolean. Only for inquiry-group.', items: { type: 'object' } },
+        questions: { type: 'array', description: 'For kind "inquiry-group": 1-12 questions, each { "id": "...", "prompt": "...", "kind": "choice" | "text" | "boolean", "required": true|false, "allowNA": true|false, "options": [{ "value": "...", "label": "..." }] }. id must be a stable unique key (letters, digits, _ . -, up to 64 chars); options is required for choice (1-6 entries) and must be omitted for text and boolean. Only for inquiry-group.', items: { type: 'object' } },
         expiresInMinutes: { type: 'number', description: 'Optional expiry, 10-10080 minutes. Defaults to 24h for an approval and 72h for an inquiry or inquiry-group.' },
       },
       required: ['room', 'kind', 'title'],
@@ -2986,7 +3025,7 @@ const tools = [
         return `${answer.questionId}=${typeof answer.value === 'boolean' ? (answer.value ? 'true' : 'false') : String(answer.value)}`;
       }).join('; ');
       const decision = approval.decision
-        ? `\nDecision: ${approval.decision.value}${approval.decision.message ? ` — ${approval.decision.message}` : ''} by ${approval.decision.by.kind === 'remote-admin' ? 'remote admin' : 'the user'} via ${approval.decision.source} at ${new Date(approval.decision.at).toLocaleString()} (decisionId ${approval.decision.decisionId}).`
+        ? `\nDecision: ${approval.decision.value}${approval.decision.message ? ` — ${approval.decision.message}` : ''} by ${approval.decision.by.kind === 'remote-admin' ? 'remote admin' : 'the user'} via ${approval.decision.source} at ${new Date(approval.decision.at).toLocaleString()} (decisionId ${approval.decision.decisionId}${approval.decision.expectedVersion !== undefined ? `, expectedVersion ${approval.decision.expectedVersion}` : ''}).`
           + (Array.isArray(approval.decision.answers) ? `\nAnswers: ${answerText(approval.decision.answers)}` : '')
         : '';
       const history = approval.events.slice(-50).map((event) => (

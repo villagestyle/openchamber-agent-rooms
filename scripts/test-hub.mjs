@@ -327,9 +327,10 @@ const main = async () => {
       assert.equal(answer.status, 200);
       assert.equal(answer.data.name, 'agent-rooms-hub');
       assert.equal(answer.data.protocolVersion, 1);
-      // The Hub and extension share the release version in 0.3.10.
+      // The Hub and extension share the release version in package.json.
       assert.equal(answer.data.version, PACKAGE_VERSION);
-      assert.equal(answer.data.version, '0.3.10');
+      assert.ok(Array.isArray(answer.data.capabilities), 'health advertises capabilities');
+      assert.ok(answer.data.capabilities.includes('inquiry-group'), 'health advertises inquiry-group');
     });
 
     await check('source IP allowlist uses the socket peer, not a forwarding header', async () => {
