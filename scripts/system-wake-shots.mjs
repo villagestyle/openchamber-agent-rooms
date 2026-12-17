@@ -9,7 +9,7 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { promises as fs } from 'node:fs';
+import { promises as fs, existsSync } from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -21,7 +21,27 @@ const SHOTS = path.join(ROOT, '.shots');
 const DATA_ROOT = path.join(os.tmpdir(), 'opencode', 'ar-020-system-wake-shots');
 const CHROME_PROFILE_PANEL = path.join(DATA_ROOT, 'chrome-panel');
 const CHROME_PROFILE_HUB = path.join(DATA_ROOT, 'chrome-hub');
-const CHROME = 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
+function findChrome() {
+  const programFiles = process.env.ProgramFiles;
+  const programFilesX86 = process.env['ProgramFiles(x86)'];
+  const localAppData = process.env.LOCALAPPDATA;
+  const candidates = [
+    process.env.CHROME_PATH,
+    programFiles ? path.join(programFiles, 'Google', 'Chrome', 'Application', 'chrome.exe') : null,
+    programFilesX86 ? path.join(programFilesX86, 'Google', 'Chrome', 'Application', 'chrome.exe') : null,
+    localAppData ? path.join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe') : null,
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  ].filter(Boolean);
+  return candidates.find((candidate) => existsSync(candidate)) || null;
+}
+const CHROME = findChrome();
+if (!CHROME) {
+  console.error('Chrome not found; set CHROME_PATH');
+  process.exit(1);
+}
 
 const PANEL_SERVICE_PORT = 39291;
 const HUB_SERVICE_PORT = 39293;

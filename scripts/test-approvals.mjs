@@ -145,7 +145,7 @@ const startMockHub = () => {
       };
       if (url.pathname === '/health' && req.method === 'GET') {
         send(200, state.groupCapability
-          ? { ok: true, name: 'agent-rooms-hub', version: '0.3.11', protocolVersion: 1, capabilities: ['inquiry-group'], now: Date.now() }
+          ? { ok: true, name: 'agent-rooms-hub', version: '0.3.12', protocolVersion: 1, capabilities: ['inquiry-group'], now: Date.now() }
           : { ok: true, name: 'agent-rooms-hub', version: '0.3.10', protocolVersion: 1, now: Date.now() });
         return;
       }

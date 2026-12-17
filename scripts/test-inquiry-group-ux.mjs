@@ -11,7 +11,7 @@
 // No production Hub, SSH, live session, live wake endpoint or live data is touched.
 //
 // Writes screenshots, JSON metrics, redacted logs and a receipt under
-// C:\Users\Administrator\work\ar-053-evidence (override with AR_EVIDENCE_DIR).
+// AR_EVIDENCE_DIR, defaulting to a temp directory when it is not set.
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
@@ -24,12 +24,30 @@ import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const FIXTURE_DIR = path.join(ROOT, 'scripts', 'fixtures', 'group-053-ui');
-const OUT = process.env.AR_EVIDENCE_DIR || 'C:\\Users\\Administrator\\work\\ar-053-evidence';
+const OUT = path.resolve(process.env.AR_EVIDENCE_DIR || path.join(os.tmpdir(), 'opencode', 'agent-rooms-inquiry-group-evidence'));
 const SHOTS = path.join(OUT, 'shots');
 const LOGS = path.join(OUT, 'logs');
 const METRICS = path.join(OUT, 'metrics');
 const TMP_ROOT = path.join(os.tmpdir(), 'opencode', `ar-053-group-evidence-${process.pid}`);
-const CHROME = process.env.CHROME_PATH || 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe';
+
+function findChrome() {
+  const programFiles = process.env.ProgramFiles;
+  const programFilesX86 = process.env['ProgramFiles(x86)'];
+  const localAppData = process.env.LOCALAPPDATA;
+  const candidates = [
+    process.env.CHROME_PATH,
+    programFiles ? path.join(programFiles, 'Google', 'Chrome', 'Application', 'chrome.exe') : null,
+    programFilesX86 ? path.join(programFilesX86, 'Google', 'Chrome', 'Application', 'chrome.exe') : null,
+    localAppData ? path.join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe') : null,
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+    '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  ].filter(Boolean);
+  return candidates.find((candidate) => existsSync(candidate)) || null;
+}
+
+const CHROME = findChrome();
 
 const ROOM_ID = 'r_group053fixture';
 const ROOM_NAME = '质询组验收 fixture';
@@ -852,7 +870,7 @@ await fs.mkdir(METRICS, { recursive: true });
 await fs.rm(TMP_ROOT, { recursive: true, force: true });
 await fs.mkdir(TMP_ROOT, { recursive: true });
 
-assert.ok(existsSync(CHROME), `Chrome not found at ${CHROME}`);
+assert.ok(CHROME && existsSync(CHROME), 'Chrome not found; set CHROME_PATH');
 for (const file of ['panel/index.html', 'panel/main.js', 'panel/main.css', 'service/main.js', 'hub/main.js', 'hub/public/index.html']) {
   assert.ok(existsSync(path.join(ROOT, file)), `built file missing: ${file}`);
 }
@@ -1360,7 +1378,7 @@ try {
   const registered = await (await fetch(`http://127.0.0.1:${hubPort}/v1/nodes/register`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ token: registrationToken, name: '053 evidence node', version: '0.3.11' }),
+    body: JSON.stringify({ token: registrationToken, name: '053 evidence node', version: '0.3.12' }),
   })).json();
   const hubNodeId = registered.nodeId;
   const hubNodeSecret = registered.nodeSecret;
