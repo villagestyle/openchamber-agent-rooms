@@ -22,12 +22,22 @@ export type {
   ApprovalOption,
   ApprovalStatus,
   ApprovalView,
+  InquiryAnswer,
+  InquiryAnswerState,
+  InquiryFieldError,
+  InquiryQuestion,
+  InquiryQuestionKind,
+  InquiryQuestionOption,
 } from './approval-protocol.ts';
 export {
+  collectInquiryAnswerErrors,
   isApprovalDecidePayload,
   isApprovalKind,
   isApprovalStatus,
   isApprovalView,
+  isInquiryQuestion,
+  isInquiryQuestions,
+  isValidInquiryAnswers,
 } from './approval-protocol.ts';
 
 export const REMOTE_PROTOCOL_VERSION = 1;

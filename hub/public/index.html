@@ -805,6 +805,32 @@
     min-height: 64px; resize: vertical;
   }
   .approval-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 13px; }
+  .ag-progress { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; margin: 10px 0 6px; }
+  .ag-question { border: 1px solid var(--line); border-radius: 11px; padding: 10px 11px; margin-top: 8px; background: var(--panel); min-width: 0; max-width: 100%; }
+  .ag-question-head { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; min-width: 0; }
+  .ag-num { flex: 0 0 auto; min-width: 20px; height: 20px; border-radius: 999px; background: var(--panel-2); color: var(--muted); font-size: 11px; font-weight: 700; line-height: 20px; text-align: center; font-variant-numeric: tabular-nums; }
+  .ag-prompt { flex: 1 1 auto; min-width: 0; font-weight: 700; font-size: 13.5px; line-height: 1.45; overflow-wrap: anywhere; }
+  .ag-flags { display: flex; flex-wrap: wrap; gap: 4px; flex: 0 0 auto; }
+  .ag-flag { border: 1px solid var(--line); border-radius: 999px; padding: 1px 6px; color: var(--muted); font-size: 11px; white-space: nowrap; }
+  .ag-flag.required { border-color: var(--warning); color: var(--warning); }
+  .ag-control { display: block; width: 100%; max-width: 100%; min-width: 0; box-sizing: border-box; margin-top: 7px; border: 1px solid var(--line); border-radius: 9px; background: var(--panel); color: var(--text); padding: 8px 10px; min-height: 42px; font: inherit; }
+  textarea.ag-control { min-height: 64px; resize: vertical; }
+  .ag-control[aria-invalid="true"] { border-color: var(--danger); }
+  .ag-bool { display: flex; flex-wrap: wrap; gap: 6px 8px; margin-top: 7px; }
+  .ag-bool label { display: inline-flex; align-items: center; gap: 5px; min-height: 40px; padding: 2px 10px; border: 1px solid var(--line); border-radius: 999px; font-size: 13px; }
+  .ag-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 7px; }
+  .ag-row select { flex: 1 1 140px; margin-top: 0; }
+  .ag-error { color: var(--danger); font-size: 12px; margin-top: 5px; overflow-wrap: anywhere; }
+  .ag-error:empty { display: none; }
+  .ag-readonly .ag-answer { font-size: 13px; margin-top: 6px; overflow-wrap: anywhere; white-space: pre-wrap; }
+  .ag-readonly .ag-answer[data-answer-state="skipped"],
+  .ag-readonly .ag-answer[data-answer-state="unanswered"] { color: var(--muted); }
+  .ag-bool { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 7px; }
+  .ag-bool label { display: inline-flex; align-items: center; gap: 6px; min-height: 42px; padding: 0 10px; border: 1px solid var(--line); border-radius: 9px; cursor: pointer; }
+  .ag-bool[aria-invalid="true"] { border: 1px solid var(--danger); border-radius: 10px; padding: 6px; }
+  select.ag-state { margin-top: 6px; }
+  .ag-error { color: var(--danger); font-size: 12px; margin-top: 5px; }
+  .ag-error:empty { display: none; }
   .approval-submit-status {
     margin-top: 11px; padding: 8px 11px; border-radius: 9px; font-size: 12.5px;
     background: var(--info-soft); color: var(--info); border: 1px solid transparent; overflow-wrap: anywhere;
@@ -1354,6 +1380,7 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
     approvalNote: '',
     approvalFreeAnswer: '',
     approvalFormKey: '',
+    approvalGroupDraft: null,
     approvalsReturn: null,
     pushSupported: false,
     pushEnabled: false,
@@ -1387,7 +1414,12 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
       signOut();
       throw new Error(data?.error || 'Sign in to the Hub.');
     }
-    if (!response.ok) throw new Error(data?.error || ('The Hub answered ' + response.status + '.'));
+    if (!response.ok) {
+      const error = new Error(data?.error || ('The Hub answered ' + response.status + '.'));
+      error.status = response.status;
+      error.body = data;
+      throw error;
+    }
     return data;
   };
 
@@ -2548,6 +2580,286 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
     cancelled: '已取消',
   }[status] || status);
 
+  const AG_NA_LABEL = '不适用（N/A）';
+
+  const groupDraftFor = (approval) => {
+    const key = approval.nodeId + '/' + approval.roomId + '/' + approval.id + '/v' + approval.version;
+    if (!state.approvalGroupDraft || state.approvalGroupDraft.key !== key) {
+      state.approvalGroupDraft = { key, answers: {}, errors: {}, decisionId: '', payloadKey: '' };
+    }
+    return state.approvalGroupDraft;
+  };
+
+  const groupAnswerLabel = (question, answer) => {
+    if (!answer) return '未回答';
+    if (answer.state === 'na') return AG_NA_LABEL;
+    if (answer.state === 'skipped') return '已跳过';
+    if (question.kind === 'boolean') {
+      if (answer.value === true) return '是';
+      if (answer.value === false) return '否';
+      return '未回答';
+    }
+    if (question.kind === 'choice') {
+      const option = (question.options || []).find((entry) => entry.value === answer.value);
+      return option ? option.label : String(answer.value == null ? '' : answer.value);
+    }
+    return String(answer.value == null ? '' : answer.value);
+  };
+
+  const groupProgressText = (approval) => {
+    const questions = approval.questions || [];
+    if (approval.status === 'pending') {
+      const draft = groupDraftFor(approval);
+      const filled = questions.filter((question) => draft.answers[question.id]).length;
+      return '已填 ' + filled + '/' + questions.length + (filled === questions.length ? ' · 已全部填写' : '');
+    }
+    const answers = (approval.decision && approval.decision.answers) || approval.answers || [];
+    const answered = answers.filter((entry) => entry.state === 'value').length;
+    const na = answers.filter((entry) => entry.state === 'na').length;
+    const skipped = answers.filter((entry) => entry.state === 'skipped').length;
+    return '已回答 ' + answered + '/' + questions.length +
+      (na ? ' · ' + na + ' N/A' : '') + (skipped ? ' · ' + skipped + ' 跳过' : '');
+  };
+
+  const groupQuestionHtml = (approval, question, index, draft) => {
+    const controlId = 'ag-q-' + index + '-' + approval.id;
+    const errorId = controlId + '-error';
+    const current = draft.answers[question.id];
+    const error = draft.errors[question.id] || '';
+    const invalid = error ? ' aria-invalid="true"' : '';
+    const describedBy = ' aria-describedby="' + esc(errorId) + '"';
+    const flags = [
+      '<span class="ag-flag' + (question.required ? ' required' : '') + '">' +
+      (question.required ? '必答' : '选答') + '</span>',
+    ];
+    if (question.allowNA) flags.push('<span class="ag-flag">可 N/A</span>');
+    if (!question.required) flags.push('<span class="ag-flag">可跳过</span>');
+
+    let control = '';
+    if (question.kind === 'choice') {
+      const items = ['<option value="">请选择…</option>'];
+      (question.options || []).forEach((option, optionIndex) => {
+        items.push('<option value="v:' + optionIndex + '"' +
+          (current && current.state === 'value' && current.value === option.value ? ' selected' : '') +
+          '>' + esc(option.label) + '</option>');
+      });
+      if (question.allowNA) {
+        items.push('<option value="__na"' + (current && current.state === 'na' ? ' selected' : '') + '>' + AG_NA_LABEL + '</option>');
+      }
+      if (!question.required) {
+        items.push('<option value="__skipped"' + (current && current.state === 'skipped' ? ' selected' : '') + '>跳过此题</option>');
+      }
+      control = '<select class="ag-control" id="' + controlId + '" data-ag-question="' + esc(question.id) +
+        '" data-ag-kind="choice"' + invalid + describedBy + '>' + items.join('') + '</select>';
+    } else if (question.kind === 'boolean') {
+      const name = 'ag-bool-' + index + '-' + approval.id;
+      const choices = [['__true', '是'], ['__false', '否']];
+      if (question.allowNA) choices.push(['__na', AG_NA_LABEL]);
+      if (!question.required) choices.push(['__skipped', '跳过此题']);
+      let selected = '';
+      if (current && current.state === 'na') selected = '__na';
+      else if (current && current.state === 'skipped') selected = '__skipped';
+      else if (current && current.state === 'value') selected = current.value === true ? '__true' : current.value === false ? '__false' : '';
+      control = '<div class="ag-bool" id="' + controlId + '" role="radiogroup" data-ag-question="' + esc(question.id) +
+        '" data-ag-kind="boolean"' + invalid + describedBy + '>' +
+        choices.map((entry) =>
+          '<label><input type="radio" name="' + name + '" value="' + entry[0] + '"' +
+          (selected === entry[0] ? ' checked' : '') + '><span>' + entry[1] + '</span></label>').join('') +
+        '</div>';
+    } else {
+      const disabled = current && (current.state === 'na' || current.state === 'skipped');
+      const value = current && current.state === 'value' && typeof current.value === 'string' ? current.value : '';
+      const states = ['<option value="value">作答</option>'];
+      if (question.allowNA) {
+        states.push('<option value="na"' + (current && current.state === 'na' ? ' selected' : '') + '>' + AG_NA_LABEL + '</option>');
+      }
+      if (!question.required) {
+        states.push('<option value="skipped"' + (current && current.state === 'skipped' ? ' selected' : '') + '>跳过此题</option>');
+      }
+      const stateSelect = (question.allowNA || !question.required)
+        ? '<select class="ag-control ag-state" data-ag-state="' + esc(question.id) + '" aria-label="' +
+          esc(question.prompt) + ' 的状态">' + states.join('') + '</select>'
+        : '';
+      control = '<textarea class="ag-control" id="' + controlId + '" rows="3" maxlength="500" data-ag-question="' +
+        esc(question.id) + '" data-ag-kind="text"' + invalid + describedBy + (disabled ? ' disabled' : '') +
+        ' placeholder="输入回答（不超过 500 字）">' + esc(value) + '</textarea>' + stateSelect;
+    }
+
+    return '<div class="ag-question" data-question-id="' + esc(question.id) + '" data-question-kind="' + esc(question.kind) + '">' +
+      '<div class="ag-question-head"><span class="ag-num">' + (index + 1) + '</span>' +
+      '<span class="ag-prompt">' + esc(question.prompt) + '</span>' +
+      '<span class="ag-flags">' + flags.join('') + '</span></div>' +
+      control +
+      '<div class="ag-error" id="' + errorId + '" data-error-for="' + esc(question.id) + '" role="alert">' + esc(error) + '</div>' +
+      '</div>';
+  };
+
+  const groupFormHtml = (approval) => {
+    const questions = approval.questions || [];
+    const draft = groupDraftFor(approval);
+    return '<div class="ag-progress" data-ag-progress="true">' + esc(groupProgressText(approval)) + '</div>' +
+      questions.map((question, index) => groupQuestionHtml(approval, question, index, draft)).join('');
+  };
+
+  const groupAnswersHtml = (approval) => {
+    const questions = approval.questions || [];
+    const answers = (approval.decision && approval.decision.answers) || approval.answers || [];
+    const byId = new Map(answers.map((entry) => [entry.questionId, entry]));
+    return '<div class="ag-progress" data-ag-progress="true">' + esc(groupProgressText(approval)) + '</div>' +
+      questions.map((question, index) => {
+        const answer = byId.get(question.id);
+        return '<div class="ag-question ag-readonly" data-question-id="' + esc(question.id) + '">' +
+          '<div class="ag-question-head"><span class="ag-num">' + (index + 1) + '</span>' +
+          '<span class="ag-prompt">' + esc(question.prompt) + '</span></div>' +
+          '<div class="ag-answer" data-answer-state="' + esc(answer ? answer.state : 'unanswered') + '">' +
+          esc(groupAnswerLabel(question, answer)) + '</div></div>';
+      }).join('');
+  };
+
+  const collectGroupAnswers = (approval) => {
+    const draft = groupDraftFor(approval);
+    const answers = [];
+    const errors = {};
+    (approval.questions || []).forEach((question) => {
+      const answer = draft.answers[question.id];
+      if (!answer) {
+        errors[question.id] = question.required ? '必答题，请作答。' : '请作答，或选择「跳过此题」。';
+        return;
+      }
+      if (answer.state === 'na') {
+        if (!question.allowNA) errors[question.id] = '此题不允许 N/A。';
+        else answers.push({ questionId: question.id, state: 'na' });
+        return;
+      }
+      if (answer.state === 'skipped') {
+        if (question.required) errors[question.id] = '必答题不能跳过。';
+        else answers.push({ questionId: question.id, state: 'skipped' });
+        return;
+      }
+      if (question.kind === 'boolean') {
+        if (typeof answer.value !== 'boolean') errors[question.id] = '请选择「是」或「否」。';
+        else answers.push({ questionId: question.id, state: 'value', value: answer.value });
+        return;
+      }
+      if (question.kind === 'choice') {
+        const option = (question.options || []).find((entry) => entry.value === answer.value);
+        if (!option) errors[question.id] = '请选择一个选项。';
+        else answers.push({ questionId: question.id, state: 'value', value: option.value });
+        return;
+      }
+      const text = typeof answer.value === 'string' ? answer.value.trim() : '';
+      if (!text) errors[question.id] = '请输入回答，或选择「跳过此题」。';
+      else if (text.length > 500) errors[question.id] = '回答最多 500 字（当前 ' + text.length + ' 字）。';
+      else answers.push({ questionId: question.id, state: 'value', value: text });
+    });
+    draft.errors = errors;
+    return { answers, errors };
+  };
+
+  const applyGroupServerErrors = (error) => {
+    const draft = state.approvalGroupDraft;
+    if (!draft) return;
+    const body = error && error.body ? error.body : null;
+    const strip = (message) => String(message || '').replace(/^Question\s+"[^"]*":\s*/i, '');
+    if (body && Array.isArray(body.errors)) {
+      body.errors.forEach((entry) => {
+        if (!entry || typeof entry.questionId !== 'string' || !entry.questionId) return;
+        if (typeof entry.message === 'string' && entry.message) {
+          draft.errors[entry.questionId] = strip(entry.message);
+        }
+      });
+    }
+    if (body && typeof body.questionId === 'string' && body.questionId && !draft.errors[body.questionId]) {
+      draft.errors[body.questionId] = strip(error.message);
+    }
+  };
+
+  const bindGroupForm = (approval) => {
+    const panel = $('#approval-detail-panel');
+    if (!panel) return;
+    const draft = groupDraftFor(approval);
+    const questionById = new Map((approval.questions || []).map((question) => [question.id, question]));
+
+    const sync = (questionId) => {
+      const error = draft.errors[questionId] || '';
+      const errorEl = panel.querySelector('[data-error-for="' + questionId + '"]');
+      if (errorEl) errorEl.textContent = error;
+      const control = panel.querySelector('[data-ag-question="' + questionId + '"]');
+      if (control) {
+        if (error) control.setAttribute('aria-invalid', 'true');
+        else control.removeAttribute('aria-invalid');
+      }
+      const progress = panel.querySelector('[data-ag-progress="true"]');
+      if (progress) progress.textContent = groupProgressText(approval);
+    };
+
+    panel.querySelectorAll('[data-ag-question]').forEach((control) => {
+      const questionId = control.dataset.agQuestion;
+      const question = questionById.get(questionId);
+      if (!question) return;
+      const kind = control.dataset.agKind;
+      if (kind === 'choice') {
+        control.addEventListener('change', () => {
+          const raw = control.value;
+          if (!raw) delete draft.answers[questionId];
+          else if (raw === '__na') draft.answers[questionId] = { state: 'na' };
+          else if (raw === '__skipped') draft.answers[questionId] = { state: 'skipped' };
+          else {
+            const option = (question.options || [])[Number(raw.slice(2))];
+            if (option) draft.answers[questionId] = { state: 'value', value: option.value };
+            else delete draft.answers[questionId];
+          }
+          delete draft.errors[questionId];
+          sync(questionId);
+        });
+        return;
+      }
+      if (kind === 'boolean') {
+        control.querySelectorAll('input[type="radio"]').forEach((radio) => {
+          radio.addEventListener('change', () => {
+            if (!radio.checked) return;
+            const raw = radio.value;
+            if (raw === '__na') draft.answers[questionId] = { state: 'na' };
+            else if (raw === '__skipped') draft.answers[questionId] = { state: 'skipped' };
+            else draft.answers[questionId] = { state: 'value', value: raw === '__true' };
+            delete draft.errors[questionId];
+            sync(questionId);
+          });
+        });
+        return;
+      }
+      control.addEventListener('input', () => {
+        const current = draft.answers[questionId];
+        if (current && current.state !== 'value') return;
+        draft.answers[questionId] = { state: 'value', value: control.value };
+        delete draft.errors[questionId];
+        sync(questionId);
+      });
+      const stateSelect = panel.querySelector('[data-ag-state="' + questionId + '"]');
+      if (stateSelect) {
+        stateSelect.addEventListener('change', () => {
+          const raw = stateSelect.value;
+          if (raw === 'na') {
+            draft.answers[questionId] = { state: 'na' };
+            control.disabled = true;
+          } else if (raw === 'skipped') {
+            draft.answers[questionId] = { state: 'skipped' };
+            control.disabled = true;
+          } else {
+            draft.answers[questionId] = { state: 'value', value: control.value };
+            control.disabled = false;
+            control.focus();
+          }
+          delete draft.errors[questionId];
+          sync(questionId);
+        });
+      }
+    });
+
+    const submit = $('#ag-submit');
+    if (submit) submit.addEventListener('click', () => { void submitGroupDecision(); });
+  };
+
   const approvalValueLabel = (approval, value) => {
     if (value === 'approve') return '批准';
     if (value === 'deny') return '驳回';
@@ -2618,12 +2930,14 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
     }
     const pending = approval.status === 'pending';
     const busy = state.approvalBusy;
+    const isGroup = approval.kind === 'inquiry-group';
     const formKey = approval.nodeId + '/' + approval.roomId + '/' + approval.id;
     if (state.approvalFormKey !== formKey) {
       state.approvalFormKey = formKey;
       state.approvalChoice = '';
       state.approvalNote = '';
       state.approvalFreeAnswer = '';
+      state.approvalGroupDraft = null;
     } else if (pending) {
       const noteEl = $('#approval-note');
       if (noteEl) state.approvalNote = noteEl.value;
@@ -2648,7 +2962,15 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
         '</div>';
     }
     let formHtml = '';
-    if (pending) {
+    if (isGroup) {
+      const groupNote = '<label class="approval-field">备注（可选）<textarea id="approval-note" maxlength="2000" placeholder="补充说明（可选，随整组回答一起记录）">' +
+        esc(state.approvalNote) + '</textarea></label>';
+      formHtml = pending
+        ? groupFormHtml(approval) + groupNote +
+          '<div class="approval-actions"><button class="primary" id="ag-submit" type="button"' +
+          (busy ? ' disabled' : '') + '>提交整组回答</button></div>'
+        : groupAnswersHtml(approval);
+    } else if (pending) {
       const note = '<label class="approval-field">备注（可选）<textarea id="approval-note" maxlength="2000" placeholder="给发起者的说明">' +
         esc(state.approvalNote) + '</textarea></label>';
       if (approval.kind === 'approval') {
@@ -2711,6 +3033,7 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
       if (!value) { toast('请选择一个选项或输入回答。', 'error'); return; }
       void submitApprovalDecision(value);
     });
+    if (isGroup && pending) bindGroupForm(approval);
   };
 
   const openApprovals = async (scope = null, updateHash = true) => {

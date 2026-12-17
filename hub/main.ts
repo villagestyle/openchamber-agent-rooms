@@ -16,12 +16,15 @@ import { DatabaseSync } from 'node:sqlite';
 import { addressAllowed, allowsEntireAddressFamily, hubUrl, isLoopbackAddress, parseAddressRanges } from '../shared/vpn.ts';
 import { createBrowserAuth } from './security.ts';
 import {
+  INQUIRY_GROUP_KIND,
+  collectInquiryAnswerErrors,
   isApprovalDecidePayload,
   isApprovalStatus,
   isApprovalView,
   type ApprovalDecidePayload,
   type ApprovalUpsertEvent,
   type ApprovalView,
+  type InquiryAnswer,
 } from '../shared/approval-protocol.ts';
 import {
   loadOrCreateVapidKeys,
@@ -427,9 +430,11 @@ type HubSyncEvent = SyncEvent | ApprovalUpsertEvent;
 
 class HttpError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  details?: Record<string, unknown>;
+  constructor(status: number, message: string, details?: Record<string, unknown>) {
     super(message);
     this.status = status;
+    if (details) this.details = details;
   }
 }
 
@@ -1396,6 +1401,28 @@ function listApprovals(url: URL, scope?: { nodeId: string; roomId: string }) {
   return { approvals: rows.map(publicApproval), pendingCount: pendingCount.n };
 }
 
+function hubInquiryAnswers(approval: ApprovalView, raw: unknown): InquiryAnswer[] {
+  const questions = approval.questions ?? [];
+  const errors = collectInquiryAnswerErrors(questions, raw);
+  if (errors.length) {
+    const first = errors[0]!;
+    throw new HttpError(
+      400,
+      first.questionId ? `Question "${first.questionId}": ${first.message}` : first.message,
+      { questionId: first.questionId, errors },
+    );
+  }
+  const byId = new Map((raw as InquiryAnswer[]).map((answer) => [answer.questionId, answer]));
+  return questions.map((question) => {
+    const answer = byId.get(question.id)!;
+    if (answer.state !== 'value') return { questionId: question.id, state: answer.state };
+    if (typeof answer.value === 'string') {
+      return { questionId: question.id, state: 'value', value: answer.value.trim() };
+    }
+    return { questionId: question.id, state: 'value', value: Boolean(answer.value) };
+  });
+}
+
 function decideApproval(nodeId: string, roomId: string, approvalId: string, req: http.IncomingMessage, body: string) {
   const room = getRoom(nodeId, roomId);
   if (room.sync_enabled !== 1) throw new HttpError(403, 'Room sync was disabled. The stored copy is read-only.');
@@ -1405,6 +1432,7 @@ function decideApproval(nodeId: string, roomId: string, approvalId: string, req:
   if (!isApprovalDecidePayload({
     approvalId,
     value: input.value,
+    ...(input.answers !== undefined ? { answers: input.answers } : {}),
     message: input.message,
     decisionId: input.decisionId,
     expectedVersion: input.expectedVersion,
@@ -1413,7 +1441,14 @@ function decideApproval(nodeId: string, roomId: string, approvalId: string, req:
     throw new HttpError(400, 'The decision payload is invalid.');
   }
   const decisionId = input.decisionId as string;
-  const value = input.value as string;
+  const isGroup = approval.kind === INQUIRY_GROUP_KIND;
+  if (!isGroup && input.answers !== undefined) {
+    throw new HttpError(400, 'answers is only valid for an inquiry-group decision.');
+  }
+  const answers = isGroup ? hubInquiryAnswers(approval, input.answers) : undefined;
+  // A group keeps its payload value empty; the node derives the readable
+  // summary from the accepted answer set. Legacy kinds keep their value.
+  const value = isGroup ? '' : input.value as string;
   const message = typeof input.message === 'string' ? input.message.trim() : '';
   const expectedVersion = typeof input.expectedVersion === 'number' ? input.expectedVersion : undefined;
   const idempotencyKey = `approval.decide:${decisionId}`;
@@ -1422,22 +1457,28 @@ function decideApproval(nodeId: string, roomId: string, approvalId: string, req:
   if (existing) {
     let previous: Record<string, unknown> = {};
     try { previous = JSON.parse(existing.payload_json) as Record<string, unknown>; } catch { /* keep empty */ }
-    if (previous.approvalId !== approvalId || previous.value !== value) {
-      throw new HttpError(409, 'This decision id was already used for another approval or value.');
+    if (previous.approvalId !== approvalId || previous.value !== value
+      || JSON.stringify(previous.answers ?? null) !== JSON.stringify(answers ?? null)) {
+      throw new HttpError(409, 'This decision id was already used for another approval, value or answer set.');
     }
     return { command: publicCommand(existing), approval: publicApproval(row) };
   }
   if (approval.status !== 'pending') {
     throw new HttpError(409, `The approval is already ${approval.status}.`);
   }
+  if (isGroup && expectedVersion === undefined) {
+    throw new HttpError(400, 'expectedVersion is required for an inquiry-group decision.');
+  }
   if (expectedVersion !== undefined && expectedVersion !== approval.version) {
     throw new HttpError(409, 'The approval changed. Refresh before deciding.');
   }
-  if (approval.kind === 'approval' && value !== 'approve' && value !== 'deny') {
-    throw new HttpError(400, 'An approval value must be approve or deny.');
-  }
-  if (approval.kind === 'inquiry' && !value.trim()) {
-    throw new HttpError(400, 'An inquiry needs an answer.');
+  if (!isGroup) {
+    if (approval.kind === 'approval' && value !== 'approve' && value !== 'deny') {
+      throw new HttpError(400, 'An approval value must be approve or deny.');
+    }
+    if (approval.kind === 'inquiry' && !value.trim()) {
+      throw new HttpError(400, 'An inquiry needs an answer.');
+    }
   }
   const sourceIp = typeof req.socket.remoteAddress === 'string'
     ? req.socket.remoteAddress.replace(/^::ffff:/, '')
@@ -1445,6 +1486,7 @@ function decideApproval(nodeId: string, roomId: string, approvalId: string, req:
   const payload: ApprovalDecidePayload = {
     approvalId,
     value,
+    ...(answers ? { answers } : {}),
     decisionId,
     ...(message ? { message } : {}),
     ...(expectedVersion !== undefined ? { expectedVersion } : {}),
@@ -1818,7 +1860,10 @@ const handleRequest = (req: http.IncomingMessage, res: http.ServerResponse): voi
     const status = error instanceof HttpError ? error.status : 500;
     const message = error instanceof Error ? error.message : String(error);
     if (status >= 500) console.warn('Agent Rooms Hub: request failed:', error);
-    json(res, status, { error: message });
+    json(res, status, {
+      error: message,
+      ...(error instanceof HttpError && error.details ? error.details : {}),
+    });
   });
 };
 const server = origin.startsWith('https:')

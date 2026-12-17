@@ -118,14 +118,26 @@ type TicketSummary = {
   lastEvent: TicketEvent | null;
 };
 type Ticket = TicketSummary & { description: string; events: TicketEvent[] };
-type ApprovalKind = 'approval' | 'inquiry';
+type ApprovalKind = 'approval' | 'inquiry' | 'inquiry-group';
 type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'answered' | 'expired' | 'cancelled';
 type ApprovalOption = { value: string; label: string };
+type InquiryQuestionKind = 'choice' | 'text' | 'boolean';
+type InquiryQuestion = {
+  id: string;
+  prompt: string;
+  kind: InquiryQuestionKind;
+  required: boolean;
+  allowNA: boolean;
+  options: ApprovalOption[];
+};
+type InquiryAnswerState = 'value' | 'na' | 'skipped';
+type InquiryAnswer = { questionId: string; state: InquiryAnswerState; value?: string | boolean };
 type ApprovalRequester = { sessionId?: string; handle: string };
 type ApprovalDecision = {
   by: { kind: 'user' | 'remote-admin'; handle: 'you' };
   at: number;
   value: string;
+  answers?: InquiryAnswer[];
   message?: string;
   source: 'panel' | 'hub';
   ip?: string;
@@ -140,6 +152,8 @@ type ApprovalSummary = {
   status: ApprovalStatus;
   title: string;
   options: ApprovalOption[];
+  questions?: InquiryQuestion[];
+  answers?: InquiryAnswer[];
   requestedBy: ApprovalRequester;
   assignee: { sessionId: null; handle: 'you' };
   decision?: ApprovalDecision;
@@ -544,6 +558,7 @@ const APPROVAL_STATUS_LABEL: Record<ApprovalStatus, string> = {
 const APPROVAL_KIND_LABEL: Record<ApprovalKind, string> = {
   approval: '审批',
   inquiry: '质询',
+  'inquiry-group': '质询组',
 };
 
 let state: StateAnswer | null = null;
@@ -603,6 +618,17 @@ let approvalTrigger: HTMLElement | null = null;
 let approvalClockTimer: number | null = null;
 let localMentionUi: MentionAutocompleteUi | null = null;
 let remoteMentionUi: MentionAutocompleteUi | null = null;
+
+// Draft for an inquiry group. It is keyed by approval id so a conflict or a
+// network error re-render keeps every answer the user already filled in.
+type GroupDraftAnswer = { state: InquiryAnswerState; value?: string | boolean };
+type GroupDraft = {
+  approvalId: string;
+  answers: Record<string, GroupDraftAnswer>;
+  errors: Record<string, string>;
+  lastDecision?: { decisionId: string; version: number; payloadKey: string };
+};
+let groupDraft: GroupDraft | null = null;
 
 // Remote Hub state is separate from the local room state on purpose: switching
 // modes never overwrites selectedId, and a remote room is keyed by
@@ -2385,10 +2411,25 @@ async function service<T>(
     const message = parsed && typeof parsed === 'object' && 'error' in parsed
       ? String((parsed as { error: unknown }).error)
       : `The rooms service answered ${answer.status}.`;
-    const error = new Error(message) as Error & { status?: number; code?: string };
+    const error = new Error(message) as Error & {
+      status?: number;
+      code?: string;
+      questionId?: string;
+      errors?: unknown;
+      approval?: unknown;
+    };
     error.status = answer.status;
     if (parsed && typeof parsed === 'object' && 'code' in parsed) {
       error.code = String((parsed as { code: unknown }).code);
+    }
+    if (parsed && typeof parsed === 'object' && 'questionId' in parsed && typeof (parsed as { questionId?: unknown }).questionId === 'string') {
+      error.questionId = String((parsed as { questionId: unknown }).questionId);
+    }
+    if (parsed && typeof parsed === 'object' && 'errors' in parsed) {
+      error.errors = (parsed as { errors: unknown }).errors;
+    }
+    if (parsed && typeof parsed === 'object' && 'approval' in parsed) {
+      error.approval = (parsed as { approval: unknown }).approval;
     }
     throw error;
   }
@@ -3725,6 +3766,7 @@ function approvalEventNode(message: RoomMessage): HTMLElement | null {
   card.className = 'feed-event-card';
   card.dataset.topic = 'approval';
   card.dataset.approvalId = message.approvalId;
+  card.dataset.approvalKind = kind;
 
   const head = document.createElement('div');
   head.className = 'event-head';
@@ -3749,9 +3791,10 @@ function approvalEventNode(message: RoomMessage): HTMLElement | null {
     const meta = document.createElement('div');
     meta.className = 'approval-card-meta';
     const at = approval.decision?.at ?? approval.updatedAt;
+    const progress = approval.kind === 'inquiry-group' ? `${groupProgressLabel(approval)} · ` : '';
     meta.textContent = approval.decision
-      ? `${formatWhen(at)} · ${approval.decision.source === 'hub' ? '来自 Hub' : '来自面板'}`
-      : formatWhen(at);
+      ? `${progress}${formatWhen(at)} · ${approval.decision.source === 'hub' ? '来自 Hub' : '来自面板'}`
+      : `${progress}${formatWhen(at)}`;
     card.append(meta);
   }
 
@@ -4219,7 +4262,7 @@ function approvalRow(approval: ApprovalSummary): HTMLButtonElement {
     ?? approval.roomId;
   const place = remote.nodeName ? `${remote.nodeName} · #${room}` : `#${room}`;
   sub.append(document.createTextNode(
-    `${APPROVAL_KIND_LABEL[approval.kind]} · ${place} · ${approvalRequesterLabel(approval)} · `,
+    `${APPROVAL_KIND_LABEL[approval.kind]}${approval.kind === 'inquiry-group' ? ` · ${groupProgressLabel(approval)}` : ''} · ${place} · ${approvalRequesterLabel(approval)} · `,
   ));
   if (approval.status === 'pending') {
     sub.append(approvalClockNode(approval.expiresAt));
@@ -4320,6 +4363,7 @@ function closeApprovals(): void {
   approvalDetailToken += 1;
   approvalSaving = false;
   approvalDetail = null;
+  groupDraft = null;
   approvalCancelArmed = false;
   approvalsOverlayEl.classList.add('hidden');
   stopApprovalClock();
@@ -4331,6 +4375,7 @@ function closeApprovals(): void {
 function showApprovalInbox(): void {
   approvalDetailToken += 1;
   approvalDetail = null;
+  groupDraft = null;
   approvalCancelArmed = false;
   approvalDetailEl.classList.add('hidden');
   approvalsInboxEl.classList.remove('hidden');
@@ -4379,6 +4424,301 @@ function renderApprovalBody(container: HTMLElement, text: string): void {
   applyEventNoteCollapse(container);
 }
 
+function ensureGroupDraft(approval: Approval): GroupDraft {
+  if (!groupDraft || groupDraft.approvalId !== approval.id) {
+    groupDraft = { approvalId: approval.id, answers: {}, errors: {} };
+  }
+  return groupDraft;
+}
+
+function groupAnswerLabel(question: InquiryQuestion, answer: InquiryAnswer | undefined): string {
+  if (!answer) return '未回答';
+  if (answer.state === 'na') return '不适用（N/A）';
+  if (answer.state === 'skipped') return '已跳过';
+  if (question.kind === 'boolean') return answer.value === true ? '是' : answer.value === false ? '否' : '未回答';
+  if (question.kind === 'choice') {
+    const option = question.options.find((entry) => entry.value === answer.value);
+    return option ? option.label : String(answer.value ?? '');
+  }
+  return typeof answer.value === 'string' ? answer.value : '';
+}
+
+function groupProgressLabel(approval: ApprovalSummary): string {
+  const questions = approval.questions ?? [];
+  if (approval.status === 'pending') return `${questions.length} 题`;
+  const answers = approval.decision?.answers ?? approval.answers ?? [];
+  const answered = answers.filter((answer) => answer.state === 'value').length;
+  const na = answers.filter((answer) => answer.state === 'na').length;
+  const skipped = answers.filter((answer) => answer.state === 'skipped').length;
+  const extras = [na ? `${na} N/A` : '', skipped ? `${skipped} 跳过` : ''].filter(Boolean).join(' · ');
+  return `已回答 ${answered}/${questions.length}${extras ? ` · ${extras}` : ''}`;
+}
+
+function groupFormProgress(approval: Approval, draft: GroupDraft): string {
+  const questions = approval.questions ?? [];
+  const filled = questions.filter((question) => draft.answers[question.id]).length;
+  const remaining = questions.length - filled;
+  return `进度 ${filled}/${questions.length}${remaining ? ` · 还有 ${remaining} 题未填` : ' · 已全部填写'}`;
+}
+
+function renderGroupForm(approval: Approval): HTMLElement {
+  const questions = approval.questions ?? [];
+  const draft = ensureGroupDraft(approval);
+  const form = document.createElement('div');
+  form.className = 'approval-group';
+  const progress = document.createElement('div');
+  progress.className = 'approval-group-progress';
+  progress.dataset.groupProgress = 'true';
+  progress.textContent = groupFormProgress(approval, draft);
+  form.append(progress);
+
+  questions.forEach((question, index) => {
+    const field = document.createElement('div');
+    field.className = 'approval-question';
+    field.dataset.questionId = question.id;
+    field.dataset.questionKind = question.kind;
+    field.dataset.required = String(question.required);
+    field.dataset.allowNa = String(question.allowNA);
+
+    const head = document.createElement('div');
+    head.className = 'approval-question-head';
+    const num = document.createElement('span');
+    num.className = 'approval-question-num';
+    num.textContent = String(index + 1);
+    const prompt = document.createElement('span');
+    prompt.className = 'approval-question-prompt';
+    prompt.textContent = question.prompt;
+    head.append(num, prompt);
+
+    const flags = document.createElement('div');
+    flags.className = 'approval-question-flags';
+    const requiredFlag = document.createElement('span');
+    requiredFlag.className = 'approval-flag';
+    requiredFlag.dataset.flag = question.required ? 'required' : 'optional';
+    requiredFlag.textContent = question.required ? '必答' : '选答';
+    flags.append(requiredFlag);
+    if (question.allowNA) {
+      const naFlag = document.createElement('span');
+      naFlag.className = 'approval-flag';
+      naFlag.dataset.flag = 'na';
+      naFlag.textContent = '可 N/A';
+      flags.append(naFlag);
+    }
+    if (!question.required) {
+      const skipFlag = document.createElement('span');
+      skipFlag.className = 'approval-flag';
+      skipFlag.dataset.flag = 'skippable';
+      skipFlag.textContent = '可跳过';
+      flags.append(skipFlag);
+    }
+    head.append(flags);
+
+    const controlId = `approval-q-${index}-${approval.id}`;
+    const errorId = `${controlId}-error`;
+    const current = draft.answers[question.id];
+    const errorEl = document.createElement('div');
+    errorEl.className = 'approval-question-error';
+    errorEl.id = errorId;
+    errorEl.setAttribute('role', 'alert');
+    if (draft.errors[question.id]) errorEl.textContent = draft.errors[question.id];
+    const setAnswer = (answer: GroupDraftAnswer | undefined): void => {
+      if (answer) draft.answers[question.id] = answer;
+      else delete draft.answers[question.id];
+      delete draft.errors[question.id];
+      errorEl.textContent = '';
+      field.querySelectorAll('[aria-invalid="true"]').forEach((node) => node.removeAttribute('aria-invalid'));
+      progress.textContent = groupFormProgress(approval, draft);
+    };
+
+    if (question.kind === 'choice') {
+      const select = document.createElement('select');
+      select.className = 'search approval-question-select';
+      select.id = controlId;
+      select.setAttribute('aria-label', question.prompt);
+      select.setAttribute('aria-describedby', errorId);
+      const placeholder = document.createElement('option');
+      placeholder.value = '';
+      placeholder.textContent = '请选择…';
+      select.append(placeholder);
+      question.options.forEach((option, optionIndex) => {
+        const node = document.createElement('option');
+        node.value = `v:${optionIndex}`;
+        node.textContent = option.label;
+        select.append(node);
+      });
+      if (question.allowNA) {
+        const node = document.createElement('option');
+        node.value = '__na';
+        node.textContent = '不适用（N/A）';
+        select.append(node);
+      }
+      if (!question.required) {
+        const node = document.createElement('option');
+        node.value = '__skipped';
+        node.textContent = '跳过此题';
+        select.append(node);
+      }
+      if (current?.state === 'na') select.value = '__na';
+      else if (current?.state === 'skipped') select.value = '__skipped';
+      else if (current?.state === 'value') {
+        const optionIndex = question.options.findIndex((option) => option.value === current.value);
+        if (optionIndex >= 0) select.value = `v:${optionIndex}`;
+      }
+      if (draft.errors[question.id]) select.setAttribute('aria-invalid', 'true');
+      select.addEventListener('change', () => {
+        if (!select.value) setAnswer(undefined);
+        else if (select.value === '__na') setAnswer({ state: 'na' });
+        else if (select.value === '__skipped') setAnswer({ state: 'skipped' });
+        else {
+          const option = question.options[Number(select.value.slice(2))];
+          setAnswer(option ? { state: 'value', value: option.value } : undefined);
+        }
+      });
+      field.append(head, select, errorEl);
+      form.append(field);
+      return;
+    }
+
+    if (question.kind === 'boolean') {
+      const group = document.createElement('div');
+      group.className = 'approval-boolean-group';
+      group.id = controlId;
+      group.setAttribute('role', 'radiogroup');
+      group.setAttribute('aria-label', question.prompt);
+      group.setAttribute('aria-describedby', errorId);
+      if (draft.errors[question.id]) group.setAttribute('aria-invalid', 'true');
+      const name = `approval-bool-${approval.id}-${index}`;
+      const choices: Array<{ value: string; label: string }> = [
+        { value: '__true', label: '是' },
+        { value: '__false', label: '否' },
+      ];
+      if (question.allowNA) choices.push({ value: '__na', label: '不适用（N/A）' });
+      if (!question.required) choices.push({ value: '__skipped', label: '跳过此题' });
+      let selected = '';
+      if (current?.state === 'na') selected = '__na';
+      else if (current?.state === 'skipped') selected = '__skipped';
+      else if (current?.state === 'value') {
+        selected = current.value === true ? '__true' : current.value === false ? '__false' : '';
+      }
+      choices.forEach((choice) => {
+        const label = document.createElement('label');
+        label.className = 'approval-boolean-choice';
+        const input = document.createElement('input');
+        input.type = 'radio';
+        input.name = name;
+        input.value = choice.value;
+        input.checked = selected === choice.value;
+        input.addEventListener('change', () => {
+          if (!input.checked) return;
+          if (choice.value === '__na') setAnswer({ state: 'na' });
+          else if (choice.value === '__skipped') setAnswer({ state: 'skipped' });
+          else setAnswer({ state: 'value', value: choice.value === '__true' });
+        });
+        const textNode = document.createElement('span');
+        textNode.textContent = choice.label;
+        label.append(input, textNode);
+        group.append(label);
+      });
+      field.append(head, group, errorEl);
+      form.append(field);
+      return;
+    }
+
+    const textarea = document.createElement('textarea');
+    textarea.className = 'approval-question-text';
+    textarea.id = controlId;
+    textarea.rows = 2;
+    textarea.maxLength = 500;
+    textarea.placeholder = '输入回答（最多 500 字）';
+    textarea.setAttribute('aria-label', question.prompt);
+    textarea.setAttribute('aria-describedby', errorId);
+    const nonValueState = current?.state === 'na' || current?.state === 'skipped';
+    textarea.disabled = nonValueState;
+    textarea.value = current?.state === 'value' && typeof current.value === 'string' ? current.value : '';
+    if (draft.errors[question.id]) textarea.setAttribute('aria-invalid', 'true');
+    textarea.addEventListener('input', () => {
+      setAnswer({ state: 'value', value: textarea.value });
+    });
+    const row = document.createElement('div');
+    row.className = 'approval-question-row';
+    if (question.allowNA || !question.required) {
+      const stateSelect = document.createElement('select');
+      stateSelect.className = 'search approval-question-state';
+      stateSelect.setAttribute('aria-label', `${question.prompt} 的状态`);
+      const valueOption = document.createElement('option');
+      valueOption.value = 'value';
+      valueOption.textContent = '作答';
+      stateSelect.append(valueOption);
+      if (question.allowNA) {
+        const naOption = document.createElement('option');
+        naOption.value = 'na';
+        naOption.textContent = '不适用（N/A）';
+        stateSelect.append(naOption);
+      }
+      if (!question.required) {
+        const skippedOption = document.createElement('option');
+        skippedOption.value = 'skipped';
+        skippedOption.textContent = '跳过此题';
+        stateSelect.append(skippedOption);
+      }
+      stateSelect.value = current?.state ?? 'value';
+      stateSelect.addEventListener('change', () => {
+        if (stateSelect.value === 'value') {
+          textarea.disabled = false;
+          setAnswer({ state: 'value', value: textarea.value });
+          textarea.focus();
+        } else if (stateSelect.value === 'na') {
+          textarea.disabled = true;
+          setAnswer({ state: 'na' });
+        } else {
+          textarea.disabled = true;
+          setAnswer({ state: 'skipped' });
+        }
+      });
+      row.append(stateSelect);
+    }
+    field.append(head, textarea, row, errorEl);
+    form.append(field);
+  });
+  return form;
+}
+
+function renderGroupAnswers(approval: Approval): HTMLElement {
+  const questions = approval.questions ?? [];
+  const answers = approval.decision?.answers ?? approval.answers ?? [];
+  const byId = new Map(answers.map((answer) => [answer.questionId, answer]));
+  const box = document.createElement('div');
+  box.className = 'approval-group approval-group-readonly';
+  const progress = document.createElement('div');
+  progress.className = 'approval-group-progress';
+  progress.dataset.groupProgress = 'true';
+  progress.textContent = groupProgressLabel(approval);
+  box.append(progress);
+  questions.forEach((question, index) => {
+    const row = document.createElement('div');
+    row.className = 'approval-question approval-question-readonly';
+    row.dataset.questionId = question.id;
+    row.dataset.questionKind = question.kind;
+    const head = document.createElement('div');
+    head.className = 'approval-question-head';
+    const num = document.createElement('span');
+    num.className = 'approval-question-num';
+    num.textContent = String(index + 1);
+    const prompt = document.createElement('span');
+    prompt.className = 'approval-question-prompt';
+    prompt.textContent = question.prompt;
+    head.append(num, prompt);
+    const answer = byId.get(question.id);
+    const value = document.createElement('div');
+    value.className = 'approval-question-answer';
+    value.dataset.answerState = answer?.state ?? 'unanswered';
+    value.textContent = groupAnswerLabel(question, answer);
+    row.append(head, value);
+    box.append(row);
+  });
+  return box;
+}
+
 function renderApprovalDetail(): void {
   const approval = approvalDetail;
   if (!approval) return;
@@ -4405,6 +4745,13 @@ function renderApprovalDetail(): void {
     timing.append(document.createTextNode(`${APPROVAL_STATUS_LABEL[approval.status]} ${formatWhen(approval.updatedAt)}`));
   }
   meta.push(timing);
+  if (approval.kind === 'inquiry-group') {
+    const progress = document.createElement('div');
+    progress.className = 'approval-meta-line';
+    progress.dataset.groupSummary = 'true';
+    progress.textContent = groupProgressLabel(approval);
+    meta.push(progress);
+  }
   approvalDetailMetaEl.replaceChildren(...meta);
 
   approvalDetailBodyEl.parentElement?.querySelectorAll('.approval-decision-block')
@@ -4427,8 +4774,29 @@ function renderApprovalDetail(): void {
   }
 
   const pending = approval.status === 'pending';
+  const isGroup = approval.kind === 'inquiry-group';
   const controls: HTMLElement[] = [];
-  if (pending && !approvalSaving) {
+  if (isGroup && pending) {
+    const form = renderGroupForm(approval);
+    if (approvalSaving) {
+      form.querySelectorAll<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement | HTMLButtonElement>('select, input, textarea, button')
+        .forEach((node) => { node.disabled = true; });
+    }
+    controls.push(form);
+    const submitRow = document.createElement('div');
+    submitRow.className = 'approval-group-submit';
+    const submit = document.createElement('button');
+    submit.type = 'button';
+    submit.className = 'primary';
+    submit.dataset.groupSubmit = 'true';
+    submit.disabled = approvalSaving;
+    submit.textContent = approvalSaving ? '提交中…' : '提交整组回答';
+    submit.addEventListener('click', () => { void submitGroupDecision(); });
+    submitRow.append(submit);
+    controls.push(submitRow);
+  } else if (isGroup) {
+    controls.push(renderGroupAnswers(approval));
+  } else if (pending && !approvalSaving) {
     if (approval.kind === 'approval') {
       const approve = document.createElement('button');
       approve.type = 'button';
@@ -4489,9 +4857,11 @@ function renderApprovalDetail(): void {
   approvalDetailOptionsEl.replaceChildren(...controls);
   approvalNoteFieldEl.classList.toggle('hidden', !pending);
   approvalNoteEl.disabled = !pending || approvalSaving;
-  approvalNoteEl.placeholder = approval.kind === 'inquiry'
-    ? '写下选择理由或补充说明'
-    : '写下批准条件、驳回理由或补充说明';
+  approvalNoteEl.placeholder = approval.kind === 'inquiry-group'
+    ? '补充说明（可选，随整组回答一起记录）'
+    : approval.kind === 'inquiry'
+      ? '写下选择理由或补充说明'
+      : '写下批准条件、驳回理由或补充说明';
 
   const actions: HTMLElement[] = [];
   if (pending && approvalMode === 'local') {
@@ -4508,9 +4878,13 @@ function renderApprovalDetail(): void {
   approvalDetailStatusEl.textContent = approvalSaving
     ? '提交中…'
     : pending
-      ? approvalMode === 'remote'
-        ? '决定会经 Hub 命令送达节点；成功与超时都会显示命令回执。'
-        : '只有你能决定；请求者会收到一次唤醒。'
+      ? isGroup
+        ? approvalMode === 'remote'
+          ? '整组经 Hub 命令一次送达节点；成功与超时都会显示命令回执，草稿会保留。'
+          : '整组一次提交；任一处不合法都会整组退回，草稿会保留。'
+        : approvalMode === 'remote'
+          ? '决定会经 Hub 命令送达节点；成功与超时都会显示命令回执。'
+          : '只有你能决定；请求者会收到一次唤醒。'
       : `${APPROVAL_STATUS_LABEL[approval.status]} · ${formatWhen(approval.updatedAt)}`;
 
   const events = approval.events.map((event) => {
@@ -4560,6 +4934,7 @@ async function openApprovalDetail(
   approvalsInboxEl.classList.add('hidden');
   approvalDetailEl.classList.remove('hidden');
   approvalDetail = null;
+  groupDraft = null;
   approvalSaving = false;
   approvalNoteEl.value = '';
   approvalDetailToken += 1;
@@ -4703,6 +5078,171 @@ async function submitApprovalDecision(value: string): Promise<void> {
     showBanner(errorMessage(error), 'warning');
     approvalDetailStatusEl.textContent = errorMessage(error);
     await refreshApprovalDetail();
+  }
+}
+
+function setApprovalControlsBusy(busy: boolean): void {
+  approvalDetailOptionsEl
+    .querySelectorAll<HTMLButtonElement | HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>('button, input, select, textarea')
+    .forEach((node) => { node.disabled = busy; });
+  approvalDetailActionsEl.querySelectorAll<HTMLButtonElement>('button').forEach((button) => { button.disabled = busy; });
+  approvalNoteEl.disabled = busy || approvalDetail?.status !== 'pending';
+}
+
+function collectGroupAnswers(approval: Approval, draft: GroupDraft): { answers: InquiryAnswer[]; errors: Record<string, string> } {
+  const questions = approval.questions ?? [];
+  const errors: Record<string, string> = {};
+  const answers: InquiryAnswer[] = [];
+  for (const question of questions) {
+    const answer = draft.answers[question.id];
+    if (!answer) {
+      errors[question.id] = question.required ? '必答题，请作答。' : '请作答，或选择“跳过此题”。';
+      continue;
+    }
+    if (answer.state === 'na') {
+      if (!question.allowNA) errors[question.id] = '此题不允许 N/A。';
+      else answers.push({ questionId: question.id, state: 'na' });
+      continue;
+    }
+    if (answer.state === 'skipped') {
+      if (question.required) errors[question.id] = '必答题不能跳过。';
+      else answers.push({ questionId: question.id, state: 'skipped' });
+      continue;
+    }
+    if (question.kind === 'boolean') {
+      if (typeof answer.value !== 'boolean') errors[question.id] = '请选择“是”或“否”。';
+      else answers.push({ questionId: question.id, state: 'value', value: answer.value });
+      continue;
+    }
+    if (question.kind === 'choice') {
+      if (typeof answer.value !== 'string' || !question.options.some((option) => option.value === answer.value)) {
+        errors[question.id] = '请选择一个选项。';
+      } else {
+        answers.push({ questionId: question.id, state: 'value', value: answer.value });
+      }
+      continue;
+    }
+    const text = typeof answer.value === 'string' ? answer.value.trim() : '';
+    if (!text) errors[question.id] = '请输入回答，或选择“跳过此题”。';
+    else if (text.length > 500) errors[question.id] = `回答最多 500 字（当前 ${text.length} 字）。`;
+    else answers.push({ questionId: question.id, state: 'value', value: text });
+  }
+  return { answers, errors };
+}
+
+function applyGroupServerErrors(error: unknown): void {
+  const draft = groupDraft;
+  if (!draft) return;
+  const detail = error as { questionId?: unknown; errors?: unknown; message?: unknown };
+  const strip = (message: string): string => message.replace(/^Question\s+"[^"]*":\s*/i, '');
+  if (Array.isArray(detail.errors)) {
+    for (const entry of detail.errors) {
+      if (!entry || typeof entry !== 'object') continue;
+      const record = entry as Record<string, unknown>;
+      if (typeof record.questionId !== 'string' || !record.questionId) continue;
+      if (typeof record.message === 'string' && record.message) {
+        draft.errors[record.questionId] = strip(record.message);
+      }
+    }
+  }
+  if (typeof detail.questionId === 'string' && detail.questionId && !draft.errors[detail.questionId]) {
+    draft.errors[detail.questionId] = strip(typeof detail.message === 'string' ? detail.message : errorMessage(error));
+  }
+}
+
+async function submitGroupDecision(): Promise<void> {
+  const approval = approvalDetail;
+  if (!approval || approval.kind !== 'inquiry-group' || approval.status !== 'pending' || approvalSaving) return;
+  const questions = approval.questions ?? [];
+  const draft = ensureGroupDraft(approval);
+  const { answers, errors } = collectGroupAnswers(approval, draft);
+  draft.errors = errors;
+  if (Object.keys(errors).length) {
+    renderApprovalDetail();
+    const first = questions.find((question) => errors[question.id]);
+    if (first) {
+      const field = approvalDetailOptionsEl.querySelector<HTMLElement>(`[data-question-id="${first.id}"]`);
+      field?.querySelector<HTMLElement>('select, textarea, input')?.focus();
+    }
+    approvalDetailStatusEl.textContent = `有 ${Object.keys(errors).length} 题需要修正；整组尚未提交。`;
+    return;
+  }
+  const message = approvalNoteEl.value.trim();
+  const payloadKey = JSON.stringify({ version: approval.version, answers, message });
+  if (!draft.lastDecision || draft.lastDecision.version !== approval.version || draft.lastDecision.payloadKey !== payloadKey) {
+    draft.lastDecision = { decisionId: newApprovalDecisionId(), version: approval.version, payloadKey };
+  }
+  const decisionId = draft.lastDecision.decisionId;
+  if (approvalMode === 'remote' && !approvalRemoteNode) {
+    approvalDetailStatusEl.textContent = '缺少节点信息，无法提交远程决定。';
+    return;
+  }
+  approvalSaving = true;
+  approvalDetailStatusEl.textContent = '提交中…';
+  setApprovalControlsBusy(true);
+  let finalStatus = '';
+  try {
+    if (approvalMode === 'remote') {
+      const answer = await service<{ command: RemoteCommand; approval: Approval }>(
+        'POST',
+        `/hub/admin/rooms/${encodeURIComponent(approvalRemoteNode)}/${encodeURIComponent(approval.roomId)}/approvals/${encodeURIComponent(approval.id)}/decide`,
+        {
+          answers,
+          ...(message ? { message } : {}),
+          decisionId,
+          expectedVersion: approval.version,
+        },
+      );
+      approvalDetailStatusEl.textContent = `命令 ${answer.command.id} 已提交，等待节点回执…`;
+      const command = await watchRemoteCommand(answer.command, '质询组回答');
+      if (command.status === 'succeeded') {
+        approvalDetailStatusEl.textContent = '节点已记录整组回答；正在刷新 Hub 副本…';
+        await sleepPanel(500);
+        await afterApprovalChange(approval.roomId, approval.id);
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          const mirrored = remoteApprovals.find((entry) => entry.id === approval.id);
+          if (mirrored && mirrored.status !== 'pending') break;
+          await sleepPanel(800);
+          await afterApprovalChange(approval.roomId, approval.id);
+        }
+        if (approvalDetail?.id === approval.id && approvalDetail.status !== 'pending') groupDraft = null;
+        if (approvalDetail?.id === approval.id && approvalDetail.status === 'pending') {
+          finalStatus = '节点已执行，Hub 副本仍待同步；稍后刷新。';
+        }
+      } else {
+        finalStatus = `未送达（${commandStatusLabel(command.status)}）${command.error ? `：${command.error}` : ''}；草稿已保留。`;
+      }
+    } else {
+      const answer = await service<{ approval: Approval; duplicate: boolean }>(
+        'POST',
+        `/rooms/${encodeURIComponent(approval.roomId)}/approvals/${encodeURIComponent(approval.id)}/decide`,
+        {
+          answers,
+          ...(message ? { message } : {}),
+          decisionId,
+          expectedVersion: approval.version,
+        },
+      );
+      approvalSaving = false;
+      groupDraft = null;
+      approvalDetail = answer.approval;
+      approvalNoteEl.value = '';
+      await afterApprovalChange(approval.roomId, approval.id);
+      if (approvalDetail?.id === approval.id) renderApprovalDetail();
+      return;
+    }
+  } catch (error) {
+    applyGroupServerErrors(error);
+    finalStatus = `${remoteErrorMessage(error)}（草稿已保留）`;
+    showBanner(remoteErrorMessage(error), 'warning');
+  } finally {
+    approvalSaving = false;
+    if (approvalDetail?.id === approval.id) {
+      renderApprovalDetail();
+      if (finalStatus) approvalDetailStatusEl.textContent = finalStatus;
+      await refreshApprovalDetail().catch(() => undefined);
+      if (finalStatus && approvalDetail?.id === approval.id) approvalDetailStatusEl.textContent = finalStatus;
+    }
   }
 }
 
@@ -6891,7 +7431,7 @@ function remoteMessageRow(message: RoomMessage): HTMLElement {
     chip.type = 'button';
     chip.className = 'remote-message-chip';
     chip.textContent = approval
-      ? `审批 ${APPROVAL_STATUS_LABEL[approval.status]} · 查看`
+      ? `${APPROVAL_KIND_LABEL[approval.kind]} ${APPROVAL_STATUS_LABEL[approval.status]} · 查看`
       : `审批 ${message.approvalId}`;
     chip.addEventListener('click', () => {
       void openApprovalDetail(message.roomId, message.approvalId!, 'card', chip, remoteNodeId);

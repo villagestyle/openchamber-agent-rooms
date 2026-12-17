@@ -190,10 +190,18 @@ var MAX_APPROVAL_OPTIONS = 6;
 var MAX_APPROVAL_OPTION_VALUE = 80;
 var MAX_APPROVAL_OPTION_LABEL = 120;
 var MAX_APPROVAL_EVENTS = 200;
+var INQUIRY_GROUP_KIND = "inquiry-group";
+var MAX_INQUIRY_QUESTIONS = 12;
+var INQUIRY_QUESTION_ID_RE = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
+var MAX_INQUIRY_QUESTION_PROMPT = 400;
+var MAX_INQUIRY_QUESTION_OPTIONS = 8;
+var MAX_INQUIRY_ANSWER_TEXT = 500;
+var INQUIRY_QUESTION_KINDS = ["choice", "text", "boolean"];
+var INQUIRY_ANSWER_STATES = ["value", "na", "skipped"];
 var isFiniteNumber = (value) => typeof value === "number" && Number.isFinite(value);
 var isBoundedString = (value, min, max) => typeof value === "string" && value.length >= min && value.length <= max;
 function isApprovalKind(value) {
-  return value === "approval" || value === "inquiry";
+  return value === "approval" || value === "inquiry" || value === INQUIRY_GROUP_KIND;
 }
 function isApprovalStatus(value) {
   return value === "pending" || value === "approved" || value === "denied" || value === "answered" || value === "expired" || value === "cancelled";
@@ -206,6 +214,146 @@ function isApprovalOption(value) {
   const option = value;
   return isBoundedString(option.value, 1, MAX_APPROVAL_OPTION_VALUE) && isBoundedString(option.label, 1, MAX_APPROVAL_OPTION_LABEL);
 }
+var hasOnlyKeys = (value, allowed) => Object.keys(value).every((key) => allowed.includes(key));
+function isInquiryQuestionOption(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const option = value;
+  if (!hasOnlyKeys(option, ["value", "label"])) return false;
+  if (!isBoundedString(option.value, 1, MAX_APPROVAL_OPTION_VALUE) || option.value !== option.value.trim()) return false;
+  if (!isBoundedString(option.label, 1, MAX_APPROVAL_OPTION_LABEL) || option.label !== option.label.trim()) return false;
+  return true;
+}
+function isInquiryQuestion(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const question = value;
+  if (!hasOnlyKeys(question, ["id", "prompt", "kind", "required", "allowNA", "options"])) return false;
+  if (typeof question.id !== "string" || !INQUIRY_QUESTION_ID_RE.test(question.id)) return false;
+  if (!isBoundedString(question.prompt, 1, MAX_INQUIRY_QUESTION_PROMPT)) return false;
+  if (!question.prompt.trim()) return false;
+  if (!INQUIRY_QUESTION_KINDS.includes(question.kind)) return false;
+  if (typeof question.required !== "boolean" || typeof question.allowNA !== "boolean") return false;
+  if (!Array.isArray(question.options) || question.options.length > MAX_INQUIRY_QUESTION_OPTIONS) return false;
+  if (!question.options.every(isInquiryQuestionOption)) return false;
+  const optionValues = question.options.map((option) => option.value);
+  if (new Set(optionValues).size !== optionValues.length) return false;
+  if (question.kind === "choice") return question.options.length >= 1;
+  return question.options.length === 0;
+}
+function isInquiryQuestions(value) {
+  if (!Array.isArray(value) || value.length < 1 || value.length > MAX_INQUIRY_QUESTIONS) return false;
+  if (!value.every(isInquiryQuestion)) return false;
+  const ids = value.map((question) => question.id);
+  return new Set(ids).size === ids.length;
+}
+function isInquiryAnswerShape(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const answer = value;
+  if (!hasOnlyKeys(answer, ["questionId", "state", "value"])) return false;
+  if (typeof answer.questionId !== "string" || !INQUIRY_QUESTION_ID_RE.test(answer.questionId)) return false;
+  if (!INQUIRY_ANSWER_STATES.includes(answer.state)) return false;
+  if (answer.value !== void 0) {
+    if (answer.state !== "value") return false;
+    if (typeof answer.value !== "string" && typeof answer.value !== "boolean") return false;
+  }
+  return true;
+}
+function collectInquiryAnswerErrors(questions, answers) {
+  const errors = [];
+  if (!Array.isArray(answers)) {
+    return [{ questionId: "", code: "invalid_type", message: "answers must be an array." }];
+  }
+  const byId = new Map(questions.map((question) => [question.id, question]));
+  const seen = /* @__PURE__ */ new Set();
+  const answered = /* @__PURE__ */ new Set();
+  for (const entry of answers) {
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      errors.push({ questionId: "", code: "invalid_type", message: "Each answer must be an object." });
+      continue;
+    }
+    const raw = entry;
+    const questionId = typeof raw.questionId === "string" ? raw.questionId : "";
+    if (!hasOnlyKeys(raw, ["questionId", "state", "value"])) {
+      errors.push({ questionId, code: "unexpected_field", message: `Question ${questionId || "(missing id)"} has an unexpected field.` });
+      continue;
+    }
+    const question = byId.get(questionId);
+    if (!question) {
+      errors.push({ questionId, code: "unknown_question", message: `Unknown question id "${questionId}".` });
+      continue;
+    }
+    if (seen.has(questionId)) {
+      errors.push({ questionId, code: "duplicate_answer", message: `Question "${questionId}" was answered more than once.` });
+      continue;
+    }
+    seen.add(questionId);
+    const state = raw.state;
+    if (!INQUIRY_ANSWER_STATES.includes(state)) {
+      errors.push({ questionId, code: "invalid_state", message: `Question "${questionId}" needs state value, na or skipped.` });
+      continue;
+    }
+    if (state === "na") {
+      if (raw.value !== void 0) {
+        errors.push({ questionId, code: "unexpected_field", message: `Question "${questionId}" must not carry a value when not applicable.` });
+        continue;
+      }
+      if (!question.allowNA) {
+        errors.push({ questionId, code: "na_not_allowed", message: `Question "${questionId}" does not allow N/A.` });
+        continue;
+      }
+      answered.add(questionId);
+      continue;
+    }
+    if (state === "skipped") {
+      if (raw.value !== void 0) {
+        errors.push({ questionId, code: "unexpected_field", message: `Question "${questionId}" must not carry a value when skipped.` });
+        continue;
+      }
+      if (question.required) {
+        errors.push({ questionId, code: "required_cannot_be_skipped", message: `Question "${questionId}" is required and cannot be skipped.` });
+        continue;
+      }
+      answered.add(questionId);
+      continue;
+    }
+    if (raw.value === void 0) {
+      errors.push({ questionId, code: "missing_value", message: `Question "${questionId}" needs a value.` });
+      continue;
+    }
+    if (question.kind === "boolean") {
+      if (typeof raw.value !== "boolean") {
+        errors.push({ questionId, code: "invalid_value", message: `Question "${questionId}" expects true or false.` });
+        continue;
+      }
+    } else if (question.kind === "choice") {
+      if (typeof raw.value !== "string" || !question.options.some((option) => option.value === raw.value)) {
+        errors.push({ questionId, code: "invalid_option", message: `Question "${questionId}" expects one of its listed options.` });
+        continue;
+      }
+    } else {
+      if (typeof raw.value !== "string" || !raw.value.trim()) {
+        errors.push({ questionId, code: "invalid_value", message: `Question "${questionId}" expects a text answer.` });
+        continue;
+      }
+      if (raw.value.length > MAX_INQUIRY_ANSWER_TEXT) {
+        errors.push({ questionId, code: "too_long", message: `Question "${questionId}" is limited to ${MAX_INQUIRY_ANSWER_TEXT} characters.` });
+        continue;
+      }
+    }
+    answered.add(questionId);
+  }
+  for (const question of questions) {
+    if (answered.has(question.id)) continue;
+    errors.push({
+      questionId: question.id,
+      code: "missing_answer",
+      message: `Question "${question.id}" needs an answer (send state "skipped" to leave an optional question unanswered).`
+    });
+  }
+  return errors;
+}
+function isValidInquiryAnswers(questions, answers) {
+  return Array.isArray(answers) && answers.length === questions.length && answers.every(isInquiryAnswerShape) && collectInquiryAnswerErrors(questions, answers).length === 0;
+}
 function isApprovalDecision(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const decision = value;
@@ -216,6 +364,8 @@ function isApprovalDecision(value) {
   if (author.handle !== "you") return false;
   if (!isFiniteNumber(decision.at)) return false;
   if (!isBoundedString(decision.value, 1, MAX_APPROVAL_MESSAGE)) return false;
+  if (decision.answers !== void 0 && (!Array.isArray(decision.answers) || decision.answers.length < 1 || decision.answers.length > MAX_INQUIRY_QUESTIONS)) return false;
+  if (Array.isArray(decision.answers) && !decision.answers.every(isInquiryAnswerShape)) return false;
   if (decision.message !== void 0 && !isBoundedString(decision.message, 0, MAX_APPROVAL_MESSAGE)) return false;
   if (decision.source !== "panel" && decision.source !== "hub") return false;
   if (decision.ip !== void 0 && !isBoundedString(decision.ip, 1, 120)) return false;
@@ -243,6 +393,19 @@ function isApprovalView(value) {
   if (!approval.options.every(isApprovalOption)) return false;
   const optionValues = approval.options.map((option) => option.value);
   if (new Set(optionValues).size !== optionValues.length) return false;
+  const isGroup = approval.kind === INQUIRY_GROUP_KIND;
+  if (isGroup) {
+    if (!isInquiryQuestions(approval.questions)) return false;
+    if (approval.options.length !== 0) return false;
+  } else if (approval.questions !== void 0) {
+    return false;
+  }
+  const questions = isGroup ? approval.questions : [];
+  if (approval.answers !== void 0) {
+    if (!isGroup || !isValidInquiryAnswers(questions, approval.answers)) return false;
+    if (approval.status === "pending") return false;
+  }
+  if (isGroup && approval.status === "answered" && approval.answers === void 0) return false;
   const requestedBy = approval.requestedBy;
   if (!requestedBy || typeof requestedBy !== "object" || Array.isArray(requestedBy)) return false;
   const requester = requestedBy;
@@ -259,13 +422,25 @@ function isApprovalView(value) {
   if (!approval.events.every(isApprovalEvent)) return false;
   if (approval.decision !== void 0 && approval.decision !== null && !isApprovalDecision(approval.decision)) return false;
   if (["approved", "denied", "answered"].includes(approval.status) && !approval.decision) return false;
+  if (approval.decision) {
+    if (isGroup) {
+      if (!isValidInquiryAnswers(questions, approval.decision.answers)) return false;
+    } else if (approval.decision.answers !== void 0) {
+      return false;
+    }
+  }
   return true;
 }
 function isApprovalDecidePayload(value) {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const payload = value;
   if (typeof payload.approvalId !== "string" || !APPROVAL_ID_RE.test(payload.approvalId)) return false;
-  if (!isBoundedString(payload.value, 1, MAX_APPROVAL_MESSAGE)) return false;
+  const hasAnswers = payload.answers !== void 0;
+  if (!isBoundedString(payload.value, hasAnswers ? 0 : 1, MAX_APPROVAL_MESSAGE)) return false;
+  if (hasAnswers) {
+    if (!Array.isArray(payload.answers) || payload.answers.length < 1 || payload.answers.length > MAX_INQUIRY_QUESTIONS) return false;
+    if (!payload.answers.every(isInquiryAnswerShape)) return false;
+  }
   if (payload.message !== void 0 && !isBoundedString(payload.message, 0, MAX_APPROVAL_MESSAGE)) return false;
   if (!isBoundedString(payload.decisionId, 1, 120)) return false;
   if (payload.expectedVersion !== void 0 && (!isFiniteNumber(payload.expectedVersion) || !Number.isInteger(payload.expectedVersion))) return false;
@@ -877,9 +1052,11 @@ if (!db.prepare("PRAGMA table_info(rooms)").all().some((column) => column.name =
 }
 var HttpError = class extends Error {
   status;
-  constructor(status, message) {
+  details;
+  constructor(status, message, details) {
     super(message);
     this.status = status;
+    if (details) this.details = details;
   }
 };
 var newId = (prefix) => `${prefix}_${Date.now().toString(36)}_${randomBytes3(4).toString("hex")}`;
@@ -1733,6 +1910,27 @@ function listApprovals(url, scope) {
   const pendingCount = db.prepare(`SELECT count(*) AS n FROM approvals a WHERE ${countWhere}`).get(...scopeParams);
   return { approvals: rows.map(publicApproval), pendingCount: pendingCount.n };
 }
+function hubInquiryAnswers(approval, raw) {
+  const questions = approval.questions ?? [];
+  const errors = collectInquiryAnswerErrors(questions, raw);
+  if (errors.length) {
+    const first = errors[0];
+    throw new HttpError(
+      400,
+      first.questionId ? `Question "${first.questionId}": ${first.message}` : first.message,
+      { questionId: first.questionId, errors }
+    );
+  }
+  const byId = new Map(raw.map((answer) => [answer.questionId, answer]));
+  return questions.map((question) => {
+    const answer = byId.get(question.id);
+    if (answer.state !== "value") return { questionId: question.id, state: answer.state };
+    if (typeof answer.value === "string") {
+      return { questionId: question.id, state: "value", value: answer.value.trim() };
+    }
+    return { questionId: question.id, state: "value", value: Boolean(answer.value) };
+  });
+}
 function decideApproval(nodeId, roomId, approvalId, req, body) {
   const room = getRoom(nodeId, roomId);
   if (room.sync_enabled !== 1) throw new HttpError(403, "Room sync was disabled. The stored copy is read-only.");
@@ -1742,6 +1940,7 @@ function decideApproval(nodeId, roomId, approvalId, req, body) {
   if (!isApprovalDecidePayload({
     approvalId,
     value: input.value,
+    ...input.answers !== void 0 ? { answers: input.answers } : {},
     message: input.message,
     decisionId: input.decisionId,
     expectedVersion: input.expectedVersion,
@@ -1750,7 +1949,12 @@ function decideApproval(nodeId, roomId, approvalId, req, body) {
     throw new HttpError(400, "The decision payload is invalid.");
   }
   const decisionId = input.decisionId;
-  const value = input.value;
+  const isGroup = approval.kind === INQUIRY_GROUP_KIND;
+  if (!isGroup && input.answers !== void 0) {
+    throw new HttpError(400, "answers is only valid for an inquiry-group decision.");
+  }
+  const answers = isGroup ? hubInquiryAnswers(approval, input.answers) : void 0;
+  const value = isGroup ? "" : input.value;
   const message = typeof input.message === "string" ? input.message.trim() : "";
   const expectedVersion = typeof input.expectedVersion === "number" ? input.expectedVersion : void 0;
   const idempotencyKey = `approval.decide:${decisionId}`;
@@ -1761,27 +1965,33 @@ function decideApproval(nodeId, roomId, approvalId, req, body) {
       previous = JSON.parse(existing.payload_json);
     } catch {
     }
-    if (previous.approvalId !== approvalId || previous.value !== value) {
-      throw new HttpError(409, "This decision id was already used for another approval or value.");
+    if (previous.approvalId !== approvalId || previous.value !== value || JSON.stringify(previous.answers ?? null) !== JSON.stringify(answers ?? null)) {
+      throw new HttpError(409, "This decision id was already used for another approval, value or answer set.");
     }
     return { command: publicCommand(existing), approval: publicApproval(row) };
   }
   if (approval.status !== "pending") {
     throw new HttpError(409, `The approval is already ${approval.status}.`);
   }
+  if (isGroup && expectedVersion === void 0) {
+    throw new HttpError(400, "expectedVersion is required for an inquiry-group decision.");
+  }
   if (expectedVersion !== void 0 && expectedVersion !== approval.version) {
     throw new HttpError(409, "The approval changed. Refresh before deciding.");
   }
-  if (approval.kind === "approval" && value !== "approve" && value !== "deny") {
-    throw new HttpError(400, "An approval value must be approve or deny.");
-  }
-  if (approval.kind === "inquiry" && !value.trim()) {
-    throw new HttpError(400, "An inquiry needs an answer.");
+  if (!isGroup) {
+    if (approval.kind === "approval" && value !== "approve" && value !== "deny") {
+      throw new HttpError(400, "An approval value must be approve or deny.");
+    }
+    if (approval.kind === "inquiry" && !value.trim()) {
+      throw new HttpError(400, "An inquiry needs an answer.");
+    }
   }
   const sourceIp = typeof req.socket.remoteAddress === "string" ? req.socket.remoteAddress.replace(/^::ffff:/, "") : void 0;
   const payload = {
     approvalId,
     value,
+    ...answers ? { answers } : {},
     decisionId,
     ...message ? { message } : {},
     ...expectedVersion !== void 0 ? { expectedVersion } : {},
@@ -2128,7 +2338,10 @@ var handleRequest = (req, res) => {
     const status = error instanceof HttpError ? error.status : 500;
     const message = error instanceof Error ? error.message : String(error);
     if (status >= 500) console.warn("Agent Rooms Hub: request failed:", error);
-    json(res, status, { error: message });
+    json(res, status, {
+      error: message,
+      ...error instanceof HttpError && error.details ? error.details : {}
+    });
   });
 };
 var server = origin.startsWith("https:") ? https.createServer({ ...tlsMaterial, minVersion: "TLSv1.2" }, handleRequest) : http.createServer(handleRequest);

@@ -969,6 +969,7 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
           `/rooms/${encodeURIComponent(command.roomId)}/approvals/${encodeURIComponent(payload.approvalId)}/decide`,
           {
             value: payload.value,
+            ...(payload.answers !== undefined ? { answers: payload.answers } : {}),
             message: payload.message,
             decisionId: payload.decisionId,
             expectedVersion: payload.expectedVersion,

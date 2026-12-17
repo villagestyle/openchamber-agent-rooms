@@ -14,6 +14,10 @@ import { createServiceHost, type JsonValue } from '@openchamber/sdk';
 
 import {
   APPROVAL_ID_RE,
+  INQUIRY_ANSWER_STATES,
+  INQUIRY_GROUP_KIND,
+  INQUIRY_QUESTION_ID_RE,
+  INQUIRY_QUESTION_KINDS,
   MAX_APPROVAL_BODY,
   MAX_APPROVAL_EVENTS,
   MAX_APPROVAL_MESSAGE,
@@ -21,6 +25,18 @@ import {
   MAX_APPROVAL_OPTION_VALUE,
   MAX_APPROVAL_OPTIONS,
   MAX_APPROVAL_TITLE,
+  MAX_INQUIRY_ANSWER_TEXT,
+  MAX_INQUIRY_QUESTION_ID,
+  MAX_INQUIRY_QUESTION_OPTIONS,
+  MAX_INQUIRY_QUESTION_PROMPT,
+  MAX_INQUIRY_QUESTIONS,
+  collectInquiryAnswerErrors,
+  isValidInquiryAnswers,
+  type InquiryAnswer,
+  type InquiryAnswerState,
+  type InquiryFieldError,
+  type InquiryQuestion,
+  type InquiryQuestionKind,
 } from '../shared/approval-protocol.ts';
 import { startRemote } from './remote.ts';
 import { findLatestStatusLine } from '../panel/status.ts';
@@ -285,9 +301,9 @@ const TICKET_STATUSES = ['open', 'doing', 'blocked', 'done', 'cancelled'] as con
 const TICKET_PRIORITIES = ['low', 'normal', 'high', 'urgent'] as const;
 const APPROVALS_DIR = path.join(DATA_DIR, 'approvals');
 const MAX_APPROVALS_PER_ROOM = 500;
-const APPROVAL_KINDS = ['approval', 'inquiry'] as const;
+const APPROVAL_KINDS = ['approval', 'inquiry', INQUIRY_GROUP_KIND] as const;
 const APPROVAL_STATUSES = ['pending', 'approved', 'denied', 'answered', 'expired', 'cancelled'] as const;
-const APPROVAL_DEFAULT_TTL_MS = { approval: 24 * 60 * 60 * 1_000, inquiry: 72 * 60 * 60 * 1_000 };
+const APPROVAL_DEFAULT_TTL_MS = { approval: 24 * 60 * 60 * 1_000, inquiry: 72 * 60 * 60 * 1_000, [INQUIRY_GROUP_KIND]: 72 * 60 * 60 * 1_000 };
 const APPROVAL_MIN_TTL_MINUTES = 10;
 const APPROVAL_MAX_TTL_MINUTES = 7 * 24 * 60;
 const APPROVAL_SWEEP_MS = (() => {
@@ -382,6 +398,7 @@ type ApprovalDecision = {
   by: { kind: 'user' | 'remote-admin'; handle: 'you' };
   at: number;
   value: string;
+  answers?: InquiryAnswer[];
   message?: string;
   source: 'panel' | 'hub';
   ip?: string;
@@ -398,6 +415,10 @@ type Approval = {
   title: string;
   body: string;
   options: ApprovalOption[];
+  /** Inquiry group only: the questions asked in one request. */
+  questions?: InquiryQuestion[];
+  /** Inquiry group only: the accepted answer set, present once answered. */
+  answers?: InquiryAnswer[];
   requestedBy: ApprovalRequester;
   assignee: { sessionId: null; handle: 'you' };
   decision?: ApprovalDecision;
@@ -4739,6 +4760,8 @@ async function readApprovalStore(roomId: string): Promise<ApprovalStore> {
         && typeof approval.title === 'string'
         && Array.isArray(approval.options)
         && Array.isArray(approval.events)
+        && (approval.kind !== INQUIRY_GROUP_KIND
+          || (Array.isArray(approval.questions) && approval.questions.length > 0))
       )),
     };
   } catch (error) {
@@ -4792,6 +4815,13 @@ function cleanApprovalOptions(value: unknown, kind: ApprovalKind): ApprovalOptio
       { value: 'deny', label: 'Deny' },
     ];
   }
+  if (kind === INQUIRY_GROUP_KIND) {
+    // A group must never be silently flattened into flat options.
+    if (value !== undefined && value !== null && (!Array.isArray(value) || value.length > 0)) {
+      throw new HttpError(400, 'inquiry-group uses questions[]; flat options is not supported.');
+    }
+    return [];
+  }
   if (value === undefined || value === null) return [];
   if (!Array.isArray(value)) throw new HttpError(400, 'options must be an array.');
   if (value.length > MAX_APPROVAL_OPTIONS) {
@@ -4814,6 +4844,133 @@ function cleanApprovalOptions(value: unknown, kind: ApprovalKind): ApprovalOptio
     seen.add(optionValue);
     return { value: optionValue, label };
   });
+}
+
+function cleanInquiryQuestionOption(value: unknown, ref: string): InquiryQuestion['options'][number] {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new HttpError(400, `${ref}: each option needs { value, label }.`);
+  }
+  const raw = value as Record<string, unknown>;
+  for (const key of Object.keys(raw)) {
+    if (key !== 'value' && key !== 'label') {
+      throw new HttpError(400, `${ref}: unknown option field "${key}".`);
+    }
+  }
+  if (typeof raw.value !== 'string' || typeof raw.label !== 'string') {
+    throw new HttpError(400, `${ref}: each option needs a string value and label.`);
+  }
+  const optionValue = raw.value.trim();
+  const label = raw.label.trim();
+  if (!optionValue || optionValue.length > MAX_APPROVAL_OPTION_VALUE) {
+    throw new HttpError(400, `${ref}: an option value must be 1-${MAX_APPROVAL_OPTION_VALUE} characters.`);
+  }
+  if (!label || label.length > MAX_APPROVAL_OPTION_LABEL) {
+    throw new HttpError(400, `${ref}: an option label must be 1-${MAX_APPROVAL_OPTION_LABEL} characters.`);
+  }
+  return { value: optionValue, label };
+}
+
+function cleanInquiryQuestions(value: unknown): InquiryQuestion[] {
+  if (!Array.isArray(value) || !value.length) {
+    throw new HttpError(400, 'inquiry-group requires questions[] with at least one question.');
+  }
+  if (value.length > MAX_INQUIRY_QUESTIONS) {
+    throw new HttpError(400, `questions is limited to ${MAX_INQUIRY_QUESTIONS} entries.`);
+  }
+  const seen = new Set<string>();
+  return value.map((entry, index) => {
+    const fallbackRef = `questions[${index}]`;
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new HttpError(400, `${fallbackRef} must be an object.`);
+    }
+    const raw = entry as Record<string, unknown>;
+    for (const key of Object.keys(raw)) {
+      if (!['id', 'prompt', 'kind', 'required', 'allowNA', 'options'].includes(key)) {
+        throw new HttpError(400, `${fallbackRef}: unknown field "${key}".`);
+      }
+    }
+    if (typeof raw.id !== 'string' || !raw.id || raw.id.length > MAX_INQUIRY_QUESTION_ID || !INQUIRY_QUESTION_ID_RE.test(raw.id)) {
+      throw new HttpError(400, `${fallbackRef}: id must match ${INQUIRY_QUESTION_ID_RE} (up to ${MAX_INQUIRY_QUESTION_ID} characters).`);
+    }
+    const id = raw.id;
+    const ref = `question "${id}"`;
+    if (seen.has(id)) throw new HttpError(400, `Duplicate question id "${id}".`);
+    seen.add(id);
+    if (typeof raw.prompt !== 'string' || !raw.prompt.trim()) {
+      throw new HttpError(400, `${ref}: prompt is required.`);
+    }
+    const prompt = raw.prompt.trim();
+    if (prompt.length > MAX_INQUIRY_QUESTION_PROMPT) {
+      throw new HttpError(400, `${ref}: prompt is longer than ${MAX_INQUIRY_QUESTION_PROMPT} characters.`);
+    }
+    if (typeof raw.kind !== 'string' || !INQUIRY_QUESTION_KINDS.includes(raw.kind as InquiryQuestionKind)) {
+      throw new HttpError(400, `${ref}: kind must be one of: ${INQUIRY_QUESTION_KINDS.join(', ')}.`);
+    }
+    const kind = raw.kind as InquiryQuestionKind;
+    if (typeof raw.required !== 'boolean') throw new HttpError(400, `${ref}: required must be a boolean.`);
+    if (typeof raw.allowNA !== 'boolean') throw new HttpError(400, `${ref}: allowNA must be a boolean.`);
+    let options: InquiryQuestion['options'] = [];
+    if (kind === 'choice') {
+      if (!Array.isArray(raw.options) || !raw.options.length) {
+        throw new HttpError(400, `${ref}: a choice question needs 1-${MAX_INQUIRY_QUESTION_OPTIONS} options.`);
+      }
+      if (raw.options.length > MAX_INQUIRY_QUESTION_OPTIONS) {
+        throw new HttpError(400, `${ref}: a choice question is limited to ${MAX_INQUIRY_QUESTION_OPTIONS} options.`);
+      }
+      const optionSeen = new Set<string>();
+      options = raw.options.map((option) => {
+        const cleaned = cleanInquiryQuestionOption(option, ref);
+        if (optionSeen.has(cleaned.value)) {
+          throw new HttpError(400, `${ref}: duplicate option value "${cleaned.value}".`);
+        }
+        optionSeen.add(cleaned.value);
+        return cleaned;
+      });
+    } else if (raw.options !== undefined && raw.options !== null) {
+      if (!Array.isArray(raw.options) || raw.options.length) {
+        throw new HttpError(400, `${ref}: options is only allowed on a choice question.`);
+      }
+    }
+    return { id, prompt, kind, required: raw.required, allowNA: raw.allowNA, options };
+  });
+}
+
+function canonicalInquiryAnswers(questions: InquiryQuestion[], value: unknown): InquiryAnswer[] | null {
+  if (!isValidInquiryAnswers(questions, value)) return null;
+  const byId = new Map((value as InquiryAnswer[]).map((answer) => [answer.questionId, answer]));
+  return questions.map((question) => {
+    const answer = byId.get(question.id)!;
+    if (answer.state !== 'value') return { questionId: question.id, state: answer.state };
+    if (typeof answer.value === 'string') {
+      return { questionId: question.id, state: 'value', value: answer.value.trim() };
+    }
+    return { questionId: question.id, state: 'value', value: Boolean(answer.value) };
+  });
+}
+
+function cleanInquiryAnswers(approval: Approval, value: unknown): InquiryAnswer[] {
+  const questions = approval.questions ?? [];
+  const errors: InquiryFieldError[] = collectInquiryAnswerErrors(questions, value);
+  if (errors.length) {
+    const first = errors[0]!;
+    const message = first.questionId
+      ? `Question "${first.questionId}": ${first.message}`
+      : first.message;
+    throw new HttpError(400, message, { questionId: first.questionId, errors });
+  }
+  const canonical = canonicalInquiryAnswers(questions, value);
+  if (!canonical) throw new HttpError(400, 'The answers for this inquiry group are invalid.');
+  return canonical;
+}
+
+function inquiryAnswerSummary(answers: InquiryAnswer[]): string {
+  const valueCount = answers.filter((answer) => answer.state === 'value').length;
+  const naCount = answers.filter((answer) => answer.state === 'na').length;
+  const skippedCount = answers.filter((answer) => answer.state === 'skipped').length;
+  const parts = [`${valueCount}/${answers.length} answered`];
+  if (naCount) parts.push(`${naCount} N/A`);
+  if (skippedCount) parts.push(`${skippedCount} skipped`);
+  return parts.join(', ').slice(0, MAX_APPROVAL_MESSAGE);
 }
 
 function cleanApprovalMessage(value: unknown): string | undefined {
@@ -4860,6 +5017,8 @@ function approvalSummary(approval: Approval) {
     status: approval.status,
     title: approval.title,
     options: approval.options,
+    ...(approval.kind === INQUIRY_GROUP_KIND ? { questions: approval.questions ?? [] } : {}),
+    ...(approval.answers ? { answers: approval.answers } : {}),
     requestedBy: approval.requestedBy,
     assignee: approval.assignee,
     ...(approval.decision ? { decision: approval.decision } : {}),
@@ -4938,7 +5097,7 @@ async function appendApprovalMessage(
 
 async function createApproval(
   roomId: string,
-  input: { kind?: unknown; title?: unknown; body?: unknown; options?: unknown; expiresInMinutes?: unknown },
+  input: { kind?: unknown; title?: unknown; body?: unknown; value?: unknown; options?: unknown; questions?: unknown; expiresInMinutes?: unknown },
   actor: ApprovalActor,
 ) {
   return withRoomApproval(roomId, async (room, store) => {
@@ -4948,7 +5107,17 @@ async function createApproval(
     const kind = cleanApprovalKind(input.kind);
     const title = cleanApprovalTitle(input.title);
     const body = cleanApprovalBody(input.body);
+    if (kind === INQUIRY_GROUP_KIND) {
+      // Validated below; reject the legacy fields so a group can never hide
+      // its questions in a body or fall back to N single approvals.
+      if (input.value !== undefined) {
+        throw new HttpError(400, 'inquiry-group does not accept value.');
+      }
+    } else if (input.questions !== undefined && input.questions !== null) {
+      throw new HttpError(400, 'questions is only supported for inquiry-group.');
+    }
     const options = cleanApprovalOptions(input.options, kind);
+    const questions = kind === INQUIRY_GROUP_KIND ? cleanInquiryQuestions(input.questions) : undefined;
     const now = Date.now();
     const expiresAt = approvalExpiry(kind, input.expiresInMinutes);
     const approval: Approval = {
@@ -4959,6 +5128,7 @@ async function createApproval(
       title,
       body,
       options,
+      ...(questions ? { questions } : {}),
       requestedBy: {
         ...(actor.sessionId ? { sessionId: actor.sessionId } : {}),
         handle: actor.handle,
@@ -4970,7 +5140,9 @@ async function createApproval(
         ts: now,
         kind: 'created',
         by: actor.sessionId ? `@${actor.handle}` : 'the user',
-        text: `Requested ${kind === 'approval' ? 'an approval' : 'an answer'}.`,
+        text: kind === INQUIRY_GROUP_KIND
+          ? `Requested answers to ${questions!.length} question${questions!.length === 1 ? '' : 's'}.`
+          : `Requested ${kind === 'approval' ? 'an approval' : 'an answer'}.`,
       }],
       createdAt: now,
       updatedAt: now,
@@ -5018,6 +5190,7 @@ async function decideApproval(
   approvalRef: string,
   input: {
     value?: unknown;
+    answers?: unknown;
     message?: unknown;
     decisionId?: unknown;
     expectedVersion?: unknown;
@@ -5028,8 +5201,36 @@ async function decideApproval(
     const approval = findApproval(store, approvalRef);
     if (!approval) throw new HttpError(404, 'Approval request not found.');
     const decisionId = cleanDecisionId(input.decisionId);
+    const isGroup = approval.kind === INQUIRY_GROUP_KIND;
+    const groupQuestions = isGroup ? approval.questions ?? [] : [];
 
     if (approval.status !== 'pending') {
+      if (isGroup) {
+        // A group decision is immutable. Repeating the exact same decision id
+        // with the same answer set returns the stored result without audit,
+        // notification or wake. A different answer set, or a different
+        // decision id on a settled group, is rejected.
+        if (!approval.decision) {
+          throw new HttpError(409, `This request is already ${approval.status}.`, { approval: approvalDetail(approval) });
+        }
+        const stored = approval.decision;
+        const incoming = canonicalInquiryAnswers(groupQuestions, input.answers);
+        const sameAnswers = Boolean(incoming)
+          && JSON.stringify(incoming) === JSON.stringify(stored.answers ?? []);
+        if (stored.decisionId === decisionId && sameAnswers) {
+          return { room, approval, duplicate: true };
+        }
+        if (stored.decisionId === decisionId) {
+          throw new HttpError(409, 'This decision id was already used with a different answer set.', {
+            code: 'decision_conflict',
+            approval: approvalDetail(approval),
+          });
+        }
+        throw new HttpError(409, `This request is already ${approval.status}.`, {
+          code: 'already_answered',
+          approval: approvalDetail(approval),
+        });
+      }
       // Repeating the same decision, or any decision on a settled request,
       // returns the stored result. It never overwrites or wakes again.
       if (approval.decision) return { room, approval, duplicate: true, systemWake: null };
@@ -5045,6 +5246,55 @@ async function decideApproval(
       await writeApprovalStore(room.id, store);
       await appendApprovalMessage(room, approval, `审批请求：${approval.title}（已过期）`);
       throw new HttpError(409, 'This request has expired.', { approval: approvalDetail(approval) });
+    }
+
+    if (isGroup) {
+      if (typeof input.expectedVersion !== 'number' || !Number.isInteger(input.expectedVersion)) {
+        throw new HttpError(400, 'expectedVersion is required for an inquiry-group decision.');
+      }
+      if (input.expectedVersion !== approval.version) {
+        throw new HttpError(409, 'This request changed since it was loaded. Refresh and try again.', {
+          code: 'version_conflict',
+          approval: approvalDetail(approval),
+        });
+      }
+      if (input.value !== undefined && input.value !== null && String(input.value).trim()) {
+        throw new HttpError(400, 'inquiry-group decisions use answers[]; value is not accepted.');
+      }
+      const answers = cleanInquiryAnswers(approval, input.answers);
+      const message = cleanApprovalMessage(input.message);
+      const status: ApprovalStatus = 'answered';
+      const value = inquiryAnswerSummary(answers);
+      const decision: ApprovalDecision = {
+        by: { kind: actor.kind === 'remote-admin' ? 'remote-admin' : 'user', handle: 'you' },
+        at: now,
+        value,
+        answers,
+        ...(message ? { message } : {}),
+        source: actor.source,
+        ...(actor.ip ? { ip: actor.ip } : {}),
+        ...(actor.commandId ? { commandId: actor.commandId } : {}),
+        decisionId,
+      };
+      approval.status = status;
+      approval.decision = decision;
+      approval.answers = answers;
+      approval.version += 1;
+      approval.updatedAt = now;
+      pushApprovalEvent(approval, {
+        ts: now,
+        kind: 'decided',
+        by: actor.kind === 'remote-admin' ? 'remote-admin' : 'the user',
+        text: `${status}: ${value}${message ? ` — ${message}` : ''}`,
+      });
+      await appendApprovalMessage(
+        room,
+        approval,
+        approvalOutcomeText(approval, status, decision),
+        approval.requestedBy.handle ? [approval.requestedBy.handle] : [],
+        false,
+      );
+      return { room, approval, duplicate: false };
     }
 
     if (input.expectedVersion !== undefined && input.expectedVersion !== null) {
@@ -5511,6 +5761,8 @@ function approvalHubView(approval: Approval) {
     title: approval.title,
     body: approval.body,
     options: approval.options,
+    ...(approval.kind === INQUIRY_GROUP_KIND ? { questions: approval.questions ?? [] } : {}),
+    ...(approval.answers ? { answers: approval.answers } : {}),
     requestedBy: { handle: approval.requestedBy.handle },
     assignee: { sessionId: null, handle: approval.assignee.handle },
     ...(approval.decision ? { decision: approval.decision } : {}),
@@ -5785,16 +6037,20 @@ async function route(method: string, url: URL, body: string): Promise<JsonValue>
     const approvalId = hubPathPart(hubApprovalDecide[3]!, 'approval id');
     const input = parseJson<{
       value?: unknown;
+      answers?: unknown;
       message?: unknown;
       decisionId?: unknown;
       expectedVersion?: unknown;
     }>(body);
-    if (typeof input.value !== 'string' || !input.value.trim()
+    const hasValue = typeof input.value === 'string' && Boolean(input.value.trim());
+    const hasAnswers = Array.isArray(input.answers);
+    if ((!hasValue && !hasAnswers)
       || typeof input.decisionId !== 'string' || !input.decisionId.trim()) {
-      throw new HttpError(400, 'A decision needs a value and a client decision id.');
+      throw new HttpError(400, 'A decision needs a value or answers and a client decision id.');
     }
     return hubRoute(hubAdminDecide(DATA_DIR, nodeId, roomId, approvalId, {
-      value: input.value,
+      value: typeof input.value === 'string' ? input.value : '',
+      ...(hasAnswers ? { answers: input.answers } : {}),
       ...(typeof input.message === 'string' ? { message: input.message } : {}),
       decisionId: input.decisionId,
       ...(typeof input.expectedVersion === 'number' ? { expectedVersion: input.expectedVersion } : {}),
@@ -5890,7 +6146,7 @@ async function route(method: string, url: URL, body: string): Promise<JsonValue>
       return listApprovals(roomId, cleanApprovalStatusFilter(url.searchParams.get('status') || 'all'));
     }
     if (!approvalId && method === 'POST') {
-      const input = parseJson<{ kind?: unknown; title?: unknown; body?: unknown; options?: unknown; expiresInMinutes?: unknown }>(body);
+      const input = parseJson<{ kind?: unknown; title?: unknown; body?: unknown; options?: unknown; questions?: unknown; expiresInMinutes?: unknown }>(body);
       const result = await createApproval(roomId, input, panelActor);
       void emit('approvals-changed', { roomId: result.room.id, approvalId: result.approval.id });
       void emit('rooms-changed', { at: Date.now() });
@@ -5900,6 +6156,7 @@ async function route(method: string, url: URL, body: string): Promise<JsonValue>
     if (approvalId && action === 'decide' && method === 'POST') {
       const input = parseJson<{
         value?: unknown;
+        answers?: unknown;
         message?: unknown;
         decisionId?: unknown;
         expectedVersion?: unknown;

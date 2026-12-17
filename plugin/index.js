@@ -56,9 +56,21 @@ const MAX_APPROVAL_OPTION_LABEL = 120;
 const MAX_APPROVAL_MESSAGE = 2_000;
 const MAX_APPROVAL_EVENTS = 200;
 const APPROVAL_ID_RE = /^a_[a-f0-9]{12}$/;
-const APPROVAL_KINDS = ['approval', 'inquiry'];
+const INQUIRY_GROUP_KIND = 'inquiry-group';
+const MAX_INQUIRY_QUESTIONS = 12;
+const MAX_INQUIRY_QUESTION_ID = 64;
+const INQUIRY_QUESTION_ID_RE = /^[A-Za-z][A-Za-z0-9_.-]{0,63}$/;
+const MAX_INQUIRY_QUESTION_PROMPT = 400;
+const MAX_INQUIRY_QUESTION_OPTIONS = 8;
+const MAX_INQUIRY_ANSWER_TEXT = 500;
+const INQUIRY_QUESTION_KINDS = ['choice', 'text', 'boolean'];
+const APPROVAL_KINDS = ['approval', 'inquiry', INQUIRY_GROUP_KIND];
 const APPROVAL_STATUSES = ['pending', 'approved', 'denied', 'answered', 'expired', 'cancelled'];
-const APPROVAL_DEFAULT_TTL_MS = { approval: 24 * 60 * 60 * 1_000, inquiry: 72 * 60 * 60 * 1_000 };
+const APPROVAL_DEFAULT_TTL_MS = {
+  approval: 24 * 60 * 60 * 1_000,
+  inquiry: 72 * 60 * 60 * 1_000,
+  [INQUIRY_GROUP_KIND]: 72 * 60 * 60 * 1_000,
+};
 const APPROVAL_MIN_TTL_MINUTES = 10;
 const APPROVAL_MAX_TTL_MINUTES = 7 * 24 * 60;
 const MAX_READ = 100;
@@ -1676,6 +1688,8 @@ async function readApprovalStore(roomId) {
         && typeof approval.title === 'string'
         && Array.isArray(approval.options)
         && Array.isArray(approval.events)
+        && (approval.kind !== INQUIRY_GROUP_KIND
+          || (Array.isArray(approval.questions) && approval.questions.length > 0))
       )),
     };
   } catch (error) {
@@ -1725,6 +1739,13 @@ function cleanApprovalOptions(value, kind) {
       { value: 'deny', label: 'Deny' },
     ];
   }
+  if (kind === INQUIRY_GROUP_KIND) {
+    // A group must never be silently flattened into flat options.
+    if (value !== undefined && value !== null && (!Array.isArray(value) || value.length > 0)) {
+      throw new Error('inquiry-group uses questions[]; flat options is not supported.');
+    }
+    return [];
+  }
   if (value === undefined || value === null) return [];
   if (!Array.isArray(value)) throw new Error('options must be an array.');
   if (value.length > MAX_APPROVAL_OPTIONS) throw new Error(`options is limited to ${MAX_APPROVAL_OPTIONS} entries.`);
@@ -1744,6 +1765,79 @@ function cleanApprovalOptions(value, kind) {
     if (seen.has(optionValue)) throw new Error(`duplicate option value "${optionValue}".`);
     seen.add(optionValue);
     return { value: optionValue, label };
+  });
+}
+
+function cleanInquiryQuestions(value) {
+  if (!Array.isArray(value) || !value.length) {
+    throw new Error('inquiry-group requires questions[] with at least one question.');
+  }
+  if (value.length > MAX_INQUIRY_QUESTIONS) {
+    throw new Error(`questions is limited to ${MAX_INQUIRY_QUESTIONS} entries.`);
+  }
+  const seen = new Set();
+  return value.map((entry, index) => {
+    const fallbackRef = `questions[${index}]`;
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      throw new Error(`${fallbackRef} must be an object.`);
+    }
+    for (const key of Object.keys(entry)) {
+      if (!['id', 'prompt', 'kind', 'required', 'allowNA', 'options'].includes(key)) {
+        throw new Error(`${fallbackRef}: unknown field '${key}'.`);
+      }
+    }
+    if (typeof entry.id !== 'string' || !entry.id || entry.id.length > MAX_INQUIRY_QUESTION_ID || !INQUIRY_QUESTION_ID_RE.test(entry.id)) {
+      throw new Error(`${fallbackRef}: id must match ${INQUIRY_QUESTION_ID_RE} (up to ${MAX_INQUIRY_QUESTION_ID} characters).`);
+    }
+    const id = entry.id;
+    const ref = `question '${id}'`;
+    if (seen.has(id)) throw new Error(`Duplicate question id '${id}'.`);
+    seen.add(id);
+    if (typeof entry.prompt !== 'string' || !entry.prompt.trim()) throw new Error(`${ref}: prompt is required.`);
+    const prompt = entry.prompt.trim();
+    if (prompt.length > MAX_INQUIRY_QUESTION_PROMPT) {
+      throw new Error(`${ref}: prompt is longer than ${MAX_INQUIRY_QUESTION_PROMPT} characters.`);
+    }
+    if (typeof entry.kind !== 'string' || !INQUIRY_QUESTION_KINDS.includes(entry.kind)) {
+      throw new Error(`${ref}: kind must be one of: ${INQUIRY_QUESTION_KINDS.join(', ')}.`);
+    }
+    if (typeof entry.required !== 'boolean') throw new Error(`${ref}: required must be a boolean.`);
+    if (typeof entry.allowNA !== 'boolean') throw new Error(`${ref}: allowNA must be a boolean.`);
+    let options = [];
+    if (entry.kind === 'choice') {
+      if (!Array.isArray(entry.options) || !entry.options.length) {
+        throw new Error(`${ref}: a choice question needs 1-${MAX_INQUIRY_QUESTION_OPTIONS} options.`);
+      }
+      if (entry.options.length > MAX_INQUIRY_QUESTION_OPTIONS) {
+        throw new Error(`${ref}: a choice question is limited to ${MAX_INQUIRY_QUESTION_OPTIONS} options.`);
+      }
+      const optionSeen = new Set();
+      options = entry.options.map((option) => {
+        if (!option || typeof option !== 'object' || Array.isArray(option)
+          || typeof option.value !== 'string' || typeof option.label !== 'string') {
+          throw new Error(`${ref}: each option needs a string value and label.`);
+        }
+        for (const key of Object.keys(option)) {
+          if (key !== 'value' && key !== 'label') throw new Error(`${ref}: unknown option field '${key}'.`);
+        }
+        const optionValue = option.value.trim();
+        const label = option.label.trim();
+        if (!optionValue || optionValue.length > MAX_APPROVAL_OPTION_VALUE) {
+          throw new Error(`${ref}: an option value must be 1-${MAX_APPROVAL_OPTION_VALUE} characters.`);
+        }
+        if (!label || label.length > MAX_APPROVAL_OPTION_LABEL) {
+          throw new Error(`${ref}: an option label must be 1-${MAX_APPROVAL_OPTION_LABEL} characters.`);
+        }
+        if (optionSeen.has(optionValue)) throw new Error(`${ref}: duplicate option value '${optionValue}'.`);
+        optionSeen.add(optionValue);
+        return { value: optionValue, label };
+      });
+    } else if (entry.options !== undefined && entry.options !== null) {
+      if (!Array.isArray(entry.options) || entry.options.length) {
+        throw new Error(`${ref}: options is only allowed on a choice question.`);
+      }
+    }
+    return { id, prompt, kind: entry.kind, required: entry.required, allowNA: entry.allowNA, options };
   });
 }
 
@@ -1780,6 +1874,8 @@ function approvalSummary(approval) {
     status: approval.status,
     title: approval.title,
     options: approval.options,
+    ...(approval.kind === INQUIRY_GROUP_KIND ? { questions: approval.questions ?? [] } : {}),
+    ...(approval.answers ? { answers: approval.answers } : {}),
     requestedBy: approval.requestedBy,
     assignee: approval.assignee,
     ...(approval.decision ? { decision: approval.decision } : {}),
@@ -1816,7 +1912,13 @@ async function createApprovalFor(room, member, input) {
   const kind = cleanApprovalKind(input?.kind);
   const title = cleanApprovalTitle(input?.title);
   const body = cleanApprovalBody(input?.body);
+  if (kind === INQUIRY_GROUP_KIND) {
+    if (input?.value !== undefined) throw new Error('inquiry-group does not accept value.');
+  } else if (input?.questions !== undefined && input?.questions !== null) {
+    throw new Error('questions is only supported for inquiry-group.');
+  }
   const options = cleanApprovalOptions(input?.options, kind);
+  const questions = kind === INQUIRY_GROUP_KIND ? cleanInquiryQuestions(input?.questions) : undefined;
   const now = Date.now();
   const approval = {
     id: newApprovalId(),
@@ -1826,6 +1928,7 @@ async function createApprovalFor(room, member, input) {
     title,
     body,
     options,
+    ...(questions ? { questions } : {}),
     requestedBy: { sessionId: member.sessionId, handle: member.handle },
     assignee: { sessionId: null, handle: 'you' },
     expiresAt: approvalExpiry(kind, input?.expiresInMinutes),
@@ -1834,7 +1937,9 @@ async function createApprovalFor(room, member, input) {
       ts: now,
       kind: 'created',
       by: `@${member.handle}`,
-      text: `Requested ${kind === 'approval' ? 'an approval' : 'an answer'}.`,
+      text: kind === INQUIRY_GROUP_KIND
+        ? `Requested answers to ${questions.length} question${questions.length === 1 ? '' : 's'}.`
+        : `Requested ${kind === 'approval' ? 'an approval' : 'an answer'}.`,
     }],
     createdAt: now,
     updatedAt: now,
@@ -2763,16 +2868,17 @@ const tools = [
   },
   {
     name: 'room_approval_request',
-    description: 'Ask the user to approve a decision or answer a question. The request appears in the user\'s approval inbox in the panel and, when the room is shared, on the Hub. Only the human can approve, deny or answer it; this tool cannot decide. The user is woken once when they decide. Do not put secrets, passwords or tokens in the title or body. Use expiresInMinutes (10-10080) to override the default 24h approval / 72h inquiry expiry.',
+    description: 'Ask the user to approve a decision or answer a question. The request appears in the user\'s approval inbox in the panel and, when the room is shared, on the Hub. Only the human can approve, deny or answer it; this tool cannot decide. The user is woken once when they decide. Do not put secrets, passwords or tokens in the title or body. Use expiresInMinutes (10-10080) to override the default 24h approval / 72h inquiry / 72h inquiry-group expiry. For several related questions use kind "inquiry-group" with questions[]: it creates one pending card and takes one atomic submission (each question state is value, na, or skipped; required questions cannot be skipped) instead of N separate approvals or a question list stuffed into body.',
     input: {
       type: 'object',
       properties: {
         room: { type: 'string', description: 'Room name or id.' },
-        kind: { type: 'string', enum: ['approval', 'inquiry'], description: 'approval: approve or deny; inquiry: choose an option or answer in free text.' },
+        kind: { type: 'string', enum: ['approval', 'inquiry', 'inquiry-group'], description: 'approval: approve or deny; inquiry: choose an option or answer in free text; inquiry-group: 1-12 structured questions answered in one atomic submission.' },
         title: { type: 'string', description: 'Short request title, 1-200 characters. Do not include secrets.' },
         body: { type: 'string', description: 'Optional Markdown body, up to 4,000 characters. Explain what is being decided. Never include secrets, passwords or tokens.' },
-        options: { type: 'array', description: 'For an inquiry: up to 6 answer choices, each { "value": "...", "label": "..." }. Ignored for an approval.', items: { type: 'object' } },
-        expiresInMinutes: { type: 'number', description: 'Optional expiry, 10-10080 minutes. Defaults to 24h for an approval and 72h for an inquiry.' },
+        options: { type: 'array', description: 'For an inquiry: up to 6 answer choices, each { "value": "...", "label": "..." }. Ignored for an approval. Not allowed for inquiry-group.', items: { type: 'object' } },
+        questions: { type: 'array', description: 'For kind "inquiry-group": 1-12 questions, each { "id": "...", "prompt": "...", "kind": "choice" | "text" | "boolean", "required": true|false, "allowNA": true|false, "options": [{ "value": "...", "label": "..." }] }. id must be a stable unique key (letters, digits, _ . -, up to 64 chars); options is required for choice (1-8 entries) and must be omitted for text and boolean. Only for inquiry-group.', items: { type: 'object' } },
+        expiresInMinutes: { type: 'number', description: 'Optional expiry, 10-10080 minutes. Defaults to 24h for an approval and 72h for an inquiry or inquiry-group.' },
       },
       required: ['room', 'kind', 'title'],
       additionalProperties: false,
@@ -2791,7 +2897,14 @@ const tools = [
       if (result.missing) return fail(`no room matches "${input?.room}". Use room_list to see your rooms.`);
       if (result.notMember) return fail(`this session is not a member of #${result.room.name}. Ask the room's lead to add it with room_add.`);
       const { room, approval } = result;
-      return ok(`Requested ${approval.kind} "${approval.title}" in #${room.name}.\nResult: ${JSON.stringify({ id: approval.id, status: approval.status, expiresAt: approval.expiresAt, version: approval.version })}\nThe user sees it in the approval inbox and will be woken when they decide. Read it with room_approval_read { "room": ${JSON.stringify(room.id)}, "approval": ${JSON.stringify(approval.id)} }; cancel it with room_approval_cancel if it is no longer needed.`);
+      const summary = {
+        id: approval.id,
+        status: approval.status,
+        expiresAt: approval.expiresAt,
+        version: approval.version,
+        ...(approval.questions ? { questionCount: approval.questions.length } : {}),
+      };
+      return ok(`Requested ${approval.kind} "${approval.title}" in #${room.name}.\nResult: ${JSON.stringify(summary)}\nThe user sees it in the approval inbox and will be woken when they decide. Read it with room_approval_read { "room": ${JSON.stringify(room.id)}, "approval": ${JSON.stringify(approval.id)} }; cancel it with room_approval_cancel if it is no longer needed.`);
     },
   },
   {
@@ -2859,13 +2972,27 @@ const tools = [
       const options = approval.options.length
         ? approval.options.map((option) => `${option.value} (${option.label})`).join(', ')
         : '(free text)';
+      const questions = Array.isArray(approval.questions) && approval.questions.length
+        ? `\n\nQuestions:\n${approval.questions.map((question, index) => {
+          const flags = [question.kind, question.required ? 'required' : 'optional', question.allowNA ? 'N/A allowed' : 'N/A not allowed'].join(', ');
+          const choices = question.options?.length
+            ? ` — options: ${question.options.map((option) => `${option.value} (${option.label})`).join(', ')}`
+            : '';
+          return `${index + 1}. [${question.id}] ${flags}: ${question.prompt}${choices}`;
+        }).join('\n')}`
+        : '';
+      const answerText = (answers) => (Array.isArray(answers) ? answers : []).map((answer) => {
+        if (answer.state !== 'value') return `${answer.questionId}=${answer.state}`;
+        return `${answer.questionId}=${typeof answer.value === 'boolean' ? (answer.value ? 'true' : 'false') : String(answer.value)}`;
+      }).join('; ');
       const decision = approval.decision
         ? `\nDecision: ${approval.decision.value}${approval.decision.message ? ` — ${approval.decision.message}` : ''} by ${approval.decision.by.kind === 'remote-admin' ? 'remote admin' : 'the user'} via ${approval.decision.source} at ${new Date(approval.decision.at).toLocaleString()} (decisionId ${approval.decision.decisionId}).`
+          + (Array.isArray(approval.decision.answers) ? `\nAnswers: ${answerText(approval.decision.answers)}` : '')
         : '';
       const history = approval.events.slice(-50).map((event) => (
         `- ${new Date(event.ts).toLocaleString()} ${event.by}${event.kind ? ` (${event.kind})` : ''}: ${event.text ?? ''}`
       )).join('\n');
-      const text = `${roomLine(room, member)}\n${approval.id} — ${approval.kind}, ${approval.status}, "${approval.title}"\nRequested by ${requester} ${new Date(approval.createdAt).toLocaleString()}; expires ${new Date(approval.expiresAt).toLocaleString()}; version ${approval.version}.\n\nBody:\n${approval.body || '(no body)'}\n\nOptions: ${options}${decision}\n\nHistory:\n${history}`;
+      const text = `${roomLine(room, member)}\n${approval.id} — ${approval.kind}, ${approval.status}, "${approval.title}"\nRequested by ${requester} ${new Date(approval.createdAt).toLocaleString()}; expires ${new Date(approval.expiresAt).toLocaleString()}; version ${approval.version}.\n\nBody:\n${approval.body || '(no body)'}${questions}\n\nOptions: ${options}${decision}\n\nHistory:\n${history}`;
       return ok(text.length > 8_000 ? `${text.slice(0, 8_000)}\n… clipped at 8,000 characters.` : text);
     },
   },
