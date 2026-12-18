@@ -65,7 +65,9 @@ const ctx = {
     transform: async (fn) => fn({ add: (tool) => tools.push(tool) }),
   },
 };
-const plugin = (await import('../plugin/index.js')).default;
+const pluginModule = await import('../plugin/index.js');
+const plugin = pluginModule.default;
+const { BARE_SESSION_ID_RE, inspectQuestionMarkGarbling } = pluginModule;
 await plugin.setup(ctx);
 
 const toolByName = new Map(tools.map((tool) => [tool.name, tool]));
@@ -2049,6 +2051,332 @@ await check('plugin direct writes reject complete session tokens without changin
   const accepted = await call('room_post', { room: roomId, text: 'keep ses_document_body_marker' }, SESSION.lead);
   assert.match(accepted, /Posted/);
   assert.equal((await readRoomFile(roomId)).messages.at(-1).text, 'keep ses_document_body_marker');
+});
+
+await check('#58 H3 room_post filters the author self-mention without changing text, wake targets, or quota', async () => {
+  const created = await call('room_create', { name: 'guards-h3-room', handle: 'ann' }, SESSION.lead);
+  assert.ok(created.includes('Created #guards-h3-room'), created);
+  const store = await readStore();
+  const guardRoom = store.rooms.find((entry) => entry.name === 'guards-h3-room');
+  assert.ok(guardRoom, 'guards-h3-room missing');
+  const guardRoomId = guardRoom.id;
+  assert.ok((await call('room_add', { room: guardRoomId, sessionId: SESSION.backend, handle: 'anna' }, SESSION.lead)).includes('Added'));
+  assert.ok((await call('room_add', { room: guardRoomId, sessionId: SESSION.qa, handle: 'bob' }, SESSION.lead)).includes('Added'));
+
+  await deleteWakeState();
+  const text = '@ann and @ANN note';
+  const selfOnly = await call('room_post', { room: guardRoomId, text, mentions: ['ann', 'ANN'] }, SESSION.lead);
+  assert.ok(selfOnly.includes('Posted to #guards-h3-room as @ann'), selfOnly);
+  assert.ok(selfOnly.includes('No members were mentioned; nobody will be woken.'), selfOnly);
+  assert.ok(!selfOnly.includes('Mentioned:'), selfOnly);
+  assert.ok(!selfOnly.includes('Wake receipt'), selfOnly);
+  assert.ok(quotaSection(selfOnly).includes('排队 0'), quotaSection(selfOnly));
+  let last = (await readRoomFile(guardRoomId)).messages.at(-1);
+  assert.equal(last.text, text, 'self filtering must not change the stored body text');
+  assert.deepEqual(last.mentions, [], 'self mentions must not be recorded');
+  assert.equal(last.author.handle, 'ann');
+  assert.equal(last.wake, undefined);
+  assert.equal(last.systemWake, undefined);
+  await assert.rejects(fs.access(wakeFile), 'a self-only mention must not queue or touch wake state');
+
+  const explicitSelf = await call('room_post', { room: guardRoomId, text: 'Explicit self only', mentions: ['aNn'] }, SESSION.lead);
+  assert.ok(explicitSelf.includes('No members were mentioned'), explicitSelf);
+  last = (await readRoomFile(guardRoomId)).messages.at(-1);
+  assert.equal(last.text, 'Explicit self only');
+  assert.deepEqual(last.mentions, [], 'explicit self mentions are filtered case-insensitively');
+
+  const boundary = await call('room_post', { room: guardRoomId, text: 'Boundary @Anna vs @ANN vs @ann_extra' }, SESSION.lead);
+  assert.ok(boundary.includes('Mentioned: @anna'), boundary);
+  assert.ok(boundary.includes('Not in the room: @ann_extra'), boundary);
+  last = (await readRoomFile(guardRoomId)).messages.at(-1);
+  assert.equal(last.text, 'Boundary @Anna vs @ANN vs @ann_extra');
+  assert.deepEqual(last.mentions, ['anna'], 'handle boundary keeps @anna and drops only the exact self handle');
+
+  const grouped = await call('room_post', {
+    room: guardRoomId,
+    text: '@ann @anna @bob @user heads-up',
+    mentions: ['ANN'],
+  }, SESSION.lead);
+  assert.ok(grouped.includes('Mentioned: @anna, @bob'), grouped);
+  assert.ok(grouped.includes('Addressed the user (@user)'), grouped);
+  last = (await readRoomFile(guardRoomId)).messages.at(-1);
+  assert.equal(last.text, '@ann @anna @bob @user heads-up');
+  assert.deepEqual(last.mentions, ['anna', 'bob', 'user'], 'self does not consume either of the two other recipient slots and @user is preserved');
+
+  const broadcast = await call('room_post', { room: guardRoomId, text: 'Broadcast @everyone' }, SESSION.lead);
+  assert.ok(broadcast.includes('Mentioned: @anna, @bob'), broadcast);
+  last = (await readRoomFile(guardRoomId)).messages.at(-1);
+  assert.deepEqual(last.mentions, ['everyone']);
+
+  const everyoneRoom = await call('room_create', { name: 'guards-everyone-room', handle: 'everyone' }, SESSION.lead);
+  assert.ok(everyoneRoom.includes('Created #guards-everyone-room'), everyoneRoom);
+  const everyoneRoomId = (await readStore()).rooms.find((entry) => entry.name === 'guards-everyone-room').id;
+  assert.ok((await call('room_add', { room: everyoneRoomId, sessionId: SESSION.backend, handle: 'peer' }, SESSION.lead)).includes('Added'));
+  const everyoneByEveryone = await call('room_post', { room: everyoneRoomId, text: '@everyone hi @everyone' }, SESSION.lead);
+  assert.ok(everyoneByEveryone.includes('Mentioned: @peer'), everyoneByEveryone);
+  last = (await readRoomFile(everyoneRoomId)).messages.at(-1);
+  assert.equal(last.text, '@everyone hi @everyone');
+  assert.deepEqual(last.mentions, ['everyone'], '@everyone is never filtered even when the author handle is everyone');
+});
+
+await check('#58 H3 off-mode room_post keeps both other recipients when the author also mentions itself', async () => {
+  const childRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'agent-rooms-h3-'));
+  try {
+    const storeDir = path.join(childRoot, 'store');
+    const leadsDir = path.join(childRoot, 'leads');
+    await fs.mkdir(leadsDir, { recursive: true });
+    for (const id of ['ses_guardowner', 'ses_guardpeer1', 'ses_guardpeer2']) {
+      await fs.writeFile(path.join(leadsDir, `${id}.md`), '# Lead brief\n', 'utf8');
+    }
+    const scriptPath = path.join(childRoot, 'run.mjs');
+    const script = [
+      "import { promises as fs } from 'node:fs';",
+      "import path from 'node:path';",
+      "import { pathToFileURL } from 'node:url';",
+      "const plugin = (await import(pathToFileURL(process.env.PLUGIN_PATH).href)).default;",
+      'const registered = [];',
+      'await plugin.setup({ tool: { transform: async (fn) => fn({ add: (tool) => registered.push(tool) }) } });',
+      'const tools = new Map(registered.map((tool) => [tool.name, tool]));',
+      "const call = async (name, input, sessionID) => (await tools.get(name).execute(input, { sessionID })).content;",
+      "const owner = 'ses_guardowner'; const peer1 = 'ses_guardpeer1'; const peer2 = 'ses_guardpeer2';",
+      "await call('room_create', { name: 'guards-offroom', handle: 'owner' }, owner);",
+      "const store = JSON.parse(await fs.readFile(path.join(process.env.OPENCHAMBER_AGENT_ROOMS_DIR, 'rooms.json'), 'utf8'));",
+      'const roomId = store.rooms[0].id;',
+      "await call('room_add', { room: roomId, sessionId: peer1, handle: 'peer1' }, owner);",
+      "await call('room_add', { room: roomId, sessionId: peer2, handle: 'peer2' }, owner);",
+      "const text = '@owner @peer1 @peer2 @user please act';",
+      "const post = await call('room_post', { room: roomId, text, mentions: ['OWNER'] }, owner);",
+      "const raw = await fs.readFile(path.join(process.env.OPENCHAMBER_AGENT_ROOMS_DIR, 'messages', `${roomId}.jsonl`), 'utf8');",
+      "const messages = raw.trim().split('\\n').map((line) => JSON.parse(line));",
+      "console.log(JSON.stringify({ post, text, last: messages[messages.length - 1] }));",
+    ].join('\n');
+    await fs.writeFile(scriptPath, script, 'utf8');
+    const stdout = execFileSync(process.execPath, [scriptPath], {
+      cwd: process.cwd(),
+      env: {
+        ...process.env,
+        OPENCHAMBER_AGENT_ROOMS_DIR: storeDir,
+        OPENCHAMBER_AGENT_ROOMS_LEADS_DIR: leadsDir,
+        OPENCHAMBER_AGENT_ROOMS_WAKE_AGENT_MODE: 'off',
+        PLUGIN_PATH: path.resolve('plugin/index.js'),
+      },
+      encoding: 'utf8',
+    });
+    const result = JSON.parse(stdout.trim().split('\n').filter(Boolean).pop());
+    assert.equal(result.last.text, result.text, 'off-mode text must stay unchanged');
+    assert.deepEqual(result.last.mentions, ['peer1', 'peer2', 'user'], 'self mention is not recorded; both peers and @user remain');
+    assert.ok(result.post.includes('Mentioned: @peer1, @peer2.'), result.post);
+    assert.ok(result.post.includes('peer1 -> ses_guardpeer1'), result.post);
+    assert.ok(result.post.includes('peer2 -> ses_guardpeer2'), result.post);
+    assert.ok(!result.post.includes('owner -> '), result.post);
+    assert.ok(result.post.includes('Addressed the user (@user)'), result.post);
+    assert.ok(result.post.includes('每次最多通知 2 人'), result.post);
+  } finally {
+    await fs.rm(childRoot, { recursive: true, force: true });
+  }
+});
+
+await check('#59 H4 four write paths reject bare session ID tokens with one hint and no partial writes', async () => {
+  const baselineDoc = await call('room_doc_write', {
+    room: roomId,
+    title: 'H4 baseline document',
+    content: 'clean body',
+  }, SESSION.lead);
+  assert.ok(baselineDoc.includes('Stored "H4 baseline document"'), baselineDoc);
+  const docIndexPath = path.join(tempDir, 'workspace', roomId, 'index.json');
+  const baselineDocEntry = JSON.parse(await fs.readFile(docIndexPath, 'utf8')).docs.find((doc) => doc.title === 'H4 baseline document');
+  assert.ok(baselineDocEntry, 'H4 baseline document missing');
+
+  const baselineTicketResponse = await call('room_ticket_create', {
+    room: roomId,
+    title: 'H4 baseline ticket',
+    description: 'clean description',
+  }, SESSION.lead);
+  assert.ok(baselineTicketResponse.includes('Created #'), baselineTicketResponse);
+  const ticketsPath = path.join(tempDir, 'tickets', `${roomId}.json`);
+  const baselineTicket = JSON.parse(await fs.readFile(ticketsPath, 'utf8')).tickets.find((ticket) => ticket.title === 'H4 baseline ticket');
+  assert.ok(baselineTicket, 'H4 baseline ticket missing');
+
+  assert.equal(BARE_SESSION_ID_RE.test('ses_a1B2c3D4e5'), true, '10 alphanumerics after ses_ must match the bare token rule');
+  assert.equal(BARE_SESSION_ID_RE.test('ses_a1B2c3D4e'), false, '9 alphanumerics do not match the bare token regex');
+
+  const token = 'ses_AbCdEf1234567890';
+  const boundaryToken = 'ses_a1B2c3D4e5';
+  const shortToken = 'ses_Reason123';
+  const cases = [
+    ['room_post message', 'room_post', { text: `please ask ${token}` }, token],
+    ['room_post exact-10 boundary', 'room_post', { text: `请私聊（${boundaryToken}）` }, boundaryToken],
+    ['room_post legacy short complete token', 'room_post', { text: `legacy short ${shortToken}` }, shortToken],
+    ['room_doc_write title', 'room_doc_write', { title: `doc ${token}`, content: 'safe' }, token],
+    ['room_doc_write content', 'room_doc_write', { title: 'H4 doc content', content: `body ${token}` }, token],
+    ['room_doc_write summary', 'room_doc_write', { title: 'H4 doc summary', content: 'safe body', summary: `summary ${token}` }, token],
+    ['room_doc_write update content', 'room_doc_write', { doc: baselineDocEntry.id, content: `updated ${token}` }, token],
+    ['room_doc_write update summary', 'room_doc_write', { doc: baselineDocEntry.id, content: 'clean update', summary: `bad ${token}` }, token],
+    ['room_ticket_create title', 'room_ticket_create', { title: `ticket ${token}`, description: 'safe' }, token],
+    ['room_ticket_create description', 'room_ticket_create', { title: 'H4 ticket description', description: `desc ${token}` }, token],
+    ['room_ticket_update title', 'room_ticket_update', { ticket: baselineTicket.id, title: `renamed ${token}` }, token],
+    ['room_ticket_update description', 'room_ticket_update', { ticket: baselineTicket.id, description: `new desc ${token}` }, token],
+    ['room_ticket_update comment', 'room_ticket_update', { ticket: baselineTicket.id, comment: `note ${token}` }, token],
+    ['room_ticket_update mixed fields', 'room_ticket_update', { ticket: baselineTicket.id, status: 'doing', title: 'Renamed cleanly', comment: `bad ${token}` }, token],
+  ];
+  const before = await snapshotFiles(tempDir);
+  for (const [label, tool, input, rejectedToken] of cases) {
+    const response = await call(tool, { room: roomId, ...input }, SESSION.lead);
+    assert.ok(response.startsWith('Agent Rooms: '), `${label}: ${response}`);
+    assert.ok(response.includes('must not contain a session ID.'), `${label}: ${response}`);
+    assert.ok(response.includes('Use a role name, ticket number, or document id instead'), `${label}: ${response}`);
+    for (const hint of ['角色名', '工单号', '文档号']) {
+      assert.ok(response.includes(hint), `${label} missing hint ${hint}: ${response}`);
+    }
+    assert.equal(response.includes(rejectedToken), false, `${label} must not echo the rejected token`);
+    assert.deepEqual(await snapshotFiles(tempDir), before, `${label} rejection must leave every persisted file unchanged`);
+  }
+  const ticketAfterReject = JSON.parse(await fs.readFile(ticketsPath, 'utf8')).tickets.find((ticket) => ticket.id === baselineTicket.id);
+  assert.equal(ticketAfterReject.status, 'open', 'mixed-field rejection must not apply an earlier field');
+  assert.equal(ticketAfterReject.title, 'H4 baseline ticket');
+  assert.equal(ticketAfterReject.version, baselineTicket.version);
+
+  const safePostText = 'Safe [SESSION_ID] and ses_document_body_marker';
+  const safePost = await call('room_post', { room: roomId, text: safePostText }, SESSION.lead);
+  assert.ok(safePost.includes('Posted to #'), safePost);
+  assert.equal((await readRoomFile(roomId)).messages.at(-1).text, safePostText);
+
+  const safeDoc = await call('room_doc_write', {
+    room: roomId,
+    title: 'Safe doc [SESSION_ID]',
+    content: 'body [SESSION_ID] ses_document_body_marker',
+    summary: 'summary [SESSION_ID]',
+  }, SESSION.lead);
+  assert.ok(safeDoc.includes('Stored "Safe doc [SESSION_ID]"'), safeDoc);
+  const safeDocEntry = JSON.parse(await fs.readFile(docIndexPath, 'utf8')).docs.find((doc) => doc.title === 'Safe doc [SESSION_ID]');
+  assert.ok(safeDocEntry, 'safe placeholder document missing');
+  assert.equal(
+    await fs.readFile(path.join(tempDir, 'workspace', roomId, `${safeDocEntry.id}.md`), 'utf8'),
+    'body [SESSION_ID] ses_document_body_marker',
+  );
+
+  const safeTicket = await call('room_ticket_create', {
+    room: roomId,
+    title: 'Safe ticket [SESSION_ID]',
+    description: 'desc [SESSION_ID] ses_document_body_marker',
+  }, SESSION.lead);
+  assert.ok(safeTicket.includes('Created #'), safeTicket);
+  const safeTicketEntry = JSON.parse(await fs.readFile(ticketsPath, 'utf8')).tickets.find((ticket) => ticket.title === 'Safe ticket [SESSION_ID]');
+  assert.ok(safeTicketEntry, 'safe placeholder ticket missing');
+  assert.equal(safeTicketEntry.description, 'desc [SESSION_ID] ses_document_body_marker');
+
+  const safeUpdate = await call('room_ticket_update', {
+    room: roomId,
+    ticket: baselineTicket.id,
+    comment: 'note [SESSION_ID] ses_document_body_marker',
+  }, SESSION.lead);
+  assert.ok(safeUpdate.includes('Updated #'), safeUpdate);
+  assert.ok(JSON.parse(await fs.readFile(ticketsPath, 'utf8')).tickets
+    .find((ticket) => ticket.id === baselineTicket.id).events.at(-1).text.includes('[SESSION_ID] ses_document_body_marker'));
+});
+
+await check('#60 H5 question-mark thresholds and exemptions are explicit', async () => {
+  const triple = inspectQuestionMarkGarbling('???');
+  assert.equal(triple.garbled, true);
+  assert.equal(triple.longestRun, 3);
+  assert.equal(triple.questionMarks, 3);
+  assert.equal(triple.visibleChars, 3);
+  assert.equal(triple.ratio, 1);
+
+  const exactRatio = inspectQuestionMarkGarbling(`${'a'.repeat(27)}???`);
+  assert.equal(exactRatio.visibleChars, 30);
+  assert.equal(exactRatio.ratio, 0.1);
+  assert.equal(exactRatio.garbled, true, 'run 3 at exactly 10% question ratio is rejected');
+
+  const belowRatio = inspectQuestionMarkGarbling(`${'a'.repeat(28)}???`);
+  assert.equal(belowRatio.visibleChars, 31);
+  assert.ok(belowRatio.ratio < 0.1);
+  assert.equal(belowRatio.garbled, false, 'run 3 below 10% ratio is accepted');
+
+  const hardRun = inspectQuestionMarkGarbling(`${'a'.repeat(40)}????`);
+  assert.equal(hardRun.longestRun, 4);
+  assert.ok(hardRun.ratio < 0.1);
+  assert.equal(hardRun.garbled, true, 'run 4 is always rejected');
+
+  const densePairs = inspectQuestionMarkGarbling('?? ?? ??');
+  assert.equal(densePairs.longestRun, 2);
+  assert.equal(densePairs.questionMarks, 6);
+  assert.equal(densePairs.garbled, true, 'dense >=4 question marks with >=50% ratio and a ?? run is rejected');
+
+  const double = inspectQuestionMarkGarbling('What?? Really??');
+  assert.equal(double.longestRun, 2);
+  assert.equal(double.garbled, false);
+
+  const single = inspectQuestionMarkGarbling('你好吗？ Is it ready?');
+  assert.equal(single.longestRun, 1);
+  assert.equal(single.garbled, false);
+
+  const fullwidth = inspectQuestionMarkGarbling('真的吗？？？');
+  assert.equal(fullwidth.longestRun, 3);
+  assert.equal(fullwidth.garbled, true, 'fullwidth ？ runs count the same as ASCII ?');
+
+  for (const exempt of [
+    'https://example.com/search?q=???',
+    'See /api/search?q=??? now',
+    'example.com/search?q=???',
+    '`a???b`',
+    '``a ` ??? b``',
+    '```\n???\n```',
+    '~~~\n???\n~~~',
+    '<code>???</code>',
+    '<pre>???</pre>',
+    '```js\nconst x = "????";\n```',
+  ]) {
+    assert.equal(inspectQuestionMarkGarbling(exempt).garbled, false, `exempt text was flagged: ${exempt}`);
+  }
+  assert.equal(inspectQuestionMarkGarbling('see https://x.test/?q=??? 乱码???').garbled, true, 'real garble outside an exempt URL is still caught');
+});
+
+await check('#60 H5 room_post rejects garbled question marks and accepts normal questions, URLs, and code', async () => {
+  const tokensForReject = [
+    '???',
+    '请检查???接口返回',
+    'Hello???',
+    '接口返回??????',
+    '真的吗？？？',
+    '?? ?? ??',
+    `${'a'.repeat(27)}???`,
+    `${'a'.repeat(40)}????`,
+    '正常文字 https://example.com/search?q=??? 后面出现乱码???',
+  ];
+  const before = await snapshotFiles(tempDir);
+  for (const text of tokensForReject) {
+    const response = await call('room_post', { room: roomId, text }, SESSION.lead);
+    assert.ok(response.startsWith('Agent Rooms: '), `${JSON.stringify(text)}: ${response}`);
+    assert.ok(response.includes('garbled'), `${JSON.stringify(text)}: ${response}`);
+    assert.ok(response.includes('encoding'), `${JSON.stringify(text)}: ${response}`);
+    assert.ok(response.includes('编码乱码'), `${JSON.stringify(text)}: ${response}`);
+    assert.deepEqual(await snapshotFiles(tempDir), before, `garbled rejection changed persisted files: ${JSON.stringify(text)}`);
+  }
+
+  const accepted = [
+    '这个接口现在可用吗？',
+    'Is the API ready? Please confirm.',
+    'Ready? Verified? Ship it?',
+    'Really??',
+    'What?? Really??',
+    'Use a ?? b nullish fallback',
+    'pattern \\?\\?\\? escaped',
+    'Check https://example.com/search?q=???&lang=zh for details',
+    'Open https://example.com/?q=??? now?',
+    'Relative /api/search?q=??? is fine',
+    'Domain example.com/search?q=??? is fine',
+    'Inline `a???b` stays code',
+    'Block:\n```js\nconst q = "???"; // ????\n```\nDone.',
+    'Tilde:\n~~~\n???\n~~~\nDone.',
+    'HTML <code>x???y</code> stays ok',
+    `${'a'.repeat(28)}???`,
+  ];
+  for (const text of accepted) {
+    const response = await call('room_post', { room: roomId, text }, SESSION.lead);
+    assert.ok(response.includes('Posted to #'), `${JSON.stringify(text)}: ${response}`);
+    assert.equal((await readRoomFile(roomId)).messages.at(-1).text, text, `accepted text must be stored unchanged: ${JSON.stringify(text)}`);
+  }
 });
 
 const failures = checks.filter((entry) => !entry.ok);

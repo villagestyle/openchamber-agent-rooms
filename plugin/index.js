@@ -92,6 +92,100 @@ const ok = (content, transientSessionIds = []) => {
 };
 const fail = (message) => ({ content: `Agent Rooms: ${redactSessionIdText(String(message))}` });
 
+// ---------------------------------------------------------------------------
+// Write-path text guards (H4 bare session IDs, H5 question-mark garbling)
+//
+// H4: reject bare session ID tokens in human-readable room text. The shared
+// `session-id-text.js` guard stays the source of truth for complete ses_ tokens
+// (including legacy short tokens and underscore-delimited marker exceptions);
+// this local guard only adds the explicit write error hint requested for room
+// tools. Kept inside plugin/index.js so the extension's 11-file runtime map
+// needs no extra shared module.
+//
+// H5: reject garbled runs of question marks outside URLs and code snippets.
+// Normal questions (single ? / ？, or incidental ??), URL query strings and
+// Markdown/HTML code segments are exempt.
+
+export const BARE_SESSION_ID_RE = /\bses_[A-Za-z0-9]{10,}/;
+
+export function sessionIdWriteError(field = 'Text') {
+  return `${field} must not contain a session ID. Use a role name, ticket number, or document id instead（请改用角色名、工单号或文档号）。`;
+}
+
+export function assertNoSessionIdForWrite(value, field = 'Text') {
+  const text = String(value ?? '');
+  if (BARE_SESSION_ID_RE.test(text)) {
+    throw new Error(sessionIdWriteError(field));
+  }
+  try {
+    assertNoSessionIdText(value, field);
+  } catch {
+    throw new Error(sessionIdWriteError(field));
+  }
+}
+
+export const GARBLED_QUESTION_RUN_MIN = 3;
+export const GARBLED_QUESTION_RUN_HARD = 4;
+export const GARBLED_QUESTION_RATIO_MIN = 0.1;
+export const GARBLED_DENSE_PAIR_MARKS_MIN = 4;
+export const GARBLED_DENSE_PAIR_RATIO_MIN = 0.5;
+
+const QUESTION_CHARS = new Set(['?', '？']);
+
+function stripProtectedText(value) {
+  return String(value ?? '')
+    .replace(/```[\s\S]*?```/g, ' ')
+    .replace(/~~~[\s\S]*?~~~/g, ' ')
+    .replace(/<pre\b[\s\S]*?<\/pre>/gi, ' ')
+    .replace(/<code\b[\s\S]*?<\/code>/gi, ' ')
+    .replace(/``[^`\r\n]*``/g, ' ')
+    .replace(/`[^`\r\n]*`/g, ' ')
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"'`）】]+/gi, ' ')
+    .replace(/\bwww\.[^\s<>"'`）】]+/gi, ' ')
+    .replace(/(^|[\s(（\[【])\/[^\s<>"'`）】]*\?[^\s<>"'`）】]*/g, '$1 ')
+    .replace(/\b[a-z0-9-]+(?:\.[a-z0-9-]+)+\/[^\s<>"'`）】]*\?[^\s<>"'`）】]*/gi, ' ');
+}
+
+export function inspectQuestionMarkGarbling(value) {
+  const unprotected = stripProtectedText(value);
+  let longestRun = 0;
+  let run = 0;
+  let questionMarks = 0;
+  for (const char of unprotected) {
+    if (QUESTION_CHARS.has(char)) {
+      questionMarks += 1;
+      run += 1;
+      if (run > longestRun) longestRun = run;
+    } else {
+      run = 0;
+    }
+  }
+  const visibleChars = [...unprotected.replace(/\s+/g, '')].length;
+  const ratio = visibleChars > 0 ? questionMarks / visibleChars : 0;
+  const byHardRun = longestRun >= GARBLED_QUESTION_RUN_HARD;
+  const byRunAndRatio = longestRun >= GARBLED_QUESTION_RUN_MIN && ratio >= GARBLED_QUESTION_RATIO_MIN;
+  const byDensePairs = questionMarks >= GARBLED_DENSE_PAIR_MARKS_MIN
+    && longestRun >= 2
+    && ratio >= GARBLED_DENSE_PAIR_RATIO_MIN;
+  return {
+    garbled: questionMarks > 0 && (byHardRun || byRunAndRatio || byDensePairs),
+    longestRun,
+    questionMarks,
+    visibleChars,
+    ratio,
+  };
+}
+
+export function garbledQuestionMarkError(field = 'Message text') {
+  return `${field} looks garbled by an encoding problem: abnormal consecutive question marks were found outside URLs and code snippets. Check the encoding and resend（${field} 疑似编码乱码：URL 与代码片段之外出现异常连续问号，请检查编码后重发）。`;
+}
+
+export function assertNoGarbledQuestionMarks(value, field = 'Message text') {
+  if (inspectQuestionMarkGarbling(value).garbled) {
+    throw new Error(garbledQuestionMarkError(field));
+  }
+}
+
 const normalize = (value) => String(value ?? '').trim().toLowerCase();
 
 // The human is not a room member (there is no session to wake), so the room
@@ -458,7 +552,7 @@ function resolveDocRefs(index, text, values) {
 
 function cleanDocTitle(value) {
   const title = String(value ?? '').trim().replace(/\s+/g, ' ');
-  assertNoSessionIdText(title, 'Document title');
+  assertNoSessionIdForWrite(title, 'Document title');
   if (!title) throw new Error('title is required.');
   if (title.length > MAX_DOC_TITLE) throw new Error(`title is longer than ${MAX_DOC_TITLE} characters.`);
   return title;
@@ -466,7 +560,7 @@ function cleanDocTitle(value) {
 
 function cleanDocContent(value) {
   const content = String(value ?? '');
-  assertNoSessionIdText(content, 'Document content');
+  assertNoSessionIdForWrite(content, 'Document content');
   if (Buffer.byteLength(content, 'utf8') > MAX_DOC_BYTES) {
     throw new Error(`content is larger than ${Math.round(MAX_DOC_BYTES / 1024)} KB.`);
   }
@@ -475,7 +569,7 @@ function cleanDocContent(value) {
 
 function cleanDocSummary(value, content) {
   const explicit = String(value ?? '').trim().replace(/\s+/g, ' ');
-  assertNoSessionIdText(explicit || content, 'Document summary');
+  assertNoSessionIdForWrite(explicit || content, 'Document summary');
   if (explicit) return explicit.slice(0, MAX_DOC_SUMMARY);
   const first = content
     .split(/\r?\n/)
@@ -519,15 +613,19 @@ function messageFor(room, author, text, mentions, silent = false, topic) {
   };
 }
 
-function parseMentions(text, explicit, room) {
+function parseMentions(text, explicit, room, authorHandle) {
   const found = new Set();
+  const self = normalize(authorHandle).replace(/^@/, '');
+  const add = (handle) => {
+    if (!handle) return;
+    if (handle !== 'everyone' && self && handle === self) return;
+    found.add(handle);
+  };
   for (const match of String(text).matchAll(/@([a-zA-Z0-9][a-zA-Z0-9_-]{0,31})/g)) {
-    const handle = canonicalMention(match[1], room);
-    if (handle) found.add(handle);
+    add(canonicalMention(match[1], room));
   }
   for (const value of Array.isArray(explicit) ? explicit : []) {
-    const handle = canonicalMention(value, room);
-    if (handle) found.add(handle);
+    add(canonicalMention(value, room));
   }
   return [...found];
 }
@@ -1468,7 +1566,7 @@ function findTicket(store, ref) {
 
 function cleanTicketTitle(value) {
   const title = String(value ?? '').trim().replace(/\s+/g, ' ');
-  assertNoSessionIdText(title, 'Ticket title');
+  assertNoSessionIdForWrite(title, 'Ticket title');
   if (!title) throw new Error('ticket title is required.');
   if (title.length > MAX_TICKET_TITLE) throw new Error(`ticket title is longer than ${MAX_TICKET_TITLE} characters.`);
   return title;
@@ -1476,7 +1574,7 @@ function cleanTicketTitle(value) {
 
 function cleanTicketDescription(value) {
   const description = String(value ?? '');
-  assertNoSessionIdText(description, 'Ticket description');
+  assertNoSessionIdForWrite(description, 'Ticket description');
   if (description.length > MAX_TICKET_DESCRIPTION) {
     throw new Error(`ticket description is longer than ${MAX_TICKET_DESCRIPTION} characters.`);
   }
@@ -1485,7 +1583,7 @@ function cleanTicketDescription(value) {
 
 function cleanTicketComment(value) {
   const comment = String(value ?? '').trim();
-  assertNoSessionIdText(comment, 'Ticket comment');
+  assertNoSessionIdForWrite(comment, 'Ticket comment');
   if (!comment) throw new Error('the note is empty.');
   if (comment.length > MAX_TICKET_COMMENT) throw new Error(`a note is limited to ${MAX_TICKET_COMMENT} characters.`);
   return comment;
@@ -2387,11 +2485,12 @@ const tools = [
       const sessionId = context?.sessionID;
       if (!sessionId) return fail('no session context was provided.');
       const text = String(input?.text ?? '').trim();
-      assertNoSessionIdText(text, 'Message text');
+      assertNoSessionIdForWrite(text, 'Message text');
       if (!text) return fail('text is empty.');
       if (text.length > MAX_CHAT_TEXT) {
         return fail(`text is longer than ${MAX_CHAT_TEXT} characters. Store it with room_doc_write and post a short note with the document id instead.`);
       }
+      assertNoGarbledQuestionMarks(text, 'Message text');
       if (input?.wake !== undefined && input.wake !== 'now') {
         return fail('wake must be "now" when set.');
       }
@@ -2409,7 +2508,7 @@ const tools = [
         const docIndex = await readDocIndex(room.id);
         const cited = resolveDocRefs(docIndex, text, docValues);
         if (cited.missing.length) return { missingDoc: cited.missing[0], room };
-        const desired = parseMentions(text, input?.mentions, room);
+        const desired = parseMentions(text, input?.mentions, room, member.handle);
         const humanHandle = humanMentionHandle(room);
         const known = new Set(room.members.map((entry) => entry.handle));
         const mentions = desired.filter((handle) => (
