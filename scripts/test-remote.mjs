@@ -137,6 +137,7 @@ const main = async () => {
         OPENCHAMBER_HOST_CALLBACK_URL: `http://127.0.0.1:${hostPort}`,
         OPENCHAMBER_AGENT_ROOMS_DIR: dataDir,
         OPENCHAMBER_AGENT_ROOMS_LEADS_DIR: path.join(dataDir, 'leads'),
+        OPENCHAMBER_AGENT_ROOMS_WAKE_AGENT_MODE: 'off',
       },
       stdio: ['ignore', 'pipe', 'pipe'],
       windowsHide: true,
@@ -273,13 +274,15 @@ const main = async () => {
       assert.equal(quota.warnPercent, 80);
       assert.equal(quota.hostPrompt.limit, 60);
       assert.equal(quota.hostPrompt.windowMs, 3_600_000);
-      assert.equal(quota.pools.agent.limit, 100);
-      assert.equal(quota.room.agent.limit, 40);
+      assert.equal(quota.pools.agent.limit, 0);
+      assert.equal(quota.room.agent.limit, 0);
+      assert.equal(quota.pools.human.limit, 50);
+      assert.equal(quota.pools.force.limit, 60);
       assert.equal(typeof quota.room.queued.mentions, 'number');
       assert.ok(quota.room.queued.mentions >= 0);
       assert.equal(typeof quota.queued.mentions, 'number');
-      assert.equal(quota.room.queued.reason, null);
-      assert.equal(quota.queued.reason, null);
+      assert.ok([null, 'pool-budget', 'host-limit', 'recipient-limit', 'send-failed'].includes(quota.room.queued.reason));
+      assert.ok([null, 'pool-budget', 'host-limit', 'recipient-limit', 'send-failed'].includes(quota.queued.reason));
       assert.deepEqual(
         Object.keys(quota).sort(),
         ['asOf', 'hostPrompt', 'level', 'overallLevel', 'pools', 'queued', 'room', 'warnPercent'],

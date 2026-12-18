@@ -53,6 +53,11 @@ const startDummyHost = () => {
         path: req.url,
         method: payload?.method ?? null,
         topic: payload?.input?.topic ?? null,
+        promptClass: String(payload?.input?.prompt ?? '').includes('Ticket #1')
+          ? 'ticket-system-event'
+          : String(payload?.input?.prompt ?? '').includes('please check @backend')
+            ? 'human-mention'
+            : 'room-mention',
       });
       res.writeHead(500, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify({ error: { code: 'HOST_UNAVAILABLE', message: 'dummy host callback: always fails' } }));
@@ -99,6 +104,9 @@ const startService = ({ port, callbackUrl, dataDir }) => {
       OPENCHAMBER_HOST_CALLBACK_URL: callbackUrl,
       OPENCHAMBER_AGENT_ROOMS_DIR: dataDir,
       OPENCHAMBER_AGENT_ROOMS_LEADS_DIR: path.join(dataDir, 'leads'),
+      // These service API cases preserve the pre-0.4.0 quota contract. The
+      // default-off migration and wake behavior is covered in test:wake.
+      OPENCHAMBER_AGENT_ROOMS_WAKE_AGENT_MODE: 'legacy',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
@@ -279,6 +287,7 @@ const main = async () => {
       assert.ok(Array.isArray(response.json?.leads), 'missing leads in /state');
       assert.ok(response.json.leads.includes('ses_aaaa'), 'the test lead ses_aaaa is missing');
       assert.ok(response.json.leads.includes('ses_bbbb'), 'the test lead ses_bbbb is missing');
+      assert.equal(response.text.includes('ses_aaaa'), true, '/state retains leads needed by local Panel addressing');
       assert.ok(String(response.json?.leadsDir).includes('leads'), `unexpected leadsDir: ${response.json?.leadsDir}`);
     });
 
@@ -290,6 +299,9 @@ const main = async () => {
       assert.equal(room.name, 'build');
       assert.equal(room.notify, 'mentions');
       assert.deepEqual(room.members, []);
+      assert.equal(room.leadSessionId, null, 'a newly created room has no lead address to preserve');
+      assert.equal(Object.hasOwn(room, 'sessionId'), false, 'room creation response does not expose an unrelated session address');
+      assert.doesNotMatch(response.text, /ses_[A-Za-z0-9]+/, 'empty-room creation response has no session address to preserve');
       assert.ok(typeof room.id === 'string' && room.id.startsWith('r_'), `unexpected room id: ${room.id}`);
       assert.ok(Number.isFinite(room.createdAt), 'missing createdAt');
       created.roomId = room.id;
@@ -311,6 +323,8 @@ const main = async () => {
       assert.equal(response.json?.member?.handle, 'frontend');
       assert.equal(response.json?.room?.members?.length, 1);
       assert.equal(response.json?.room?.members?.[0]?.handle, 'frontend');
+      assert.equal(response.json.room.members[0].sessionId, 'ses_aaaa', 'local join response retains the address needed by the Panel');
+      assert.equal(response.json.member.sessionId, 'ses_aaaa', 'local join member.sessionId is retained');
     });
 
     await check('POST join ses_aaaa again as frontend -> added false', async () => {
@@ -539,6 +553,9 @@ const main = async () => {
       assert.equal(response.json?.removed, true);
       assert.equal(response.json?.members?.length, 1);
       assert.equal(response.json?.members?.[0]?.sessionId, 'ses_aaaa');
+      assert.deepEqual(response.json.members.map((entry) => entry.sessionId), ['ses_aaaa'], 'local leave response retains remaining addressing fields');
+      assert.equal(response.text.includes('ses_aaaa'), true, 'local leave returns sessionId for remaining members');
+      assert.equal(response.text.includes('[SESSION_ID]'), false, 'local leave sessionId fields are preserved, not scrubbed');
     });
 
     await check('POST leave ses_bbbb again -> removed false', async () => {
@@ -735,7 +752,7 @@ const main = async () => {
       assert.equal(ticket.title, 'Ship the v2 API');
       assert.equal(ticket.status, 'open');
       assert.equal(ticket.priority, 'high');
-      assert.equal(ticket.assignee?.sessionId, 'ses_aaaa');
+      assert.equal(ticket.assignee?.sessionId, undefined, 'ticket responses must not expose session ids');
       assert.equal(ticket.assignee?.handle, 'frontend');
       assert.equal(ticket.createdBy?.kind, 'user');
       assert.equal(ticket.createdBy?.handle, 'you');
@@ -749,7 +766,7 @@ const main = async () => {
       assert.equal(room?.ticketUpdatedAt, ticket.updatedAt, 'state should expose the ticket revision');
 
       const thread = await api('GET', `/rooms/${roomId()}/messages?limit=200`);
-      const assignment = thread.json?.messages?.at(-1);
+      const assignment = thread.json?.messages?.findLast((message) => String(message?.text).includes(ticket.id));
       assert.equal(assignment?.author?.kind, 'system');
       assert.ok(assignment?.mentions?.includes('frontend'), 'the assignment should mention the assignee');
       assert.ok(String(assignment?.text).includes('Ticket #1'), `unexpected assignment text: ${assignment?.text}`);
@@ -811,7 +828,7 @@ const main = async () => {
         body: { assignee: 'user' },
       });
       assertStatus(toUser, 200);
-      assert.equal(toUser.json?.ticket?.assignee?.sessionId, null);
+      assert.equal(toUser.json?.ticket?.assignee?.sessionId, undefined);
       assert.equal(toUser.json?.ticket?.assignee?.handle, 'you');
       assert.equal(toUser.json?.ticket?.events?.at(-1)?.kind, 'assigned');
       assert.equal(toUser.json?.ticket?.events?.at(-1)?.text, 'Assigned to the user.');
@@ -1003,7 +1020,7 @@ const main = async () => {
         ...(remote ? { remote: true } : { remote: false }),
         members: [{ sessionId: 'ses_lead', handle: 'alpha', joinedAt: base + 1, lastReadAt: base + 1 }],
       });
-      const roomIds = ['r_sync', 'r_unknown', 'r_other', 'r_unshared'];
+        const roomIds = ['r_sync', 'r_unknown', 'r_other', 'r_unshared'];
       const rooms = [
         makeRoom('r_sync'),
         makeRoom('r_unknown'),
@@ -1013,7 +1030,7 @@ const main = async () => {
       const statusTs = base + 30_000;
       const messagesByRoom = {
         r_sync: [
-          { v: 1, id: 'm_old', roomId: 'r_sync', ts: base + 10_000, author: { kind: 'agent', sessionId: 'ses_lead', handle: 'alpha' }, text: '状态：/Users/private/secret ses_deadbeef | 进展：旧路径', mentions: [] },
+          { v: 1, id: 'm_old', roomId: 'r_sync', ts: base + 10_000, author: { kind: 'agent', sessionId: 'ses_lead', handle: 'alpha' }, text: '状态：/Users/private/secret ses_deadbeef | 进展：旧路径 ses_document_body_marker', mentions: [], docRefs: [{ id: 'd_reference', title: 'Ref ses_Ref123', rev: 2, bytes: 19 }], systemWake: { id: 'event:ses_Identity123', label: 'Label ses_Label123', target: 'alpha' } },
           { v: 1, id: 'm_notice', roomId: 'r_sync', ts: base + 20_000, author: { kind: 'system', handle: 'rooms' }, text: '状态：失败 | 进展：notice 不应采用', mentions: [], notice: true, silent: true },
           { v: 1, id: 'm_done', roomId: 'r_sync', ts: statusTs, author: { kind: 'agent', sessionId: 'ses_lead', handle: 'alpha' }, text: '**状态：完成（rev2 就绪） | 进展：内部路径 /Users/private/secret 会话 ses_deadbeef | 下一步：等待产品验收**', mentions: [] },
           { v: 1, id: 'm_other', roomId: 'r_sync', ts: base + 40_000, author: { kind: 'agent', sessionId: 'ses_other', handle: 'beta' }, text: '状态：阻塞 | 进展：别人的', mentions: [] },
@@ -1032,11 +1049,48 @@ const main = async () => {
         const tempHostPort = await listen(tempHost.server);
         const tempCallbackUrl = `http://127.0.0.1:${tempHostPort}`;
         await fs.mkdir(path.join(syncDir, 'messages'), { recursive: true });
+        const legacyMessage = messagesByRoom.r_sync[0];
         await fs.writeFile(path.join(syncDir, 'rooms.json'), JSON.stringify({ v: 1, rooms }, null, 2), 'utf8');
         for (const roomId of roomIds) {
           const lines = (messagesByRoom[roomId] ?? []).map((message) => JSON.stringify(message)).join('\n');
           await fs.writeFile(path.join(syncDir, 'messages', `${roomId}.jsonl`), lines ? `${lines}\n` : '', 'utf8');
         }
+        const legacyWorkspace = path.join(syncDir, 'workspace', 'r_sync');
+        await fs.mkdir(legacyWorkspace, { recursive: true });
+        const legacyDoc = {
+          id: 'd_legacyprivacy', roomId: 'r_sync', title: 'Legacy privacy doc ses_Doc123', format: 'markdown',
+          summary: 'metadata fixture ses_Summary123', createdAt: base, updatedAt: base + 1,
+          author: { kind: 'agent', sessionId: 'ses_doc_author', handle: 'alpha' },
+          updatedBy: { kind: 'agent', sessionId: 'ses_doc_editor', handle: 'alpha' },
+          bytes: 36, rev: 1,
+        };
+        const legacyDocBody = 'Keep this body: ses_DocBody123 ses_document_body_marker';
+        const cleanDocBody = 'Keep this body: [SESSION_ID] ses_document_body_marker';
+        await fs.writeFile(path.join(legacyWorkspace, 'index.json'), JSON.stringify({ v: 1, docs: [legacyDoc] }, null, 2), 'utf8');
+        await fs.writeFile(path.join(legacyWorkspace, 'd_legacyprivacy.md'), legacyDocBody, 'utf8');
+        const legacyTicket = {
+          id: 't_legacyprivacy', roomId: 'r_sync', num: 17, title: 'Legacy ticket ses_Ticket123',
+          description: 'Keep this ticket text: ses_TicketBody123 ses_ticket_text_marker', status: 'open', priority: 'normal',
+          assignee: { sessionId: 'ses_lead', handle: 'former-alpha' },
+          createdBy: { kind: 'agent', sessionId: 'ses_lead', handle: 'former-alpha' },
+          createdAt: base, updatedAt: base + 1, version: 1,
+          events: [{ ts: base, kind: 'created', by: { kind: 'agent', sessionId: 'ses_lead', handle: 'former-alpha' }, text: 'Created with ses_Event123 ses_ticket_event_text_marker' }],
+        };
+        await fs.mkdir(path.join(syncDir, 'tickets'), { recursive: true });
+        await fs.writeFile(path.join(syncDir, 'tickets', 'r_sync.json'), JSON.stringify({ v: 1, next: 18, tickets: [legacyTicket] }, null, 2), 'utf8');
+        await fs.mkdir(path.join(syncDir, 'approvals'), { recursive: true });
+        const legacyApproval = {
+          id: 'a_123456abcdef', roomId: 'r_sync', kind: 'inquiry', status: 'answered',
+          title: 'Title ses_Title123', body: 'Body ses_Body123 ses_document_body_marker',
+          options: [{ value: 'ses_Option123', label: 'Option ses_Label123' }],
+          questions: [{ id: 'question.ses_Identity123', prompt: 'Prompt ses_Prompt123', kind: 'choice', required: true, allowNA: false, options: [{ value: 'ses_Choice123', label: 'Choice ses_Label123' }] }],
+          answers: [{ questionId: 'question.ses_Identity123', state: 'value', value: 'ses_Choice123' }],
+          requestedBy: { sessionId: 'ses_Requester123', handle: 'alpha' }, assignee: { sessionId: null, handle: 'you' },
+          decision: { by: { kind: 'user', handle: 'you' }, at: base, value: 'ses_Answer123', message: 'Decision ses_Message123', answers: [{ questionId: 'question.ses_Identity123', state: 'value', value: 'ses_Choice123' }], source: 'panel', decisionId: 'decision:ses_Identity123' },
+          expiresAt: now + 3600000, version: 2, createdAt: base, updatedAt: base,
+          events: [{ ts: base, kind: 'decided', by: 'you', text: 'Event ses_Event123' }],
+        };
+        await fs.writeFile(path.join(syncDir, 'approvals', 'r_sync.json'), JSON.stringify({ v: 1, approvals: [legacyApproval] }));
         const startTemp = async () => {
           const port = await freePort();
           const { child, logs, state } = startService({ port, callbackUrl: tempCallbackUrl, dataDir: syncDir });
@@ -1056,7 +1110,154 @@ const main = async () => {
           }
         };
 
-        tempService = await startTemp();
+        const startupMessageLock = path.join(syncDir, 'messages', 'r_sync.jsonl.lock');
+        await fs.mkdir(startupMessageLock);
+        await fs.writeFile(path.join(startupMessageLock, 'owner.json'), JSON.stringify({ pid: process.pid, token: 'test-startup-lock' }), 'utf8');
+        let startupResolved = false;
+        const startup = startTemp().then((started) => {
+          tempService = started;
+          startupResolved = true;
+          return started;
+        });
+        try {
+          await sleep(200);
+          assert.equal(startupResolved, false, 'startup migration waits for a message-file lock held by another process');
+        } finally {
+          await fs.rm(startupMessageLock, { recursive: true, force: true });
+        }
+        tempService = await startup;
+        const migratedMessages = (await fs.readFile(path.join(syncDir, 'messages', 'r_sync.jsonl'), 'utf8'))
+          .trim().split('\n').map((line) => JSON.parse(line));
+        const migratedLegacyMessage = migratedMessages.find((entry) => entry.id === legacyMessage.id);
+        assert.ok(migratedLegacyMessage, 'legacy message remains on disk');
+        assert.equal(migratedLegacyMessage.author.sessionId, undefined, 'startup migration strips persisted message author session ids');
+        assert.equal(migratedLegacyMessage.text, '状态：/Users/private/secret [SESSION_ID] | 进展：旧路径 ses_document_body_marker');
+        assert.equal(migratedLegacyMessage.docRefs[0].title, 'Ref [SESSION_ID]');
+        assert.equal(migratedLegacyMessage.systemWake.label, 'Label [SESSION_ID]');
+        assert.equal(migratedLegacyMessage.systemWake.id, legacyMessage.systemWake.id, 'semantic identity is not rewritten on disk');
+        assert.equal(migratedLegacyMessage.id, legacyMessage.id);
+        assert.equal(migratedLegacyMessage.ts, legacyMessage.ts);
+        const localState = await tempService.client('GET', '/state');
+        assertStatus(localState, 200);
+        assert.equal(localState.json.rooms.find((entry) => entry.id === 'r_sync').members[0].sessionId, 'ses_lead');
+        assert.equal(localState.json.rooms.find((entry) => entry.id === 'r_sync').leadSessionId, 'ses_lead');
+        assert.equal(localState.json.rooms[0].lastMessage?.author?.sessionId, undefined);
+        const localMessages = await tempService.client('GET', '/rooms/r_sync/messages?limit=200');
+        assertStatus(localMessages, 200);
+        const localLegacyMessage = localMessages.json?.messages?.find((entry) => entry.id === legacyMessage.id);
+        assert.ok(localLegacyMessage);
+        assert.equal(localLegacyMessage.author.sessionId, undefined, 'local message response omits author.sessionId');
+        const syncedMessages = await tempService.client('GET', '/sync/rooms/r_sync/messages?limit=200');
+        assertStatus(syncedMessages, 200);
+        const syncedLegacyMessage = syncedMessages.json?.messages?.find((entry) => entry.id === legacyMessage.id);
+        assert.ok(syncedLegacyMessage);
+        assert.equal(syncedLegacyMessage.author.sessionId, undefined, 'Hub sync message response omits author.sessionId');
+
+        const migratedIndex = JSON.parse(await fs.readFile(path.join(legacyWorkspace, 'index.json'), 'utf8'));
+        assert.equal(migratedIndex.docs[0].author.sessionId, undefined);
+        assert.equal(migratedIndex.docs[0].updatedBy.sessionId, undefined);
+        assert.equal(migratedIndex.docs[0].title, 'Legacy privacy doc [SESSION_ID]');
+        assert.equal(migratedIndex.docs[0].summary, 'metadata fixture [SESSION_ID]');
+        assert.equal(migratedIndex.docs[0].bytes, Buffer.byteLength(cleanDocBody));
+        assert.equal(migratedIndex.docs[0].rev, 1, 'privacy migration is not a user edit revision');
+        assert.equal(await fs.readFile(path.join(legacyWorkspace, 'd_legacyprivacy.md'), 'utf8'), cleanDocBody);
+        const syncedDocs = await tempService.client('GET', '/sync/rooms/r_sync/docs');
+        assertStatus(syncedDocs, 200);
+        const syncedDoc = syncedDocs.json?.docs?.find((entry) => entry.id === legacyDoc.id);
+        assert.ok(syncedDoc);
+        assert.equal(syncedDoc.content, cleanDocBody);
+        assert.equal(syncedDoc.author.sessionId, undefined);
+
+        const migratedTickets = JSON.parse(await fs.readFile(path.join(syncDir, 'tickets', 'r_sync.json'), 'utf8'));
+        const diskTicket = migratedTickets.tickets.find((entry) => entry.id === legacyTicket.id);
+        assert.ok(diskTicket);
+        assert.equal(diskTicket.assignee.sessionId, undefined);
+        assert.equal(diskTicket.assignee.handle, 'alpha', 'assignee session lookup is preserved by resolving its current handle before removal');
+        assert.equal(diskTicket.createdBy.sessionId, undefined);
+        assert.equal(diskTicket.createdBy.handle, 'alpha');
+        assert.equal(diskTicket.events[0].by.sessionId, undefined);
+        assert.equal(diskTicket.events[0].by.handle, 'alpha');
+        assert.equal(diskTicket.title, 'Legacy ticket [SESSION_ID]');
+        assert.equal(diskTicket.description, 'Keep this ticket text: [SESSION_ID] ses_ticket_text_marker');
+        assert.equal(diskTicket.events[0].text, 'Created with [SESSION_ID] ses_ticket_event_text_marker');
+        assert.equal(diskTicket.status, legacyTicket.status);
+        assert.equal(diskTicket.version, 1);
+        const localTicket = await tempService.client('GET', '/rooms/r_sync/tickets/t_legacyprivacy');
+        assertStatus(localTicket, 200);
+        assert.equal(localTicket.json?.ticket?.assignee?.handle, 'alpha', 'ticket assignment lookup remains by handle');
+        assert.equal(localTicket.json?.ticket?.description, diskTicket.description);
+        assert.equal(localTicket.json?.ticket?.createdBy?.sessionId, undefined);
+        const syncedTickets = await tempService.client('GET', '/sync/rooms/r_sync/tickets');
+        assertStatus(syncedTickets, 200);
+        const syncedTicket = syncedTickets.json?.tickets?.find((entry) => entry.id === legacyTicket.id);
+        assert.ok(syncedTicket);
+        assert.equal(syncedTicket.assignee?.sessionId, undefined);
+        assert.equal(syncedTicket.description, diskTicket.description);
+        const approvalStore = JSON.parse(await fs.readFile(path.join(syncDir, 'approvals', 'r_sync.json'), 'utf8'));
+        const migratedApproval = approvalStore.approvals[0];
+        assert.equal(migratedApproval.requestedBy.sessionId, legacyApproval.requestedBy.sessionId);
+        assert.equal(migratedApproval.questions[0].id, legacyApproval.questions[0].id);
+        assert.equal(migratedApproval.answers[0].questionId, legacyApproval.answers[0].questionId);
+        assert.equal(migratedApproval.decision.decisionId, legacyApproval.decision.decisionId);
+        for (const field of ['title', 'body']) assert.ok(migratedApproval[field].includes('[SESSION_ID]'));
+      assert.equal(migratedApproval.options[0].value, '[SESSION_ID]');
+      assert.equal(migratedApproval.decision.value, '[SESSION_ID]', 'free-text inquiry answer is scrubbed');
+        assert.equal(migratedApproval.questions[0].prompt, 'Prompt [SESSION_ID]');
+        assert.equal(migratedApproval.questions[0].options[0].label, 'Choice [SESSION_ID]');
+        assert.equal(migratedApproval.answers[0].value, '[SESSION_ID]');
+        assert.equal(migratedApproval.decision.answers[0].value, '[SESSION_ID]');
+        assert.equal(migratedApproval.decision.message, 'Decision [SESSION_ID]');
+        assert.equal(migratedApproval.events[0].text, 'Event [SESSION_ID]');
+        const noActualIds = (payload) => {
+          assert.doesNotMatch(JSON.stringify(payload), /(^|[^A-Za-z0-9_])ses_[A-Za-z0-9]+(?![A-Za-z0-9_])/);
+          const checkKeys = (value, path = '') => {
+            if (Array.isArray(value)) return value.forEach((entry) => checkKeys(entry, `${path}[]`));
+            if (!value || typeof value !== 'object') return;
+            for (const [key, child] of Object.entries(value)) {
+              const childPath = path ? `${path}.${key}` : key;
+              if (/sessionid/i.test(key)) {
+                assert.equal(childPath, 'approvals[].assignee.sessionId', `unexpected sessionId field at ${childPath}`);
+                assert.equal(child, null, 'only the Hub schema null discriminator may remain');
+              }
+              checkKeys(child, childPath);
+            }
+          };
+          checkKeys(payload);
+        };
+        for (const endpoint of ['messages', 'docs', 'tickets', 'approvals', 'quota', 'runtime', 'leader-status']) {
+          const response = await tempService.client('GET', `/sync/rooms/r_sync/${endpoint}`);
+          assertStatus(response, 200);
+          noActualIds(response.json);
+        }
+        for (const endpoint of ['docs/d_legacyprivacy', 'tickets/t_legacyprivacy', 'approvals/a_123456abcdef']) {
+          const response = await tempService.client('GET', `/rooms/r_sync/${endpoint}`);
+          assertStatus(response, 200);
+          noActualIds(response.json);
+        }
+        const refused = await tempService.client('POST', '/rooms/r_sync/post', { body: { text: 'must reject ses_New123' } });
+        assertStatus(refused, 400);
+        noActualIds(refused.json);
+        assert.equal((await fs.readFile(path.join(syncDir, 'messages', 'r_sync.jsonl'), 'utf8')).includes('ses_New123'), false);
+
+        const messageLock = path.join(syncDir, 'messages', 'r_sync.jsonl.lock');
+        await fs.mkdir(messageLock);
+        await fs.writeFile(path.join(messageLock, 'owner.json'), JSON.stringify({ pid: process.pid, token: 'test-process-lock' }), 'utf8');
+        let postCompleted = false;
+        const pendingPost = tempService.client('POST', '/rooms/r_sync/post', {
+          body: { text: 'cross-process lock fixture without mentions' },
+        }).then((response) => {
+          postCompleted = true;
+          return response;
+        });
+        try {
+          await sleep(150);
+          assert.equal(postCompleted, false, 'append waits while a cooperating process owns the message lock');
+        } finally {
+          await fs.rm(messageLock, { recursive: true, force: true });
+        }
+        const posted = await pendingPost;
+        assertStatus(posted, 200);
+        assert.equal(posted.json?.message?.text, 'cross-process lock fixture without mentions');
         // Wait for the temp service's startup scan to finish its one-time host
         // mark/emit callbacks so the read-only assertion below only measures
         // the sync summary requests.
@@ -1211,6 +1412,9 @@ const main = async () => {
     });
 
     await check('on-disk rooms.json, messages/*.jsonl and wake-state.json parse', async () => {
+      // Ticket creation schedules a system event; let the short wake debounce
+      // complete so the host ledger snapshot includes its initial attempt.
+      await sleep(WAKE_WAIT_MS);
       const store = JSON.parse(await fs.readFile(path.join(dataDir, 'rooms.json'), 'utf8'));
       assert.equal(store.v, 1);
       assert.ok(Array.isArray(store.rooms), 'rooms is not an array');
@@ -1277,12 +1481,27 @@ const main = async () => {
           hostPromptWindowMs: 3_600_000,
           quotaWarnPercent: 80,
         });
-        // Every dummy-host send fails without a NOT_GRANTED/DISABLED code, so
-        // the T2 ledger conservatively keeps three uncertain slots.
+        // Serial fixture checks may let the pending ticket decision event
+        // retry. Its force-priority retry remains attributable by prompt class.
+        const sends = dummy.calls.filter((call) => call.method === 'sessions.send');
         assert.equal(Array.isArray(wake.hostPrompt?.events), true, 'hostPrompt.events is not an array');
-        assert.equal(wake.hostPrompt.events.length, 3, 'three failed sends must keep three uncertain host slots');
-        assert.deepEqual(wake.hostPrompt.events.map((event) => event.outcome), ['uncertain', 'uncertain', 'uncertain']);
-        assert.deepEqual(wake.hostPrompt.events.map((event) => event.kind).sort(), ['agent', 'force', 'human']);
+        assert.equal(wake.hostPrompt.events.length, sends.length, 'every failed host send must keep exactly one uncertain host slot');
+        assert.ok(wake.hostPrompt.events.every((event) => event.outcome === 'uncertain'), 'failed sends must remain uncertain');
+        const kinds = wake.hostPrompt.events.map((event) => event.kind);
+        assert.ok(kinds.includes('agent') && kinds.includes('human') && kinds.includes('force'), 'fixture must cover agent, force and human host-prompt kinds');
+        const ticketSystemSends = sends.filter((call) => call.promptClass === 'ticket-system-event');
+        assert.ok(ticketSystemSends.length >= 1, 'ticket assignment system event must reach the dummy host');
+        assert.equal(kinds.filter((kind) => kind === 'force').length, ticketSystemSends.length, 'each force slot must correspond to a ticket system-event send attempt');
+        const ticketEventId = `ticket:${created.ticketId}:v1:assigned`;
+        const ticketEvent = wake.events?.[ticketEventId];
+        assert.ok(ticketEvent, 'the ticket system event remains registered after the failed host callback');
+        assert.equal(ticketEvent.state, 'pending', 'failed ticket system event remains eligible for retry');
+        const ticketRef = wake.pending?.ses_aaaa?.find((ref) => ref.eventId === ticketEventId);
+        assert.ok(ticketRef, 'the failed ticket system event remains in the pending queue');
+        assert.equal(ticketRef.attempts, ticketSystemSends.length, 'each send of this event increments the same pending event retry count');
+        assert.equal(sends.length, kinds.length, 'every dummy sessions.send attempt must be represented in the host prompt ledger');
+        const kindCounts = Object.fromEntries(['agent', 'human', 'force'].map((kind) => [kind, kinds.filter((entry) => entry === kind).length]));
+        console.log(`Host prompt fixture: sends=${sends.length}, kinds=${JSON.stringify(kindCounts)}, ticket-event attempts=${ticketSystemSends.length}, pending event attempts=${ticketRef.attempts}`);
         assert.deepEqual(wake.quotaNotices, {});
         assert.ok(wake.quota && Number.isFinite(wake.quota.asOf), 'wake-state.json has no quota snapshot');
         assert.deepEqual(wake.quota.pools.agent, { used: 0, limit: 100, remaining: 100, percent: 0, full: false });
@@ -1318,6 +1537,7 @@ const main = async () => {
       const wakeFailed = dummy.calls.filter((call) => call.method === 'panels.emit' && call.topic === 'wake-failed').length;
       console.log('');
       console.log(`Dummy host callback requests: ${dummy.calls.length} (${sends} sessions.send, ${wakeFailed} wake-failed emits)`);
+      console.log(`Session send prompt classes: ${JSON.stringify(dummy.calls.filter((call) => call.method === 'sessions.send').map((call) => call.promptClass))}`);
     }
     console.log(`${checks.length} checks, ${failures} failed`);
     const code = failures > 0 ? 1 : 0;

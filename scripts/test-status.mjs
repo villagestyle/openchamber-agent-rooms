@@ -13,7 +13,9 @@ import {
   normalizeActivity,
   parseStatusLine,
   QUOTA_GUIDANCE_TEXT,
+  QUOTA_LEGACY_GUIDANCE_TEXT,
   earliestQuotaRetryAt,
+  exhaustedWakePoolSummary,
   queueReasonLabel,
   quotaAriaLabel,
   quotaBadgeText,
@@ -525,6 +527,39 @@ test('wake banner retry label matches the button in failed, held, mixed and queu
   assert.equal(plainQueued, '1 条提及在唤醒队列，最早 12:30 自动重试。');
 });
 
+test('0.4.0 off-mode wake pool summary never reports a 0-limit pool as exhausted', () => {
+  // Default off snapshot: agent 0/0, human 46/50, force 56/60.
+  assert.equal(exhaustedWakePoolSummary({
+    agent: { used: 0, limit: 0 },
+    human: { used: 46, limit: 50 },
+    force: { used: 56, limit: 60 },
+  }), '');
+  // A zero-limit pool with a zero count is still not exhausted.
+  assert.equal(exhaustedWakePoolSummary({
+    agent: { used: 0, limit: 0 },
+    human: { used: 0, limit: 50 },
+    force: { used: 0, limit: 60 },
+  }), '');
+  // human exhausted but agent off: report the human pool, not agent 0/0.
+  assert.equal(exhaustedWakePoolSummary({
+    agent: { used: 0, limit: 0 },
+    human: { used: 50, limit: 50 },
+    force: { used: 40, limit: 60 },
+  }), 'human 50/50');
+  // force takes precedence and is reported first.
+  assert.equal(exhaustedWakePoolSummary({
+    agent: { used: 0, limit: 0 },
+    human: { used: 50, limit: 50 },
+    force: { used: 60, limit: 60 },
+  }), 'force 60/60');
+  // Legacy snapshot keeps the old agent exhaustion behavior.
+  assert.equal(exhaustedWakePoolSummary({
+    agent: { used: 100, limit: 100 },
+    human: { used: 10, limit: 10 },
+    force: { used: 10, limit: 10 },
+  }), 'force 10/10');
+});
+
 test('host-limit banner, settle, skipped and failed copy follow the product copy table', () => {
   assert.equal(
     hostLimitReasonText(60),
@@ -667,7 +702,7 @@ test('member card queued host-limit detail names the limit reason and next retry
   assert.equal(card.includes('ses_'), false);
 });
 
-test('quota badge shows host, agent and room counts and crosses warn/full thresholds', () => {
+test('legacy quota badge shows host, agent and room counts and crosses warn/full thresholds', () => {
   const normal = {
     hostUsed: 12,
     hostLimit: 60,
@@ -701,11 +736,39 @@ test('quota badge shows host, agent and room counts and crosses warn/full thresh
   assert.equal(quotaGuidanceFor('host-limit', false), QUOTA_GUIDANCE_TEXT);
   assert.equal(
     QUOTA_GUIDANCE_TEXT,
-    '唤醒额度不足时：紧急事项可改为直接私聊对方负责人；非紧急等待自动重试；房间保留工单/文档记录。',
+    '宿主额度留给用户，agent 协作请走私聊；如用户额度紧张可稍候重试。',
   );
 });
 
-test('normal quota badge and detail stay free of direct-chat guidance until warn/full/queued/limited', () => {
+test('off-mode quota never implies agent exhaustion and distinguishes user pool exhaustion from host exhaustion', () => {
+  const base = {
+    hostUsed: 5,
+    hostLimit: 60,
+    agentUsed: 0,
+    agentLimit: 0,
+    roomUsed: 0,
+    roomLimit: 0,
+    humanUsed: 0,
+    humanLimit: 50,
+    forceUsed: 0,
+    forceLimit: 60,
+  };
+  assert.equal(quotaLevel(base), 'ok');
+  assert.equal(quotaBadgeText(base), '用户唤醒额度 宿主 5/60（剩 55） · agent 走私聊');
+  assert.equal(quotaLevel({ ...base, humanUsed: 50 }), 'warn');
+  assert.equal(quotaLevel({ ...base, forceUsed: 60 }), 'warn');
+  assert.equal(quotaLevel({ ...base, hostUsed: 59 }), 'warn');
+  assert.equal(quotaLevel({ ...base, hostUsed: 60 }), 'full');
+  assert.equal(quotaLevel({ ...base, hostUsed: 56, limited: true }), 'host-limit');
+  const detail = quotaDetailModel(base);
+  assert.ok(detail.lines.some((line) => line.label === '宿主共享窗口（用户专用）'));
+  assert.ok(detail.lines.some((line) => line.label === '用户提及' && line.value === '0/50'));
+  assert.ok(detail.lines.some((line) => line.label === '审批/优先' && line.value === '0/60'));
+  assert.ok(detail.lines.some((line) => line.label === 'agent 协作' && line.value.includes('0 占用宿主额度')));
+  assert.equal(detail.lines.some((line) => line.value.includes('agent 0/0') || line.value.includes('本房 0/0')), false);
+});
+
+test('normal legacy quota badge and detail stay free of direct-chat guidance until warn/full/queued/limited', () => {
   const normal = {
     hostUsed: 12,
     hostLimit: 60,
@@ -749,7 +812,7 @@ test('normal quota badge and detail stay free of direct-chat guidance until warn
   const warn = quotaDetailModel({ ...normal, hostUsed: 48 });
   assert.equal(warn.level, 'warn');
   assert.equal(warn.statusLabel, '接近上限');
-  assert.equal(warn.guidance, QUOTA_GUIDANCE_TEXT);
+  assert.equal(warn.guidance, QUOTA_LEGACY_GUIDANCE_TEXT);
   assert.equal(warn.guidance.includes('直接私聊对方负责人'), true);
   // At 80% the pool is only near the limit, so the "已满" limit line stays hidden.
   assert.equal(warn.limitLine, '');
@@ -763,18 +826,52 @@ test('normal quota badge and detail stay free of direct-chat guidance until warn
     queuedNextAt: normal.hostNextAt,
   });
   assert.equal(hostLimit.level, 'host-limit');
-  assert.equal(hostLimit.statusLabel, '唤醒额度已满（限流）');
-  assert.equal(hostLimit.guidance, QUOTA_GUIDANCE_TEXT);
+  assert.equal(hostLimit.statusLabel, '宿主限流');
+  assert.equal(hostLimit.guidance, QUOTA_LEGACY_GUIDANCE_TEXT);
   assert.equal(hostLimit.notDelivered, true);
   assert.equal(
     hostLimit.limitLine,
-    '唤醒额度已满 · 最早 12:30 自动重试 · 紧急事项可改为直接私聊对方负责人，非紧急等待自动重试 · 不是已送达',
+    '宿主 57/60 当前限流 · 最早 12:30 自动重试 · 紧急事项可改为直接私聊对方负责人，非紧急等待自动重试 · 不是已送达',
   );
   assert.equal(hostLimit.lines.find((line) => line.label === '宿主 prompt 窗口').value.includes('57/60'), true);
   assert.equal(hostLimit.lines.find((line) => line.label === '时间').value.includes('最早 12:30 自动重试'), true);
   assert.equal(hostLimit.lines.find((line) => line.label === '时间').value.includes('窗口重置 13:00'), true);
   assert.equal(hostLimit.lines.find((line) => line.label === '排队').value.includes('唤醒额度已满（限流）'), true);
   assert.equal(hostLimit.lines.find((line) => line.label === '排队').value.includes('不是已送达'), true);
+
+  const earlyOverallLimit = quotaDetailModel({
+    ...normal,
+    hostUsed: 56,
+    overallLevel: 'host-limit',
+    limited: false,
+    queued: 1,
+    queuedReason: 'host-limit',
+    queuedNextAt: normal.hostNextAt,
+  });
+  assert.equal(earlyOverallLimit.level, 'host-limit');
+  assert.ok(earlyOverallLimit.limitLine.includes('56/60 当前限流'), earlyOverallLimit.limitLine);
+  assert.equal(earlyOverallLimit.limitLine.includes('已满'), false);
+  assert.equal(earlyOverallLimit.statusLabel, '宿主限流');
+
+  // 0.4.0: the detail queue row must use the same reason wording as the Hub
+  // signal (send-failed / recipient-limit), not the generic "其他" fallback.
+  const queuedFailed = quotaDetailModel({ ...normal, queued: 2, queuedReason: 'send-failed', queuedNextAt: normal.hostNextAt });
+  assert.equal(queuedFailed.lines.find((line) => line.label === '排队').value.includes('发送失败待重试'), true);
+  assert.equal(queuedFailed.lines.find((line) => line.label === '排队').value.includes('不是已送达'), true);
+  const queuedRecipient = quotaDetailModel({
+    ...normal,
+    hostNextAt: null,
+    hostResetAt: null,
+    limited: false,
+    queued: 2,
+    queuedReason: 'recipient-limit',
+    queuedNextAt: null,
+  });
+  const recipientRow = queuedRecipient.lines.find((line) => line.label === '排队').value;
+  assert.equal(recipientRow.includes('接收方达到上限'), true);
+  assert.equal(recipientRow.includes('自动重试'), false);
+  assert.equal(recipientRow.includes('不是已送达'), true);
+  assert.equal(queuedRecipient.lines.find((line) => line.label === '时间').value, '窗口正常');
 
   const hostLimitNoQueue = quotaDetailModel({ ...normal, hostUsed: 60, limited: true, queued: 0 });
   assert.equal(hostLimitNoQueue.notDelivered, false);
@@ -787,7 +884,7 @@ test('normal quota badge and detail stay free of direct-chat guidance until warn
   assert.equal(quotaLimitDetailText('12:30', true).endsWith('不是已送达'), true);
 });
 
-test('quota aria label includes counts and retry time, and quota copy avoids banned words', () => {
+test('legacy quota aria label includes counts and retry time, and quota copy avoids banned words', () => {
   const view = {
     hostUsed: 57,
     hostLimit: 60,
@@ -804,7 +901,7 @@ test('quota aria label includes counts and retry time, and quota copy avoids ban
   assert.equal(aria.includes('57/60'), true);
   assert.equal(aria.includes('55/100'), true);
   assert.equal(aria.includes('20/40'), true);
-  assert.equal(aria.includes('唤醒额度已满（限流）'), true);
+  assert.equal(aria.includes('限流'), true);
   assert.equal(aria.includes('最早 12:30 自动重试'), true);
   assert.equal(aria.includes('ses_'), false);
   assert.equal(/@[a-zA-Z0-9]/.test(aria), false);

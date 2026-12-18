@@ -5,6 +5,7 @@ import {
   QUOTA_GUIDANCE_TEXT,
   aggregateWakeEntries,
   earliestQuotaRetryAt,
+  exhaustedWakePoolSummary,
   findLatestStatusLine,
   formatClock,
   hostLimitBannerText,
@@ -110,7 +111,7 @@ type TicketSummary = {
   title: string;
   status: TicketStatus;
   priority: TicketPriority;
-  assignee: { sessionId: string | null; handle: string } | null;
+  assignee: { sessionId?: string | null; handle: string } | null;
   createdBy: DocAuthor;
   createdAt: number;
   updatedAt: number;
@@ -662,7 +663,7 @@ let remoteSettingsReplace = '';
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 function errorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  return safePanelText(error instanceof Error ? error.message : String(error));
 }
 
 function toastError(error: unknown): void {
@@ -1369,13 +1370,7 @@ function isWakingFor(roomId: string, sessionId: string): boolean {
 }
 
 function wakePoolSummary(): string {
-  const wake = state?.wake;
-  if (!wake) return '';
-  // Wake now spends the force pool, so surface an exhausted force pool first.
-  if (wake.force.used >= wake.force.limit) return `force ${wake.force.used}/${wake.force.limit}`;
-  if (wake.human.used >= wake.human.limit) return `human ${wake.human.used}/${wake.human.limit}`;
-  if (wake.agent.used >= wake.agent.limit) return `agent ${wake.agent.used}/${wake.agent.limit}`;
-  return '';
+  return exhaustedWakePoolSummary(state?.wake);
 }
 
 type RoomQuotaView = QuotaViewInput & {
@@ -1507,7 +1502,7 @@ function wakeFailureCategory(error: unknown): string {
 
 function sanitizeWakeDetail(value: string): string {
   return value
-    .replace(/\bses_[A-Za-z0-9_-]+/g, 'session')
+    .replace(/(^|[^A-Za-z0-9_])ses_[A-Za-z0-9]+(?![A-Za-z0-9_])/g, '$1session')
     .replace(/\br_[A-Za-z0-9_-]+/g, 'room')
     .replace(/\bm_[A-Za-z0-9_-]+/g, 'message');
 }
@@ -2219,7 +2214,6 @@ function renderWake(): void {
     button.className = 'wake-now';
     button.textContent = wakeRetryLabel(entry.held);
     button.dataset.wakeRoom = room.id;
-    button.dataset.wakeSession = entry.sessionId;
     button.disabled = forceFull;
     if (forceFull) {
       button.title = `force 池 ${forceUsed}/${forceLimit} 已满，${forceReset} 重置`;
@@ -2452,7 +2446,11 @@ function autoHandle(session: SessionRow): string {
 // session by its title. Show the title first and keep the handle next to it.
 function sessionTitle(sessionId: string | undefined): string {
   if (!sessionId) return '';
-  return sessions.get(sessionId)?.title?.trim() ?? '';
+  return safePanelText(sessions.get(sessionId)?.title?.trim() ?? '');
+}
+
+function safePanelText(value: string): string {
+  return value.replace(/(^|[^A-Za-z0-9_])ses_[A-Za-z0-9]+(?![A-Za-z0-9_])/g, '$1[SESSION_ID]');
 }
 
 // Stable hue per agent so the avatar and the message edge stay the same color
@@ -3234,7 +3232,7 @@ function memberStatusFor(room: Room, member: Member): MemberStatus {
   }
   const sessionInput: SessionStatusInput | null = session
     ? {
-      title: session.title,
+      title: safePanelText(session.title),
       activity: session.activity,
       outcome: session.outcome,
       doneSuggested: session.doneSuggested === true,
@@ -5214,7 +5212,7 @@ async function submitGroupDecision(): Promise<void> {
           finalStatus = '节点已执行，Hub 副本仍待同步；稍后刷新。';
         }
       } else {
-        finalStatus = `未送达（${commandStatusLabel(command.status)}）${command.error ? `：${command.error}` : ''}；草稿已保留。`;
+        finalStatus = `未送达（${commandStatusLabel(command.status)}）${command.error ? `：${safePanelText(command.error)}` : ''}；草稿已保留。`;
       }
     } else {
       const answer = await service<{ approval: Approval; duplicate: boolean }>(
@@ -5353,9 +5351,9 @@ function localMentionCandidates(room: Room | null): MentionCandidate[] {
     const activity = session ? (ACTIVITY_LABEL[session.activity] ?? session.activity) : '';
     return {
       handle: member.handle,
-      title: session?.title?.trim() || '',
+      title: safePanelText(session?.title?.trim() || ''),
       role: isLead ? '负责人' : '成员',
-      detail: [activity, session?.projectName].filter(Boolean).join(' · '),
+      detail: [activity, session ? safePanelText(session.projectName) : ''].filter(Boolean).join(' · '),
     };
   });
   return buildMentionCandidates(inputs, {
@@ -5916,12 +5914,12 @@ function renderAgentList(): void {
       grow.className = 'grow';
       const title = document.createElement('div');
       title.className = 'title';
-      title.textContent = session?.title?.trim() || handleTag(member.handle);
+      title.textContent = safePanelText(session?.title?.trim() || handleTag(member.handle));
       const sub = document.createElement('div');
       sub.className = 'sub';
       const parts = [handleTag(member.handle)];
       if (session) parts.push(ACTIVITY_LABEL[session.activity] ?? session.activity);
-      else parts.push(member.sessionId);
+      else parts.push('Session unavailable');
       sub.textContent = parts.join(' · ');
       grow.append(title, sub);
       const remove = document.createElement('button');
@@ -5965,10 +5963,10 @@ function renderAgentList(): void {
       grow.className = 'grow';
       const title = document.createElement('div');
       title.className = 'title';
-      title.textContent = session.title || session.id;
+      title.textContent = safePanelText(session.title || `Session ${autoHandle(session)}`);
       const sub = document.createElement('div');
       sub.className = 'sub';
-      const parts = [session.projectName, handleTag(autoHandle(session))];
+      const parts = [safePanelText(session.projectName), handleTag(autoHandle(session))];
       if (session.parentId) parts.push('subagent');
       parts.push(ACTIVITY_LABEL[session.activity] ?? session.activity);
       sub.textContent = parts.join(' · ');
@@ -6405,7 +6403,7 @@ const TICKET_PRIORITY_LABEL: Record<TicketPriority, string> = {
 const USER_ASSIGNEE_VALUE = 'you';
 
 function assigneeIsUser(assignee: TicketSummary['assignee']): boolean {
-  return assignee !== null && !assignee.sessionId;
+  return assignee !== null && (assignee.handle === 'you' || !assignee.sessionId);
 }
 
 function assigneeLabel(assignee: TicketSummary['assignee']): string {
@@ -6508,7 +6506,8 @@ function matchesTicketAssigneeFilter(ticket: TicketSummary): boolean {
   if (!ticketAssigneeFilter) return true;
   if (ticketAssigneeFilter === USER_ASSIGNEE_VALUE) return assigneeIsUser(ticket.assignee);
   if (ticketAssigneeFilter === 'none') return ticket.assignee === null;
-  return ticket.assignee?.sessionId === ticketAssigneeFilter;
+  const member = selectedRoom()?.members.find((entry) => entry.sessionId === ticketAssigneeFilter);
+  return ticket.assignee?.handle === member?.handle || ticket.assignee?.sessionId === ticketAssigneeFilter;
 }
 
 function renderTicketBadge(): void {
@@ -7832,7 +7831,7 @@ async function submitRemoteApprovalDecision(approval: Approval, value: string, m
         approvalDetailStatusEl.textContent = '节点已执行，Hub 副本仍待同步；稍后刷新。';
       }
     } else {
-      approvalDetailStatusEl.textContent = `未送达（${commandStatusLabel(command.status)}）${command.error ? `：${command.error}` : ''}`;
+      approvalDetailStatusEl.textContent = `未送达（${commandStatusLabel(command.status)}）${command.error ? `：${safePanelText(command.error)}` : ''}`;
       await refreshApprovalDetail();
     }
   } catch (error) {

@@ -187,7 +187,9 @@ const startMockHub = () => {
       authorization: req.headers.authorization ?? '',
     });
     const send = (status, value) => {
-      const payload = JSON.stringify(value);
+      // Inject fields an upstream/new DTO might accidentally add. None is a
+      // legitimate local Panel addressing exception on /hub/admin/**.
+      const payload = JSON.stringify({ ...value, unexpected: { sessionId: 'ses_Upstream123', leadSessionId: 'ses_Lead123', text: 'upstream ses_Text123' } });
       res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'content-length': Buffer.byteLength(payload) });
       res.end(payload);
     };
@@ -490,6 +492,8 @@ const main = async () => {
       assert.equal(rooms.data.rooms[0].leaderStatus.kind, 'done');
       assert.equal(rooms.data.rooms[0].lastMessage.notice, true);
       const detail = await api('GET', `/hub/admin/rooms/${NODE_ID}/${ROOM_ID}?limit=50`);
+      assert.doesNotMatch(detail.text, /ses_[A-Za-z0-9]+|sessionId/i);
+      assert.equal(detail.data.unexpected.text, 'upstream [SESSION_ID]');
       assert.equal(detail.status, 200, detail.text);
       assert.equal(detail.data.messages.length, 3);
       assert.equal(detail.data.messages[1].notice, undefined);

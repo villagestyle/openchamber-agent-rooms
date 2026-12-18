@@ -29,6 +29,7 @@ const LOCAL_ROOM_ID = 'r_testapprovalslocal';
 const LOCAL_ROOM_NAME = 'local-approval-room';
 const NOTIFY_ROOM_ID = 'r_testnotifygroups';
 const NOTIFY_ROOM_NAME = 'notify-merge-room';
+const LEGACY_APPROVAL_ID = 'a_aaaaaaaaaaaa';
 const SESSION = {
   worker: 'ses_worker1111',
   other: 'ses_other2222',
@@ -93,6 +94,26 @@ const notifyRoom = {
 };
 await fs.writeFile(path.join(tempDir, 'rooms.json'), JSON.stringify({ v: 1, rooms: [room, localRoom, notifyRoom] }, null, 2), 'utf8');
 await fs.mkdir(path.join(tempDir, 'messages'), { recursive: true });
+await fs.mkdir(path.join(tempDir, 'approvals'), { recursive: true });
+await fs.writeFile(path.join(tempDir, 'approvals', `${LOCAL_ROOM_ID}.json`), JSON.stringify({
+  v: 1,
+  approvals: [{
+    id: LEGACY_APPROVAL_ID,
+    roomId: LOCAL_ROOM_ID,
+    kind: 'approval',
+    status: 'approved',
+    title: 'Legacy departed requester',
+    body: 'Legacy fixture',
+    options: [{ value: 'approve', label: 'Approve' }, { value: 'deny', label: 'Deny' }],
+    requestedBy: { sessionId: 'ses_departedrequester', handle: 'departed' },
+    assignee: { sessionId: 'ses_legacyapprovalassignee', handle: 'you' },
+    expiresAt: Date.now() + 60_000,
+    version: 2,
+    events: [{ ts: now, kind: 'created', by: '@departed', text: 'Legacy fixture event' }],
+    createdAt: now,
+    updatedAt: now,
+  }],
+}, null, 2), 'utf8');
 
 const messageFile = path.join(tempDir, 'messages', `${ROOM_ID}.jsonl`);
 const approvalFile = path.join(tempDir, 'approvals', `${ROOM_ID}.json`);
@@ -249,6 +270,9 @@ const service = spawn(process.execPath, ['service/main.js'], {
     OPENCHAMBER_HOST_CALLBACK_URL: `http://127.0.0.1:${hostPort}`,
     OPENCHAMBER_AGENT_ROOMS_DIR: tempDir,
     OPENCHAMBER_AGENT_ROOMS_LEADS_DIR: path.join(tempDir, 'leads'),
+    // These approval scenarios verify the pre-0.4.0 wake transport and force
+    // accounting. Default-off migration/wake behavior is exercised by test:wake.
+    OPENCHAMBER_AGENT_ROOMS_WAKE_AGENT_MODE: 'legacy',
     OPENCHAMBER_AGENT_ROOMS_APPROVAL_SWEEP_MS: '500',
     OPENCHAMBER_AGENT_ROOMS_AGENT_DEBOUNCE_MS: '80',
     OPENCHAMBER_AGENT_ROOMS_RECEIPT_MS: '1200',
@@ -427,6 +451,45 @@ await check('cross-room pending list and room list include the request', async (
   assert.equal(detail.status, 200, detail.text);
   assert.equal(detail.json.approval.body, 'A pending change needs the user\'s decision.');
   assert.ok(Array.isArray(detail.json.approval.events));
+  for (const response of [all.json.approvals[0], roomList.json.approvals[0], detail.json.approval]) {
+    assert.equal(response.requestedBy.sessionId, undefined, 'local approval API exposes only the requester handle');
+    assert.equal(response.assignee.sessionId, undefined, 'local approval API exposes only the assignee handle');
+  }
+});
+
+await check('startup preserves departed requester ids internally but local approval views omit session ids', async () => {
+  const raw = JSON.parse(await fs.readFile(path.join(tempDir, 'approvals', `${LOCAL_ROOM_ID}.json`), 'utf8'));
+  const persisted = raw.approvals.find((entry) => entry.id === LEGACY_APPROVAL_ID);
+  assert.ok(persisted);
+  assert.equal(persisted.requestedBy.sessionId, 'ses_departedrequester', 'startup migration preserves departed requester identity');
+  assert.equal(persisted.assignee.sessionId, undefined, 'startup migration removes persisted assignee session id');
+
+  const local = await api('GET', `/rooms/${LOCAL_ROOM_ID}/approvals/${LEGACY_APPROVAL_ID}`);
+  assert.equal(local.status, 200, local.text);
+  assert.equal(local.json.approval.requestedBy.handle, 'departed');
+  assert.equal(local.json.approval.assignee.handle, 'you');
+  assert.equal(local.json.approval.requestedBy.sessionId, undefined);
+  assert.equal(local.json.approval.assignee.sessionId, undefined);
+});
+
+await check('plugin approval cancellation rejects session text and approval tool projections hide requester identity', async () => {
+  const content = await callTool('room_approval_request', { room: LOCAL_ROOM_ID, kind: 'inquiry', title: 'Privacy cancellation probe', body: 'keep ses_document_body_marker' }, SESSION.worker);
+  const id = JSON.parse(content.match(/Result: (\{.*\})/)[1]).id;
+  assert.equal(content.includes(SESSION.worker), false);
+  const file = path.join(tempDir, 'approvals', `${LOCAL_ROOM_ID}.json`);
+  const before = await fs.readFile(file, 'utf8');
+  const refused = await callTool('room_approval_cancel', { room: LOCAL_ROOM_ID, approval: id, reason: 'private ses_Reason123' }, SESSION.worker);
+  assert.match(refused, /must not contain a session ID/);
+  assert.equal(refused.includes('ses_Reason123'), false);
+  assert.equal(await fs.readFile(file, 'utf8'), before);
+  for (const tool of ['room_approval_list', 'room_approval_read']) {
+    const output = await callTool(tool, { room: LOCAL_ROOM_ID, approval: id, status: 'all' }, SESSION.worker);
+    assert.equal(output.includes(SESSION.worker), false);
+    assert.equal(output.includes('ses_departedrequester'), false);
+  }
+  assert.equal(JSON.parse(before).approvals.find((entry) => entry.id === id).requestedBy.sessionId, SESSION.worker);
+  const done = await callTool('room_approval_cancel', { room: LOCAL_ROOM_ID, approval: id, reason: 'keep ses_document_body_marker' }, SESSION.worker);
+  assert.match(done, /Cancelled/);
 });
 
 await check('unauthenticated service requests are refused with 401', async () => {
@@ -452,6 +515,12 @@ await check('panel approval decides once, writes an audited decision, and wakes 
   assert.ok(answer.json.approval.decision.decisionId);
   assert.equal(answer.json.approval.decision.expectedVersion, 1, 'the decision keeps the original expectedVersion');
   assert.equal(answer.json.duplicate, false);
+  assert.equal(answer.json.approval.requestedBy.sessionId, undefined, 'decision response does not expose requester session id');
+  assert.equal(answer.json.approval.assignee.sessionId, undefined, 'decision response does not expose assignee session id');
+
+  const storedAfterDecision = await readApprovalFile();
+  const storedApproval = storedAfterDecision.approvals.find((entry) => entry.id === createdApprovalId);
+  assert.equal(storedApproval.requestedBy.sessionId, SESSION.worker, 'requester session id remains stored for internal routing');
 
   const messages = await readMessages();
   const outcome = messages.find((message) => message.approvalId === createdApprovalId && message.text.includes('审批结果'));

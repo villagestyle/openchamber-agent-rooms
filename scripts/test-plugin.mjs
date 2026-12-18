@@ -35,6 +35,9 @@ const ROOM_NAME = 'harness-room';
 
 const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), `agent-rooms-test-${randomUUID().slice(0, 8)}-`));
 process.env.OPENCHAMBER_AGENT_ROOMS_DIR = tempDir;
+// Existing compatibility cases exercise the explicit 0.3.x behavior. The
+// 0.4.0 off-mode contract is tested in isolated child processes below.
+process.env.OPENCHAMBER_AGENT_ROOMS_WAKE_AGENT_MODE = 'legacy';
 // Keep the wake-now receipt poll short in the harness.
 process.env.OPENCHAMBER_AGENT_ROOMS_RECEIPT_MS = '1500';
 
@@ -345,7 +348,7 @@ await check('room_post infers @backend mention and records agent authorship', as
   assert.equal(last.text, 'Please check @backend');
   assert.deepEqual(last.mentions, ['backend'], 'mentions should be inferred from the text');
   assert.equal(last.author.kind, 'agent');
-  assert.equal(last.author.sessionId, SESSION.lead);
+  assert.equal(last.author.sessionId, undefined, 'message authors must never persist a session id');
   assert.equal(last.author.handle, 'lead');
   postTs = last.ts;
 });
@@ -435,7 +438,8 @@ await check('room_add adds qa with a system message that mentions qa', async () 
   const { messages } = await readRoomFile(roomId);
   const last = messages[messages.length - 1];
   assert.equal(last.author.kind, 'system');
-  assert.ok(last.mentions.includes('qa'), 'system message should mention qa');
+  assert.ok(last.mentions.includes('qa'), 'legacy system message should mention qa');
+  assert.equal(last.silent, undefined);
   assert.ok(last.text.includes('@qa'), 'system message text should name @qa');
 });
 
@@ -501,7 +505,7 @@ await check('room_doc_write stores a document and a short system event', async (
   const doc = index.docs[0];
   assert.equal(doc.title, 'Migration plan');
   assert.equal(doc.rev, 1);
-  assert.equal(doc.author.sessionId, SESSION.backend);
+  assert.equal(doc.author.sessionId, undefined, 'document authors must never persist a session id');
   assert.equal(doc.bytes, Buffer.byteLength(docContent, 'utf8'));
   assert.equal(await fs.readFile(path.join(tempDir, 'workspace', roomId, `${doc.id}.md`), 'utf8'), docContent);
 
@@ -562,7 +566,7 @@ await check('a second member updates the same document and revision rises', asyn
   assert.equal(index.docs[0].rev, 2);
   assert.equal(index.docs[0].title, 'Migration plan v2');
   assert.equal(index.docs[0].summary, 'Approved migration plan');
-  assert.equal(index.docs[0].updatedBy.sessionId, SESSION.lead);
+  assert.equal(index.docs[0].updatedBy.sessionId, undefined, 'document updates must never persist a session id');
 });
 
 await check('room_post snapshots cited documents by id, title and explicit refs', async () => {
@@ -703,7 +707,7 @@ await check('room_post refuses a long document and points at room_doc_write', as
 
 let ticketId = '';
 
-await check('room_ticket_create stores an assigned ticket and wakes the assignee', async () => {
+await check('room_ticket_create stores an assigned ticket and wakes the assignee in legacy mode', async () => {
   const content = await call('room_ticket_create', {
     room: roomId,
     title: 'Review migration PR',
@@ -731,8 +735,8 @@ await check('room_ticket_create stores an assigned ticket and wakes the assignee
   assert.equal(ticket.status, 'open');
   assert.equal(ticket.priority, 'high');
   assert.equal(ticket.assignee.handle, 'lead');
-  assert.equal(ticket.assignee.sessionId, SESSION.lead);
-  assert.equal(ticket.createdBy.sessionId, SESSION.backend);
+  assert.equal(ticket.assignee.sessionId, undefined, 'ticket assignees must never persist a session id');
+  assert.equal(ticket.createdBy.sessionId, undefined, 'ticket authors must never persist a session id');
   assert.equal(ticket.version, 1);
   assert.equal(ticket.events.length, 1);
   assert.equal(ticket.events[0].kind, 'created');
@@ -740,13 +744,14 @@ await check('room_ticket_create stores an assigned ticket and wakes the assignee
   const { messages } = await readRoomFile(roomId);
   const last = messages[messages.length - 1];
   assert.equal(last.author.kind, 'system');
-  assert.ok(last.mentions.includes('lead'), 'the assignment message should wake the assignee');
+  assert.ok(last.mentions.includes('lead'), 'the legacy assignment message should mention the assignee');
   assert.deepEqual(last.systemWake, {
     id: `ticket:${ticket.id}:v1:assigned`,
     label: 'Ticket 指派',
     target: 'lead',
   });
   assert.equal(last.wake, 'now');
+  assert.equal(last.author.sessionId, undefined, 'ticket assignment messages must not persist session ids');
 });
 
 await check('room_ticket_list and room_ticket_read expose state, owner and history', async () => {
@@ -755,11 +760,88 @@ await check('room_ticket_list and room_ticket_read expose state, owner and histo
   assert.ok(list.includes('#1 "Review migration PR"'), list);
   assert.ok(list.includes('high priority'), list);
   assert.ok(list.includes('@lead'), list);
+  assert.doesNotMatch(list, /(^|[^A-Za-z0-9_])ses_[A-Za-z0-9]+(?![A-Za-z0-9_])/);
 
   const read = await call('room_ticket_read', { room: roomId, ticket: '#1' }, SESSION.lead);
   assert.ok(read.includes('Check #42 against the migration plan.'), read);
   assert.ok(read.includes('History:'), read);
   assert.ok(read.includes('Created the ticket and assigned it to @lead.'), read);
+});
+
+await check('plugin tools scrub legacy text in messages, documents, tickets and approval projections', async () => {
+  const messagePath = path.join(tempDir, 'messages', `${roomId}.jsonl`);
+  const originalMessages = await fs.readFile(messagePath, 'utf8');
+  const docIndexPath = path.join(tempDir, 'workspace', roomId, 'index.json');
+  const originalDocIndex = await fs.readFile(docIndexPath, 'utf8');
+  const docIndex = JSON.parse(originalDocIndex);
+  const existingDoc = docIndex.docs[0];
+  const docPath = path.join(tempDir, 'workspace', roomId, `${existingDoc.id}.md`);
+  const originalDoc = await fs.readFile(docPath, 'utf8');
+  const ticketsPath = path.join(tempDir, 'tickets', `${roomId}.json`);
+  const originalTickets = await fs.readFile(ticketsPath, 'utf8');
+  const approvalsDir = path.join(tempDir, 'approvals');
+  await fs.mkdir(approvalsDir, { recursive: true });
+  const approvalsPath = path.join(approvalsDir, `${roomId}.json`);
+  let originalApprovals;
+  try { originalApprovals = await fs.readFile(approvalsPath, 'utf8'); } catch (error) { if (error?.code !== 'ENOENT') throw error; }
+  try {
+  await fs.appendFile(messagePath, `${JSON.stringify({
+    v: 1, id: 'm_legacy_text', roomId, ts: Date.now(), author: { kind: 'agent', handle: 'backend' },
+    text: 'legacy ses_Message123 ses_document_body_marker', mentions: [],
+  })}\n`, 'utf8');
+  const roomRead = await call('room_read', { room: roomId, since: 'start', markRead: false }, SESSION.lead);
+  assert.ok(roomRead.includes('legacy [SESSION_ID] ses_document_body_marker'), roomRead);
+  assert.doesNotMatch(roomRead, /(^|[^A-Za-z0-9_])ses_[A-Za-z0-9]+(?![A-Za-z0-9_])/);
+
+  existingDoc.title = 'Legacy doc ses_Title123';
+  existingDoc.summary = 'Summary ses_Summary123';
+  await fs.writeFile(docIndexPath, JSON.stringify(docIndex, null, 2), 'utf8');
+  await fs.writeFile(path.join(tempDir, 'workspace', roomId, `${existingDoc.id}.md`), 'Body ses_DocBody123 ses_document_body_marker', 'utf8');
+  const docList = await call('room_docs', { room: roomId }, SESSION.lead);
+  const docRead = await call('room_doc_read', { room: roomId, doc: existingDoc.id }, SESSION.lead);
+  for (const output of [docList, docRead]) {
+    assert.doesNotMatch(output, /(^|[^A-Za-z0-9_])ses_[A-Za-z0-9]+(?![A-Za-z0-9_])/);
+    assert.ok(output.includes('[SESSION_ID]'), output);
+  }
+  assert.ok(docRead.includes('ses_document_body_marker'), docRead);
+
+  const ticketsStore = JSON.parse(await fs.readFile(ticketsPath, 'utf8'));
+  ticketsStore.tickets[0].title = 'Legacy ticket ses_Ticket123';
+  ticketsStore.tickets[0].description = 'Description ses_Description123';
+  ticketsStore.tickets[0].events[0].text = 'Event ses_Event123';
+  await fs.writeFile(ticketsPath, JSON.stringify(ticketsStore, null, 2), 'utf8');
+  for (const output of [
+    await call('room_ticket_list', { room: roomId }, SESSION.lead),
+    await call('room_ticket_list', { room: roomId, assignee: 'lead' }, SESSION.lead),
+    await call('room_ticket_read', { room: roomId, ticket: ticketId }, SESSION.lead),
+  ]) {
+    assert.doesNotMatch(output, /(^|[^A-Za-z0-9_])ses_[A-Za-z0-9]+(?![A-Za-z0-9_])/);
+    assert.ok(output.includes('[SESSION_ID]'), output);
+  }
+
+  await fs.writeFile(approvalsPath, JSON.stringify({ v: 1, approvals: [{
+    id: 'a_abcdef012345', roomId, kind: 'inquiry', status: 'answered', title: 'Approval ses_Title123',
+    body: 'Body ses_Body123', options: [{ value: 'ses_Option123', label: 'Label ses_Label123' }],
+    requestedBy: { sessionId: SESSION.backend, handle: 'backend' }, assignee: { handle: 'you' },
+    decision: { by: { kind: 'user', handle: 'you' }, at: Date.now(), value: 'ses_Answer123', message: 'Decision ses_Decision123', source: 'panel', decisionId: 'decision-clean' },
+    expiresAt: Date.now() + 60_000, version: 2, createdAt: Date.now(), updatedAt: Date.now(),
+    events: [{ ts: Date.now(), kind: 'decided', by: 'the user', text: 'Event ses_ApprovalEvent123' }],
+  }] }, null, 2), 'utf8');
+  const approvalList = await call('room_approval_list', { room: roomId, status: 'all' }, SESSION.lead);
+  const approvalRead = await call('room_approval_read', { room: roomId, approval: 'a_abcdef012345' }, SESSION.lead);
+  for (const output of [approvalList, approvalRead]) {
+    assert.doesNotMatch(output, /(^|[^A-Za-z0-9_])ses_[A-Za-z0-9]+(?![A-Za-z0-9_])/);
+    assert.ok(output.includes('[SESSION_ID]'), output);
+  }
+  assert.equal(JSON.parse(await fs.readFile(path.join(approvalsDir, `${roomId}.json`), 'utf8')).approvals[0].requestedBy.sessionId, SESSION.backend);
+  } finally {
+    await fs.writeFile(messagePath, originalMessages, 'utf8');
+    await fs.writeFile(docIndexPath, originalDocIndex, 'utf8');
+    await fs.writeFile(docPath, originalDoc, 'utf8');
+    await fs.writeFile(ticketsPath, originalTickets, 'utf8');
+    if (originalApprovals === undefined) await fs.rm(approvalsPath, { force: true });
+    else await fs.writeFile(approvalsPath, originalApprovals, 'utf8');
+  }
 });
 
 await check('room_ticket_update records status, priority and a note', async () => {
@@ -781,7 +863,7 @@ await check('room_ticket_update records status, priority and a note', async () =
   assert.ok(kinds.includes('priority'), `missing priority event: ${kinds}`);
   assert.ok(kinds.includes('comment'), `missing comment event: ${kinds}`);
   const last = ticket.events[ticket.events.length - 1];
-  assert.equal(last.by.sessionId, SESSION.lead);
+  assert.equal(last.by.sessionId, undefined, 'ticket event authors must never persist a session id');
   assert.ok(last.text.includes('Waiting on the API freeze.'), last.text);
 
   const read = await call('room_ticket_read', { room: roomId, ticket: ticketId }, SESSION.lead);
@@ -816,6 +898,11 @@ await check('room_ticket_update reassigns; room_ticket_list assignee "me" follow
   assert.ok(mine.includes('#1 "Review migration PR"'), mine);
   const leadMine = await call('room_ticket_list', { room: roomId, assignee: 'me' }, SESSION.lead);
   assert.ok(leadMine.includes('No matching tickets'), leadMine);
+  for (const assignee of ['user', 'you', 'human']) {
+    const filtered = await call('room_ticket_list', { room: roomId, assignee }, SESSION.lead);
+    assert.ok(filtered.includes('ticket') || filtered.includes('No matching tickets'), `${assignee}: ${filtered}`);
+    assert.doesNotMatch(filtered, /ReferenceError/);
+  }
 });
 
 await check('room_ticket_update assigns to the user without a wake, and room_ticket_list finds it', async () => {
@@ -829,7 +916,7 @@ await check('room_ticket_update assigns to the user without a wake, and room_tic
 
   const store = JSON.parse(await fs.readFile(path.join(tempDir, 'tickets', `${roomId}.json`), 'utf8'));
   const ticket = store.tickets[0];
-  assert.equal(ticket.assignee.sessionId, null);
+  assert.equal(ticket.assignee.sessionId, undefined);
   assert.equal(ticket.assignee.handle, 'you');
   const lastEvent = ticket.events[ticket.events.length - 1];
   assert.equal(lastEvent.kind, 'assigned');
@@ -875,7 +962,7 @@ await check('room_ticket_create can assign to the user without waking anyone', a
   const store = JSON.parse(await fs.readFile(path.join(tempDir, 'tickets', `${roomId}.json`), 'utf8'));
   assert.equal(store.tickets.length, 2);
   const ticket = store.tickets[1];
-  assert.equal(ticket.assignee.sessionId, null);
+  assert.equal(ticket.assignee.sessionId, undefined);
   assert.equal(ticket.assignee.handle, 'you');
 
   const { messages } = await readRoomFile(roomId);
@@ -1108,8 +1195,7 @@ await check('room_post reports a scheduled wake while the service has not delive
     receipt.retryAt >= before + 120_000 && receipt.retryAt <= after + 120_000,
     `scheduled retryAt must use the 2-minute window: ${JSON.stringify(receipt)}`,
   );
-  assert.equal(toolByName.get('room_post').input.properties.wake.description.includes('120s (2-minute) agent coalescing window'), true);
-  assert.equal(toolByName.get('room_post').input.properties.wake.description.includes('30s'), false);
+  assert.ok(toolByName.get('room_post').input.properties.wake.description.includes('Legacy mode only'));
   assertNoBanned(content, 'scheduled receipt');
   assertNoMentions(receiptText(content, 'scheduled'), 'scheduled receipt');
   const { messages } = await readRoomFile(roomId);
@@ -1634,19 +1720,8 @@ await check('tool descriptions include direct-chat boundaries and the room_quota
     'room_quota',
   ];
   const expected = [
-    'session.list { leads: true }',
     'session.send',
-    '唯一目标',
-    '不猜 sessionId',
-    '不私聊',
-    '不写 ses_...',
-    '留痕',
-    '非保密',
-    '不能绕过权限',
-    '不要重复提醒',
-    '排队中的提及仍会自动重试',
-    '非紧急等待最早 HH:MM 自动重试',
-    '60/h',
+    'sessionId',
   ];
   for (const name of guided) {
     const tool = toolByName.get(name);
@@ -1654,8 +1729,7 @@ await check('tool descriptions include direct-chat boundaries and the room_quota
     for (const phrase of expected) {
       assert.ok(tool.description.includes(phrase), `${name} description missing ${JSON.stringify(phrase)}:\n${tool.description}`);
     }
-    const guidance = tool.description.slice(tool.description.indexOf('唤醒额度不足时的操作口径'));
-    assertNoMentions(guidance, `${name} new guidance`);
+    assertNoMentions(tool.description, `${name} new guidance`);
     assertNoBanned(tool.description, `${name} description`);
   }
   const quotaTool = toolByName.get('room_quota');
@@ -1663,7 +1737,7 @@ await check('tool descriptions include direct-chat boundaries and the room_quota
   assert.ok(quotaTool.description.includes('room_quota returns only the caller'), quotaTool.description);
   assert.equal(quotaTool.input.properties.room.description, '可选，房间名或 id；省略返回你所属全部房间的摘要');
   assert.deepEqual(quotaTool.input.required ?? [], []);
-  assert.ok(toolByName.get('room_post').description.includes('host-limit'));
+  assert.ok(toolByName.get('room_post').description.includes('0.4.0') || toolByName.get('room_post').description.includes('legacy'));
 });
 
 await check('wakeReceipt reports host-limit with nextAt and directs urgent matters to direct lead chat', async () => {
@@ -1848,6 +1922,134 @@ await check('configured hostPromptLimit 30 via env renders 30 in tool descriptio
 
 // ---------------------------------------------------------------------------
 // Summary
+
+await check('0.4.0 off mode isolates agent actions, resolves same-room ids, and persists no session ids outside membership', async () => {
+  const childRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'agent-rooms-off-'));
+  try {
+    const storeDir = path.join(childRoot, 'store');
+    const leadsDir = path.join(childRoot, 'leads');
+    await fs.mkdir(leadsDir, { recursive: true });
+    await fs.writeFile(path.join(leadsDir, 'ses_offlead.md'), '# Lead brief\n', 'utf8');
+    await fs.writeFile(path.join(leadsDir, 'ses_offmember.md'), '# Lead brief\n', 'utf8');
+    const scriptPath = path.join(childRoot, 'run.mjs');
+    const script = [
+      "import { promises as fs } from 'node:fs';",
+      "import path from 'node:path';",
+      "import { pathToFileURL } from 'node:url';",
+      "const plugin = (await import(pathToFileURL(process.env.PLUGIN_PATH).href)).default;",
+      'const registered = [];',
+      'await plugin.setup({ tool: { transform: async (fn) => fn({ add: (tool) => registered.push(tool) }) } });',
+      'const tools = new Map(registered.map((tool) => [tool.name, tool]));',
+      "const call = async (name, input, sessionID) => (await tools.get(name).execute(input, { sessionID })).content;",
+      "const lead = 'ses_offlead'; const peer = 'ses_offmember';",
+      "const created = await call('room_create', { name: 'off-room', handle: 'owner' }, lead);",
+      "const store = JSON.parse(await fs.readFile(path.join(process.env.OPENCHAMBER_AGENT_ROOMS_DIR, 'rooms.json'), 'utf8'));",
+      'const roomId = store.rooms[0].id;',
+      "const added = await call('room_add', { room: roomId, sessionId: peer, handle: 'peer' }, lead);",
+      "const post = await call('room_post', { room: roomId, text: 'please act @peer' }, lead);",
+      "const deniedWake = await call('room_post', { room: roomId, text: 'must not write @peer', wake: 'now' }, lead);",
+      "const ticket = await call('room_ticket_create', { room: roomId, title: 'Off ticket', assignee: 'peer' }, lead);",
+      "const ticketData = JSON.parse(await fs.readFile(path.join(process.env.OPENCHAMBER_AGENT_ROOMS_DIR, 'tickets', `${roomId}.json`), 'utf8'));",
+      "const blocked = await call('room_ticket_update', { room: roomId, ticket: '#1', status: 'blocked' }, lead);",
+      "const done = await call('room_ticket_update', { room: roomId, ticket: '#1', status: 'done' }, peer);",
+      "const doc = await call('room_doc_write', { room: roomId, title: 'Privacy', content: 'No ids in metadata.' }, lead);",
+      "const messagesFile = path.join(process.env.OPENCHAMBER_AGENT_ROOMS_DIR, 'messages', `${roomId}.jsonl`);",
+      "const messagesRaw = await fs.readFile(messagesFile, 'utf8');",
+      "const docIndexRaw = await fs.readFile(path.join(process.env.OPENCHAMBER_AGENT_ROOMS_DIR, 'workspace', roomId, 'index.json'), 'utf8');",
+      "const before = await fs.readFile(messagesFile, 'utf8');",
+      "const members = await call('room_members', { room: roomId }, lead);",
+      "const after = await fs.readFile(messagesFile, 'utf8');",
+      "const outsider = await call('room_members', { room: roomId }, 'ses_outsider');",
+      "const list = await call('room_list', {}, lead);",
+      "const quota = await call('room_quota', {}, lead);",
+      "console.log(JSON.stringify({ created: created.includes('Created #off-room'), added, post, deniedWake, ticket, blocked, done, doc, ticketRaw: JSON.stringify(ticketData), messagesRaw, docIndexRaw, members, unchanged: before === after, outsider, list, quota, tools: registered.map(({ name, description }) => ({ name, description })) }));",
+    ].join('\n');
+    await fs.writeFile(scriptPath, script, 'utf8');
+    const stdout = execFileSync(process.execPath, [scriptPath], {
+      cwd: process.cwd(),
+      env: {
+        ...process.env,
+        OPENCHAMBER_AGENT_ROOMS_DIR: storeDir,
+        OPENCHAMBER_AGENT_ROOMS_LEADS_DIR: leadsDir,
+        OPENCHAMBER_AGENT_ROOMS_WAKE_AGENT_MODE: 'off',
+        PLUGIN_PATH: path.resolve('plugin/index.js'),
+      },
+      encoding: 'utf8',
+    });
+    const result = JSON.parse(stdout.trim().split('\n').filter(Boolean).pop());
+    assert.equal(result.created, true, stdout);
+    assert.ok(result.added.includes('session.send') && result.added.includes('off-room') && result.added.includes('peer'), result.added);
+    assert.ok(result.added.includes('silent') && !result.added.includes('ses_offmember joined'), result.added);
+    assert.ok(result.post.includes('no agent wake was queued'), result.post);
+    assert.ok(result.post.includes('peer -> ses_offmember'), result.post);
+    assert.ok(result.deniedWake.includes('reserved for the human panel'), result.deniedWake);
+    assert.ok(!result.deniedWake.includes('Posted to'), result.deniedWake);
+    assert.ok(result.ticket.includes('peer -> ses_offmember'), result.ticket);
+    assert.ok(result.blocked.includes('peer -> ses_offmember'), result.blocked);
+    assert.ok(result.done.includes('owner -> ses_offlead'), result.done);
+    assert.ok(result.members.includes('@peer') && result.members.includes('ses_offmember') && result.members.includes('(you)'), result.members);
+    assert.ok(result.outsider.includes('no matching room among your current rooms'), result.outsider);
+    assert.ok(!result.outsider.includes('ses_offmember'), result.outsider);
+    assert.equal(result.unchanged, true, 'room_members must not write message history');
+    assert.ok(result.list.includes('room owner') && result.list.includes('off-room'), result.list);
+    assert.ok(result.quota.includes('用户提及 0/50') && result.quota.includes('审批/优先 0/60'), result.quota);
+    for (const raw of [result.ticketRaw, result.messagesRaw, result.docIndexRaw]) {
+      assert.equal(raw.includes('ses_'), false, 'persistent ticket/message/document metadata must contain no session ids');
+    }
+    for (const message of JSON.parse(`[${result.messagesRaw.trim().split('\n').join(',')}]`)) {
+      assert.equal(message.wake, undefined);
+      assert.equal(message.systemWake, undefined);
+      if (message.text.includes('Ticket #') || message.text.includes('please act')) {
+        if (message.text.includes('please act')) {
+          assert.equal(message.silent, undefined, 'room_post remains visible in the room while avoiding extension wake');
+        } else {
+          assert.equal(message.silent, true, `off-mode ticket event must be silent: ${message.text}`);
+        }
+      }
+    }
+    const roomAddDescription = result.tools.find((tool) => tool.name === 'room_add')?.description ?? '';
+    assert.ok(roomAddDescription.includes('default off mode') && roomAddDescription.includes('silent'), roomAddDescription);
+  } finally {
+    await fs.rm(childRoot, { recursive: true, force: true });
+  }
+});
+
+await check('plugin ticket edits reject private text before writing history', async () => {
+  const before = await snapshotFiles(tempDir);
+  for (const field of ['title', 'description', 'comment']) {
+    const response = await call('room_ticket_update', { room: roomId, ticket: ticketId, [field]: 'private ses_Private123' }, SESSION.lead);
+    assert.match(response, /must not contain a session ID/);
+    assert.equal(response.includes('ses_Private123'), false);
+    assert.deepEqual(await snapshotFiles(tempDir), before);
+  }
+});
+
+await check('plugin direct writes reject complete session tokens without changing persisted files', async () => {
+  const before = await snapshotFiles(tempDir);
+  const cases = [
+    ['room_post', { text: 'private ses_Private123' }],
+    ['room_doc_write', { title: 'private ses_Private123', content: 'safe' }],
+    ['room_doc_write', { title: 'Privacy probe', content: 'private ses_Private123' }],
+    ['room_doc_write', { title: 'Privacy probe', content: 'safe', summary: 'private ses_Private123' }],
+    ['room_ticket_create', { title: 'private ses_Private123' }],
+    ['room_ticket_create', { title: 'Privacy probe', description: 'private ses_Private123' }],
+    ['room_approval_request', { kind: 'inquiry', title: 'private ses_Private123' }],
+    ['room_approval_request', { kind: 'inquiry', title: 'Privacy probe', body: 'private ses_Private123' }],
+    ['room_approval_request', { kind: 'inquiry', title: 'Privacy probe', options: [{ value: 'ses_Private123', label: 'safe' }] }],
+    ['room_approval_request', { kind: 'inquiry', title: 'Privacy probe', options: [{ value: 'safe', label: 'private ses_Private123' }] }],
+    ['room_approval_request', { kind: 'inquiry-group', title: 'Privacy probe', questions: [{ id: 'q1', prompt: 'private ses_Private123', kind: 'text', required: true, allowNA: false }] }],
+    ['room_approval_request', { kind: 'inquiry-group', title: 'Privacy probe', questions: [{ id: 'q1', prompt: 'safe', kind: 'choice', required: true, allowNA: false, options: [{ value: 'safe', label: 'private ses_Private123' }] }] }],
+  ];
+  for (const [tool, input] of cases) {
+    const response = await call(tool, { room: roomId, ...input }, SESSION.lead);
+    assert.match(response, /must not contain a session ID/, `${tool}: ${response}`);
+    assert.equal(response.includes('ses_Private123'), false);
+    assert.deepEqual(await snapshotFiles(tempDir), before, `${tool} rejection changed persisted files`);
+  }
+  const accepted = await call('room_post', { room: roomId, text: 'keep ses_document_body_marker' }, SESSION.lead);
+  assert.match(accepted, /Posted/);
+  assert.equal((await readRoomFile(roomId)).messages.at(-1).text, 'keep ses_document_body_marker');
+});
 
 const failures = checks.filter((entry) => !entry.ok);
 console.log('');

@@ -1467,7 +1467,7 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
     if (reason === 'send-failed') return '发送失败待重试';
     return '';
   };
-  const QUOTA_GUIDANCE_TEXT = '唤醒额度不足时：紧急事项可改为直接私聊对方负责人；非紧急等待自动重试；房间保留工单/文档记录。';
+  const QUOTA_GUIDANCE_TEXT = '宿主额度留给用户，agent 协作走私聊；如用户额度紧张可稍候重试';
   const fmtFull = (ts) => ts ? new Date(ts).toLocaleString() : '';
   const fmtBytes = (bytes) => bytes < 1024 ? bytes + ' B' : bytes < 1024 * 1024 ? (bytes / 1024).toFixed(1) + ' KB' : (bytes / 1024 / 1024).toFixed(1) + ' MB';
   const initials = (handle) => String(handle || '?').replace(/^@/, '').slice(0, 2).toUpperCase();
@@ -2087,15 +2087,29 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
     const signals = [];
     const quota = room.quota;
     let quotaState = 'unknown';
-    if (quota && typeof quota === 'object') {
+    const quotaHostLimit = quota?.hostPrompt?.limit;
+    const quotaAgentLimit = quota?.pools?.agent?.limit;
+    const quotaSnapshotKnown = quota && typeof quota === 'object'
+      && typeof quotaHostLimit === 'number' && Number.isFinite(quotaHostLimit) && quotaHostLimit > 0
+      && typeof quotaAgentLimit === 'number' && Number.isFinite(quotaAgentLimit) && quotaAgentLimit >= 0;
+    if (quotaSnapshotKnown) {
       const roomQueued = Number(quota.room?.queued?.mentions) || 0;
       const totalQueued = Number(quota.queued?.mentions) || 0;
       const queuedCount = roomQueued || totalQueued;
+      const host = quota.hostPrompt || {};
+      const pools = quota.pools || {};
+      const hostUsed = Number(host.used) || 0;
+      const hostLimit = Number(host.limit) || 0;
+      const agentLimit = Number(pools.agent?.limit);
+      const userOnly = agentLimit === 0;
       let signalState = 'ok';
-      if (quota.hostPrompt?.limited || quota.overallLevel === 'host-limit' || quota.level === 'host-limit') signalState = 'host-limit';
-      else if (quota.level === 'full' || quota.overallLevel === 'full') signalState = 'full';
+      if ((host.limited || quota.overallLevel === 'host-limit' || quota.level === 'host-limit') && hostUsed < hostLimit) signalState = 'host-limit';
+      else if (hostLimit > 0 && hostUsed >= hostLimit) signalState = 'full';
+      else if (!userOnly && (quota.level === 'full' || quota.overallLevel === 'full')) signalState = 'full';
       else if (queuedCount > 0) signalState = 'queued';
-      else if (quota.level === 'warn' || quota.overallLevel === 'warn') signalState = 'warn';
+      else if (quota.level === 'warn' || quota.overallLevel === 'warn'
+        || (userOnly && ((Number(pools.human?.limit) > 0 && Number(pools.human?.used) >= Number(pools.human?.limit))
+          || (Number(pools.force?.limit) > 0 && Number(pools.force?.used) >= Number(pools.force?.limit))))) signalState = 'warn';
       quotaState = signalState;
       const quotaTone = signalState === 'ok' ? 'ok'
         : signalState === 'full' || signalState === 'host-limit' ? 'error'
@@ -2104,29 +2118,32 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
         ok: '正常',
         warn: '预警',
         full: '已满',
-        'host-limit': '唤醒额度已满（限流）',
+        'host-limit': '宿主限流',
         queued: queuedCount + ' 条排队',
       }[signalState] || '正常';
-      const host = quota.hostPrompt || {};
-      const pools = quota.pools || {};
       const roomAgent = quota.room?.agent || {};
-      const detail = '宿主 ' + (Number(host.used) || 0) + '/' + (Number(host.limit) || 0)
-        + ' · 本房 ' + (Number(roomAgent.used) || 0) + '/' + (Number(roomAgent.limit) || 0)
-        + ' · 全局 agent ' + (Number(pools.agent?.used) || 0) + '/' + (Number(pools.agent?.limit) || 0)
-        + (queuedCount ? ' · 排队 ' + queuedCount : '');
+      const detail = userOnly
+        ? '宿主 ' + hostUsed + '/' + hostLimit + '（剩 ' + Math.max(0, hostLimit - hostUsed) + '） · agent 走私聊'
+        : '宿主 ' + hostUsed + '/' + hostLimit
+          + ' · 本房 ' + (Number(roomAgent.used) || 0) + '/' + (Number(roomAgent.limit) || 0)
+          + ' · 全局 agent ' + (Number(pools.agent?.used) || 0) + '/' + agentLimit;
       const reason = quota.room?.queued?.reason ?? quota.queued?.reason ?? null;
       const reasonLabel = quotaQueueReasonLabel(reason);
       const retryAt = earliestQuotaRetryAt(quota);
       const needsRetry = signalState === 'queued' || signalState === 'host-limit' || queuedCount > 0;
       const retryText = retryAt ? '最早 ' + fmtClock(retryAt) + ' 自动重试'
         : needsRetry ? '自动重试时间未同步' : '';
-      let quotaText = stateLabel + ' · ' + detail;
+      let quotaText = (userOnly ? '用户唤醒额度 ' : '') + stateLabel + ' · ' + detail;
       if (queuedCount > 0) quotaText += ' · ' + (reasonLabel ? '原因 ' + reasonLabel : '排队原因未同步');
       if (retryText) quotaText += ' · ' + retryText;
       signals.push(
         '<span class="signal-chip quota-signal" data-signal="quota" data-state="' + esc(signalState) + '" data-tone="' + quotaTone + '" role="status"'
         + ' title="只读唤醒额度摘要，来自所属机器同步' + (retryText ? ' · ' + esc(retryText) : '') + '">'
-        + '<strong>唤醒额度</strong> ' + esc(quotaText) + '</span>'
+        + '<strong>' + (userOnly ? '用户唤醒额度' : '唤醒额度') + '</strong> ' + esc(userOnly
+          ? stateLabel + ' · 宿主 ' + hostUsed + '/' + hostLimit + '（剩 ' + Math.max(0, hostLimit - hostUsed) + '） · agent 走私聊'
+            + (queuedCount ? ' · 原因 ' + (reasonLabel || '排队原因未同步') : '')
+            + (retryText ? ' · ' + retryText : '')
+          : quotaText) + '</span>'
       );
     } else {
       signals.push(
@@ -2139,7 +2156,12 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
     if (quotaGuidance) {
       const showGuidance = quotaState === 'warn' || quotaState === 'full'
         || quotaState === 'host-limit' || quotaState === 'queued';
-      quotaGuidance.textContent = showGuidance ? QUOTA_GUIDANCE_TEXT : '';
+      const currentLimit = Number(room.quota?.pools?.agent?.limit);
+      quotaGuidance.textContent = showGuidance
+        ? currentLimit === 0
+          ? QUOTA_GUIDANCE_TEXT
+          : '紧急事项可改为直接私聊对方负责人，非紧急等待自动重试；房间保留工单/文档记录。'
+        : '';
       quotaGuidance.dataset.state = quotaState;
       quotaGuidance.classList.toggle('hidden', !showGuidance);
     }

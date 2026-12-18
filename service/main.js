@@ -1,9 +1,9 @@
 // service/main.ts
 import http2 from "node:http";
-import { promises as fs4, readFileSync } from "node:fs";
+import { promises as fs5, readFileSync } from "node:fs";
 import os from "node:os";
-import path4 from "node:path";
-import { randomBytes as randomBytes3, timingSafeEqual } from "node:crypto";
+import path5 from "node:path";
+import { randomBytes as randomBytes4, timingSafeEqual } from "node:crypto";
 
 // node_modules/@openchamber/sdk/dist/scrollbar-style.js
 var GUEST_SCROLLING_ATTRIBUTE = "data-oc-scrolling";
@@ -201,6 +201,156 @@ var QUOTA_PROVIDER_IDLE_MS = 10 * 6e4;
 // node_modules/@openchamber/sdk/dist/service-surface.js
 var SURFACE_CONTROLLERS = ["none", "agent", "user"];
 var CONTROLLERS = new Set(SURFACE_CONTROLLERS);
+
+// shared/message-file-lock.js
+import { promises as fs } from "node:fs";
+import path from "node:path";
+import { randomBytes } from "node:crypto";
+var GRACE_MS = 1e3;
+var TIMEOUT_MS = 6e3;
+var sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+var alive = (pid) => {
+  if (!Number.isInteger(pid) || pid <= 0) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code !== "ESRCH";
+  }
+};
+async function reclaim(dir) {
+  let names;
+  let stat;
+  try {
+    stat = await fs.stat(dir);
+    names = await fs.readdir(dir);
+  } catch (error) {
+    if (error?.code === "ENOENT") return;
+    throw error;
+  }
+  if (names.length === 0) {
+    if (Date.now() - stat.mtimeMs < GRACE_MS) return;
+    await fs.rmdir(dir).catch((error) => {
+      if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(error?.code)) throw error;
+    });
+    return;
+  }
+  for (const name of names) {
+    if (!/^owner\.\d+\.[a-f0-9]+\.json$/.test(name) && name !== "owner.json") return;
+    let owner;
+    try {
+      owner = JSON.parse(await fs.readFile(path.join(dir, name), "utf8"));
+    } catch {
+      return;
+    }
+    if (!owner || typeof owner !== "object" || Array.isArray(owner)) return;
+    if (alive(owner.pid)) return;
+    if (name !== "owner.json" && name !== `owner.${owner.pid}.${owner.token}.json`) return;
+    await fs.unlink(path.join(dir, name)).catch((error) => {
+      if (error?.code !== "ENOENT") throw error;
+    });
+  }
+  const current = await fs.stat(dir).catch(() => null);
+  if (!current || current.ino !== stat.ino) return;
+  await fs.rmdir(dir).catch((error) => {
+    if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(error?.code)) throw error;
+  });
+}
+async function withMessageFileLock(file, action) {
+  await fs.mkdir(path.dirname(file), { recursive: true });
+  const dir = `${file}.lock`;
+  const legacyRecovery = `${dir}.recovery`;
+  const started = Date.now();
+  for (; ; ) {
+    if (Date.now() - started >= TIMEOUT_MS) {
+      throw new Error(`message log ${path.basename(file)} is locked; try again`);
+    }
+    await reclaim(legacyRecovery);
+    try {
+      await fs.stat(legacyRecovery);
+      await sleep(25 + Math.floor(Math.random() * 40));
+      continue;
+    } catch (error) {
+      if (error?.code !== "ENOENT") throw error;
+    }
+    const token2 = randomBytes(16).toString("hex");
+    const ownerName = `owner.${process.pid}.${token2}.json`;
+    const staging = `${dir}.${process.pid}.${token2}.claim`;
+    await fs.mkdir(staging);
+    let acquired = false;
+    try {
+      await fs.writeFile(path.join(staging, ownerName), JSON.stringify({ pid: process.pid, token: token2 }), { flag: "wx" });
+      try {
+        await fs.rename(staging, dir);
+        acquired = true;
+      } catch (error) {
+        if (!["EEXIST", "ENOTEMPTY", "EPERM", "EACCES"].includes(error?.code)) throw error;
+        await reclaim(dir);
+      }
+      if (acquired) {
+        try {
+          return await action();
+        } finally {
+          await fs.unlink(path.join(dir, ownerName));
+          await fs.rmdir(dir).catch((error) => {
+            if (!["ENOENT", "ENOTEMPTY", "EEXIST"].includes(error?.code)) throw error;
+          });
+        }
+      }
+    } finally {
+      await fs.rm(staging, { recursive: true, force: true });
+    }
+    await sleep(25 + Math.floor(Math.random() * 40));
+  }
+}
+
+// shared/session-id-text.js
+var containsSessionIdText = (value) => /(^|[^A-Za-z0-9_])ses_[A-Za-z0-9]+(?![A-Za-z0-9_])/.test(value);
+var redactSessionIdText = (value) => value.replace(/(^|[^A-Za-z0-9_])ses_[A-Za-z0-9]+(?![A-Za-z0-9_])/g, "$1[SESSION_ID]");
+function findSessionIdText(value) {
+  if (typeof value === "string") return containsSessionIdText(value);
+  if (Array.isArray(value)) return value.some(findSessionIdText);
+  if (value && typeof value === "object") {
+    return Object.entries(value).some(([key, child]) => key !== "sessionId" && findSessionIdText(child));
+  }
+  return false;
+}
+function assertNoSessionIdText(value, field = "Text") {
+  if (findSessionIdText(value)) {
+    throw new Error(`${field} must not contain a session ID.`);
+  }
+}
+var SEMANTIC_FIELDS = /* @__PURE__ */ new Set([
+  "id",
+  "roomId",
+  "docId",
+  "ticketId",
+  "approvalId",
+  "eventId",
+  "remoteCommandId",
+  "commandId",
+  "decisionId",
+  "questionId",
+  "lastId"
+]);
+function redactIdentifier(value) {
+  return value.replace(/(^|[^A-Za-z0-9_])ses_([A-Za-z0-9]+)(?![A-Za-z0-9_])/g, "$1private_$2");
+}
+function externalSessionPayload(value, field = "", path6 = "") {
+  if (typeof value === "string") return SEMANTIC_FIELDS.has(field) ? redactIdentifier(value) : redactSessionIdText(value);
+  if (Array.isArray(value)) return value.map((entry) => externalSessionPayload(entry, field, `${path6}[]`));
+  if (!value || typeof value !== "object") return value;
+  const result = {};
+  for (const [key, child] of Object.entries(value)) {
+    if (containsSessionIdText(key)) continue;
+    if (/sessionid/i.test(key)) {
+      if (key === "sessionId" && child === null && /(?:^|\.)(?:approval|approvals\[\])\.assignee$/.test(path6)) result[key] = null;
+      continue;
+    }
+    result[key] = externalSessionPayload(child, key, path6 ? `${path6}.${key}` : key);
+  }
+  return result;
+}
 
 // shared/hub-capability.js
 var HUB_CAPABILITY_INQUIRY_GROUP = "inquiry-group";
@@ -434,9 +584,9 @@ function isApprovalDecidePayload(value) {
 }
 
 // service/remote.ts
-import { promises as fs } from "node:fs";
-import path from "node:path";
-import { randomBytes } from "node:crypto";
+import { promises as fs2 } from "node:fs";
+import path2 from "node:path";
+import { randomBytes as randomBytes2 } from "node:crypto";
 
 // shared/vpn.ts
 import { isIP } from "node:net";
@@ -904,8 +1054,8 @@ var COMMAND_POLL_WAIT_SECONDS = 20;
 var MESSAGE_PAGE_SIZE = 200;
 var MAX_PENDING_EVENTS = 2e4;
 var MAX_UNSYNCABLE_EVENTS = 1e3;
-var sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-var newId = (prefix) => `${prefix}_${Date.now().toString(36)}_${randomBytes(4).toString("hex")}`;
+var sleep2 = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+var newId = (prefix) => `${prefix}_${Date.now().toString(36)}_${randomBytes2(4).toString("hex")}`;
 function emptyState(hubUrl2, name) {
   return {
     v: 1,
@@ -983,28 +1133,28 @@ function docAuthorOf(value) {
 }
 async function readJson(file) {
   try {
-    return JSON.parse(await fs.readFile(file, "utf8"));
+    return JSON.parse(await fs2.readFile(file, "utf8"));
   } catch (error) {
     const code = error?.code;
     if (code === "ENOENT") return null;
     if (error instanceof SyntaxError) {
-      console.warn(`Agent Rooms Hub: ${path.basename(file)} is not valid JSON; ignoring it.`);
+      console.warn(`Agent Rooms Hub: ${path2.basename(file)} is not valid JSON; ignoring it.`);
       return null;
     }
     throw error;
   }
 }
 async function atomicWrite(file, value) {
-  const tmp = `${file}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
-  await fs.mkdir(path.dirname(file), { recursive: true });
-  await fs.writeFile(tmp, value, { encoding: "utf8", mode: 384 });
-  await fs.rename(tmp, file);
+  const tmp = `${file}.${process.pid}.${randomBytes2(4).toString("hex")}.tmp`;
+  await fs2.mkdir(path2.dirname(file), { recursive: true });
+  await fs2.writeFile(tmp, value, { encoding: "utf8", mode: 384 });
+  await fs2.rename(tmp, file);
 }
 var RemoteStop = class extends Error {
 };
 async function startRemote(options) {
-  const configFile2 = path.join(options.dataDir, CONFIG_FILE);
-  const stateFile = path.join(options.dataDir, STATE_FILE);
+  const configFile2 = path2.join(options.dataDir, CONFIG_FILE);
+  const stateFile = path2.join(options.dataDir, STATE_FILE);
   let stopped = false;
   let state = null;
   let stateLoadedFrom = "";
@@ -1104,7 +1254,7 @@ async function startRemote(options) {
     let payload;
     if (body !== void 0) {
       headers["content-type"] = "application/json; charset=utf-8";
-      payload = JSON.stringify(body);
+      payload = JSON.stringify(externalSessionPayload(body));
     }
     const target = `${config.url}${pathname}`;
     const signal = AbortSignal.timeout(timeoutMs);
@@ -1704,7 +1854,7 @@ async function startRemote(options) {
       try {
         const config = await loadConfig();
         if (!config) {
-          await sleep(CONFIG_RETRY_MS);
+          await sleep2(CONFIG_RETRY_MS);
           continue;
         }
         await ensureCredentials(config);
@@ -1736,7 +1886,7 @@ async function startRemote(options) {
         } else {
           notice(`Agent Rooms Hub: ${error instanceof Error ? error.message : String(error)}`);
         }
-        await sleep(5e3);
+        await sleep2(5e3);
       }
     }
   };
@@ -1746,7 +1896,7 @@ async function startRemote(options) {
       try {
         const config = await loadConfig();
         if (!config) {
-          await sleep(CONFIG_RETRY_MS);
+          await sleep2(CONFIG_RETRY_MS);
           continue;
         }
         await syncCycle(config);
@@ -1770,7 +1920,7 @@ async function startRemote(options) {
         }
         delay = Math.min(3e4, SYNC_INTERVAL_MS * 3);
       }
-      await sleep(delay);
+      await sleep2(delay);
     }
   };
   const runtimeLoop = async () => {
@@ -1780,7 +1930,7 @@ async function startRemote(options) {
         if (config) await runtimeCycle(config);
       } catch {
       }
-      await sleep(RUNTIME_INTERVAL_MS);
+      await sleep2(RUNTIME_INTERVAL_MS);
     }
   };
   const heartbeatLoop = async () => {
@@ -1809,7 +1959,7 @@ async function startRemote(options) {
           notice(`Agent Rooms Hub: heartbeat failed (${error instanceof Error ? error.message : String(error)}).`);
         }
       }
-      await sleep(HEARTBEAT_INTERVAL_MS);
+      await sleep2(HEARTBEAT_INTERVAL_MS);
     }
   };
   const firstConfig = await loadConfig().catch(() => null);
@@ -1827,8 +1977,8 @@ async function startRemote(options) {
 }
 
 // service/hub-capabilities.ts
-import { promises as fs2 } from "node:fs";
-import path2 from "node:path";
+import { promises as fs3 } from "node:fs";
+import path3 from "node:path";
 var CONFIG_FILE2 = "hub.json";
 var PROBE_TIMEOUT_MS = 5e3;
 function parseProxy(raw) {
@@ -1845,7 +1995,7 @@ function parseProxy(raw) {
 async function assertHubSupportsInquiryGroup(dataDir, timeoutMs = PROBE_TIMEOUT_MS) {
   let raw;
   try {
-    raw = JSON.parse(await fs2.readFile(path2.join(dataDir, CONFIG_FILE2), "utf8"));
+    raw = JSON.parse(await fs3.readFile(path3.join(dataDir, CONFIG_FILE2), "utf8"));
   } catch (error) {
     const code = error?.code;
     throw new HubCapabilityError(
@@ -2006,9 +2156,9 @@ function findLatestStatusLine(messages, member) {
 
 // service/hub-admin.ts
 import { execFile } from "node:child_process";
-import { randomBytes as randomBytes2 } from "node:crypto";
-import { promises as fs3 } from "node:fs";
-import path3 from "node:path";
+import { randomBytes as randomBytes3 } from "node:crypto";
+import { promises as fs4 } from "node:fs";
+import path4 from "node:path";
 var ADMIN_CONFIG_FILE = "hub-admin.json";
 var ADMIN_TIMEOUT_MS = 1e4;
 var MAX_TOKEN = 1024;
@@ -2031,7 +2181,7 @@ function resetProbe() {
   lastError = "";
 }
 function configFile(dataDir) {
-  return path3.join(dataDir, ADMIN_CONFIG_FILE);
+  return path4.join(dataDir, ADMIN_CONFIG_FILE);
 }
 function cleanName(value, url) {
   const text = typeof value === "string" ? value.trim() : "";
@@ -2109,7 +2259,7 @@ function transportError(error) {
 async function proxyFromNodeConfig(dataDir) {
   let raw = null;
   try {
-    raw = JSON.parse(await fs3.readFile(path3.join(dataDir, "hub.json"), "utf8"));
+    raw = JSON.parse(await fs4.readFile(path4.join(dataDir, "hub.json"), "utf8"));
   } catch {
     return void 0;
   }
@@ -2203,7 +2353,7 @@ function markFailure(error) {
 }
 async function readConfig(dataDir) {
   try {
-    const raw = JSON.parse(await fs3.readFile(configFile(dataDir), "utf8"));
+    const raw = JSON.parse(await fs4.readFile(configFile(dataDir), "utf8"));
     if (!raw || typeof raw.url !== "string" || typeof raw.token !== "string" || !raw.token) return null;
     return {
       v: 1,
@@ -2225,11 +2375,11 @@ function winAcl(file) {
 }
 async function writeConfig(dataDir, config) {
   const file = configFile(dataDir);
-  const tmp = `${file}.${process.pid}.${randomBytes2(4).toString("hex")}.tmp`;
-  await fs3.mkdir(path3.dirname(file), { recursive: true });
-  await fs3.writeFile(tmp, JSON.stringify(config), { encoding: "utf8", mode: 384 });
-  await fs3.rename(tmp, file);
-  if (process.platform !== "win32") await fs3.chmod(file, 384);
+  const tmp = `${file}.${process.pid}.${randomBytes3(4).toString("hex")}.tmp`;
+  await fs4.mkdir(path4.dirname(file), { recursive: true });
+  await fs4.writeFile(tmp, JSON.stringify(config), { encoding: "utf8", mode: 384 });
+  await fs4.rename(tmp, file);
+  if (process.platform !== "win32") await fs4.chmod(file, 384);
   else winAcl(file);
 }
 async function requireConfig(dataDir) {
@@ -2303,7 +2453,7 @@ async function hubAdminConnect(dataDir, input, replace = false) {
   return { ...await hubAdminStatus(dataDir), nodeCount };
 }
 async function hubAdminDisconnect(dataDir) {
-  await fs3.rm(configFile(dataDir), { force: true });
+  await fs4.rm(configFile(dataDir), { force: true });
   resetProbe();
   return { ok: true };
 }
@@ -2354,26 +2504,26 @@ function hubAdminRevoke(dataDir, nodeId) {
 
 // service/main.ts
 var VERSION = 1;
-var SERVICE_VERSION = "0.3.12";
-var DATA_DIR = process.env.OPENCHAMBER_AGENT_ROOMS_DIR?.trim() || path4.join(os.homedir(), ".openchamber-agent-rooms");
-var ROOMS_FILE = path4.join(DATA_DIR, "rooms.json");
-var MESSAGES_DIR = path4.join(DATA_DIR, "messages");
-var WORKSPACE_DIR = path4.join(DATA_DIR, "workspace");
-var WAKE_FILE = path4.join(DATA_DIR, "wake-state.json");
-var CONFIG_FILE3 = path4.join(DATA_DIR, "config.json");
-var LOCK_DIR = path4.join(DATA_DIR, "rooms.lock");
+var SERVICE_VERSION = "0.4.0";
+var DATA_DIR = process.env.OPENCHAMBER_AGENT_ROOMS_DIR?.trim() || path5.join(os.homedir(), ".openchamber-agent-rooms");
+var ROOMS_FILE = path5.join(DATA_DIR, "rooms.json");
+var MESSAGES_DIR = path5.join(DATA_DIR, "messages");
+var WORKSPACE_DIR = path5.join(DATA_DIR, "workspace");
+var WAKE_FILE = path5.join(DATA_DIR, "wake-state.json");
+var CONFIG_FILE3 = path5.join(DATA_DIR, "config.json");
+var LOCK_DIR = path5.join(DATA_DIR, "rooms.lock");
 var SERVICE_DATA_DIR = process.env.OPENCHAMBER_SERVICE_DATA_DIR?.trim();
 var LEADS_DIR_OVERRIDE = process.env.OPENCHAMBER_AGENT_ROOMS_LEADS_DIR?.trim();
 var LEAD_ID_RE = /^ses_[A-Za-z0-9]+$/;
 var LEAD_CACHE_MS = 5e3;
-var WAKE_AGENT_DEFAULT = 100;
-var WAKE_AGENT_MIN = 1;
+var WAKE_AGENT_DEFAULT = 0;
+var WAKE_AGENT_LEGACY_DEFAULT = 100;
+var WAKE_AGENT_MIN = 0;
 var WAKE_AGENT_MAX = 1e3;
-var WAKE_ROOM_DEFAULT = 40;
+var WAKE_ROOM_DEFAULT = 0;
+var WAKE_ROOM_LEGACY_DEFAULT = 40;
 var WAKE_ROOM_MIN = 0;
 var WAKE_ROOM_MAX = 1e3;
-var WAKE_HUMAN_LIMIT = 10;
-var WAKE_FORCE_LIMIT = 10;
 var HOST_PROMPT_LIMIT_DEFAULT = 60;
 var HOST_PROMPT_LIMIT_MIN = 1;
 var HOST_PROMPT_LIMIT_MAX = 1e4;
@@ -2385,10 +2535,33 @@ var HOST_PROMPT_PROBE_BASE_MS = 6e4;
 var HOST_PROMPT_PROBE_MAX_MS = 15 * 6e4;
 var HOST_PROMPT_PROBE_ON_MANUAL_DEFAULT = true;
 var QUOTA_WARN_PERCENT = 80;
+function readWakeAgentMode() {
+  const envMode = process.env.OPENCHAMBER_AGENT_ROOMS_WAKE_AGENT_MODE ?? process.env.WAKE_AGENT_MODE;
+  if (envMode !== void 0) {
+    if (envMode === "off" || envMode === "legacy") return envMode;
+    console.warn(`Agent Rooms: wake.agentMode=${JSON.stringify(envMode)} is invalid (expected off or legacy); using off`);
+    return "off";
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(CONFIG_FILE3, "utf8"));
+    const mode = parsed?.wake?.agentMode;
+    if (mode === void 0) return "off";
+    if (mode === "off" || mode === "legacy") return mode;
+    console.warn(`Agent Rooms: config.json wake.agentMode=${JSON.stringify(mode)} is invalid (expected off or legacy); using off`);
+  } catch (error) {
+    if (error?.code !== "ENOENT") {
+      console.warn(`Agent Rooms: could not read ${CONFIG_FILE3}; using wake.agentMode=off:`, error);
+    }
+  }
+  return "off";
+}
+var WAKE_AGENT_MODE = readWakeAgentMode();
+var WAKE_HUMAN_LIMIT = WAKE_AGENT_MODE === "legacy" ? 10 : 50;
+var WAKE_FORCE_LIMIT = WAKE_AGENT_MODE === "legacy" ? 10 : 60;
 function defaultWakeLimitConfig() {
   return {
-    agentLimit: WAKE_AGENT_DEFAULT,
-    roomLimit: WAKE_ROOM_DEFAULT,
+    agentLimit: WAKE_AGENT_MODE === "legacy" ? WAKE_AGENT_LEGACY_DEFAULT : WAKE_AGENT_DEFAULT,
+    roomLimit: WAKE_AGENT_MODE === "legacy" ? WAKE_ROOM_LEGACY_DEFAULT : WAKE_ROOM_DEFAULT,
     hostPromptLimit: HOST_PROMPT_LIMIT_DEFAULT,
     hostPromptWindowMs: HOST_PROMPT_WINDOW_DEFAULT,
     hostPromptProbeOnManual: HOST_PROMPT_PROBE_ON_MANUAL_DEFAULT
@@ -2428,8 +2601,20 @@ function readWakeLimitConfig() {
   }
   const values = wake;
   return {
-    agentLimit: configuredWakeLimit(values.agentLimit, WAKE_AGENT_MIN, WAKE_AGENT_MAX, "wake.agentLimit", WAKE_AGENT_DEFAULT),
-    roomLimit: configuredWakeLimit(values.roomLimit, WAKE_ROOM_MIN, WAKE_ROOM_MAX, "wake.roomLimit", WAKE_ROOM_DEFAULT),
+    agentLimit: configuredWakeLimit(
+      values.agentLimit,
+      WAKE_AGENT_MODE === "legacy" ? 1 : WAKE_AGENT_MIN,
+      WAKE_AGENT_MAX,
+      "wake.agentLimit",
+      WAKE_AGENT_MODE === "legacy" ? WAKE_AGENT_LEGACY_DEFAULT : WAKE_AGENT_DEFAULT
+    ),
+    roomLimit: configuredWakeLimit(
+      values.roomLimit,
+      WAKE_ROOM_MIN,
+      WAKE_ROOM_MAX,
+      "wake.roomLimit",
+      WAKE_AGENT_MODE === "legacy" ? WAKE_ROOM_LEGACY_DEFAULT : WAKE_ROOM_DEFAULT
+    ),
     hostPromptLimit: configuredWakeLimit(
       values.hostPromptLimit,
       HOST_PROMPT_LIMIT_MIN,
@@ -2466,18 +2651,18 @@ function envWakeLimit(names, fallback, min, max) {
   return fallback;
 }
 var WAKE_CONFIG = readWakeLimitConfig();
-var WAKE_AGENT_LIMIT = envWakeLimit(
+var WAKE_AGENT_LIMIT = WAKE_AGENT_MODE === "legacy" ? envWakeLimit(
   ["OPENCHAMBER_AGENT_ROOMS_WAKE_AGENT_LIMIT", "WAKE_AGENT_LIMIT"],
   WAKE_CONFIG.agentLimit,
-  WAKE_AGENT_MIN,
+  1,
   WAKE_AGENT_MAX
-);
-var WAKE_ROOM_LIMIT = envWakeLimit(
+) : 0;
+var WAKE_ROOM_LIMIT = WAKE_AGENT_MODE === "legacy" ? envWakeLimit(
   ["OPENCHAMBER_AGENT_ROOMS_WAKE_ROOM_LIMIT", "WAKE_ROOM_LIMIT"],
   WAKE_CONFIG.roomLimit,
   WAKE_ROOM_MIN,
   WAKE_ROOM_MAX
-);
+) : 0;
 var WAKE_HOST_PROMPT_LIMIT = envWakeLimit(
   ["OPENCHAMBER_AGENT_ROOMS_HOST_PROMPT_LIMIT", "HOST_PROMPT_LIMIT"],
   WAKE_CONFIG.hostPromptLimit,
@@ -2492,7 +2677,7 @@ var WAKE_HOST_PROMPT_WINDOW_MS = envWakeLimit(
 );
 var WAKE_HOST_PROMPT_PROBE_ON_MANUAL = WAKE_CONFIG.hostPromptProbeOnManual;
 console.log(
-  `Agent Rooms: wake limits agent ${WAKE_AGENT_LIMIT}/h, room ${WAKE_ROOM_LIMIT === 0 ? "unlimited" : `${WAKE_ROOM_LIMIT}/h`}, hostPromptLimit=${WAKE_HOST_PROMPT_LIMIT}/h, hostPromptWindowMs=${WAKE_HOST_PROMPT_WINDOW_MS}, hostPromptProbeOnManual=${WAKE_HOST_PROMPT_PROBE_ON_MANUAL} (env > config.json > default)`
+  `Agent Rooms: wake.agentMode=${WAKE_AGENT_MODE}, wake limits agent ${WAKE_AGENT_LIMIT}/h, room ${WAKE_ROOM_LIMIT === 0 ? "0" : `${WAKE_ROOM_LIMIT}/h`}, hostPromptLimit=${WAKE_HOST_PROMPT_LIMIT}/h, hostPromptWindowMs=${WAKE_HOST_PROMPT_WINDOW_MS}, hostPromptProbeOnManual=${WAKE_HOST_PROMPT_PROBE_ON_MANUAL} (env > config.json > default)`
 );
 var WAKE_TOTAL_CEILING = WAKE_AGENT_LIMIT + WAKE_HUMAN_LIMIT + WAKE_FORCE_LIMIT;
 var WAKE_WINDOW_MS = 36e5;
@@ -2522,7 +2707,7 @@ var MAX_DOC_TITLE = 120;
 var MAX_DOC_SUMMARY = 240;
 var MAX_DOC_REFS = 8;
 var DOC_ID_RE = /^d_[a-z0-9_]+$/;
-var TICKETS_DIR = path4.join(DATA_DIR, "tickets");
+var TICKETS_DIR = path5.join(DATA_DIR, "tickets");
 var MAX_TICKETS_PER_ROOM = 500;
 var MAX_TICKET_TITLE2 = 160;
 var MAX_TICKET_DESCRIPTION2 = 2e4;
@@ -2531,7 +2716,7 @@ var MAX_TICKET_EVENTS = 500;
 var TICKET_ID_RE = /^t_[a-z0-9_]+$/;
 var TICKET_STATUSES = ["open", "doing", "blocked", "done", "cancelled"];
 var TICKET_PRIORITIES = ["low", "normal", "high", "urgent"];
-var APPROVALS_DIR = path4.join(DATA_DIR, "approvals");
+var APPROVALS_DIR = path5.join(DATA_DIR, "approvals");
 var MAX_APPROVALS_PER_ROOM = 500;
 var APPROVAL_KINDS = ["approval", "inquiry", INQUIRY_GROUP_KIND];
 var APPROVAL_STATUSES = ["pending", "approved", "denied", "answered", "expired", "cancelled"];
@@ -2555,7 +2740,7 @@ if (!port || !token) {
 var host = createServiceHost({ env: process.env });
 var HANDLE_RE2 = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 var HUMAN_ALIASES = /* @__PURE__ */ new Set(["user", "you", "human"]);
-var sleep2 = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+var sleep3 = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 var normalize = (value) => String(value ?? "").trim().toLowerCase();
 var budgetCount = (value, max) => Math.min(max, Math.max(0, Math.floor(Number(value) || 0)));
 var metricCount = (value) => Math.max(0, Math.min(1e9, Math.floor(Number(value) || 0)));
@@ -2570,7 +2755,7 @@ function readCountRecord(value) {
   return counts;
 }
 var slugify = (value) => normalize(value).replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
-var newId2 = (prefix) => `${prefix}_${Date.now().toString(36)}_${randomBytes3(3).toString("hex")}`;
+var newId2 = (prefix) => `${prefix}_${Date.now().toString(36)}_${randomBytes4(3).toString("hex")}`;
 function formatBytes(bytes) {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -2605,7 +2790,7 @@ var defaultWakeState = () => ({
   quotaNotices: {}
 });
 async function ensureDirs() {
-  await fs4.mkdir(MESSAGES_DIR, { recursive: true });
+  await fs5.mkdir(MESSAGES_DIR, { recursive: true });
 }
 var knownRoomIds = [];
 function rememberRoomIds(store) {
@@ -2615,7 +2800,7 @@ function rememberRoomIds(store) {
 }
 async function readStore() {
   try {
-    const raw = await fs4.readFile(ROOMS_FILE, "utf8");
+    const raw = await fs5.readFile(ROOMS_FILE, "utf8");
     const parsed = JSON.parse(raw);
     if (!parsed || parsed.v !== VERSION || !Array.isArray(parsed.rooms)) {
       knownRoomIds = [];
@@ -2633,9 +2818,9 @@ async function readStore() {
 }
 async function writeStore(store) {
   await ensureDirs();
-  const tmp = `${ROOMS_FILE}.${process.pid}.${randomBytes3(4).toString("hex")}.tmp`;
-  await fs4.writeFile(tmp, JSON.stringify(store, null, 2), "utf8");
-  await fs4.rename(tmp, ROOMS_FILE);
+  const tmp = `${ROOMS_FILE}.${process.pid}.${randomBytes4(4).toString("hex")}.tmp`;
+  await fs5.writeFile(tmp, JSON.stringify(store, null, 2), "utf8");
+  await fs5.rename(tmp, ROOMS_FILE);
   rememberRoomIds(store);
   scheduleSave();
 }
@@ -2644,25 +2829,25 @@ async function acquireLock() {
   const started = Date.now();
   for (; ; ) {
     try {
-      await fs4.mkdir(LOCK_DIR);
+      await fs5.mkdir(LOCK_DIR);
       return;
     } catch (error) {
       if (error?.code !== "EEXIST") throw error;
       try {
-        const stat = await fs4.stat(LOCK_DIR);
+        const stat = await fs5.stat(LOCK_DIR);
         if (Date.now() - stat.mtimeMs > 5e3) {
-          await fs4.rm(LOCK_DIR, { recursive: true, force: true });
+          await fs5.rm(LOCK_DIR, { recursive: true, force: true });
           continue;
         }
       } catch {
       }
       if (Date.now() - started > 6e3) throw new Error("the rooms store is busy; try again");
-      await sleep2(25 + Math.floor(Math.random() * 40));
+      await sleep3(25 + Math.floor(Math.random() * 40));
     }
   }
 }
 async function releaseLock() {
-  await fs4.rm(LOCK_DIR, { recursive: true, force: true }).catch(() => void 0);
+  await fs5.rm(LOCK_DIR, { recursive: true, force: true }).catch(() => void 0);
 }
 async function withStore(mutate) {
   await acquireLock();
@@ -2681,17 +2866,17 @@ function findRoom(store, ref) {
   return store.rooms.find((room) => room.id === ref || normalize(room.name) === needle || slugify(room.name) === needle) ?? null;
 }
 function workspaceDir(roomId) {
-  return path4.join(WORKSPACE_DIR, roomId);
+  return path5.join(WORKSPACE_DIR, roomId);
 }
 function docIndexFile(roomId) {
-  return path4.join(workspaceDir(roomId), "index.json");
+  return path5.join(workspaceDir(roomId), "index.json");
 }
 function emptyDocIndex() {
   return { v: 1, docs: [] };
 }
 async function readDocIndex(roomId) {
   try {
-    const raw = await fs4.readFile(docIndexFile(roomId), "utf8");
+    const raw = await fs5.readFile(docIndexFile(roomId), "utf8");
     const parsed = JSON.parse(raw);
     if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.docs)) return emptyDocIndex();
     return {
@@ -2705,34 +2890,43 @@ async function readDocIndex(roomId) {
 }
 async function writeDocIndex(roomId, index) {
   const dir = workspaceDir(roomId);
-  await fs4.mkdir(dir, { recursive: true });
+  await fs5.mkdir(dir, { recursive: true });
   const target = docIndexFile(roomId);
-  const tmp = `${target}.${process.pid}.${randomBytes3(4).toString("hex")}.tmp`;
-  await fs4.writeFile(tmp, JSON.stringify(index, null, 2), "utf8");
-  await fs4.rename(tmp, target);
+  const tmp = `${target}.${process.pid}.${randomBytes4(4).toString("hex")}.tmp`;
+  const safeIndex = {
+    ...index,
+    docs: index.docs.map((doc) => ({
+      ...doc,
+      author: { kind: doc.author.kind, handle: doc.author.handle },
+      updatedBy: { kind: doc.updatedBy.kind, handle: doc.updatedBy.handle }
+    }))
+  };
+  await fs5.writeFile(tmp, JSON.stringify(safeIndex, null, 2), "utf8");
+  await fs5.rename(tmp, target);
 }
 function docContentFile(roomId, doc) {
   if (!DOC_ID_RE.test(doc.id)) throw new HttpError(400, "The document id is not valid.");
-  return path4.join(workspaceDir(roomId), `${doc.id}.${doc.format === "text" ? "txt" : "md"}`);
+  return path5.join(workspaceDir(roomId), `${doc.id}.${doc.format === "text" ? "txt" : "md"}`);
 }
 async function readDocContent(roomId, doc) {
   try {
-    return await fs4.readFile(docContentFile(roomId, doc), "utf8");
+    return await fs5.readFile(docContentFile(roomId, doc), "utf8");
   } catch (error) {
     if (error?.code === "ENOENT") return "";
     throw error;
   }
 }
 async function writeDocContent(roomId, doc, content) {
+  assertNoSessionIdText2(content, "Document content");
   const dir = workspaceDir(roomId);
-  await fs4.mkdir(dir, { recursive: true });
+  await fs5.mkdir(dir, { recursive: true });
   const target = docContentFile(roomId, doc);
-  const tmp = `${target}.${process.pid}.${randomBytes3(4).toString("hex")}.tmp`;
-  await fs4.writeFile(tmp, content, "utf8");
-  await fs4.rename(tmp, target);
+  const tmp = `${target}.${process.pid}.${randomBytes4(4).toString("hex")}.tmp`;
+  await fs5.writeFile(tmp, content, "utf8");
+  await fs5.rename(tmp, target);
 }
 async function removeDocContent(roomId, doc) {
-  await fs4.rm(docContentFile(roomId, doc), { force: true }).catch(() => void 0);
+  await fs5.rm(docContentFile(roomId, doc), { force: true }).catch(() => void 0);
 }
 function findDoc(index, ref) {
   const needle = normalize(ref);
@@ -2772,6 +2966,7 @@ function resolveDocRefs(index, text, values) {
 }
 function cleanDocTitle(value) {
   const title = String(value ?? "").trim().replace(/\s+/g, " ");
+  assertNoSessionIdText2(title, "Document title");
   if (!title) throw new HttpError(400, "Document title is required.");
   if (title.length > MAX_DOC_TITLE) {
     throw new HttpError(400, `Document title is longer than ${MAX_DOC_TITLE} characters.`);
@@ -2780,6 +2975,7 @@ function cleanDocTitle(value) {
 }
 function cleanDocContent(value) {
   const content = String(value ?? "");
+  assertNoSessionIdText2(content, "Document content");
   if (Buffer.byteLength(content, "utf8") > MAX_DOC_BYTES) {
     throw new HttpError(413, `Document is larger than ${Math.round(MAX_DOC_BYTES / 1024)} KB.`);
   }
@@ -2787,6 +2983,7 @@ function cleanDocContent(value) {
 }
 function cleanDocSummary(value, content) {
   const explicit = String(value ?? "").trim().replace(/\s+/g, " ");
+  assertNoSessionIdText2(explicit || content, "Document summary");
   if (explicit) return explicit.slice(0, MAX_DOC_SUMMARY);
   const first = content.split(/\r?\n/).map((line) => line.replace(/^#+\s*/, "").trim()).find((line) => Boolean(line)) ?? "";
   return first.slice(0, MAX_DOC_SUMMARY);
@@ -2804,8 +3001,8 @@ function docView(doc) {
     summary: doc.summary,
     createdAt: doc.createdAt,
     updatedAt: doc.updatedAt,
-    author: doc.author,
-    updatedBy: doc.updatedBy,
+    author: { kind: doc.author.kind, handle: doc.author.handle },
+    updatedBy: { kind: doc.updatedBy.kind, handle: doc.updatedBy.handle },
     bytes: doc.bytes,
     rev: doc.rev
   };
@@ -2832,12 +3029,12 @@ function leadsCandidates() {
   if (LEADS_DIR_OVERRIDE) return [LEADS_DIR_OVERRIDE];
   const candidates = [];
   if (SERVICE_DATA_DIR) {
-    candidates.push(path4.join(path4.resolve(SERVICE_DATA_DIR, "..", ".."), "leads"));
+    candidates.push(path5.join(path5.resolve(SERVICE_DATA_DIR, "..", ".."), "leads"));
   }
-  const configHome = process.env.XDG_CONFIG_HOME?.trim() || path4.join(os.homedir(), ".config");
-  candidates.push(path4.join(configHome, "openchamber", "leads"));
-  if (process.env.APPDATA) candidates.push(path4.join(process.env.APPDATA, "OpenChamber", "leads"));
-  candidates.push(path4.join(os.homedir(), "Library", "Application Support", "openchamber", "leads"));
+  const configHome = process.env.XDG_CONFIG_HOME?.trim() || path5.join(os.homedir(), ".config");
+  candidates.push(path5.join(configHome, "openchamber", "leads"));
+  if (process.env.APPDATA) candidates.push(path5.join(process.env.APPDATA, "OpenChamber", "leads"));
+  candidates.push(path5.join(os.homedir(), "Library", "Application Support", "openchamber", "leads"));
   return [...new Set(candidates)];
 }
 var leadCache = { at: 0, dir: null, ids: [] };
@@ -2846,7 +3043,7 @@ async function leadSnapshot() {
   let dir = null;
   for (const candidate of leadsCandidates()) {
     try {
-      const stat = await fs4.stat(candidate);
+      const stat = await fs5.stat(candidate);
       if (stat.isDirectory()) {
         dir = candidate;
         break;
@@ -2857,7 +3054,7 @@ async function leadSnapshot() {
   let ids = [];
   if (dir) {
     try {
-      ids = (await fs4.readdir(dir)).filter((name) => name.endsWith(".md")).map((name) => name.endsWith(".entry.md") ? name.slice(0, -".entry.md".length) : name.slice(0, -".md".length)).filter((id) => LEAD_ID_RE.test(id)).sort();
+      ids = (await fs5.readdir(dir)).filter((name) => name.endsWith(".md")).map((name) => name.endsWith(".entry.md") ? name.slice(0, -".entry.md".length) : name.slice(0, -".md".length)).filter((id) => LEAD_ID_RE.test(id)).sort();
     } catch {
       ids = [];
     }
@@ -2877,21 +3074,357 @@ function uniqueHandle(room, desired, sessionId) {
   return candidate;
 }
 function roomFile(roomId) {
-  return path4.join(MESSAGES_DIR, `${roomId}.jsonl`);
+  return path5.join(MESSAGES_DIR, `${roomId}.jsonl`);
+}
+var LOCAL_SESSION_ID_PATHS = /* @__PURE__ */ new Set([
+  "rooms[].members[].sessionId",
+  "rooms[].leadSessionId",
+  "leads[]",
+  "wake.pending[].sessionId",
+  "room.members[].sessionId",
+  "room.leadSessionId",
+  "member.sessionId",
+  "members[].sessionId"
+]);
+function redactApiPayload(value, allowLocalAddressing = false) {
+  if (!allowLocalAddressing) return externalSessionPayload(value);
+  const visit = (entry, path6) => {
+    if (typeof entry === "string") {
+      const allowed = allowLocalAddressing && LOCAL_SESSION_ID_PATHS.has(path6);
+      return allowed && /^ses_[A-Za-z0-9]+$/.test(entry) ? entry : redactSessionIdText(entry);
+    }
+    if (Array.isArray(entry)) {
+      const arrayPath = `${path6}[]`;
+      return entry.map((child) => visit(child, arrayPath));
+    }
+    if (!entry || typeof entry !== "object") return entry;
+    const result = {};
+    for (const [key, child] of Object.entries(entry)) {
+      const childPath = path6 ? `${path6}.${key}` : key;
+      const allowed = allowLocalAddressing && LOCAL_SESSION_ID_PATHS.has(childPath);
+      if (/sessionid/i.test(key) && !allowed || containsSessionIdText(key)) continue;
+      result[key] = visit(child, childPath);
+    }
+    return result;
+  };
+  return visit(value, "");
+}
+function redactLocalStatePayload(value) {
+  return redactApiPayload(value, true);
+}
+var PERSISTED_USER_TEXT_KEYS = /* @__PURE__ */ new Set([
+  "title",
+  "summary",
+  "content",
+  "text",
+  "description",
+  "prompt",
+  "label",
+  "body",
+  "reason",
+  "message"
+]);
+function redactPersistedTextFields(value, parentKey = "") {
+  if (typeof value === "string") {
+    if (PERSISTED_USER_TEXT_KEYS.has(parentKey)) {
+      const redacted = redactSessionIdText(value);
+      return { value: redacted, changed: redacted !== value };
+    }
+    return { value, changed: false };
+  }
+  if (Array.isArray(value)) {
+    let changed = false;
+    const result = value.map((entry) => {
+      const sanitized = redactPersistedTextFields(entry, parentKey);
+      changed ||= sanitized.changed;
+      return sanitized.value;
+    });
+    return { value: result, changed };
+  }
+  if (value && typeof value === "object") {
+    let changed = false;
+    const result = {};
+    for (const [key, entry] of Object.entries(value)) {
+      const isFreeTextValue = key === "value" && (parentKey === "options" || parentKey === "answers");
+      const sanitized = isFreeTextValue && typeof entry === "string" ? { value: redactSessionIdText(entry), changed: redactSessionIdText(entry) !== entry } : redactPersistedTextFields(entry, key);
+      result[key] = sanitized.value;
+      changed ||= sanitized.changed;
+    }
+    return { value: result, changed };
+  }
+  return { value, changed: false };
+}
+function redactPersistedTextRecord(record) {
+  const sanitized = redactPersistedTextFields(record);
+  if (!sanitized.changed) return false;
+  Object.assign(record, sanitized.value);
+  return true;
+}
+async function withMessageFileLock2(roomId, action) {
+  return withMessageFileLock(roomFile(roomId), action);
+}
+function stripMessageAuthorSessionId(message) {
+  if (!message || typeof message !== "object" || Array.isArray(message)) return { message, changed: false };
+  const record = message;
+  const author = record.author;
+  if (!author || typeof author !== "object" || Array.isArray(author) || !Object.prototype.hasOwnProperty.call(author, "sessionId")) return { message, changed: false };
+  const { sessionId: _sessionId, ...safeAuthor } = author;
+  return { message: { ...record, author: safeAuthor }, changed: true };
+}
+async function migrateMessageAuthorSessionIds() {
+  let files;
+  try {
+    files = await fs5.readdir(MESSAGES_DIR);
+  } catch (error) {
+    if (error?.code === "ENOENT") return 0;
+    throw error;
+  }
+  let migrated = 0;
+  for (const name of files) {
+    if (!/^r_[a-z0-9_]+\.jsonl$/.test(name)) continue;
+    const roomId = name.slice(0, -".jsonl".length);
+    await withMessageFileLock2(roomId, async () => {
+      const target = roomFile(roomId);
+      const raw = await fs5.readFile(target, "utf8");
+      const lines = raw.split("\n");
+      let changed = false;
+      const next = lines.map((line) => {
+        if (!line.trim()) return line;
+        try {
+          const parsed = JSON.parse(line);
+          const sanitized = stripMessageAuthorSessionId(parsed);
+          const textChanged = sanitized.message && typeof sanitized.message === "object" && !Array.isArray(sanitized.message) ? redactPersistedTextRecord(sanitized.message) : false;
+          if (!sanitized.changed && !textChanged) return line;
+          changed = true;
+          return JSON.stringify(sanitized.message);
+        } catch {
+          return line;
+        }
+      });
+      if (!changed) return;
+      const tmp = `${target}.${process.pid}.${randomBytes4(4).toString("hex")}.tmp`;
+      try {
+        await fs5.writeFile(tmp, next.join("\n"), "utf8");
+        await fs5.rename(tmp, target);
+        migrated += 1;
+      } catch (error) {
+        await fs5.rm(tmp, { force: true }).catch(() => void 0);
+        throw error;
+      }
+    });
+  }
+  return migrated;
+}
+function removeOwnSessionId(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value) || !Object.prototype.hasOwnProperty.call(value, "sessionId")) return { value, changed: false };
+  const { sessionId: _sessionId, ...safe } = value;
+  return { value: safe, changed: true };
+}
+async function atomicWriteJson(target, value) {
+  const tmp = `${target}.${process.pid}.${randomBytes4(4).toString("hex")}.tmp`;
+  try {
+    await fs5.writeFile(tmp, JSON.stringify(value, null, 2), "utf8");
+    await fs5.rename(tmp, target);
+  } catch (error) {
+    await fs5.rm(tmp, { force: true }).catch(() => void 0);
+    throw error;
+  }
+}
+async function migrateLegacyActorMetadata() {
+  const counts = { documents: 0, tickets: 0, approvals: 0 };
+  const roomStore = await readStore();
+  const roomMembers = new Map(roomStore.rooms.map((room) => [
+    room.id,
+    new Map(room.members.map((member) => [member.sessionId, member.handle]))
+  ]));
+  const migrateFiles = async (directory, pattern, migrate, key) => {
+    let names;
+    try {
+      names = await fs5.readdir(directory);
+    } catch (error) {
+      if (error?.code === "ENOENT") return;
+      throw error;
+    }
+    for (const name of names) {
+      if (!pattern.test(name)) continue;
+      const target = path5.join(directory, name);
+      const raw = await fs5.readFile(target, "utf8");
+      let parsed;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (error) {
+        throw new Error(`Could not migrate legacy metadata in ${path5.basename(directory)}/${name}: invalid JSON`, { cause: error });
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+      if (migrate(parsed, name)) {
+        await atomicWriteJson(target, parsed);
+        counts[key] += 1;
+      }
+    }
+  };
+  let workspaceRooms = [];
+  try {
+    workspaceRooms = await fs5.readdir(WORKSPACE_DIR);
+  } catch (error) {
+    if (error?.code !== "ENOENT") throw error;
+  }
+  for (const roomId of workspaceRooms) {
+    if (!/^r_[a-z0-9_]+$/.test(roomId)) continue;
+    const target = docIndexFile(roomId);
+    let raw;
+    try {
+      raw = await fs5.readFile(target, "utf8");
+    } catch (error) {
+      if (error?.code === "ENOENT") continue;
+      throw error;
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (error) {
+      throw new Error(`Could not migrate legacy document metadata in workspace/${roomId}/index.json: invalid JSON`, { cause: error });
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+    const index = parsed;
+    let changed = false;
+    if (Array.isArray(index.docs)) {
+      for (const entry of index.docs) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+        const doc = entry;
+        for (const key of ["author", "updatedBy"]) {
+          const clean = removeOwnSessionId(doc[key]);
+          if (clean.changed) {
+            doc[key] = clean.value;
+            changed = true;
+          }
+        }
+        changed = redactPersistedTextRecord(doc) || changed;
+        if (typeof doc.id === "string" && DOC_ID_RE.test(doc.id)) {
+          const content = await readDocContent(roomId, doc);
+          const redacted = redactSessionIdText(content);
+          if (redacted !== content) {
+            await writeDocContent(roomId, doc, redacted);
+            changed = true;
+          }
+          const bytes = Buffer.byteLength(redacted, "utf8");
+          if (doc.bytes !== bytes) {
+            doc.bytes = bytes;
+            changed = true;
+          }
+        }
+      }
+    }
+    if (changed) {
+      await atomicWriteJson(target, parsed);
+      counts.documents += 1;
+    }
+  }
+  await migrateFiles(
+    TICKETS_DIR,
+    /^r_[a-z0-9_]+\.json$/,
+    (parsed, filename) => {
+      let changed = false;
+      const tickets = parsed.tickets;
+      if (!Array.isArray(tickets)) return false;
+      const roomId = filename.slice(0, -".json".length);
+      const members = roomMembers.get(roomId);
+      for (const entry of tickets) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+        const ticket = entry;
+        for (const key of ["assignee", "createdBy"]) {
+          const actor = ticket[key];
+          const sessionId = actor && typeof actor === "object" && !Array.isArray(actor) && typeof actor.sessionId === "string" ? actor.sessionId : null;
+          const clean = removeOwnSessionId(actor);
+          if (clean.changed) {
+            const currentHandle = sessionId ? members?.get(sessionId) : void 0;
+            ticket[key] = currentHandle && clean.value && typeof clean.value === "object" ? { ...clean.value, handle: currentHandle } : clean.value;
+            changed = true;
+          }
+        }
+        if (Array.isArray(ticket.events)) {
+          for (const eventEntry of ticket.events) {
+            if (!eventEntry || typeof eventEntry !== "object" || Array.isArray(eventEntry)) continue;
+            const event = eventEntry;
+            const actor = event.by;
+            const sessionId = actor && typeof actor === "object" && !Array.isArray(actor) && typeof actor.sessionId === "string" ? actor.sessionId : null;
+            const clean = removeOwnSessionId(actor);
+            if (clean.changed) {
+              const currentHandle = sessionId ? members?.get(sessionId) : void 0;
+              event.by = currentHandle && clean.value && typeof clean.value === "object" ? { ...clean.value, handle: currentHandle } : clean.value;
+              changed = true;
+            }
+          }
+        }
+      }
+      return redactPersistedTextRecord(parsed) || changed;
+    },
+    "tickets"
+  );
+  await migrateFiles(
+    APPROVALS_DIR,
+    /^r_[a-z0-9_]+\.json$/,
+    (parsed) => {
+      let changed = false;
+      const approvals = parsed.approvals;
+      if (!Array.isArray(approvals)) return false;
+      for (const entry of approvals) {
+        if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+        const approval = entry;
+        const clean = removeOwnSessionId(approval.assignee);
+        if (clean.changed) {
+          approval.assignee = clean.value;
+          changed = true;
+        }
+        if (approval.kind === "inquiry" && approval.decision && typeof approval.decision === "object" && !Array.isArray(approval.decision)) {
+          const decision = approval.decision;
+          if (typeof decision.value === "string") {
+            const redacted = redactSessionIdText(decision.value);
+            changed = redacted !== decision.value || changed;
+            decision.value = redacted;
+          }
+        }
+      }
+      return redactPersistedTextRecord(parsed) || changed;
+    },
+    "approvals"
+  );
+  return counts;
+}
+async function migrateLegacySessionIdMetadata() {
+  const messageFiles = await migrateMessageAuthorSessionIds();
+  await acquireLock();
+  let actors;
+  try {
+    actors = await migrateLegacyActorMetadata();
+  } finally {
+    await releaseLock();
+  }
+  const changed = messageFiles + actors.documents + actors.tickets + actors.approvals;
+  if (changed) {
+    console.log(`Agent Rooms: migrated legacy session id metadata in ${changed} persisted files (messages ${messageFiles}, docs ${actors.documents}, tickets ${actors.tickets}, approvals ${actors.approvals}).`);
+  }
 }
 async function appendMessage(roomId, message) {
-  await ensureDirs();
-  await fs4.appendFile(roomFile(roomId), `${JSON.stringify(message)}
+  await withMessageFileLock2(roomId, async () => {
+    await ensureDirs();
+    const safe = stripMessageAuthorSessionId(message).message;
+    assertNoSessionIdText2(safe.text, "Message text");
+    redactPersistedTextRecord(safe);
+    await fs5.appendFile(roomFile(roomId), `${JSON.stringify(safe)}
 `, "utf8");
+  });
 }
 async function readMessages(roomId) {
   try {
-    const raw = await fs4.readFile(roomFile(roomId), "utf8");
+    const raw = await fs5.readFile(roomFile(roomId), "utf8");
     const messages = [];
     for (const line of raw.split("\n")) {
       if (!line.trim()) continue;
       try {
-        const message = JSON.parse(line);
+        const parsed = JSON.parse(line);
+        const { message: sanitized } = stripMessageAuthorSessionId(parsed);
+        if (sanitized && typeof sanitized === "object") redactPersistedTextRecord(sanitized);
+        const message = sanitized;
         if (message && message.v === VERSION && typeof message.id === "string") messages.push(message);
       } catch {
       }
@@ -2908,7 +3441,7 @@ function messageFor(room, author, text, mentions, silent = false, topic) {
     id: newId2("m"),
     roomId: room.id,
     ts: Date.now(),
-    author,
+    author: { kind: author.kind, handle: author.handle },
     text,
     mentions,
     ...silent ? { silent: true } : {},
@@ -2960,7 +3493,7 @@ function visibleMessages(room, member, messages) {
   return messages.filter((message) => (
     // A notice is a system message the user must see: it counts as unread even
     // though it wakes nobody. Other system events stay out of the unread count.
-    (message.author.kind !== "system" || message.notice === true) && message.ts > (member.lastReadAt ?? 0) && message.author.sessionId !== member.sessionId
+    (message.author.kind !== "system" || message.notice === true) && message.ts > (member.lastReadAt ?? 0) && !(message.author.kind === "agent" && message.author.handle === member.handle)
   )).length;
 }
 var wakeState = defaultWakeState();
@@ -3038,7 +3571,7 @@ function readQuotaNotices(value) {
 }
 async function loadWakeState() {
   try {
-    const raw = await fs4.readFile(WAKE_FILE, "utf8");
+    const raw = await fs5.readFile(WAKE_FILE, "utf8");
     const parsed = JSON.parse(raw);
     if (!parsed || parsed.v !== VERSION) return;
     const saved = parsed.budget ?? { windowStart: Date.now(), agent: 0, human: 0, force: 0 };
@@ -3094,11 +3627,42 @@ async function loadWakeState() {
       quotaNotices: readQuotaNotices(parsed.quotaNotices),
       ...parsed.quota && typeof parsed.quota === "object" && !Array.isArray(parsed.quota) ? { quota: parsed.quota } : {}
     };
+    if (WAKE_AGENT_MODE === "off") await clearLegacyAgentPending();
     pruneHostPromptEvents(Date.now());
   } catch (error) {
     if (error?.code !== "ENOENT") {
       console.warn("Agent Rooms: could not read wake state:", error);
     }
+  }
+}
+function ticketMember(room, actor) {
+  if (!actor) return null;
+  return room.members.find((member) => actor.handle && member.handle === actor.handle || actor.sessionId && member.sessionId === actor.sessionId) ?? null;
+}
+async function clearLegacyAgentPending() {
+  const pending = wakeState.pending;
+  if (!pending) return;
+  const messagesByRoom = /* @__PURE__ */ new Map();
+  const roomIds = new Set(Object.values(pending).flatMap((refs) => Array.isArray(refs) ? refs.map((ref) => ref.roomId).filter((id) => typeof id === "string") : []));
+  for (const roomId of roomIds) {
+    const messages = await readMessages(roomId);
+    messagesByRoom.set(roomId, new Map(messages.map((message) => [message.id, message])));
+  }
+  let removed = 0;
+  for (const [sessionId, refs] of Object.entries(pending)) {
+    if (!Array.isArray(refs)) continue;
+    const kept = refs.filter((ref) => {
+      const author = messagesByRoom.get(ref.roomId)?.get(ref.id)?.author;
+      if (author?.kind !== "agent") return true;
+      removed += 1;
+      return false;
+    });
+    if (kept.length) pending[sessionId] = kept;
+    else delete pending[sessionId];
+  }
+  if (removed) {
+    console.warn(`Agent Rooms: wake.agentMode=off cleared ${removed} legacy agent pending wake ref(s); user and unknown refs were preserved.`);
+    await flushWakeState();
   }
 }
 async function seedExistingCursors() {
@@ -3142,9 +3706,9 @@ function flushWakeState() {
     wakeState.quota = quotaSnapshotFor({ now });
     const payload = JSON.stringify(wakeState, null, 2);
     await ensureDirs();
-    const tmp = `${WAKE_FILE}.${process.pid}.${randomBytes3(4).toString("hex")}.tmp`;
-    await fs4.writeFile(tmp, payload, "utf8");
-    await fs4.rename(tmp, WAKE_FILE);
+    const tmp = `${WAKE_FILE}.${process.pid}.${randomBytes4(4).toString("hex")}.tmp`;
+    await fs5.writeFile(tmp, payload, "utf8");
+    await fs5.rename(tmp, WAKE_FILE);
   }).catch((error) => {
     console.warn("Agent Rooms: could not save wake state:", error);
   });
@@ -3621,6 +4185,7 @@ function roomHasPending(roomId) {
   return false;
 }
 var QUOTA_GUIDANCE_TEXT = "\u7D27\u6025\u4E8B\u9879\u53EF\u6539\u4E3A\u76F4\u63A5\u79C1\u804A\u5BF9\u65B9\u8D1F\u8D23\u4EBA\uFF0C\u975E\u7D27\u6025\u7B49\u5F85\u81EA\u52A8\u91CD\u8BD5\uFF1B\u623F\u95F4\u4FDD\u7559\u5DE5\u5355/\u6587\u6863\u8BB0\u5F55\u3002";
+var QUOTA_OFF_GUIDANCE_TEXT = "\u5BBF\u4E3B\u989D\u5EA6\u7559\u7ED9\u7528\u6237\uFF0Cagent \u534F\u4F5C\u8BF7\u8D70\u79C1\u804A\uFF1B\u5982\u7528\u6237\u989D\u5EA6\u7D27\u5F20\u53EF\u7A0D\u5019\u91CD\u8BD5\u3002";
 function makeQuotaPool(used, limit) {
   const safeUsed = Math.max(0, Math.floor(Number(used) || 0));
   const safeLimit = Math.max(0, Math.floor(Number(limit) || 0));
@@ -3720,17 +4285,20 @@ function quotaSnapshotFor(options = {}) {
   const poolFull = pools.agent.full || pools.human.full || pools.force.full;
   const poolWarn = [pools.agent, pools.human, pools.force].some((pool) => pool.limit > 0 && pool.used * 100 >= warnPercent * pool.limit);
   const hostWarn = host2.limit > 0 && host2.used * 100 >= warnPercent * host2.limit;
-  const roomFull = roomEntries.some((entry) => entry.level === "full");
-  const roomWarn = roomEntries.some((entry) => entry.level === "warn" || entry.level === "host-limit");
+  const roomFull = WAKE_AGENT_MODE === "legacy" && roomEntries.some((entry) => entry.level === "full");
+  const roomWarn = roomEntries.some((entry) => entry.level === "host-limit") || WAKE_AGENT_MODE === "legacy" && roomEntries.some((entry) => entry.level === "warn");
+  const userPoolFull = pools.human.full || pools.force.full;
   let overallLevel = "ok";
   if (host2.limited || queuedHostLimited) overallLevel = "host-limit";
+  else if (host2.used >= host2.limit) overallLevel = "full";
+  else if (WAKE_AGENT_MODE === "off" && userPoolFull) overallLevel = "warn";
   else if (poolFull || roomFull) overallLevel = "full";
   else if (poolWarn || hostWarn || roomWarn || queuedMentions > 0) overallLevel = "warn";
   let guidanceLevel;
   if (overallLevel === "host-limit" || overallLevel === "full") guidanceLevel = "limited";
   else if (overallLevel === "warn" || queuedMentions > 0) guidanceLevel = "near-limit";
   else guidanceLevel = "normal";
-  const guidanceText = guidanceLevel === "normal" ? null : QUOTA_GUIDANCE_TEXT;
+  const guidanceText = guidanceLevel === "normal" ? null : WAKE_AGENT_MODE === "off" ? QUOTA_OFF_GUIDANCE_TEXT : QUOTA_GUIDANCE_TEXT;
   return {
     asOf: now,
     warnPercent,
@@ -3763,7 +4331,7 @@ function quotaPromptTail(snapshot, roomId) {
   const hostSuffix = host2.limited && host2.nextAt !== null ? `\uFF08\u6700\u65E9 ${formatNoticeClock(host2.nextAt)} \u81EA\u52A8\u91CD\u8BD5\uFF09` : "";
   const roomPool = roomId && snapshot.rooms?.[roomId] ? snapshot.rooms[roomId].agent : makeQuotaPool(roomId ? roomAgentUsed(roomId) : 0, WAKE_ROOM_LIMIT);
   const lines = [
-    `\u5524\u9192\u989D\u5EA6\uFF1A\u5BBF\u4E3B ${host2.used}/${host2.limit}${hostSuffix} \xB7 agent ${snapshot.pools.agent.used}/${snapshot.pools.agent.limit} \xB7 human ${snapshot.pools.human.used}/${snapshot.pools.human.limit} \xB7 force ${snapshot.pools.force.used}/${snapshot.pools.force.limit} \xB7 \u672C\u623F ${roomPool.used}/${roomPool.limit}\uFF1B\u6392\u961F ${snapshot.queued.mentions}\u3002`
+    WAKE_AGENT_MODE === "off" ? `\u7528\u6237\u5524\u9192\u989D\u5EA6\uFF08\u5BBF\u4E3B\u4E13\u7528\uFF09\uFF1A${host2.used}/${host2.limit}\uFF08\u5269 ${Math.max(0, host2.limit - host2.used)}\uFF09 \xB7 \u7528\u6237\u63D0\u53CA ${snapshot.pools.human.used}/${snapshot.pools.human.limit} \xB7 \u5BA1\u6279/\u4F18\u5148 ${snapshot.pools.force.used}/${snapshot.pools.force.limit} \xB7 \u6392\u961F ${snapshot.queued.mentions}\u3002\u5BBF\u4E3B\u989D\u5EA6\u7559\u7ED9\u7528\u6237\uFF0Cagent \u534F\u4F5C\u8BF7\u8D70\u79C1\u804A\u3002` : `\u5524\u9192\u989D\u5EA6\uFF1A\u5BBF\u4E3B ${host2.used}/${host2.limit}${hostSuffix} \xB7 agent ${snapshot.pools.agent.used}/${snapshot.pools.agent.limit} \xB7 human ${snapshot.pools.human.used}/${snapshot.pools.human.limit} \xB7 force ${snapshot.pools.force.used}/${snapshot.pools.force.limit} \xB7 \u672C\u623F ${roomPool.used}/${roomPool.limit}\uFF1B\u6392\u961F ${snapshot.queued.mentions}\u3002`
   ];
   if (snapshot.guidance.text) lines.push(snapshot.guidance.text);
   return lines;
@@ -3831,11 +4399,11 @@ async function evaluateQuotaNotices(now = Date.now(), existingStore) {
     const warnPercent = snapshot.warnPercent;
     const plans = [];
     const host2 = snapshot.hostPrompt;
-    const hostFull = host2.used >= host2.limit || host2.limited;
-    const hostWarn = !hostFull && quotaWarnReached(host2.used, host2.limit, warnPercent);
+    const hostFull = host2.used >= host2.limit;
+    const hostWarn = !hostFull && (host2.limited || quotaWarnReached(host2.used, host2.limit, warnPercent));
     const hostRecoveredNow = !host2.limited && quotaRecoveredReached(host2.used, host2.limit, warnPercent);
     const hostPercent = host2.limit > 0 ? Math.min(100, Math.round(host2.used / host2.limit * 100)) : 0;
-    const hostLabel = `\u5BBF\u4E3B ${host2.used}/${host2.limit}${host2.limited && host2.used < host2.limit ? "\uFF08\u9650\u6D41\uFF09" : `\uFF08${hostPercent}%\uFF09`}`;
+    const hostLabel = WAKE_AGENT_MODE === "off" ? `\u7528\u6237\u5524\u9192\u989D\u5EA6\uFF08\u5BBF\u4E3B ${host2.limit}/h\uFF09 ${host2.used}/${host2.limit}${host2.limited && host2.used < host2.limit ? "\uFF08\u9650\u6D41\uFF09" : `\uFF08${hostPercent}%\uFF09`}\uFF1B\u5BBF\u4E3B\u989D\u5EA6\u7559\u7ED9\u7528\u6237\uFF0Cagent \u534F\u4F5C\u8BF7\u8D70\u79C1\u804A` : `\u5BBF\u4E3B ${host2.used}/${host2.limit}${host2.limited && host2.used < host2.limit ? "\uFF08\u9650\u6D41\uFF09" : `\uFF08${hostPercent}%\uFF09`}`;
     const hostEvents = ensureHostPromptLedger().events;
     const hostWarnWhen = hostEvents.length ? hostEvents[0].at + hostPromptWindow() : view.resetAt;
     const hostRetryWhen = host2.nextAt ?? host2.resetAt ?? view.resetAt;
@@ -3903,6 +4471,7 @@ async function evaluateQuotaNotices(now = Date.now(), existingStore) {
       }
     }
     for (const pool of ["agent", "human", "force"]) {
+      if (WAKE_AGENT_MODE === "off" && pool === "agent") continue;
       const scope = snapshot.pools[pool];
       if (scope.limit <= 0) continue;
       const base = `pool|${pool}`;
@@ -3911,7 +4480,7 @@ async function evaluateQuotaNotices(now = Date.now(), existingStore) {
       const full = scope.full;
       const warn = !full && quotaWarnReached(scope.used, scope.limit, warnPercent);
       const recoveredNow = quotaRecoveredReached(scope.used, scope.limit, warnPercent);
-      const label = `\u5168\u5C40 ${pool} ${scope.used}/${scope.limit}`;
+      const label = WAKE_AGENT_MODE === "off" ? `${pool === "human" ? "\u7528\u6237\u63D0\u53CA" : "\u5BA1\u6279/\u4F18\u5148"} ${scope.used}/${scope.limit}\uFF1B\u5BBF\u4E3B\u989D\u5EA6\u7559\u7ED9\u7528\u6237\uFF0Cagent \u534F\u4F5C\u8BF7\u8D70\u79C1\u804A` : `\u5168\u5C40 ${pool} ${scope.used}/${scope.limit}`;
       const recoveryName = `\u5168\u5C40 ${pool}`;
       const previousActive = Object.entries(states).filter(([entryKey, entry]) => entryKey.startsWith(`${base}|`) && entryKey !== key && quotaScopeActive(entry));
       let recovering = false;
@@ -3999,6 +4568,7 @@ async function evaluateQuotaNotices(now = Date.now(), existingStore) {
     }
     for (const room of rooms) {
       const roomScope = snapshot.rooms?.[room.id]?.agent;
+      if (WAKE_AGENT_MODE === "off") continue;
       if (!roomScope || roomScope.limit <= 0) continue;
       const base = `room|${room.id}|agent`;
       const episode = String(view.windowStart);
@@ -4111,21 +4681,21 @@ async function evaluateQuotaNotices(now = Date.now(), existingStore) {
       if (warnPlans.length) {
         const when = formatNoticeClock(Math.min(...warnPlans.map((plan) => plan.when)));
         const scopes = warnPlans.map((plan) => plan.label).join("\uFF1B");
-        const text = `[\u989D\u5EA6\u9884\u8B66] \u5524\u9192\u989D\u5EA6\u63A5\u8FD1\u4E0A\u9650\uFF1A${scopes}\uFF1B\u6700\u65E9 ${when} \u5F00\u59CB\u91CA\u653E\u3002\u7D27\u6025\u4E8B\u9879\u53EF\u6539\u4E3A\u76F4\u63A5\u79C1\u804A\u5BF9\u65B9\u8D1F\u8D23\u4EBA\uFF0C\u975E\u7D27\u6025\u7B49\u5F85\u81EA\u52A8\u91CD\u8BD5\uFF1B\u8BF7\u5728\u623F\u95F4\u4FDD\u7559\u5DE5\u5355/\u6587\u6863\u8BB0\u5F55\u3002`;
+        const text = WAKE_AGENT_MODE === "off" ? `[\u989D\u5EA6\u9884\u8B66] \u7528\u6237\u5524\u9192\u989D\u5EA6\u63A5\u8FD1\u4E0A\u9650\uFF1A${scopes}\uFF1B\u6700\u65E9 ${when} \u5F00\u59CB\u91CA\u653E\u3002\u5BBF\u4E3B\u989D\u5EA6\u7559\u7ED9\u7528\u6237\uFF0Cagent \u534F\u4F5C\u8BF7\u8D70\u79C1\u804A\u3002` : `[\u989D\u5EA6\u9884\u8B66] \u5524\u9192\u989D\u5EA6\u63A5\u8FD1\u4E0A\u9650\uFF1A${scopes}\uFF1B\u6700\u65E9 ${when} \u5F00\u59CB\u91CA\u653E\u3002\u7D27\u6025\u4E8B\u9879\u53EF\u6539\u4E3A\u76F4\u63A5\u79C1\u804A\u5BF9\u65B9\u8D1F\u8D23\u4EBA\uFF0C\u975E\u7D27\u6025\u7B49\u5F85\u81EA\u52A8\u91CD\u8BD5\uFF1B\u8BF7\u5728\u623F\u95F4\u4FDD\u7559\u5DE5\u5355/\u6587\u6863\u8BB0\u5F55\u3002`;
         await queueQuotaNotice(room, text);
         for (const plan of warnPlans) delivered.add(plan);
       }
       if (fullPlans.length) {
         const when = formatNoticeClock(Math.min(...fullPlans.map((plan) => plan.when)));
         const scopes = fullPlans.map((plan) => plan.label).join("\uFF1B");
-        const text = `[\u989D\u5EA6\u9884\u8B66] \u5524\u9192\u989D\u5EA6\u5DF2\u6EE1\uFF1A${scopes}\uFF1B\u6700\u65E9 ${when} \u81EA\u52A8\u91CD\u8BD5\u3002${queuedHere ? "\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\u3002" : ""}\u7D27\u6025\u4E8B\u9879\u53EF\u6539\u4E3A\u76F4\u63A5\u79C1\u804A\u5BF9\u65B9\u8D1F\u8D23\u4EBA\uFF0C\u975E\u7D27\u6025\u7B49\u5F85\u81EA\u52A8\u91CD\u8BD5\uFF1B\u8BF7\u5728\u623F\u95F4\u4FDD\u7559\u5DE5\u5355/\u6587\u6863\u8BB0\u5F55\u3002`;
+        const text = WAKE_AGENT_MODE === "off" ? `[\u989D\u5EA6\u9884\u8B66] \u7528\u6237\u5524\u9192\u989D\u5EA6\u5DF2\u6EE1\uFF1A${scopes}\uFF1B\u6700\u65E9 ${when} \u81EA\u52A8\u91CD\u8BD5\u3002${queuedHere ? "\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\u3002" : ""}\u5BBF\u4E3B\u989D\u5EA6\u7559\u7ED9\u7528\u6237\uFF0Cagent \u534F\u4F5C\u8BF7\u8D70\u79C1\u804A\u3002` : `[\u989D\u5EA6\u9884\u8B66] \u5524\u9192\u989D\u5EA6\u5DF2\u6EE1\uFF1A${scopes}\uFF1B\u6700\u65E9 ${when} \u81EA\u52A8\u91CD\u8BD5\u3002${queuedHere ? "\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\u3002" : ""}\u7D27\u6025\u4E8B\u9879\u53EF\u6539\u4E3A\u76F4\u63A5\u79C1\u804A\u5BF9\u65B9\u8D1F\u8D23\u4EBA\uFF0C\u975E\u7D27\u6025\u7B49\u5F85\u81EA\u52A8\u91CD\u8BD5\uFF1B\u8BF7\u5728\u623F\u95F4\u4FDD\u7559\u5DE5\u5355/\u6587\u6863\u8BB0\u5F55\u3002`;
         await queueQuotaNotice(room, text);
         for (const plan of fullPlans) delivered.add(plan);
       }
       if (recoveryPlans.length) {
         const names = recoveryPlans.map((plan) => plan.recoveryName).join("\u3001");
         const counts = recoveryPlans.length === 1 ? `${recoveryPlans[0].used}/${recoveryPlans[0].limit}` : recoveryPlans.map((plan) => `${plan.recoveryName} ${plan.used}/${plan.limit}`).join("\u3001");
-        const text = `[\u989D\u5EA6\u6062\u590D] ${names} \u5DF2\u56DE\u843D\u5230\u9884\u8B66\u7EBF\u4EE5\u4E0B\uFF08\u5F53\u524D ${counts}\uFF09\u3002${queuedHere ? "\u6392\u961F\u4E2D\u7684\u63D0\u53CA\u5C06\u6309\u8BA1\u5212\u81EA\u52A8\u91CD\u8BD5\uFF1B\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\u3002" : ""}`;
+        const text = WAKE_AGENT_MODE === "off" ? `[\u989D\u5EA6\u6062\u590D] \u7528\u6237\u5524\u9192\u989D\u5EA6\uFF08${names}\uFF09\u5DF2\u56DE\u843D\u5230\u9884\u8B66\u7EBF\u4EE5\u4E0B\uFF08\u5F53\u524D ${counts}\uFF09\u3002${queuedHere ? "\u6392\u961F\u4E2D\u7684\u63D0\u53CA\u5C06\u6309\u8BA1\u5212\u81EA\u52A8\u91CD\u8BD5\uFF1B\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\u3002" : ""}\u5BBF\u4E3B\u989D\u5EA6\u7559\u7ED9\u7528\u6237\uFF0Cagent \u534F\u4F5C\u8BF7\u8D70\u79C1\u804A\u3002` : `[\u989D\u5EA6\u6062\u590D] ${names} \u5DF2\u56DE\u843D\u5230\u9884\u8B66\u7EBF\u4EE5\u4E0B\uFF08\u5F53\u524D ${counts}\uFF09\u3002${queuedHere ? "\u6392\u961F\u4E2D\u7684\u63D0\u53CA\u5C06\u6309\u8BA1\u5212\u81EA\u52A8\u91CD\u8BD5\uFF1B\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\u3002" : ""}`;
         await queueQuotaNotice(room, text);
         for (const plan of recoveryPlans) delivered.add(plan);
       }
@@ -4190,7 +4760,7 @@ function noticeText(input) {
   const when = formatNoticeClock(input.retryAt ?? budgetView().resetAt);
   if (input.reason === "host-limit") {
     const used = hostPromptUsed();
-    return `[\u5524\u9192\u989D\u5EA6\u6392\u961F] ${who} \u6709 ${input.queued} \u6761\u63D0\u53CA\u6392\u961F\uFF1A\u5524\u9192\u989D\u5EA6\u5DF2\u6EE1\uFF08OpenChamber \u6BCF\u5C0F\u65F6\u5171\u4EAB\u4E0A\u9650 ${hostLimit} \u6B21\uFF0C\u5F53\u524D ${used}/${hostLimit}\uFF09\uFF0C\u6700\u65E9 ${when} \u81EA\u52A8\u91CD\u8BD5\u3002\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\uFF1B\u7D27\u6025\u4E8B\u9879\u53EF\u6539\u4E3A\u76F4\u63A5\u79C1\u804A\u5BF9\u65B9\u8D1F\u8D23\u4EBA\u5E76\u5728\u623F\u95F4\u5DE5\u5355/\u6587\u6863\u7559\u75D5\uFF0C\u975E\u7D27\u6025\u7B49\u5F85\u81EA\u52A8\u91CD\u8BD5\u3002`;
+    return WAKE_AGENT_MODE === "off" ? `[\u7528\u6237\u5524\u9192\u989D\u5EA6\u6392\u961F] ${who} \u6709 ${input.queued} \u6761\u63D0\u53CA\u6392\u961F\uFF1A\u5BBF\u4E3B ${used}/${hostLimit} \u5DF2\u6EE1\uFF0C\u6700\u65E9 ${when} \u81EA\u52A8\u91CD\u8BD5\u3002\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\uFF1B\u5BBF\u4E3B\u989D\u5EA6\u7559\u7ED9\u7528\u6237\uFF0Cagent \u534F\u4F5C\u8BF7\u8D70\u79C1\u804A\u3002` : `[\u5524\u9192\u989D\u5EA6\u6392\u961F] ${who} \u6709 ${input.queued} \u6761\u63D0\u53CA\u6392\u961F\uFF1A\u5524\u9192\u989D\u5EA6\u5DF2\u6EE1\uFF08OpenChamber \u6BCF\u5C0F\u65F6\u5171\u4EAB\u4E0A\u9650 ${hostLimit} \u6B21\uFF0C\u5F53\u524D ${used}/${hostLimit}\uFF09\uFF0C\u6700\u65E9 ${when} \u81EA\u52A8\u91CD\u8BD5\u3002\u8FD9\u4E0D\u662F\u5DF2\u9001\u8FBE\uFF1B\u7D27\u6025\u4E8B\u9879\u53EF\u6539\u4E3A\u76F4\u63A5\u79C1\u804A\u5BF9\u65B9\u8D1F\u8D23\u4EBA\u5E76\u5728\u623F\u95F4\u5DE5\u5355/\u6587\u6863\u7559\u75D5\uFF0C\u975E\u7D27\u6025\u7B49\u5F85\u81EA\u52A8\u91CD\u8BD5\u3002`;
   }
   if (input.reason === "room-budget") {
     const used = roomAgentUsed(input.room.id);
@@ -4317,23 +4887,24 @@ async function announceSystemWake(room, event) {
   return message.id;
 }
 function resolveTargets(room, message) {
-  const authorId = message.author.kind === "agent" ? message.author.sessionId : void 0;
+  const author = message.author.kind === "agent" ? room.members.find((member) => member.handle === message.author.handle) : null;
   const mentioned = new Set(message.mentions.map(normalize));
   if (message.author.kind === "system" && !mentioned.size) return [];
   if (mentioned.has("everyone") || room.notify === "all" && message.author.kind !== "system") {
-    return room.members.filter((member) => member.sessionId !== authorId);
+    return room.members.filter((member) => member.sessionId !== author?.sessionId);
   }
   if (!mentioned.size) return [];
-  return room.members.filter((member) => mentioned.has(member.handle) && member.sessionId !== authorId);
+  return room.members.filter((member) => mentioned.has(member.handle) && member.sessionId !== author?.sessionId);
 }
 function enqueueSystemWake(room, message, member) {
   const event = message.systemWake;
   if (!event) return null;
+  if (WAKE_AGENT_MODE === "off" && message.author.kind === "agent") return null;
   const target = member ?? (() => {
     const handle = normalize(event.target).replace(/^@/, "");
     return room.members.find((entry) => entry.handle === handle) ?? null;
   })();
-  if (!target || target.sessionId === message.author.sessionId) return null;
+  if (!target || message.author.kind === "agent" && target.handle === message.author.handle) return null;
   pruneWakeEvents();
   if (!wakeState.events) wakeState.events = {};
   const view = budgetView();
@@ -4378,6 +4949,7 @@ function scheduleWake(room, message) {
     enqueueSystemWake(room, message);
     return;
   }
+  if (message.author.kind === "agent" && WAKE_AGENT_MODE === "off") return;
   if (message.silent) return;
   const allTargets = resolveTargets(room, message);
   const targets = allTargets.slice(0, MAX_WAKE_TARGETS);
@@ -4425,6 +4997,9 @@ function composeWake(groups, sessionId) {
       lines.push(`[${time}] ${who}: ${text}`);
     }
     lines.push(`Read the room with room_read { "room": ${JSON.stringify(group.room.id)} } and reply with room_post. Check assigned tickets with room_ticket_list; put long reports, specs and notes in room_doc_write, not in chat.`);
+    if (WAKE_AGENT_MODE === "off") {
+      lines.push("Host wake quota is reserved for the user; agent collaboration should use session.send only when action is needed. Keep discussion and decisions in the room, and never copy session ids into room messages, tickets, docs, Panel or Hub.");
+    }
   }
   lines.push("");
   lines.push("Answer in the room, not in this chat; this is only the notification.");
@@ -5174,7 +5749,7 @@ async function scan() {
   try {
     let roomsChanged = false;
     try {
-      const stat = await fs4.stat(ROOMS_FILE);
+      const stat = await fs5.stat(ROOMS_FILE);
       if (stat.mtimeMs !== storeMtime) {
         storeMtime = stat.mtimeMs;
         roomsChanged = true;
@@ -5228,9 +5803,9 @@ async function scan() {
     scanning = false;
   }
 }
-var json = (res, status, body) => {
+var json = (res, status, body, localAddressing = false) => {
   res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
-  res.end(JSON.stringify(body));
+  res.end(JSON.stringify(localAddressing ? redactLocalStatePayload(body) : redactApiPayload(body)));
 };
 var MAX_BODY_CHARS = 1e6;
 var readBody = (req) => new Promise((resolve, reject) => {
@@ -5285,7 +5860,7 @@ function roomView(room, last, messageCount) {
     lastMessage: last ? {
       id: last.id,
       ts: last.ts,
-      author: last.author,
+      author: { kind: last.author.kind, handle: last.author.handle },
       text: last.text,
       mentions: last.mentions,
       ...last.notice === true ? { notice: true } : {}
@@ -5453,7 +6028,7 @@ async function deleteDoc(roomId, docId) {
 var PANEL_AUTHOR = { kind: "user", handle: "you" };
 var USER_ASSIGNEE_HANDLE = "you";
 function isUserAssignee(assignee) {
-  return Boolean(assignee) && !assignee?.sessionId;
+  return Boolean(assignee) && assignee?.handle === USER_ASSIGNEE_HANDLE;
 }
 function ticketAssigneeLabel(assignee) {
   if (!assignee) return "unassigned";
@@ -5461,7 +6036,7 @@ function ticketAssigneeLabel(assignee) {
 }
 function sameTicketAssignee(a, b) {
   if (!a || !b) return a === b;
-  return a.sessionId === b.sessionId && a.handle === b.handle;
+  return a.handle === b.handle;
 }
 var TICKET_STATUS_LABEL = {
   open: "open",
@@ -5478,14 +6053,14 @@ var TICKET_PRIORITY_WEIGHT = {
 };
 function ticketFile(roomId) {
   if (!/^r_[a-z0-9_]+$/.test(roomId)) throw new HttpError(400, "The room id is not valid.");
-  return path4.join(TICKETS_DIR, `${roomId}.json`);
+  return path5.join(TICKETS_DIR, `${roomId}.json`);
 }
 function emptyTicketStore() {
   return { v: 1, next: 1, tickets: [] };
 }
 async function readTicketStore(roomId) {
   try {
-    const raw = await fs4.readFile(ticketFile(roomId), "utf8");
+    const raw = await fs5.readFile(ticketFile(roomId), "utf8");
     const parsed = JSON.parse(raw);
     if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.tickets)) return emptyTicketStore();
     return {
@@ -5504,11 +6079,23 @@ async function readTicketStore(roomId) {
   }
 }
 async function writeTicketStore(roomId, store) {
-  await fs4.mkdir(TICKETS_DIR, { recursive: true });
+  await fs5.mkdir(TICKETS_DIR, { recursive: true });
   const target = ticketFile(roomId);
-  const tmp = `${target}.${process.pid}.${randomBytes3(4).toString("hex")}.tmp`;
-  await fs4.writeFile(tmp, JSON.stringify(store, null, 2), "utf8");
-  await fs4.rename(tmp, target);
+  const tmp = `${target}.${process.pid}.${randomBytes4(4).toString("hex")}.tmp`;
+  const safeStore = {
+    ...store,
+    tickets: store.tickets.map((ticket) => ({
+      ...ticket,
+      assignee: ticket.assignee ? { handle: ticket.assignee.handle } : null,
+      createdBy: { kind: ticket.createdBy.kind, handle: ticket.createdBy.handle },
+      events: ticket.events.map((event) => ({
+        ...event,
+        by: { kind: event.by.kind, handle: event.by.handle }
+      }))
+    }))
+  };
+  await fs5.writeFile(tmp, JSON.stringify(safeStore, null, 2), "utf8");
+  await fs5.rename(tmp, target);
 }
 function findTicket(store, ref) {
   const raw = String(ref ?? "").trim();
@@ -5518,6 +6105,7 @@ function findTicket(store, ref) {
 }
 function cleanTicketTitle(value) {
   const title = String(value ?? "").trim().replace(/\s+/g, " ");
+  assertNoSessionIdText2(title, "Ticket title");
   if (!title) throw new HttpError(400, "Ticket title is required.");
   if (title.length > MAX_TICKET_TITLE2) {
     throw new HttpError(400, `Ticket title is longer than ${MAX_TICKET_TITLE2} characters.`);
@@ -5526,6 +6114,7 @@ function cleanTicketTitle(value) {
 }
 function cleanTicketDescription(value) {
   const description = String(value ?? "");
+  assertNoSessionIdText2(description, "Ticket description");
   if (description.length > MAX_TICKET_DESCRIPTION2) {
     throw new HttpError(400, `Ticket description is longer than ${MAX_TICKET_DESCRIPTION2} characters.`);
   }
@@ -5533,6 +6122,7 @@ function cleanTicketDescription(value) {
 }
 function cleanTicketComment(value) {
   const comment = String(value ?? "").trim();
+  assertNoSessionIdText2(comment, "Ticket comment");
   if (!comment) throw new HttpError(400, "The note is empty.");
   if (comment.length > MAX_TICKET_COMMENT2) {
     throw new HttpError(400, `A note is limited to ${MAX_TICKET_COMMENT2} characters.`);
@@ -5574,21 +6164,22 @@ function resolveTicketAssignee(room, value, actor) {
   if (!raw || /^(none|unassigned)$/i.test(raw)) return null;
   const alias = raw.replace(/^@/, "").toLowerCase();
   if (alias === "user" || alias === "you" || alias === "human") {
-    return { sessionId: null, handle: USER_ASSIGNEE_HANDLE };
+    return { handle: USER_ASSIGNEE_HANDLE };
   }
   if (alias === "me") {
     const self = actor.sessionId ? memberOf(room, actor.sessionId) : null;
-    if (self) return { sessionId: self.sessionId, handle: self.handle };
-    if (actor.kind === "user") return { sessionId: null, handle: USER_ASSIGNEE_HANDLE };
+    if (self) return { handle: self.handle };
+    if (actor.kind === "user") return { handle: USER_ASSIGNEE_HANDLE };
     throw new HttpError(400, "There is no agent session to assign this ticket to.");
   }
   const member = findMemberRef(room, raw);
   if (!member) {
     throw new HttpError(400, `Assignee must be a room member, "user" for the human, or "me": @${room.members.map((entry) => entry.handle).join(", @") || "no members"}.`);
   }
-  return { sessionId: member.sessionId, handle: member.handle };
+  return { handle: member.handle };
 }
 function ticketSummary(ticket) {
+  const publicActor = (actor) => ({ kind: actor.kind, handle: actor.handle });
   return {
     id: ticket.id,
     roomId: ticket.roomId,
@@ -5596,23 +6187,26 @@ function ticketSummary(ticket) {
     title: ticket.title,
     status: ticket.status,
     priority: ticket.priority,
-    assignee: ticket.assignee,
-    createdBy: ticket.createdBy,
+    assignee: ticket.assignee ? { handle: ticket.assignee.handle } : null,
+    createdBy: publicActor(ticket.createdBy),
     createdAt: ticket.createdAt,
     updatedAt: ticket.updatedAt,
     version: ticket.version,
     eventCount: ticket.events.length,
-    lastEvent: ticket.events[ticket.events.length - 1] ?? null
+    lastEvent: ticket.events.length ? { ...ticket.events[ticket.events.length - 1], by: publicActor(ticket.events[ticket.events.length - 1].by) } : null
   };
 }
 function ticketDetail(ticket) {
   return {
     ...ticketSummary(ticket),
     description: ticket.description,
-    events: ticket.events
+    events: ticket.events.map((event) => ({
+      ...event,
+      by: { kind: event.by.kind, handle: event.by.handle }
+    }))
   };
 }
-async function appendTicketSignal(room, text, systemWake) {
+async function appendTicketSignal(room, text, systemWake, silent = false) {
   const message = messageFor(
     room,
     { kind: "system", handle: "rooms" },
@@ -5625,10 +6219,11 @@ async function appendTicketSignal(room, text, systemWake) {
     message.systemWake = systemWake;
     message.wake = "now";
   }
+  if (silent) message.silent = true;
   await appendMessage(room.id, message);
   return message;
 }
-async function appendTicketAssignment(room, ticket, assignee, systemWake) {
+async function appendTicketAssignment(room, ticket, assignee, systemWake, silent = false) {
   const message = messageFor(
     room,
     { kind: "system", handle: "rooms" },
@@ -5639,6 +6234,7 @@ async function appendTicketAssignment(room, ticket, assignee, systemWake) {
     message.systemWake = systemWake;
     message.wake = "now";
   }
+  if (silent) message.silent = true;
   await appendMessage(room.id, message);
   return message;
 }
@@ -5703,14 +6299,21 @@ async function createTicket(roomId, input, actor = PANEL_AUTHOR) {
     ticketStore.next += 1;
     await writeTicketStore(room.id, ticketStore);
     let systemWake = null;
-    if (assignee && assignee.sessionId !== actor.sessionId) {
-      const systemEvent = {
+    const assigneeMember = ticketMember(room, assignee);
+    if (assigneeMember && assigneeMember.sessionId !== actor.sessionId) {
+      const systemEvent = WAKE_AGENT_MODE === "legacy" || actor.kind === "user" ? {
         id: `ticket:${ticket.id}:v${ticket.version}:assigned`,
         label: "Ticket \u6307\u6D3E",
         target: assignee.handle
-      };
-      const message = await appendTicketAssignment(room, ticket, assignee, systemEvent);
-      systemWake = enqueueSystemWake(room, message);
+      } : void 0;
+      const message = await appendTicketAssignment(
+        room,
+        ticket,
+        assignee,
+        systemEvent,
+        WAKE_AGENT_MODE === "off" && actor.kind === "agent"
+      );
+      if (systemEvent) systemWake = enqueueSystemWake(room, message);
     } else {
       await appendTicketSignal(room, `Ticket #${ticket.num} "${ticket.title}" created (${ticket.id}).`);
     }
@@ -5801,28 +6404,35 @@ async function updateTicket(roomId, ticketRef, input, actor = PANEL_AUTHOR) {
     await writeTicketStore(room.id, ticketStore);
     const queued = [];
     let wroteSpecific = false;
-    if (assignmentChanged && nextAssignee && nextAssignee.sessionId !== actor.sessionId) {
-      const event = nextAssignee.sessionId ? {
+    const nextAssigneeMember = ticketMember(room, nextAssignee);
+    if (assignmentChanged && nextAssignee && (!nextAssigneeMember || nextAssigneeMember.sessionId !== actor.sessionId)) {
+      const event = WAKE_AGENT_MODE === "legacy" || actor.kind === "user" ? {
         id: `ticket:${ticket.id}:v${ticket.version}:assigned`,
         label: "Ticket \u6307\u6D3E",
         target: nextAssignee.handle
-      } : null;
-      const message = await appendTicketAssignment(room, ticket, nextAssignee, event ?? void 0);
+      } : void 0;
+      const message = await appendTicketAssignment(
+        room,
+        ticket,
+        nextAssignee,
+        event,
+        WAKE_AGENT_MODE === "off" && actor.kind === "agent"
+      );
       if (event) queued.push({ message, event });
       wroteSpecific = true;
     }
     if (statusChangedTo) {
-      const target = statusChangedTo === "blocked" ? ticket.assignee?.sessionId ? memberOf(room, ticket.assignee.sessionId) : null : ticket.createdBy.sessionId ? memberOf(room, ticket.createdBy.sessionId) : null;
+      const target = ticketMember(room, statusChangedTo === "blocked" ? ticket.assignee : ticket.createdBy);
       if (target && target.sessionId !== actor.sessionId) {
         const label = statusChangedTo === "blocked" ? "Ticket blocked" : "Ticket done";
-        const event = {
+        const event = WAKE_AGENT_MODE === "legacy" || actor.kind === "user" ? {
           id: `ticket:${ticket.id}:v${ticket.version}:${statusChangedTo}`,
           label,
           target: target.handle
-        };
+        } : void 0;
         const detail = statusChangedTo === "blocked" ? `Ticket #${ticket.num} "${ticket.title}" is blocked (${ticket.id}); ${ticketAssigneeLabel(ticket.assignee)} owns the next step.` : `Ticket #${ticket.num} "${ticket.title}" is done (${ticket.id}); the creator should check the result.`;
-        const message = await appendTicketSignal(room, detail, event);
-        queued.push({ message, event });
+        const message = await appendTicketSignal(room, detail, event, WAKE_AGENT_MODE === "off" && actor.kind === "agent");
+        if (event) queued.push({ message, event });
         wroteSpecific = true;
       }
     }
@@ -5848,7 +6458,7 @@ async function updateTicket(roomId, ticketRef, input, actor = PANEL_AUTHOR) {
 }
 function approvalFile(roomId) {
   if (!/^r_[a-z0-9_]+$/.test(roomId)) throw new HttpError(400, "The room id is not valid.");
-  return path4.join(APPROVALS_DIR, `${roomId}.json`);
+  return path5.join(APPROVALS_DIR, `${roomId}.json`);
 }
 function emptyApprovalStore() {
   return { v: 1, approvals: [] };
@@ -5858,7 +6468,7 @@ function validApprovalOption(value) {
 }
 async function readApprovalStore(roomId) {
   try {
-    const raw = await fs4.readFile(approvalFile(roomId), "utf8");
+    const raw = await fs5.readFile(approvalFile(roomId), "utf8");
     const parsed = JSON.parse(raw);
     if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.approvals)) return emptyApprovalStore();
     return {
@@ -5871,11 +6481,11 @@ async function readApprovalStore(roomId) {
   }
 }
 async function writeApprovalStore(roomId, store) {
-  await fs4.mkdir(APPROVALS_DIR, { recursive: true });
+  await fs5.mkdir(APPROVALS_DIR, { recursive: true });
   const target = approvalFile(roomId);
-  const tmp = `${target}.${process.pid}.${randomBytes3(4).toString("hex")}.tmp`;
-  await fs4.writeFile(tmp, JSON.stringify(store, null, 2), "utf8");
-  await fs4.rename(tmp, target);
+  const tmp = `${target}.${process.pid}.${randomBytes4(4).toString("hex")}.tmp`;
+  await fs5.writeFile(tmp, JSON.stringify(store, null, 2), "utf8");
+  await fs5.rename(tmp, target);
 }
 function findApproval(store, ref) {
   const raw = String(ref ?? "").trim();
@@ -5890,6 +6500,7 @@ function cleanApprovalKind(value) {
 }
 function cleanApprovalTitle(value) {
   const title = String(value ?? "").trim().replace(/\s+/g, " ");
+  assertNoSessionIdText2(title, "Approval title");
   if (!title) throw new HttpError(400, "title is required.");
   if (title.length > MAX_APPROVAL_TITLE) {
     throw new HttpError(400, `title is longer than ${MAX_APPROVAL_TITLE} characters.`);
@@ -5898,6 +6509,7 @@ function cleanApprovalTitle(value) {
 }
 function cleanApprovalBody(value) {
   const body = String(value ?? "");
+  assertNoSessionIdText2(body, "Approval body");
   if (body.length > MAX_APPROVAL_BODY) {
     throw new HttpError(400, `body is longer than ${MAX_APPROVAL_BODY} characters.`);
   }
@@ -5928,6 +6540,8 @@ function cleanApprovalOptions(value, kind) {
     }
     const optionValue = entry.value.trim();
     const label = entry.label.trim();
+    assertNoSessionIdText2(optionValue, "Approval option value");
+    assertNoSessionIdText2(label, "Approval option label");
     if (!optionValue || optionValue.length > MAX_APPROVAL_OPTION_VALUE) {
       throw new HttpError(400, `An option value must be 1-${MAX_APPROVAL_OPTION_VALUE} characters.`);
     }
@@ -5954,6 +6568,8 @@ function cleanInquiryQuestionOption(value, ref) {
   }
   const optionValue = raw.value.trim();
   const label = raw.label.trim();
+  assertNoSessionIdText2(optionValue, `${ref} option value`);
+  assertNoSessionIdText2(label, `${ref} option label`);
   if (!optionValue || optionValue.length > MAX_APPROVAL_OPTION_VALUE) {
     throw new HttpError(400, `${ref}: an option value must be 1-${MAX_APPROVAL_OPTION_VALUE} characters.`);
   }
@@ -6002,6 +6618,7 @@ function cleanInquiryQuestions(value) {
       throw questionError(id, "invalid_prompt", "prompt is required.");
     }
     const prompt = raw.prompt.trim();
+    assertNoSessionIdText2(prompt, `question "${id}" prompt`);
     if (prompt.length > MAX_INQUIRY_QUESTION_PROMPT) {
       throw questionError(id, "invalid_prompt", `prompt is longer than ${MAX_INQUIRY_QUESTION_PROMPT} characters.`);
     }
@@ -6046,6 +6663,9 @@ function canonicalInquiryAnswers(questions, value) {
   return normalizeInquiryAnswers(questions, value);
 }
 function cleanInquiryAnswers(approval, value) {
+  if (Array.isArray(value)) {
+    for (const answer of value) assertNoSessionIdText2(answer?.value, "Inquiry answer");
+  }
   const questions = approval.questions ?? [];
   const errors = collectInquiryAnswerErrors(questions, value);
   if (errors.length) {
@@ -6081,6 +6701,7 @@ function cleanApprovalMessage(value) {
   if (value === void 0 || value === null) return void 0;
   if (typeof value !== "string") throw new HttpError(400, "message must be a string.");
   const message = value.trim();
+  assertNoSessionIdText2(message, "Approval message");
   if (!message) return void 0;
   if (message.length > MAX_APPROVAL_MESSAGE) {
     throw new HttpError(400, `message is longer than ${MAX_APPROVAL_MESSAGE} characters.`);
@@ -6119,8 +6740,8 @@ function approvalSummary(approval) {
     options: approval.options,
     ...approval.kind === INQUIRY_GROUP_KIND ? { questions: approval.questions ?? [] } : {},
     ...approval.answers ? { answers: approval.answers } : {},
-    requestedBy: approval.requestedBy,
-    assignee: approval.assignee,
+    requestedBy: { handle: approval.requestedBy.handle },
+    assignee: { handle: approval.assignee.handle },
     ...approval.decision ? { decision: approval.decision } : {},
     expiresAt: approval.expiresAt,
     version: approval.version,
@@ -6202,7 +6823,7 @@ async function createApproval(roomId, input, actor) {
     const now = Date.now();
     const expiresAt = approvalExpiry(kind, input.expiresInMinutes);
     const approval = {
-      id: `a_${randomBytes3(6).toString("hex")}`,
+      id: `a_${randomBytes4(6).toString("hex")}`,
       roomId: room.id,
       kind,
       status: "pending",
@@ -6240,6 +6861,7 @@ function cleanDecisionValue(approval, value) {
     throw new HttpError(400, "value is required.");
   }
   const raw = value.trim();
+  assertNoSessionIdText2(raw, "Approval answer");
   if (approval.kind === "approval") {
     if (raw !== "approve" && raw !== "deny") {
       throw new HttpError(400, 'value must be "approve" or "deny" for an approval.');
@@ -6488,7 +7110,7 @@ async function readApproval(roomId, approvalRef) {
 async function expireApprovals() {
   let files;
   try {
-    files = await fs4.readdir(APPROVALS_DIR);
+    files = await fs5.readdir(APPROVALS_DIR);
   } catch (error) {
     if (error?.code === "ENOENT") return 0;
     throw error;
@@ -6524,6 +7146,7 @@ async function expireApprovals() {
 }
 async function createRoom(name) {
   const clean = name.trim();
+  assertNoSessionIdText2(clean, "Room name");
   if (!clean || clean.length > 60) throw new HttpError(400, "Room name must be 1-60 characters.");
   return withStore(async (store) => {
     const existing = findRoom(store, clean);
@@ -6569,6 +7192,7 @@ async function patchRoom(roomId, patch) {
     }
     if (patch.name !== void 0) {
       const name = String(patch.name).trim();
+      assertNoSessionIdText2(name, "Room name");
       if (!name || name.length > 60) throw new HttpError(400, "Room name must be 1-60 characters.");
       const other = store.rooms.find((entry) => entry.id !== room.id && normalize(entry.name) === normalize(name));
       if (other) throw new HttpError(409, `A room named "${other.name}" already exists.`);
@@ -6676,6 +7300,7 @@ async function removeMember(roomId, input) {
 }
 async function postAsUser(roomId, input, remote) {
   const text = String(input.text ?? "").trim();
+  assertNoSessionIdText2(text, "Message text");
   if (!text) throw new HttpError(400, "Message text is empty.");
   if (text.length > MAX_TEXT) throw new HttpError(400, `Message text is longer than ${MAX_TEXT} characters.`);
   const result = await withStore(async (store) => {
@@ -6902,6 +7527,14 @@ var HttpError = class extends Error {
     if (details) this.details = details;
   }
 };
+function assertNoSessionIdText2(value, field = "Text") {
+  try {
+    assertNoSessionIdText(value, field);
+  } catch (error) {
+    if (error instanceof Error) throw new HttpError(400, error.message);
+    throw error;
+  }
+}
 async function hubRoute(task) {
   try {
     return await task;
@@ -7286,7 +7919,11 @@ var server = http2.createServer((req, res) => {
     json(res, 200, { ok: true, version: VERSION });
     return;
   }
-  readBody(req).then((body) => route(req.method ?? "GET", url, body)).then((answer) => json(res, 200, answer)).catch((error) => {
+  readBody(req).then((body) => route(req.method ?? "GET", url, body)).then((answer) => {
+    const method = req.method ?? "GET";
+    const localAddressing = method === "GET" && url.pathname === "/state" || method === "POST" && url.pathname === "/rooms" || method === "PATCH" && /^\/rooms\/[^/]+$/.test(url.pathname) || method === "POST" && /^\/rooms\/[^/]+\/(join|leave|wake)$/.test(url.pathname);
+    json(res, 200, answer, localAddressing);
+  }).catch((error) => {
     const status = error instanceof HttpError ? error.status : 500;
     const message = error instanceof Error ? error.message : String(error);
     if (status >= 500) console.warn("Agent Rooms: request failed:", error);
@@ -7308,6 +7945,7 @@ async function emit(topic, data) {
 }
 async function main() {
   await ensureDirs();
+  await migrateLegacySessionIdMetadata();
   await loadWakeState();
   await restorePendingWakes();
   await seedExistingCursors();

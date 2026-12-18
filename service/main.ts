@@ -11,6 +11,13 @@ import path from 'node:path';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 
 import { createServiceHost, type JsonValue } from '@openchamber/sdk';
+import { withMessageFileLock as lockMessageFile } from '../shared/message-file-lock.js';
+import {
+  assertNoSessionIdText as assertSessionText,
+  containsSessionIdText,
+  externalSessionPayload,
+  redactSessionIdText,
+} from '../shared/session-id-text.js';
 
 import {
   APPROVAL_ID_RE,
@@ -65,7 +72,7 @@ import {
 } from './hub-admin.ts';
 
 const VERSION = 1;
-const SERVICE_VERSION = '0.3.12';
+const SERVICE_VERSION = '0.4.0';
 const DATA_DIR = process.env.OPENCHAMBER_AGENT_ROOMS_DIR?.trim()
   || path.join(os.homedir(), '.openchamber-agent-rooms');
 const ROOMS_FILE = path.join(DATA_DIR, 'rooms.json');
@@ -83,20 +90,17 @@ const LEADS_DIR_OVERRIDE = process.env.OPENCHAMBER_AGENT_ROOMS_LEADS_DIR?.trim()
 const LEAD_ID_RE = /^ses_[A-Za-z0-9]+$/;
 const LEAD_CACHE_MS = 5_000;
 
-// Three independent hourly pools. Agent chatter, the user's own mentions and an
-// explicit force-wake never take a slot from each other. The agent pool also has
-// a per-room fair share: one busy room must not exhaust every other room's
-// wakes. Both agent limits are configuration (data-dir config.json) and can be
-// overridden by the environment; human and force stay fixed. The total is
-// display and audit only, never a gate.
-const WAKE_AGENT_DEFAULT = 100;
-const WAKE_AGENT_MIN = 1;
+// 0.4.0 reserves the host prompt channel for user-triggered work. Agent wakes
+// are disabled by default; `legacy` preserves the 0.3.x behavior as an escape
+// hatch. Agent and room limits remain configurable for that legacy mode.
+const WAKE_AGENT_DEFAULT = 0;
+const WAKE_AGENT_LEGACY_DEFAULT = 100;
+const WAKE_AGENT_MIN = 0;
 const WAKE_AGENT_MAX = 1_000;
-const WAKE_ROOM_DEFAULT = 40;
+const WAKE_ROOM_DEFAULT = 0;
+const WAKE_ROOM_LEGACY_DEFAULT = 40;
 const WAKE_ROOM_MIN = 0;
 const WAKE_ROOM_MAX = 1_000;
-const WAKE_HUMAN_LIMIT = 10;
-const WAKE_FORCE_LIMIT = 10;
 // OpenChamber's shared host prompt cap is a sliding window, separate from the
 // fixed hourly agent/human/force pools below. The local ledger conservatively
 // limits the service to this many host sends per window; it must not be set
@@ -113,10 +117,37 @@ const HOST_PROMPT_PROBE_MAX_MS = 15 * 60_000;
 const HOST_PROMPT_PROBE_ON_MANUAL_DEFAULT = true;
 const QUOTA_WARN_PERCENT = 80;
 
+type WakeAgentMode = 'off' | 'legacy';
+
+function readWakeAgentMode(): WakeAgentMode {
+  const envMode = process.env.OPENCHAMBER_AGENT_ROOMS_WAKE_AGENT_MODE ?? process.env.WAKE_AGENT_MODE;
+  if (envMode !== undefined) {
+    if (envMode === 'off' || envMode === 'legacy') return envMode;
+    console.warn(`Agent Rooms: wake.agentMode=${JSON.stringify(envMode)} is invalid (expected off or legacy); using off`);
+    return 'off';
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(CONFIG_FILE, 'utf8')) as { wake?: { agentMode?: unknown } };
+    const mode = parsed?.wake?.agentMode;
+    if (mode === undefined) return 'off';
+    if (mode === 'off' || mode === 'legacy') return mode;
+    console.warn(`Agent Rooms: config.json wake.agentMode=${JSON.stringify(mode)} is invalid (expected off or legacy); using off`);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
+      console.warn(`Agent Rooms: could not read ${CONFIG_FILE}; using wake.agentMode=off:`, error);
+    }
+  }
+  return 'off';
+}
+
+const WAKE_AGENT_MODE = readWakeAgentMode();
+const WAKE_HUMAN_LIMIT = WAKE_AGENT_MODE === 'legacy' ? 10 : 50;
+const WAKE_FORCE_LIMIT = WAKE_AGENT_MODE === 'legacy' ? 10 : 60;
+
 function defaultWakeLimitConfig() {
   return {
-    agentLimit: WAKE_AGENT_DEFAULT,
-    roomLimit: WAKE_ROOM_DEFAULT,
+    agentLimit: WAKE_AGENT_MODE === 'legacy' ? WAKE_AGENT_LEGACY_DEFAULT : WAKE_AGENT_DEFAULT,
+    roomLimit: WAKE_AGENT_MODE === 'legacy' ? WAKE_ROOM_LEGACY_DEFAULT : WAKE_ROOM_DEFAULT,
     hostPromptLimit: HOST_PROMPT_LIMIT_DEFAULT,
     hostPromptWindowMs: HOST_PROMPT_WINDOW_DEFAULT,
     hostPromptProbeOnManual: HOST_PROMPT_PROBE_ON_MANUAL_DEFAULT,
@@ -173,8 +204,20 @@ function readWakeLimitConfig(): {
     hostPromptProbeOnManual?: unknown;
   };
   return {
-    agentLimit: configuredWakeLimit(values.agentLimit, WAKE_AGENT_MIN, WAKE_AGENT_MAX, 'wake.agentLimit', WAKE_AGENT_DEFAULT),
-    roomLimit: configuredWakeLimit(values.roomLimit, WAKE_ROOM_MIN, WAKE_ROOM_MAX, 'wake.roomLimit', WAKE_ROOM_DEFAULT),
+    agentLimit: configuredWakeLimit(
+      values.agentLimit,
+      WAKE_AGENT_MODE === 'legacy' ? 1 : WAKE_AGENT_MIN,
+      WAKE_AGENT_MAX,
+      'wake.agentLimit',
+      WAKE_AGENT_MODE === 'legacy' ? WAKE_AGENT_LEGACY_DEFAULT : WAKE_AGENT_DEFAULT,
+    ),
+    roomLimit: configuredWakeLimit(
+      values.roomLimit,
+      WAKE_ROOM_MIN,
+      WAKE_ROOM_MAX,
+      'wake.roomLimit',
+      WAKE_AGENT_MODE === 'legacy' ? WAKE_ROOM_LEGACY_DEFAULT : WAKE_ROOM_DEFAULT,
+    ),
     hostPromptLimit: configuredWakeLimit(
       values.hostPromptLimit,
       HOST_PROMPT_LIMIT_MIN,
@@ -216,18 +259,22 @@ function envWakeLimit(names: string[], fallback: number, min: number, max: numbe
 }
 
 const WAKE_CONFIG = readWakeLimitConfig();
-const WAKE_AGENT_LIMIT = envWakeLimit(
-  ['OPENCHAMBER_AGENT_ROOMS_WAKE_AGENT_LIMIT', 'WAKE_AGENT_LIMIT'],
-  WAKE_CONFIG.agentLimit,
-  WAKE_AGENT_MIN,
-  WAKE_AGENT_MAX,
-);
-const WAKE_ROOM_LIMIT = envWakeLimit(
-  ['OPENCHAMBER_AGENT_ROOMS_WAKE_ROOM_LIMIT', 'WAKE_ROOM_LIMIT'],
-  WAKE_CONFIG.roomLimit,
-  WAKE_ROOM_MIN,
-  WAKE_ROOM_MAX,
-);
+const WAKE_AGENT_LIMIT = WAKE_AGENT_MODE === 'legacy'
+  ? envWakeLimit(
+    ['OPENCHAMBER_AGENT_ROOMS_WAKE_AGENT_LIMIT', 'WAKE_AGENT_LIMIT'],
+    WAKE_CONFIG.agentLimit,
+    1,
+    WAKE_AGENT_MAX,
+  )
+  : 0;
+const WAKE_ROOM_LIMIT = WAKE_AGENT_MODE === 'legacy'
+  ? envWakeLimit(
+    ['OPENCHAMBER_AGENT_ROOMS_WAKE_ROOM_LIMIT', 'WAKE_ROOM_LIMIT'],
+    WAKE_CONFIG.roomLimit,
+    WAKE_ROOM_MIN,
+    WAKE_ROOM_MAX,
+  )
+  : 0;
 const WAKE_HOST_PROMPT_LIMIT = envWakeLimit(
   ['OPENCHAMBER_AGENT_ROOMS_HOST_PROMPT_LIMIT', 'HOST_PROMPT_LIMIT'],
   WAKE_CONFIG.hostPromptLimit,
@@ -242,7 +289,7 @@ const WAKE_HOST_PROMPT_WINDOW_MS = envWakeLimit(
 );
 const WAKE_HOST_PROMPT_PROBE_ON_MANUAL = WAKE_CONFIG.hostPromptProbeOnManual;
 console.log(
-  `Agent Rooms: wake limits agent ${WAKE_AGENT_LIMIT}/h, room ${WAKE_ROOM_LIMIT === 0 ? 'unlimited' : `${WAKE_ROOM_LIMIT}/h`}, `
+  `Agent Rooms: wake.agentMode=${WAKE_AGENT_MODE}, wake limits agent ${WAKE_AGENT_LIMIT}/h, room ${WAKE_ROOM_LIMIT === 0 ? '0' : `${WAKE_ROOM_LIMIT}/h`}, `
   + `hostPromptLimit=${WAKE_HOST_PROMPT_LIMIT}/h, hostPromptWindowMs=${WAKE_HOST_PROMPT_WINDOW_MS}, `
   + `hostPromptProbeOnManual=${WAKE_HOST_PROMPT_PROBE_ON_MANUAL} (env > config.json > default)`,
 );
@@ -368,7 +415,7 @@ type DocRef = { id: string; title: string; rev: number; bytes: number };
 
 type TicketStatus = typeof TICKET_STATUSES[number];
 type TicketPriority = typeof TICKET_PRIORITIES[number];
-type TicketAssignee = { sessionId: string | null; handle: string };
+type TicketAssignee = { sessionId?: string | null; handle: string };
 type TicketEventKind = 'created' | 'assigned' | 'unassigned' | 'status' | 'priority' | 'comment' | 'edited';
 type TicketEvent = { ts: number; kind: TicketEventKind; by: DocAuthor; text: string };
 type Ticket = {
@@ -832,7 +879,15 @@ async function writeDocIndex(roomId: string, index: DocIndex): Promise<void> {
   await fs.mkdir(dir, { recursive: true });
   const target = docIndexFile(roomId);
   const tmp = `${target}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(index, null, 2), 'utf8');
+  const safeIndex: DocIndex = {
+    ...index,
+    docs: index.docs.map((doc) => ({
+      ...doc,
+      author: { kind: doc.author.kind, handle: doc.author.handle },
+      updatedBy: { kind: doc.updatedBy.kind, handle: doc.updatedBy.handle },
+    })),
+  };
+  await fs.writeFile(tmp, JSON.stringify(safeIndex, null, 2), 'utf8');
   await fs.rename(tmp, target);
 }
 
@@ -851,6 +906,7 @@ async function readDocContent(roomId: string, doc: Doc): Promise<string> {
 }
 
 async function writeDocContent(roomId: string, doc: Doc, content: string): Promise<void> {
+  assertNoSessionIdText(content, 'Document content');
   const dir = workspaceDir(roomId);
   await fs.mkdir(dir, { recursive: true });
   const target = docContentFile(roomId, doc);
@@ -912,6 +968,7 @@ function resolveDocRefs(index: DocIndex, text: string, values: unknown): {
 
 function cleanDocTitle(value: unknown): string {
   const title = String(value ?? '').trim().replace(/\s+/g, ' ');
+  assertNoSessionIdText(title, 'Document title');
   if (!title) throw new HttpError(400, 'Document title is required.');
   if (title.length > MAX_DOC_TITLE) {
     throw new HttpError(400, `Document title is longer than ${MAX_DOC_TITLE} characters.`);
@@ -921,6 +978,7 @@ function cleanDocTitle(value: unknown): string {
 
 function cleanDocContent(value: unknown): string {
   const content = String(value ?? '');
+  assertNoSessionIdText(content, 'Document content');
   if (Buffer.byteLength(content, 'utf8') > MAX_DOC_BYTES) {
     throw new HttpError(413, `Document is larger than ${Math.round(MAX_DOC_BYTES / 1024)} KB.`);
   }
@@ -929,6 +987,7 @@ function cleanDocContent(value: unknown): string {
 
 function cleanDocSummary(value: unknown, content: string): string {
   const explicit = String(value ?? '').trim().replace(/\s+/g, ' ');
+  assertNoSessionIdText(explicit || content, 'Document summary');
   if (explicit) return explicit.slice(0, MAX_DOC_SUMMARY);
   const first = content
     .split(/\r?\n/)
@@ -951,8 +1010,8 @@ function docView(doc: Doc) {
     summary: doc.summary,
     createdAt: doc.createdAt,
     updatedAt: doc.updatedAt,
-    author: doc.author,
-    updatedBy: doc.updatedBy,
+    author: { kind: doc.author.kind, handle: doc.author.handle },
+    updatedBy: { kind: doc.updatedBy.kind, handle: doc.updatedBy.handle },
     bytes: doc.bytes,
     rev: doc.rev,
   };
@@ -1045,9 +1104,378 @@ function roomFile(roomId: string): string {
   return path.join(MESSAGES_DIR, `${roomId}.jsonl`);
 }
 
+const LOCAL_SESSION_ID_PATHS = new Set([
+  'rooms[].members[].sessionId',
+  'rooms[].leadSessionId',
+  'leads[]',
+  'wake.pending[].sessionId',
+  'room.members[].sessionId',
+  'room.leadSessionId',
+  'member.sessionId',
+  'members[].sessionId',
+]);
+
+function redactApiPayload(value: unknown, allowLocalAddressing = false): unknown {
+  if (!allowLocalAddressing) return externalSessionPayload(value);
+  const visit = (entry: unknown, path: string): unknown => {
+    if (typeof entry === 'string') {
+      const allowed = allowLocalAddressing && LOCAL_SESSION_ID_PATHS.has(path);
+      return allowed && /^ses_[A-Za-z0-9]+$/.test(entry) ? entry : redactSessionIdText(entry);
+    }
+    if (Array.isArray(entry)) {
+      const arrayPath = `${path}[]`;
+      return entry.map((child) => visit(child, arrayPath));
+    }
+    if (!entry || typeof entry !== 'object') return entry;
+    const result: Record<string, unknown> = {};
+    for (const [key, child] of Object.entries(entry)) {
+      const childPath = path ? `${path}.${key}` : key;
+      const allowed = allowLocalAddressing && LOCAL_SESSION_ID_PATHS.has(childPath);
+      if ((/sessionid/i.test(key) && !allowed) || containsSessionIdText(key)) continue;
+      result[key] = visit(child, childPath);
+    }
+    return result;
+  };
+  return visit(value, '');
+}
+
+function redactLocalStatePayload(value: unknown): unknown {
+  return redactApiPayload(value, true);
+}
+
+const PERSISTED_USER_TEXT_KEYS = new Set([
+  'title', 'summary', 'content', 'text', 'description', 'prompt', 'label', 'body', 'reason', 'message',
+]);
+
+function redactPersistedTextFields(value: unknown, parentKey = ''): { value: unknown; changed: boolean } {
+  if (typeof value === 'string') {
+    if (PERSISTED_USER_TEXT_KEYS.has(parentKey)) {
+      const redacted = redactSessionIdText(value);
+      return { value: redacted, changed: redacted !== value };
+    }
+    return { value, changed: false };
+  }
+  if (Array.isArray(value)) {
+    let changed = false;
+    const result = value.map((entry) => {
+      const sanitized = redactPersistedTextFields(entry, parentKey);
+      changed ||= sanitized.changed;
+      return sanitized.value;
+    });
+    return { value: result, changed };
+  }
+  if (value && typeof value === 'object') {
+    let changed = false;
+    const result: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value)) {
+      // `value` is user-visible for option/answer records, but also carries
+      // decision/status enums. Only scrub it in the two free-text DTO shapes.
+      const isFreeTextValue = key === 'value' && (parentKey === 'options' || parentKey === 'answers');
+      const sanitized = isFreeTextValue && typeof entry === 'string'
+        ? { value: redactSessionIdText(entry), changed: redactSessionIdText(entry) !== entry }
+        : redactPersistedTextFields(entry, key);
+      result[key] = sanitized.value;
+      changed ||= sanitized.changed;
+    }
+    return { value: result, changed };
+  }
+  return { value, changed: false };
+}
+
+function redactPersistedTextRecord(record: Record<string, unknown>): boolean {
+  const sanitized = redactPersistedTextFields(record);
+  if (!sanitized.changed) return false;
+  Object.assign(record, sanitized.value as Record<string, unknown>);
+  return true;
+}
+
+async function withMessageFileLock<T>(roomId: string, action: () => Promise<T>): Promise<T> {
+  return lockMessageFile(roomFile(roomId), action);
+}
+
+function stripMessageAuthorSessionId(message: unknown): { message: unknown; changed: boolean } {
+  if (!message || typeof message !== 'object' || Array.isArray(message)) return { message, changed: false };
+  const record = message as Record<string, unknown>;
+  const author = record.author;
+  if (!author || typeof author !== 'object' || Array.isArray(author)
+    || !Object.prototype.hasOwnProperty.call(author, 'sessionId')) return { message, changed: false };
+  const { sessionId: _sessionId, ...safeAuthor } = author as Record<string, unknown>;
+  return { message: { ...record, author: safeAuthor }, changed: true };
+}
+
+async function migrateMessageAuthorSessionIds(): Promise<number> {
+  let files: string[];
+  try {
+    files = await fs.readdir(MESSAGES_DIR);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return 0;
+    throw error;
+  }
+  let migrated = 0;
+  for (const name of files) {
+    if (!/^r_[a-z0-9_]+\.jsonl$/.test(name)) continue;
+    const roomId = name.slice(0, -'.jsonl'.length);
+    await withMessageFileLock(roomId, async () => {
+      const target = roomFile(roomId);
+      const raw = await fs.readFile(target, 'utf8');
+      const lines = raw.split('\n');
+      let changed = false;
+      const next = lines.map((line) => {
+        if (!line.trim()) return line;
+        try {
+          const parsed: unknown = JSON.parse(line);
+          const sanitized = stripMessageAuthorSessionId(parsed);
+          const textChanged = sanitized.message && typeof sanitized.message === 'object' && !Array.isArray(sanitized.message)
+            ? redactPersistedTextRecord(sanitized.message as Record<string, unknown>) : false;
+          if (!sanitized.changed && !textChanged) return line;
+          changed = true;
+          return JSON.stringify(sanitized.message);
+        } catch {
+          // Preserve malformed legacy lines exactly; readMessages already skips them.
+          return line;
+        }
+      });
+      if (!changed) return;
+      const tmp = `${target}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+      try {
+        await fs.writeFile(tmp, next.join('\n'), 'utf8');
+        await fs.rename(tmp, target);
+        migrated += 1;
+      } catch (error) {
+        await fs.rm(tmp, { force: true }).catch(() => undefined);
+        throw error;
+      }
+    });
+  }
+  return migrated;
+}
+
+function removeOwnSessionId(value: unknown): { value: unknown; changed: boolean } {
+  if (!value || typeof value !== 'object' || Array.isArray(value)
+    || !Object.prototype.hasOwnProperty.call(value, 'sessionId')) return { value, changed: false };
+  const { sessionId: _sessionId, ...safe } = value as Record<string, unknown>;
+  return { value: safe, changed: true };
+}
+
+async function atomicWriteJson(target: string, value: unknown): Promise<void> {
+  const tmp = `${target}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+  try {
+    await fs.writeFile(tmp, JSON.stringify(value, null, 2), 'utf8');
+    await fs.rename(tmp, target);
+  } catch (error) {
+    await fs.rm(tmp, { force: true }).catch(() => undefined);
+    throw error;
+  }
+}
+
+async function migrateLegacyActorMetadata(): Promise<{ documents: number; tickets: number; approvals: number }> {
+  const counts = { documents: 0, tickets: 0, approvals: 0 };
+  const roomStore = await readStore();
+  const roomMembers = new Map(roomStore.rooms.map((room) => [
+    room.id,
+    new Map(room.members.map((member) => [member.sessionId, member.handle])),
+  ]));
+  const migrateFiles = async (
+    directory: string,
+    pattern: RegExp,
+    migrate: (parsed: Record<string, unknown>, filename: string) => boolean,
+    key: keyof typeof counts,
+  ) => {
+    let names: string[];
+    try {
+      names = await fs.readdir(directory);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return;
+      throw error;
+    }
+    for (const name of names) {
+      if (!pattern.test(name)) continue;
+      const target = path.join(directory, name);
+      const raw = await fs.readFile(target, 'utf8');
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (error) {
+        throw new Error(`Could not migrate legacy metadata in ${path.basename(directory)}/${name}: invalid JSON`, { cause: error });
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+      if (migrate(parsed as Record<string, unknown>, name)) {
+        await atomicWriteJson(target, parsed);
+        counts[key] += 1;
+      }
+    }
+  };
+
+  // Workspace indexes are one level below WORKSPACE_DIR, so enumerate room
+  // directories separately; bodies use the same atomic replacement as edits.
+  let workspaceRooms: string[] = [];
+  try {
+    workspaceRooms = await fs.readdir(WORKSPACE_DIR);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
+  }
+  for (const roomId of workspaceRooms) {
+    if (!/^r_[a-z0-9_]+$/.test(roomId)) continue;
+    const target = docIndexFile(roomId);
+    let raw: string;
+    try {
+      raw = await fs.readFile(target, 'utf8');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
+      throw error;
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (error) {
+      throw new Error(`Could not migrate legacy document metadata in workspace/${roomId}/index.json: invalid JSON`, { cause: error });
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+    const index = parsed as { docs?: unknown };
+    let changed = false;
+    if (Array.isArray(index.docs)) {
+      for (const entry of index.docs) {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+        const doc = entry as Record<string, unknown>;
+        for (const key of ['author', 'updatedBy']) {
+          const clean = removeOwnSessionId(doc[key]);
+          if (clean.changed) {
+            doc[key] = clean.value;
+            changed = true;
+          }
+        }
+        changed = redactPersistedTextRecord(doc) || changed;
+        if (typeof doc.id === 'string' && DOC_ID_RE.test(doc.id)) {
+          const content = await readDocContent(roomId, doc as unknown as Doc);
+          const redacted = redactSessionIdText(content);
+          if (redacted !== content) {
+            await writeDocContent(roomId, doc as unknown as Doc, redacted);
+            changed = true;
+          }
+          const bytes = Buffer.byteLength(redacted, 'utf8');
+          if (doc.bytes !== bytes) { doc.bytes = bytes; changed = true; }
+        }
+      }
+    }
+    if (changed) {
+      await atomicWriteJson(target, parsed);
+      counts.documents += 1;
+    }
+  }
+
+  await migrateFiles(
+    TICKETS_DIR,
+    /^r_[a-z0-9_]+\.json$/,
+    (parsed, filename) => {
+      let changed = false;
+      const tickets = parsed.tickets;
+      if (!Array.isArray(tickets)) return false;
+      const roomId = filename.slice(0, -'.json'.length);
+      const members = roomMembers.get(roomId);
+      for (const entry of tickets) {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+        const ticket = entry as Record<string, unknown>;
+        for (const key of ['assignee', 'createdBy']) {
+          const actor = ticket[key];
+          const sessionId = actor && typeof actor === 'object' && !Array.isArray(actor)
+            && typeof (actor as Record<string, unknown>).sessionId === 'string'
+            ? (actor as Record<string, unknown>).sessionId as string
+            : null;
+          const clean = removeOwnSessionId(actor);
+          if (clean.changed) {
+            const currentHandle = sessionId ? members?.get(sessionId) : undefined;
+            ticket[key] = currentHandle && clean.value && typeof clean.value === 'object'
+              ? { ...(clean.value as Record<string, unknown>), handle: currentHandle }
+              : clean.value;
+            changed = true;
+          }
+        }
+        if (Array.isArray(ticket.events)) {
+          for (const eventEntry of ticket.events) {
+            if (!eventEntry || typeof eventEntry !== 'object' || Array.isArray(eventEntry)) continue;
+            const event = eventEntry as Record<string, unknown>;
+            const actor = event.by;
+            const sessionId = actor && typeof actor === 'object' && !Array.isArray(actor)
+              && typeof (actor as Record<string, unknown>).sessionId === 'string'
+              ? (actor as Record<string, unknown>).sessionId as string
+              : null;
+            const clean = removeOwnSessionId(actor);
+            if (clean.changed) {
+              const currentHandle = sessionId ? members?.get(sessionId) : undefined;
+              event.by = currentHandle && clean.value && typeof clean.value === 'object'
+                ? { ...(clean.value as Record<string, unknown>), handle: currentHandle }
+                : clean.value;
+              changed = true;
+            }
+          }
+        }
+      }
+      return redactPersistedTextRecord(parsed) || changed;
+    },
+    'tickets',
+  );
+
+  await migrateFiles(
+    APPROVALS_DIR,
+    /^r_[a-z0-9_]+\.json$/,
+    (parsed) => {
+      let changed = false;
+      const approvals = parsed.approvals;
+      if (!Array.isArray(approvals)) return false;
+      for (const entry of approvals) {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+        const approval = entry as Record<string, unknown>;
+        // Keep requestedBy.sessionId intact, including departed members: the
+        // approval authorization and routing behavior owns this internal value.
+        // Assignee session ids are not used operationally; assignments resolve
+        // from the current roster by handle. Remove only if present.
+        const clean = removeOwnSessionId(approval.assignee);
+        if (clean.changed) {
+          approval.assignee = clean.value;
+          changed = true;
+        }
+        // inquiry.decision.value is free text; approval decision values are
+        // the approve/deny enum and inquiry-group uses a generated summary.
+        if (approval.kind === 'inquiry' && approval.decision && typeof approval.decision === 'object'
+          && !Array.isArray(approval.decision)) {
+          const decision = approval.decision as Record<string, unknown>;
+          if (typeof decision.value === 'string') {
+            const redacted = redactSessionIdText(decision.value);
+            changed = redacted !== decision.value || changed;
+            decision.value = redacted;
+          }
+        }
+      }
+      return redactPersistedTextRecord(parsed) || changed;
+    },
+    'approvals',
+  );
+  return counts;
+}
+
+async function migrateLegacySessionIdMetadata(): Promise<void> {
+  const messageFiles = await migrateMessageAuthorSessionIds();
+  await acquireLock();
+  let actors: Awaited<ReturnType<typeof migrateLegacyActorMetadata>>;
+  try {
+    actors = await migrateLegacyActorMetadata();
+  } finally {
+    await releaseLock();
+  }
+  const changed = messageFiles + actors.documents + actors.tickets + actors.approvals;
+  if (changed) {
+    console.log(`Agent Rooms: migrated legacy session id metadata in ${changed} persisted files (messages ${messageFiles}, docs ${actors.documents}, tickets ${actors.tickets}, approvals ${actors.approvals}).`);
+  }
+}
+
 async function appendMessage(roomId: string, message: Message): Promise<void> {
-  await ensureDirs();
-  await fs.appendFile(roomFile(roomId), `${JSON.stringify(message)}\n`, 'utf8');
+  await withMessageFileLock(roomId, async () => {
+    await ensureDirs();
+    const safe = stripMessageAuthorSessionId(message).message as Message;
+    assertNoSessionIdText(safe.text, 'Message text');
+    redactPersistedTextRecord(safe as unknown as Record<string, unknown>);
+    await fs.appendFile(roomFile(roomId), `${JSON.stringify(safe)}\n`, 'utf8');
+  });
 }
 
 async function readMessages(roomId: string): Promise<Message[]> {
@@ -1057,7 +1485,10 @@ async function readMessages(roomId: string): Promise<Message[]> {
     for (const line of raw.split('\n')) {
       if (!line.trim()) continue;
       try {
-        const message = JSON.parse(line) as Message;
+        const parsed = JSON.parse(line) as unknown;
+        const { message: sanitized } = stripMessageAuthorSessionId(parsed);
+        if (sanitized && typeof sanitized === 'object') redactPersistedTextRecord(sanitized as Record<string, unknown>);
+        const message = sanitized as Message;
         if (message && message.v === VERSION && typeof message.id === 'string') messages.push(message);
       } catch {
         // A half-written line stays skipped; the next append completes normally.
@@ -1083,7 +1514,7 @@ function messageFor(
     id: newId('m'),
     roomId: room.id,
     ts: Date.now(),
-    author,
+    author: { kind: author.kind, handle: author.handle },
     text,
     mentions,
     ...(silent ? { silent: true } : {}),
@@ -1145,7 +1576,7 @@ function visibleMessages(room: Room, member: Member, messages: Message[]): numbe
     // though it wakes nobody. Other system events stay out of the unread count.
     (message.author.kind !== 'system' || message.notice === true)
     && message.ts > (member.lastReadAt ?? 0)
-    && message.author.sessionId !== member.sessionId
+    && !(message.author.kind === 'agent' && message.author.handle === member.handle)
   )).length;
 }
 
@@ -1303,6 +1734,7 @@ async function loadWakeState(): Promise<void> {
         ? { quota: parsed.quota as QuotaSnapshot }
         : {}),
     };
+    if (WAKE_AGENT_MODE === 'off') await clearLegacyAgentPending();
     // Drop entries that already slid out of the window before anything reads
     // the ledger. A later view or flush writes the pruned state back to disk.
     pruneHostPromptEvents(Date.now());
@@ -1310,6 +1742,47 @@ async function loadWakeState(): Promise<void> {
     if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
       console.warn('Agent Rooms: could not read wake state:', error);
     }
+  }
+}
+
+function ticketMember(room: Room, actor: { handle?: string; sessionId?: string | null } | null | undefined): Member | null {
+  if (!actor) return null;
+  return room.members.find((member) => (
+    (actor.handle && member.handle === actor.handle)
+    || (actor.sessionId && member.sessionId === actor.sessionId)
+  )) ?? null;
+}
+
+// 0.3.x queued agent-authored room messages for extension delivery. In the
+// default 0.4.0 mode, remove only those wake refs on load; the room messages
+// themselves and all user-authored pending refs remain intact. Unknown refs
+// are retained conservatively because their origin cannot be established.
+async function clearLegacyAgentPending(): Promise<void> {
+  const pending = wakeState.pending;
+  if (!pending) return;
+  const messagesByRoom = new Map<string, Map<string, Message>>();
+  const roomIds = new Set(Object.values(pending).flatMap((refs) => (
+    Array.isArray(refs) ? refs.map((ref) => ref.roomId).filter((id): id is string => typeof id === 'string') : []
+  )));
+  for (const roomId of roomIds) {
+    const messages = await readMessages(roomId);
+    messagesByRoom.set(roomId, new Map(messages.map((message) => [message.id, message])));
+  }
+  let removed = 0;
+  for (const [sessionId, refs] of Object.entries(pending)) {
+    if (!Array.isArray(refs)) continue;
+    const kept = refs.filter((ref) => {
+      const author = messagesByRoom.get(ref.roomId)?.get(ref.id)?.author;
+      if (author?.kind !== 'agent') return true;
+      removed += 1;
+      return false;
+    });
+    if (kept.length) pending[sessionId] = kept;
+    else delete pending[sessionId];
+  }
+  if (removed) {
+    console.warn(`Agent Rooms: wake.agentMode=off cleared ${removed} legacy agent pending wake ref(s); user and unknown refs were preserved.`);
+    await flushWakeState();
   }
 }
 
@@ -2010,6 +2483,7 @@ function roomHasPending(roomId: string): boolean {
 // path; the persisted copy lives in wake-state.json as `quota`.
 
 const QUOTA_GUIDANCE_TEXT = '紧急事项可改为直接私聊对方负责人，非紧急等待自动重试；房间保留工单/文档记录。';
+const QUOTA_OFF_GUIDANCE_TEXT = '宿主额度留给用户，agent 协作请走私聊；如用户额度紧张可稍候重试。';
 
 function makeQuotaPool(used: number, limit: number): QuotaPool {
   const safeUsed = Math.max(0, Math.floor(Number(used) || 0));
@@ -2129,11 +2603,15 @@ function quotaSnapshotFor(options: {
   const poolWarn = [pools.agent, pools.human, pools.force]
     .some((pool) => pool.limit > 0 && pool.used * 100 >= warnPercent * pool.limit);
   const hostWarn = host.limit > 0 && host.used * 100 >= warnPercent * host.limit;
-  const roomFull = roomEntries.some((entry) => entry.level === 'full');
-  const roomWarn = roomEntries.some((entry) => entry.level === 'warn' || entry.level === 'host-limit');
+  const roomFull = WAKE_AGENT_MODE === 'legacy' && roomEntries.some((entry) => entry.level === 'full');
+  const roomWarn = roomEntries.some((entry) => entry.level === 'host-limit')
+    || (WAKE_AGENT_MODE === 'legacy' && roomEntries.some((entry) => entry.level === 'warn'));
+  const userPoolFull = pools.human.full || pools.force.full;
 
   let overallLevel: 'ok' | 'warn' | 'full' | 'host-limit' = 'ok';
   if (host.limited || queuedHostLimited) overallLevel = 'host-limit';
+  else if (host.used >= host.limit) overallLevel = 'full';
+  else if (WAKE_AGENT_MODE === 'off' && userPoolFull) overallLevel = 'warn';
   else if (poolFull || roomFull) overallLevel = 'full';
   else if (poolWarn || hostWarn || roomWarn || queuedMentions > 0) overallLevel = 'warn';
 
@@ -2141,7 +2619,9 @@ function quotaSnapshotFor(options: {
   if (overallLevel === 'host-limit' || overallLevel === 'full') guidanceLevel = 'limited';
   else if (overallLevel === 'warn' || queuedMentions > 0) guidanceLevel = 'near-limit';
   else guidanceLevel = 'normal';
-  const guidanceText = guidanceLevel === 'normal' ? null : QUOTA_GUIDANCE_TEXT;
+  const guidanceText = guidanceLevel === 'normal'
+    ? null
+    : WAKE_AGENT_MODE === 'off' ? QUOTA_OFF_GUIDANCE_TEXT : QUOTA_GUIDANCE_TEXT;
 
   return {
     asOf: now,
@@ -2180,7 +2660,9 @@ function quotaPromptTail(snapshot: QuotaSnapshot, roomId: string | undefined): s
     ? snapshot.rooms[roomId].agent
     : makeQuotaPool(roomId ? roomAgentUsed(roomId) : 0, WAKE_ROOM_LIMIT);
   const lines = [
-    `唤醒额度：宿主 ${host.used}/${host.limit}${hostSuffix} · agent ${snapshot.pools.agent.used}/${snapshot.pools.agent.limit} · human ${snapshot.pools.human.used}/${snapshot.pools.human.limit} · force ${snapshot.pools.force.used}/${snapshot.pools.force.limit} · 本房 ${roomPool.used}/${roomPool.limit}；排队 ${snapshot.queued.mentions}。`,
+    WAKE_AGENT_MODE === 'off'
+      ? `用户唤醒额度（宿主专用）：${host.used}/${host.limit}（剩 ${Math.max(0, host.limit - host.used)}） · 用户提及 ${snapshot.pools.human.used}/${snapshot.pools.human.limit} · 审批/优先 ${snapshot.pools.force.used}/${snapshot.pools.force.limit} · 排队 ${snapshot.queued.mentions}。宿主额度留给用户，agent 协作请走私聊。`
+      : `唤醒额度：宿主 ${host.used}/${host.limit}${hostSuffix} · agent ${snapshot.pools.agent.used}/${snapshot.pools.agent.limit} · human ${snapshot.pools.human.used}/${snapshot.pools.human.limit} · force ${snapshot.pools.force.used}/${snapshot.pools.force.limit} · 本房 ${roomPool.used}/${roomPool.limit}；排队 ${snapshot.queued.mentions}。`,
   ];
   if (snapshot.guidance.text) lines.push(snapshot.guidance.text);
   return lines;
@@ -2297,11 +2779,13 @@ async function evaluateQuotaNotices(now = Date.now(), existingStore?: Store): Pr
 
     // Host sliding-window scope.
     const host = snapshot.hostPrompt;
-    const hostFull = host.used >= host.limit || host.limited;
-    const hostWarn = !hostFull && quotaWarnReached(host.used, host.limit, warnPercent);
+    const hostFull = host.used >= host.limit;
+    const hostWarn = !hostFull && (host.limited || quotaWarnReached(host.used, host.limit, warnPercent));
     const hostRecoveredNow = !host.limited && quotaRecoveredReached(host.used, host.limit, warnPercent);
     const hostPercent = host.limit > 0 ? Math.min(100, Math.round((host.used / host.limit) * 100)) : 0;
-    const hostLabel = `宿主 ${host.used}/${host.limit}${host.limited && host.used < host.limit ? '（限流）' : `（${hostPercent}%）`}`;
+    const hostLabel = WAKE_AGENT_MODE === 'off'
+      ? `用户唤醒额度（宿主 ${host.limit}/h） ${host.used}/${host.limit}${host.limited && host.used < host.limit ? '（限流）' : `（${hostPercent}%）`}；宿主额度留给用户，agent 协作请走私聊`
+      : `宿主 ${host.used}/${host.limit}${host.limited && host.used < host.limit ? '（限流）' : `（${hostPercent}%）`}`;
     const hostEvents = ensureHostPromptLedger().events;
     const hostWarnWhen = hostEvents.length ? hostEvents[0].at + hostPromptWindow() : view.resetAt;
     const hostRetryWhen = host.nextAt ?? host.resetAt ?? view.resetAt;
@@ -2374,6 +2858,7 @@ async function evaluateQuotaNotices(now = Date.now(), existingStore?: Store): Pr
 
     // Global agent/human/force pools (total is display only).
     for (const pool of ['agent', 'human', 'force'] as const) {
+      if (WAKE_AGENT_MODE === 'off' && pool === 'agent') continue;
       const scope = snapshot.pools[pool];
       if (scope.limit <= 0) continue;
       const base = `pool|${pool}`;
@@ -2382,7 +2867,9 @@ async function evaluateQuotaNotices(now = Date.now(), existingStore?: Store): Pr
       const full = scope.full;
       const warn = !full && quotaWarnReached(scope.used, scope.limit, warnPercent);
       const recoveredNow = quotaRecoveredReached(scope.used, scope.limit, warnPercent);
-      const label = `全局 ${pool} ${scope.used}/${scope.limit}`;
+      const label = WAKE_AGENT_MODE === 'off'
+        ? `${pool === 'human' ? '用户提及' : '审批/优先'} ${scope.used}/${scope.limit}；宿主额度留给用户，agent 协作请走私聊`
+        : `全局 ${pool} ${scope.used}/${scope.limit}`;
       const recoveryName = `全局 ${pool}`;
       const previousActive = Object.entries(states).filter(([entryKey, entry]) => (
         entryKey.startsWith(`${base}|`) && entryKey !== key && quotaScopeActive(entry)
@@ -2471,9 +2958,10 @@ async function evaluateQuotaNotices(now = Date.now(), existingStore?: Store): Pr
       }
     }
 
-    // Per-room agent pools (own room only, roomLimit=0 skipped).
+    // Per-room agent pools (own room only; in off mode there is no agent pool).
     for (const room of rooms) {
       const roomScope = snapshot.rooms?.[room.id]?.agent;
+      if (WAKE_AGENT_MODE === 'off') continue;
       if (!roomScope || roomScope.limit <= 0) continue;
       const base = `room|${room.id}|agent`;
       const episode = String(view.windowStart);
@@ -2589,14 +3077,18 @@ async function evaluateQuotaNotices(now = Date.now(), existingStore?: Store): Pr
       if (warnPlans.length) {
         const when = formatNoticeClock(Math.min(...warnPlans.map((plan) => plan.when)));
         const scopes = warnPlans.map((plan) => plan.label).join('；');
-        const text = `[额度预警] 唤醒额度接近上限：${scopes}；最早 ${when} 开始释放。紧急事项可改为直接私聊对方负责人，非紧急等待自动重试；请在房间保留工单/文档记录。`;
+        const text = WAKE_AGENT_MODE === 'off'
+          ? `[额度预警] 用户唤醒额度接近上限：${scopes}；最早 ${when} 开始释放。宿主额度留给用户，agent 协作请走私聊。`
+          : `[额度预警] 唤醒额度接近上限：${scopes}；最早 ${when} 开始释放。紧急事项可改为直接私聊对方负责人，非紧急等待自动重试；请在房间保留工单/文档记录。`;
         await queueQuotaNotice(room, text);
         for (const plan of warnPlans) delivered.add(plan);
       }
       if (fullPlans.length) {
         const when = formatNoticeClock(Math.min(...fullPlans.map((plan) => plan.when)));
         const scopes = fullPlans.map((plan) => plan.label).join('；');
-        const text = `[额度预警] 唤醒额度已满：${scopes}；最早 ${when} 自动重试。${queuedHere ? '这不是已送达。' : ''}紧急事项可改为直接私聊对方负责人，非紧急等待自动重试；请在房间保留工单/文档记录。`;
+        const text = WAKE_AGENT_MODE === 'off'
+          ? `[额度预警] 用户唤醒额度已满：${scopes}；最早 ${when} 自动重试。${queuedHere ? '这不是已送达。' : ''}宿主额度留给用户，agent 协作请走私聊。`
+          : `[额度预警] 唤醒额度已满：${scopes}；最早 ${when} 自动重试。${queuedHere ? '这不是已送达。' : ''}紧急事项可改为直接私聊对方负责人，非紧急等待自动重试；请在房间保留工单/文档记录。`;
         await queueQuotaNotice(room, text);
         for (const plan of fullPlans) delivered.add(plan);
       }
@@ -2605,7 +3097,9 @@ async function evaluateQuotaNotices(now = Date.now(), existingStore?: Store): Pr
         const counts = recoveryPlans.length === 1
           ? `${recoveryPlans[0].used}/${recoveryPlans[0].limit}`
           : recoveryPlans.map((plan) => `${plan.recoveryName} ${plan.used}/${plan.limit}`).join('、');
-        const text = `[额度恢复] ${names} 已回落到预警线以下（当前 ${counts}）。${queuedHere ? '排队中的提及将按计划自动重试；这不是已送达。' : ''}`;
+        const text = WAKE_AGENT_MODE === 'off'
+          ? `[额度恢复] 用户唤醒额度（${names}）已回落到预警线以下（当前 ${counts}）。${queuedHere ? '排队中的提及将按计划自动重试；这不是已送达。' : ''}宿主额度留给用户，agent 协作请走私聊。`
+          : `[额度恢复] ${names} 已回落到预警线以下（当前 ${counts}）。${queuedHere ? '排队中的提及将按计划自动重试；这不是已送达。' : ''}`;
         await queueQuotaNotice(room, text);
         for (const plan of recoveryPlans) delivered.add(plan);
       }
@@ -2679,7 +3173,9 @@ function noticeText(input: {
   const when = formatNoticeClock(input.retryAt ?? budgetView().resetAt);
   if (input.reason === 'host-limit') {
     const used = hostPromptUsed();
-    return `[唤醒额度排队] ${who} 有 ${input.queued} 条提及排队：唤醒额度已满（OpenChamber 每小时共享上限 ${hostLimit} 次，当前 ${used}/${hostLimit}），最早 ${when} 自动重试。这不是已送达；紧急事项可改为直接私聊对方负责人并在房间工单/文档留痕，非紧急等待自动重试。`;
+    return WAKE_AGENT_MODE === 'off'
+      ? `[用户唤醒额度排队] ${who} 有 ${input.queued} 条提及排队：宿主 ${used}/${hostLimit} 已满，最早 ${when} 自动重试。这不是已送达；宿主额度留给用户，agent 协作请走私聊。`
+      : `[唤醒额度排队] ${who} 有 ${input.queued} 条提及排队：唤醒额度已满（OpenChamber 每小时共享上限 ${hostLimit} 次，当前 ${used}/${hostLimit}），最早 ${when} 自动重试。这不是已送达；紧急事项可改为直接私聊对方负责人并在房间工单/文档留痕，非紧急等待自动重试。`;
   }
   if (input.reason === 'room-budget') {
     const used = roomAgentUsed(input.room.id);
@@ -2848,15 +3344,17 @@ async function announceSystemWake(room: Room, event: SystemWakeEvent): Promise<s
 }
 
 function resolveTargets(room: Room, message: Message): Member[] {
-  const authorId = message.author.kind === 'agent' ? message.author.sessionId : undefined;
+  const author = message.author.kind === 'agent'
+    ? room.members.find((member) => member.handle === message.author.handle)
+    : null;
   const mentioned = new Set(message.mentions.map(normalize));
   if (message.author.kind === 'system' && !mentioned.size) return [];
   if (mentioned.has('everyone') || (room.notify === 'all' && message.author.kind !== 'system')) {
-    return room.members.filter((member) => member.sessionId !== authorId);
+    return room.members.filter((member) => member.sessionId !== author?.sessionId);
   }
   if (!mentioned.size) return [];
   return room.members.filter((member) => (
-    mentioned.has(member.handle) && member.sessionId !== authorId
+    mentioned.has(member.handle) && member.sessionId !== author?.sessionId
   ));
 }
 
@@ -2879,11 +3377,12 @@ type SystemWakeEnqueue = {
 function enqueueSystemWake(room: Room, message: Message, member?: Member | null): SystemWakeEnqueue | null {
   const event = message.systemWake;
   if (!event) return null;
+  if (WAKE_AGENT_MODE === 'off' && message.author.kind === 'agent') return null;
   const target = member ?? (() => {
     const handle = normalize(event.target).replace(/^@/, '');
     return room.members.find((entry) => entry.handle === handle) ?? null;
   })();
-  if (!target || target.sessionId === message.author.sessionId) return null;
+  if (!target || (message.author.kind === 'agent' && target.handle === message.author.handle)) return null;
   pruneWakeEvents();
   if (!wakeState.events) wakeState.events = {};
   const view = budgetView();
@@ -2932,6 +3431,7 @@ function scheduleWake(room: Room, message: Message): void {
     enqueueSystemWake(room, message);
     return;
   }
+  if (message.author.kind === 'agent' && WAKE_AGENT_MODE === 'off') return;
   if (message.silent) return;
   const allTargets = resolveTargets(room, message);
   const targets = allTargets.slice(0, MAX_WAKE_TARGETS);
@@ -2998,6 +3498,9 @@ function composeWake(
       lines.push(`[${time}] ${who}: ${text}`);
     }
     lines.push(`Read the room with room_read { "room": ${JSON.stringify(group.room.id)} } and reply with room_post. Check assigned tickets with room_ticket_list; put long reports, specs and notes in room_doc_write, not in chat.`);
+    if (WAKE_AGENT_MODE === 'off') {
+      lines.push('Host wake quota is reserved for the user; agent collaboration should use session.send only when action is needed. Keep discussion and decisions in the room, and never copy session ids into room messages, tickets, docs, Panel or Hub.');
+    }
   }
   lines.push('');
   lines.push('Answer in the room, not in this chat; this is only the notification.');
@@ -3975,9 +4478,9 @@ async function scan(): Promise<void> {
 // ---------------------------------------------------------------------------
 // HTTP
 
-const json = (res: http.ServerResponse, status: number, body: JsonValue): void => {
+const json = (res: http.ServerResponse, status: number, body: JsonValue, localAddressing = false): void => {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
-  res.end(JSON.stringify(body));
+  res.end(JSON.stringify(localAddressing ? redactLocalStatePayload(body) : redactApiPayload(body)));
 };
 
 const MAX_BODY_CHARS = 1_000_000;
@@ -4038,7 +4541,7 @@ function roomView(room: Room, last: Message | null, messageCount: number) {
       ? {
         id: last.id,
         ts: last.ts,
-        author: last.author,
+        author: { kind: last.author.kind, handle: last.author.handle },
         text: last.text,
         mentions: last.mentions,
         ...(last.notice === true ? { notice: true } : {}),
@@ -4233,7 +4736,7 @@ const PANEL_AUTHOR: DocAuthor = { kind: 'user', handle: 'you' };
 const USER_ASSIGNEE_HANDLE = 'you';
 
 function isUserAssignee(assignee: TicketAssignee | null | undefined): boolean {
-  return Boolean(assignee) && !assignee?.sessionId;
+  return Boolean(assignee) && assignee?.handle === USER_ASSIGNEE_HANDLE;
 }
 
 function ticketAssigneeLabel(assignee: TicketAssignee | null | undefined): string {
@@ -4243,7 +4746,7 @@ function ticketAssigneeLabel(assignee: TicketAssignee | null | undefined): strin
 
 function sameTicketAssignee(a: TicketAssignee | null, b: TicketAssignee | null): boolean {
   if (!a || !b) return a === b;
-  return a.sessionId === b.sessionId && a.handle === b.handle;
+  return a.handle === b.handle;
 }
 
 const TICKET_STATUS_LABEL: Record<TicketStatus, string> = {
@@ -4303,7 +4806,19 @@ async function writeTicketStore(roomId: string, store: TicketStore): Promise<voi
   await fs.mkdir(TICKETS_DIR, { recursive: true });
   const target = ticketFile(roomId);
   const tmp = `${target}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(store, null, 2), 'utf8');
+  const safeStore: TicketStore = {
+    ...store,
+    tickets: store.tickets.map((ticket) => ({
+      ...ticket,
+      assignee: ticket.assignee ? { handle: ticket.assignee.handle } : null,
+      createdBy: { kind: ticket.createdBy.kind, handle: ticket.createdBy.handle },
+      events: ticket.events.map((event) => ({
+        ...event,
+        by: { kind: event.by.kind, handle: event.by.handle },
+      })),
+    })),
+  };
+  await fs.writeFile(tmp, JSON.stringify(safeStore, null, 2), 'utf8');
   await fs.rename(tmp, target);
 }
 
@@ -4321,6 +4836,7 @@ function findTicket(store: TicketStore, ref: string): Ticket | null {
 
 function cleanTicketTitle(value: unknown): string {
   const title = String(value ?? '').trim().replace(/\s+/g, ' ');
+  assertNoSessionIdText(title, 'Ticket title');
   if (!title) throw new HttpError(400, 'Ticket title is required.');
   if (title.length > MAX_TICKET_TITLE) {
     throw new HttpError(400, `Ticket title is longer than ${MAX_TICKET_TITLE} characters.`);
@@ -4330,6 +4846,7 @@ function cleanTicketTitle(value: unknown): string {
 
 function cleanTicketDescription(value: unknown): string {
   const description = String(value ?? '');
+  assertNoSessionIdText(description, 'Ticket description');
   if (description.length > MAX_TICKET_DESCRIPTION) {
     throw new HttpError(400, `Ticket description is longer than ${MAX_TICKET_DESCRIPTION} characters.`);
   }
@@ -4338,6 +4855,7 @@ function cleanTicketDescription(value: unknown): string {
 
 function cleanTicketComment(value: unknown): string {
   const comment = String(value ?? '').trim();
+  assertNoSessionIdText(comment, 'Ticket comment');
   if (!comment) throw new HttpError(400, 'The note is empty.');
   if (comment.length > MAX_TICKET_COMMENT) {
     throw new HttpError(400, `A note is limited to ${MAX_TICKET_COMMENT} characters.`);
@@ -4390,22 +4908,23 @@ function resolveTicketAssignee(
   if (!raw || /^(none|unassigned)$/i.test(raw)) return null;
   const alias = raw.replace(/^@/, '').toLowerCase();
   if (alias === 'user' || alias === 'you' || alias === 'human') {
-    return { sessionId: null, handle: USER_ASSIGNEE_HANDLE };
+    return { handle: USER_ASSIGNEE_HANDLE };
   }
   if (alias === 'me') {
     const self = actor.sessionId ? memberOf(room, actor.sessionId) : null;
-    if (self) return { sessionId: self.sessionId, handle: self.handle };
-    if (actor.kind === 'user') return { sessionId: null, handle: USER_ASSIGNEE_HANDLE };
+    if (self) return { handle: self.handle };
+    if (actor.kind === 'user') return { handle: USER_ASSIGNEE_HANDLE };
     throw new HttpError(400, 'There is no agent session to assign this ticket to.');
   }
   const member = findMemberRef(room, raw);
   if (!member) {
     throw new HttpError(400, `Assignee must be a room member, "user" for the human, or "me": @${room.members.map((entry) => entry.handle).join(', @') || 'no members'}.`);
   }
-  return { sessionId: member.sessionId, handle: member.handle };
+  return { handle: member.handle };
 }
 
 function ticketSummary(ticket: Ticket) {
+  const publicActor = (actor: DocAuthor) => ({ kind: actor.kind, handle: actor.handle });
   return {
     id: ticket.id,
     roomId: ticket.roomId,
@@ -4413,13 +4932,15 @@ function ticketSummary(ticket: Ticket) {
     title: ticket.title,
     status: ticket.status,
     priority: ticket.priority,
-    assignee: ticket.assignee,
-    createdBy: ticket.createdBy,
+    assignee: ticket.assignee ? { handle: ticket.assignee.handle } : null,
+    createdBy: publicActor(ticket.createdBy),
     createdAt: ticket.createdAt,
     updatedAt: ticket.updatedAt,
     version: ticket.version,
     eventCount: ticket.events.length,
-    lastEvent: ticket.events[ticket.events.length - 1] ?? null,
+    lastEvent: ticket.events.length
+      ? { ...ticket.events[ticket.events.length - 1]!, by: publicActor(ticket.events[ticket.events.length - 1]!.by) }
+      : null,
   };
 }
 
@@ -4427,7 +4948,10 @@ function ticketDetail(ticket: Ticket) {
   return {
     ...ticketSummary(ticket),
     description: ticket.description,
-    events: ticket.events,
+    events: ticket.events.map((event) => ({
+      ...event,
+      by: { kind: event.by.kind, handle: event.by.handle },
+    })),
   };
 }
 
@@ -4435,6 +4959,7 @@ async function appendTicketSignal(
   room: Room,
   text: string,
   systemWake?: SystemWakeEvent,
+  silent = false,
 ): Promise<Message> {
   const message = messageFor(
     room,
@@ -4448,6 +4973,7 @@ async function appendTicketSignal(
     message.systemWake = systemWake;
     message.wake = 'now';
   }
+  if (silent) message.silent = true;
   await appendMessage(room.id, message);
   return message;
 }
@@ -4457,6 +4983,7 @@ async function appendTicketAssignment(
   ticket: Ticket,
   assignee: TicketAssignee,
   systemWake?: SystemWakeEvent,
+  silent = false,
 ): Promise<Message> {
   const message = messageFor(
     room,
@@ -4468,6 +4995,7 @@ async function appendTicketAssignment(
     message.systemWake = systemWake;
     message.wake = 'now';
   }
+  if (silent) message.silent = true;
   await appendMessage(room.id, message);
   return message;
 }
@@ -4539,14 +5067,23 @@ async function createTicket(
     ticketStore.next += 1;
     await writeTicketStore(room.id, ticketStore);
     let systemWake: SystemWakeEnqueue | null = null;
-    if (assignee && assignee.sessionId !== actor.sessionId) {
-      const systemEvent: SystemWakeEvent = {
+    const assigneeMember = ticketMember(room, assignee);
+    if (assigneeMember && assigneeMember.sessionId !== actor.sessionId) {
+      const systemEvent: SystemWakeEvent | undefined = WAKE_AGENT_MODE === 'legacy' || actor.kind === 'user'
+        ? {
         id: `ticket:${ticket.id}:v${ticket.version}:assigned`,
         label: 'Ticket 指派',
         target: assignee.handle,
-      };
-      const message = await appendTicketAssignment(room, ticket, assignee, systemEvent);
-      systemWake = enqueueSystemWake(room, message);
+        }
+        : undefined;
+      const message = await appendTicketAssignment(
+        room,
+        ticket,
+        assignee,
+        systemEvent,
+        WAKE_AGENT_MODE === 'off' && actor.kind === 'agent',
+      );
+      if (systemEvent) systemWake = enqueueSystemWake(room, message);
     } else {
       await appendTicketSignal(room, `Ticket #${ticket.num} "${ticket.title}" created (${ticket.id}).`);
     }
@@ -4656,38 +5193,45 @@ async function updateTicket(
     // Edits, priorities and ordinary comments stay silent, exactly as before.
     const queued: { message: Message; event: SystemWakeEvent }[] = [];
     let wroteSpecific = false;
-    if (assignmentChanged && nextAssignee && nextAssignee.sessionId !== actor.sessionId) {
-      // Assigning to the user keeps the visible assignment message without a
-      // wake; assigning to an agent session is a system decision event.
-      const event: SystemWakeEvent | null = nextAssignee.sessionId
+    const nextAssigneeMember = ticketMember(room, nextAssignee);
+    if (assignmentChanged && nextAssignee && (!nextAssigneeMember || nextAssigneeMember.sessionId !== actor.sessionId)) {
+      // Resolve the transient target from the room roster; persisted ticket
+      // data contains only handles, never session ids.
+      const event: SystemWakeEvent | undefined = WAKE_AGENT_MODE === 'legacy' || actor.kind === 'user'
         ? {
-          id: `ticket:${ticket.id}:v${ticket.version}:assigned`,
-          label: 'Ticket 指派',
-          target: nextAssignee.handle,
+        id: `ticket:${ticket.id}:v${ticket.version}:assigned`,
+        label: 'Ticket 指派',
+        target: nextAssignee.handle,
         }
-        : null;
-      const message = await appendTicketAssignment(room, ticket, nextAssignee, event ?? undefined);
+        : undefined;
+      const message = await appendTicketAssignment(
+        room,
+        ticket,
+        nextAssignee,
+        event,
+        WAKE_AGENT_MODE === 'off' && actor.kind === 'agent',
+      );
       if (event) queued.push({ message, event });
       wroteSpecific = true;
     }
     if (statusChangedTo) {
       // blocked → the owner has the next step; done → the creator accepts the
       // result. An operator that is itself the target is never woken.
-      const target = statusChangedTo === 'blocked'
-        ? (ticket.assignee?.sessionId ? memberOf(room, ticket.assignee.sessionId) : null)
-        : (ticket.createdBy.sessionId ? memberOf(room, ticket.createdBy.sessionId) : null);
+      const target = ticketMember(room, statusChangedTo === 'blocked' ? ticket.assignee : ticket.createdBy);
       if (target && target.sessionId !== actor.sessionId) {
         const label = statusChangedTo === 'blocked' ? 'Ticket blocked' : 'Ticket done';
-        const event: SystemWakeEvent = {
+        const event: SystemWakeEvent | undefined = WAKE_AGENT_MODE === 'legacy' || actor.kind === 'user'
+          ? {
           id: `ticket:${ticket.id}:v${ticket.version}:${statusChangedTo}`,
           label,
           target: target.handle,
-        };
+          }
+          : undefined;
         const detail = statusChangedTo === 'blocked'
           ? `Ticket #${ticket.num} "${ticket.title}" is blocked (${ticket.id}); ${ticketAssigneeLabel(ticket.assignee)} owns the next step.`
           : `Ticket #${ticket.num} "${ticket.title}" is done (${ticket.id}); the creator should check the result.`;
-        const message = await appendTicketSignal(room, detail, event);
-        queued.push({ message, event });
+        const message = await appendTicketSignal(room, detail, event, WAKE_AGENT_MODE === 'off' && actor.kind === 'agent');
+        if (event) queued.push({ message, event });
         wroteSpecific = true;
       }
     }
@@ -4794,6 +5338,7 @@ function cleanApprovalKind(value: unknown): ApprovalKind {
 
 function cleanApprovalTitle(value: unknown): string {
   const title = String(value ?? '').trim().replace(/\s+/g, ' ');
+  assertNoSessionIdText(title, 'Approval title');
   if (!title) throw new HttpError(400, 'title is required.');
   if (title.length > MAX_APPROVAL_TITLE) {
     throw new HttpError(400, `title is longer than ${MAX_APPROVAL_TITLE} characters.`);
@@ -4803,6 +5348,7 @@ function cleanApprovalTitle(value: unknown): string {
 
 function cleanApprovalBody(value: unknown): string {
   const body = String(value ?? '');
+  assertNoSessionIdText(body, 'Approval body');
   if (body.length > MAX_APPROVAL_BODY) {
     throw new HttpError(400, `body is longer than ${MAX_APPROVAL_BODY} characters.`);
   }
@@ -4835,6 +5381,8 @@ function cleanApprovalOptions(value: unknown, kind: ApprovalKind): ApprovalOptio
     }
     const optionValue = entry.value.trim();
     const label = entry.label.trim();
+    assertNoSessionIdText(optionValue, 'Approval option value');
+    assertNoSessionIdText(label, 'Approval option label');
     if (!optionValue || optionValue.length > MAX_APPROVAL_OPTION_VALUE) {
       throw new HttpError(400, `An option value must be 1-${MAX_APPROVAL_OPTION_VALUE} characters.`);
     }
@@ -4862,6 +5410,8 @@ function cleanInquiryQuestionOption(value: unknown, ref: string): InquiryQuestio
   }
   const optionValue = raw.value.trim();
   const label = raw.label.trim();
+  assertNoSessionIdText(optionValue, `${ref} option value`);
+  assertNoSessionIdText(label, `${ref} option label`);
   if (!optionValue || optionValue.length > MAX_APPROVAL_OPTION_VALUE) {
     throw new HttpError(400, `${ref}: an option value must be 1-${MAX_APPROVAL_OPTION_VALUE} characters.`);
   }
@@ -4911,6 +5461,7 @@ function cleanInquiryQuestions(value: unknown): InquiryQuestion[] {
       throw questionError(id, 'invalid_prompt', 'prompt is required.');
     }
     const prompt = raw.prompt.trim();
+    assertNoSessionIdText(prompt, `question "${id}" prompt`);
     if (prompt.length > MAX_INQUIRY_QUESTION_PROMPT) {
       throw questionError(id, 'invalid_prompt', `prompt is longer than ${MAX_INQUIRY_QUESTION_PROMPT} characters.`);
     }
@@ -4957,6 +5508,9 @@ function canonicalInquiryAnswers(questions: InquiryQuestion[], value: unknown): 
 }
 
 function cleanInquiryAnswers(approval: Approval, value: unknown): InquiryAnswer[] {
+  if (Array.isArray(value)) {
+    for (const answer of value) assertNoSessionIdText(answer?.value, 'Inquiry answer');
+  }
   const questions = approval.questions ?? [];
   const errors: InquiryFieldError[] = collectInquiryAnswerErrors(questions, value);
   if (errors.length) {
@@ -4997,6 +5551,7 @@ function cleanApprovalMessage(value: unknown): string | undefined {
   if (value === undefined || value === null) return undefined;
   if (typeof value !== 'string') throw new HttpError(400, 'message must be a string.');
   const message = value.trim();
+  assertNoSessionIdText(message, 'Approval message');
   if (!message) return undefined;
   if (message.length > MAX_APPROVAL_MESSAGE) {
     throw new HttpError(400, `message is longer than ${MAX_APPROVAL_MESSAGE} characters.`);
@@ -5039,8 +5594,8 @@ function approvalSummary(approval: Approval) {
     options: approval.options,
     ...(approval.kind === INQUIRY_GROUP_KIND ? { questions: approval.questions ?? [] } : {}),
     ...(approval.answers ? { answers: approval.answers } : {}),
-    requestedBy: approval.requestedBy,
-    assignee: approval.assignee,
+    requestedBy: { handle: approval.requestedBy.handle },
+    assignee: { handle: approval.assignee.handle },
     ...(approval.decision ? { decision: approval.decision } : {}),
     expiresAt: approval.expiresAt,
     version: approval.version,
@@ -5189,6 +5744,7 @@ function cleanDecisionValue(approval: Approval, value: unknown): string {
     throw new HttpError(400, 'value is required.');
   }
   const raw = value.trim();
+  assertNoSessionIdText(raw, 'Approval answer');
   if (approval.kind === 'approval') {
     if (raw !== 'approve' && raw !== 'deny') {
       throw new HttpError(400, 'value must be "approve" or "deny" for an approval.');
@@ -5528,6 +6084,7 @@ async function expireApprovals(): Promise<number> {
 
 async function createRoom(name: string) {
   const clean = name.trim();
+  assertNoSessionIdText(clean, 'Room name');
   if (!clean || clean.length > 60) throw new HttpError(400, 'Room name must be 1-60 characters.');
   return withStore(async (store) => {
     const existing = findRoom(store, clean);
@@ -5576,6 +6133,7 @@ async function patchRoom(roomId: string, patch: { name?: unknown; notify?: unkno
     }
     if (patch.name !== undefined) {
       const name = String(patch.name).trim();
+      assertNoSessionIdText(name, 'Room name');
       if (!name || name.length > 60) throw new HttpError(400, 'Room name must be 1-60 characters.');
       const other = store.rooms.find((entry) => entry.id !== room.id && normalize(entry.name) === normalize(name));
       if (other) throw new HttpError(409, `A room named "${other.name}" already exists.`);
@@ -5688,6 +6246,7 @@ async function removeMember(roomId: string, input: { sessionId?: unknown }) {
 
 async function postAsUser(roomId: string, input: { text?: unknown; mentions?: unknown; docs?: unknown }, remote?: { id: string; expiresAt: number }) {
   const text = String(input.text ?? '').trim();
+  assertNoSessionIdText(text, 'Message text');
   if (!text) throw new HttpError(400, 'Message text is empty.');
   if (text.length > MAX_TEXT) throw new HttpError(400, `Message text is longer than ${MAX_TEXT} characters.`);
   const result = await withStore(async (store) => {
@@ -5945,6 +6504,15 @@ class HttpError extends Error {
     super(message);
     this.status = status;
     if (details) this.details = details;
+  }
+}
+
+function assertNoSessionIdText(value: unknown, field = 'Text'): void {
+  try {
+    assertSessionText(value, field);
+  } catch (error) {
+    if (error instanceof Error) throw new HttpError(400, error.message);
+    throw error;
   }
 }
 
@@ -6393,7 +6961,14 @@ const server = http.createServer((req, res) => {
   }
   readBody(req)
     .then((body) => route(req.method ?? 'GET', url, body))
-    .then((answer) => json(res, 200, answer))
+    .then((answer) => {
+      const method = req.method ?? 'GET';
+      const localAddressing = (method === 'GET' && url.pathname === '/state')
+        || (method === 'POST' && url.pathname === '/rooms')
+        || (method === 'PATCH' && /^\/rooms\/[^/]+$/.test(url.pathname))
+        || (method === 'POST' && /^\/rooms\/[^/]+\/(join|leave|wake)$/.test(url.pathname));
+      json(res, 200, answer, localAddressing);
+    })
     .catch((error) => {
       const status = error instanceof HttpError ? error.status : 500;
       const message = error instanceof Error ? error.message : String(error);
@@ -6418,6 +6993,7 @@ async function emit(topic: string, data: JsonValue): Promise<void> {
 
 async function main(): Promise<void> {
   await ensureDirs();
+  await migrateLegacySessionIdMetadata();
   await loadWakeState();
   await restorePendingWakes();
   await seedExistingCursors();

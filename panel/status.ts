@@ -396,7 +396,8 @@ export function wakeSkippedRecipientLimitText(totalTargets: number, queued: numb
 // Wake quota badge, detail sheet and direct-chat guidance (#31 / #21)
 
 export const QUOTA_WARN_PERCENT_DEFAULT = 80;
-export const QUOTA_GUIDANCE_TEXT = '唤醒额度不足时：紧急事项可改为直接私聊对方负责人；非紧急等待自动重试；房间保留工单/文档记录。';
+export const QUOTA_GUIDANCE_TEXT = '宿主额度留给用户，agent 协作请走私聊；如用户额度紧张可稍候重试。';
+export const QUOTA_LEGACY_GUIDANCE_TEXT = '唤醒额度不足时：紧急事项可改为直接私聊对方负责人；非紧急等待自动重试；房间保留工单/文档记录。';
 
 export type QuotaViewInput = {
   hostUsed: number;
@@ -448,27 +449,34 @@ export function quotaLevel(input: QuotaViewInput): QuotaLevel {
   const hostLimit = normalizeHostLimit(input.hostLimit);
   const hostPct = percentOf(input.hostUsed, hostLimit);
   const warn = quotaWarnPercent(input.warnPercent);
-  if (
+  const legacy = Number(input.agentLimit) > 0;
+  if (legacy && (
     input.limited === true
     || input.overallLevel === 'host-limit'
     || (hostLimit > 0 && hostPct >= 100)
-  ) {
+  )) return 'host-limit';
+  if (hostLimit > 0 && hostPct >= 100) return 'full';
+  if (input.limited === true || input.overallLevel === 'host-limit') {
     return 'host-limit';
   }
   const scopes: Array<[number, number]> = [
     [input.hostUsed, hostLimit],
-    [input.agentUsed, input.agentLimit],
-    [input.roomUsed, input.roomLimit],
     [input.humanUsed ?? 0, input.humanLimit ?? 0],
     [input.forceUsed ?? 0, input.forceLimit ?? 0],
   ];
-  if (input.overallLevel === 'full' || scopes.some(([used, limit]) => limit > 0 && percentOf(used, limit) >= 100)) {
+  if (legacy) scopes.push([input.agentUsed, input.agentLimit], [input.roomUsed, input.roomLimit]);
+  const userPoolFull = [input.humanUsed ?? 0, input.forceUsed ?? 0].some((used, index) => (
+    percentOf(used, index === 0 ? input.humanLimit ?? 0 : input.forceLimit ?? 0) >= 100
+  ));
+  if ((legacy && input.overallLevel === 'full')
+    || (legacy && scopes.some(([used, limit]) => limit > 0 && percentOf(used, limit) >= 100))) {
     return 'full';
   }
   if (
     input.overallLevel === 'warn'
     || (Number(input.queued) || 0) > 0
     || scopes.some(([used, limit]) => limit > 0 && percentOf(used, limit) >= warn)
+    || (!legacy && userPoolFull)
   ) {
     return 'warn';
   }
@@ -477,20 +485,25 @@ export function quotaLevel(input: QuotaViewInput): QuotaLevel {
 
 export function quotaBadgeText(input: QuotaViewInput): string {
   const hostLimit = normalizeHostLimit(input.hostLimit);
+  if (Number(input.agentLimit) === 0) {
+    const hostUsed = Math.max(0, Number(input.hostUsed) || 0);
+    return `用户唤醒额度 宿主 ${hostUsed}/${hostLimit}（剩 ${Math.max(0, hostLimit - hostUsed)}） · agent 走私聊`;
+  }
   return `唤醒额度 宿主 ${Math.max(0, Number(input.hostUsed) || 0)}/${hostLimit} · agent ${Math.max(0, Number(input.agentUsed) || 0)}/${Math.max(0, Number(input.agentLimit) || 0)} · 本房 ${Math.max(0, Number(input.roomUsed) || 0)}/${Math.max(0, Number(input.roomLimit) || 0)}`;
 }
 
-export function quotaLevelLabel(level: QuotaLevel): string {
+export function quotaLevelLabel(level: QuotaLevel, legacy = false): string {
   switch (level) {
     case 'warn': return '接近上限';
     case 'full': return '已满';
-    case 'host-limit': return '唤醒额度已满（限流）';
+    case 'host-limit': return '宿主限流';
     default: return '';
   }
 }
 
-export function quotaGuidanceFor(level: QuotaLevel, queued: boolean): string {
-  return level !== 'ok' || queued ? QUOTA_GUIDANCE_TEXT : '';
+export function quotaGuidanceFor(level: QuotaLevel, queued: boolean, legacy = false): string {
+  if (level === 'ok' && !queued) return '';
+  return legacy ? QUOTA_LEGACY_GUIDANCE_TEXT : QUOTA_GUIDANCE_TEXT;
 }
 
 export function quotaQueueReasonLabel(reason?: string | null): string {
@@ -530,17 +543,24 @@ export function earliestQuotaRetryAt(quota?: QuotaRetryLike | null): number | nu
   return candidates.length ? Math.min(...candidates) : null;
 }
 
-export function quotaLimitDetailText(whenClock: string, queued: boolean): string {
-  const base = `唤醒额度已满 · 最早 ${whenClock} 自动重试 · 紧急事项可改为直接私聊对方负责人，非紧急等待自动重试`;
+export function quotaLimitDetailText(whenClock: string, queued: boolean, legacy = false): string {
+  const base = legacy
+    ? `唤醒额度已满 · 最早 ${whenClock} 自动重试 · 紧急事项可改为直接私聊对方负责人，非紧急等待自动重试`
+    : `用户唤醒额度已满 · 最早 ${whenClock} 自动重试 · 宿主额度留给用户，agent 协作请走私聊`;
   return queued ? `${base} · 不是已送达` : base;
 }
 
 export function quotaAriaLabel(input: QuotaViewInput): string {
   const level = quotaLevel(input);
-  const status = quotaLevelLabel(level);
+  const status = quotaLevelLabel(level, Number(input.agentLimit) > 0);
   const nextAt = Number(input.hostNextAt);
   const when = Number.isFinite(nextAt) && nextAt > 0 ? `；最早 ${formatClock(nextAt)} 自动重试` : '';
-  return `唤醒额度：宿主 ${Math.max(0, Number(input.hostUsed) || 0)}/${normalizeHostLimit(input.hostLimit)}，agent ${Math.max(0, Number(input.agentUsed) || 0)}/${Math.max(0, Number(input.agentLimit) || 0)}，本房 ${Math.max(0, Number(input.roomUsed) || 0)}/${Math.max(0, Number(input.roomLimit) || 0)}${status ? `；${status}` : ''}${when}。打开详情`;
+  const userOnly = Number(input.agentLimit) === 0;
+  const hostUsed = Math.max(0, Number(input.hostUsed) || 0);
+  const base = userOnly
+    ? `用户唤醒额度：宿主 ${hostUsed}/${normalizeHostLimit(input.hostLimit)}（剩 ${Math.max(0, normalizeHostLimit(input.hostLimit) - hostUsed)}） · agent 走私聊`
+    : `唤醒额度：宿主 ${hostUsed}/${normalizeHostLimit(input.hostLimit)}，agent ${Math.max(0, Number(input.agentUsed) || 0)}/${Math.max(0, Number(input.agentLimit) || 0)}，本房 ${Math.max(0, Number(input.roomUsed) || 0)}/${Math.max(0, Number(input.roomLimit) || 0)}`;
+  return `${base}${status ? `；${status}` : ''}${when}。打开详情`;
 }
 
 export function quotaDetailModel(input: QuotaViewInput): QuotaDetailModel {
@@ -557,6 +577,7 @@ export function quotaDetailModel(input: QuotaViewInput): QuotaDetailModel {
   const humanUsed = Math.max(0, Number(input.humanUsed) || 0);
   const forceLimit = Math.max(0, Number(input.forceLimit) || 0);
   const forceUsed = Math.max(0, Number(input.forceUsed) || 0);
+  const userOnly = agentLimit === 0;
   const hostNextAt = Number(input.hostNextAt);
   const hostResetAt = Number(input.hostResetAt);
   const queuedNextAt = Number(input.queuedNextAt);
@@ -571,10 +592,11 @@ export function quotaDetailModel(input: QuotaViewInput): QuotaDetailModel {
   if (!timeParts.length && queued && Number.isFinite(queuedNextAt) && queuedNextAt > 0) {
     timeParts.push(`最早 ${formatClock(queuedNextAt)} 自动重试`);
   }
-  const limitedNow = level === 'host-limit' || input.limited === true;
+  const limitedNow = input.limited === true || (level === 'host-limit' && hostUsed >= hostLimit);
+  const earlyLimited = level === 'host-limit' && hostUsed < hostLimit;
   const queuePart = queued
     ? [
-      queueReasonLabel(input.queuedReason),
+      quotaQueueReasonLabel(input.queuedReason) || queueReasonLabel(input.queuedReason),
       `${queuedCount} 条提及`,
       Number.isFinite(queuedNextAt) && queuedNextAt > 0 ? `最早 ${formatClock(queuedNextAt)} 自动重试` : '',
       '不是已送达',
@@ -583,24 +605,26 @@ export function quotaDetailModel(input: QuotaViewInput): QuotaDetailModel {
   return {
     level,
     badgeText: quotaBadgeText(input),
-    statusLabel: quotaLevelLabel(level),
-    guidance: quotaGuidanceFor(level, queued),
-    limitLine: limitedNow || level === 'full' ? quotaLimitDetailText(whenClock, queued) : '',
+    statusLabel: quotaLevelLabel(level, !userOnly),
+    guidance: quotaGuidanceFor(level, queued, !userOnly),
+    limitLine: earlyLimited
+      ? `宿主 ${hostUsed}/${hostLimit} 当前限流 · 最早 ${whenClock} 自动重试 · ${userOnly ? '宿主额度留给用户，agent 协作请走私聊' : '紧急事项可改为直接私聊对方负责人，非紧急等待自动重试'}${queued ? ' · 不是已送达' : ''}`
+      : limitedNow || level === 'full' ? quotaLimitDetailText(whenClock, queued, !userOnly) : '',
     queued,
     notDelivered: queued,
     lines: [
       {
-        label: '宿主 prompt 窗口',
+        label: userOnly ? '宿主共享窗口（用户专用）' : '宿主 prompt 窗口',
         value: `${hostUsed}/${hostLimit}${limitedNow ? ' · 已限流' : ` · ${Math.round(percentOf(hostUsed, hostLimit))}%`}`,
       },
-      {
-        label: '全局池',
-        value: `agent ${agentUsed}/${agentLimit} · human ${humanUsed}/${humanLimit} · force ${forceUsed}/${forceLimit}`,
-      },
-      {
-        label: '本房',
-        value: `agent ${roomUsed}/${roomLimit}`,
-      },
+      ...(userOnly ? [
+        { label: '用户提及', value: `${humanUsed}/${humanLimit}` },
+        { label: '审批/优先', value: `${forceUsed}/${forceLimit}` },
+        { label: 'agent 协作', value: '宿主额度留给用户，agent 协作已切离并走私聊（0 占用宿主额度）' },
+      ] : [
+        { label: '全局池', value: `agent ${agentUsed}/${agentLimit} · human ${humanUsed}/${humanLimit} · force ${forceUsed}/${forceLimit}` },
+        { label: '本房', value: `agent ${roomUsed}/${roomLimit}` },
+      ]),
       {
         label: '时间',
         value: timeParts.length ? timeParts.join(' · ') : '窗口正常',
@@ -653,6 +677,30 @@ export function wakeBannerText(input: WakeBannerInput): string {
   }
   if (input.pool) return `${input.pool} 池已满，${input.total} 条提及排队到 ${input.nextClock}。${forced}`;
   return `${input.total} 条提及在唤醒队列，最早 ${input.nextClock} 自动重试。${forced}`;
+}
+
+export type WakePoolSummaryInput = {
+  agent?: { used?: number; limit?: number } | null;
+  human?: { used?: number; limit?: number } | null;
+  force?: { used?: number; limit?: number } | null;
+};
+
+// Summarize the first exhausted pool for a queued wake. A zero-limit pool is
+// not "exhausted": in 0.4.0 off mode the agent pool is 0/0 and must never be
+// shown as an exhausted pool (UI checklist §2.1/§2.5/§8.1). Wake now spends the
+// force pool, so that pool takes precedence.
+export function exhaustedWakePoolSummary(wake?: WakePoolSummaryInput | null): string {
+  const pools = [
+    ['force', wake?.force],
+    ['human', wake?.human],
+    ['agent', wake?.agent],
+  ] as const;
+  for (const [name, pool] of pools) {
+    const used = Math.max(0, Number(pool?.used) || 0);
+    const limit = Math.max(0, Number(pool?.limit) || 0);
+    if (limit > 0 && used >= limit) return `${name} ${used}/${limit}`;
+  }
+  return '';
 }
 
 export function aggregateWakeEntries(

@@ -181,6 +181,41 @@ function createBrowserAuth(adminToken2, origin2) {
   };
 }
 
+// shared/session-id-text.js
+var containsSessionIdText = (value) => /(^|[^A-Za-z0-9_])ses_[A-Za-z0-9]+(?![A-Za-z0-9_])/.test(value);
+var redactSessionIdText = (value) => value.replace(/(^|[^A-Za-z0-9_])ses_[A-Za-z0-9]+(?![A-Za-z0-9_])/g, "$1[SESSION_ID]");
+var SEMANTIC_FIELDS = /* @__PURE__ */ new Set([
+  "id",
+  "roomId",
+  "docId",
+  "ticketId",
+  "approvalId",
+  "eventId",
+  "remoteCommandId",
+  "commandId",
+  "decisionId",
+  "questionId",
+  "lastId"
+]);
+function redactIdentifier(value) {
+  return value.replace(/(^|[^A-Za-z0-9_])ses_([A-Za-z0-9]+)(?![A-Za-z0-9_])/g, "$1private_$2");
+}
+function externalSessionPayload(value, field = "", path3 = "") {
+  if (typeof value === "string") return SEMANTIC_FIELDS.has(field) ? redactIdentifier(value) : redactSessionIdText(value);
+  if (Array.isArray(value)) return value.map((entry) => externalSessionPayload(entry, field, `${path3}[]`));
+  if (!value || typeof value !== "object") return value;
+  const result = {};
+  for (const [key, child] of Object.entries(value)) {
+    if (containsSessionIdText(key)) continue;
+    if (/sessionid/i.test(key)) {
+      if (key === "sessionId" && child === null && /(?:^|\.)(?:approval|approvals\[\])\.assignee$/.test(path3)) result[key] = null;
+      continue;
+    }
+    result[key] = externalSessionPayload(child, key, path3 ? `${path3}.${key}` : key);
+  }
+  return result;
+}
+
 // shared/hub-capability.js
 var HUB_CAPABILITY_INQUIRY_GROUP = "inquiry-group";
 var HUB_CAPABILITIES = [HUB_CAPABILITY_INQUIRY_GROUP];
@@ -844,7 +879,7 @@ function isMessageView(value) {
 }
 
 // hub/main.ts
-var HUB_VERSION = "0.3.12";
+var HUB_VERSION = "0.4.0";
 var port = Number(process.env.HUB_PORT) || 8787;
 var host = process.env.HUB_HOST?.trim() || "127.0.0.1";
 var dataDir = process.env.HUB_DATA_DIR?.trim() || path2.join(process.cwd(), "hub-data");
@@ -2057,7 +2092,7 @@ async function readBody(req) {
   return Buffer.concat(chunks).toString("utf8");
 }
 function json(res, status, value) {
-  const body = JSON.stringify(value);
+  const body = JSON.stringify(externalSessionPayload(value));
   res.writeHead(status, {
     "content-type": "application/json; charset=utf-8",
     "content-length": Buffer.byteLength(body),

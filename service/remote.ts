@@ -17,6 +17,7 @@
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
+import { externalSessionPayload } from '../shared/session-id-text.js';
 import { hubUrl } from '../shared/vpn.ts';
 import { parseHubProxy, proxyRequest, type HubProxy } from './hub-proxy.ts';
 
@@ -409,7 +410,7 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
     let payload: string | undefined;
     if (body !== undefined) {
       headers['content-type'] = 'application/json; charset=utf-8';
-      payload = JSON.stringify(body);
+      payload = JSON.stringify(externalSessionPayload(body));
     }
     const target = `${config.url}${pathname}`;
     const signal = AbortSignal.timeout(timeoutMs);

@@ -15,6 +15,8 @@ import { promises as fs, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { randomBytes } from 'node:crypto';
+import { withMessageFileLock } from '../shared/message-file-lock.js';
+import { assertNoSessionIdText, redactSessionIdText } from '../shared/session-id-text.js';
 import {
   HubCapabilityError,
   inspectHubConfig,
@@ -83,8 +85,12 @@ const MAX_TRANSCRIPT = 20_000;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-const ok = (content) => ({ content });
-const fail = (message) => ({ content: `Agent Rooms: ${message}` });
+const ok = (content, transientSessionIds = []) => {
+  let safe = redactSessionIdText(String(content));
+  for (const entry of transientSessionIds) safe = safe.replaceAll(entry.marker, entry.sessionId);
+  return { content: safe };
+};
+const fail = (message) => ({ content: `Agent Rooms: ${redactSessionIdText(String(message))}` });
 
 const normalize = (value) => String(value ?? '').trim().toLowerCase();
 
@@ -213,6 +219,10 @@ function isLead(room, sessionId) {
   return Boolean(sessionId) && leadSession(room) === sessionId;
 }
 
+function ticketActor(room, member) {
+  return { kind: 'agent', handle: member.handle };
+}
+
 function leadName(room) {
   const lead = leadMember(room);
   if (lead) return `@${lead.handle}`;
@@ -308,7 +318,9 @@ function roomFile(roomId) {
 
 async function appendMessage(roomId, message) {
   await ensureDirs();
-  await fs.appendFile(roomFile(roomId), `${JSON.stringify(message)}\n`, 'utf8');
+  assertNoSessionIdText(message?.text, 'Message text');
+  const safe = { ...message, text: redactSessionIdText(String(message?.text ?? '')) };
+  await withMessageFileLock(roomFile(roomId), () => fs.appendFile(roomFile(roomId), `${JSON.stringify(safe)}\n`, 'utf8'));
 }
 
 async function readMessages(roomId) {
@@ -362,7 +374,15 @@ async function writeDocIndex(roomId, index) {
   await fs.mkdir(dir, { recursive: true });
   const target = docIndexFile(roomId);
   const tmp = `${target}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(index, null, 2), 'utf8');
+  const safeIndex = {
+    ...index,
+    docs: index.docs.map((doc) => ({
+      ...doc,
+      author: sanitizeTicketActor(doc.author),
+      updatedBy: sanitizeTicketActor(doc.updatedBy),
+    })),
+  };
+  await fs.writeFile(tmp, JSON.stringify(safeIndex, null, 2), 'utf8');
   await fs.rename(tmp, target);
 }
 
@@ -438,6 +458,7 @@ function resolveDocRefs(index, text, values) {
 
 function cleanDocTitle(value) {
   const title = String(value ?? '').trim().replace(/\s+/g, ' ');
+  assertNoSessionIdText(title, 'Document title');
   if (!title) throw new Error('title is required.');
   if (title.length > MAX_DOC_TITLE) throw new Error(`title is longer than ${MAX_DOC_TITLE} characters.`);
   return title;
@@ -445,6 +466,7 @@ function cleanDocTitle(value) {
 
 function cleanDocContent(value) {
   const content = String(value ?? '');
+  assertNoSessionIdText(content, 'Document content');
   if (Buffer.byteLength(content, 'utf8') > MAX_DOC_BYTES) {
     throw new Error(`content is larger than ${Math.round(MAX_DOC_BYTES / 1024)} KB.`);
   }
@@ -453,6 +475,7 @@ function cleanDocContent(value) {
 
 function cleanDocSummary(value, content) {
   const explicit = String(value ?? '').trim().replace(/\s+/g, ' ');
+  assertNoSessionIdText(explicit || content, 'Document summary');
   if (explicit) return explicit.slice(0, MAX_DOC_SUMMARY);
   const first = content
     .split(/\r?\n/)
@@ -488,7 +511,7 @@ function messageFor(room, author, text, mentions, silent = false, topic) {
     id: newId('m'),
     roomId: room.id,
     ts: Date.now(),
-    author,
+    author: { kind: author.kind, handle: author.handle },
     text,
     mentions,
     ...(silent ? { silent: true } : {}),
@@ -520,14 +543,14 @@ function parseMentions(text, explicit, room) {
 // queued.
 
 const MAX_WAKE_TARGETS = 12;
-const WAKE_AGENT_DEFAULT = 100;
-const WAKE_AGENT_MIN = 1;
+const WAKE_AGENT_DEFAULT = 0;
+const WAKE_AGENT_LEGACY_DEFAULT = 100;
+const WAKE_AGENT_MIN = 0;
 const WAKE_AGENT_MAX = 1_000;
-const WAKE_ROOM_DEFAULT = 40;
+const WAKE_ROOM_DEFAULT = 0;
+const WAKE_ROOM_LEGACY_DEFAULT = 40;
 const WAKE_ROOM_MIN = 0;
 const WAKE_ROOM_MAX = 1_000;
-const WAKE_HUMAN_LIMIT = 10;
-const WAKE_FORCE_LIMIT = 10;
 const HOST_PROMPT_LIMIT_DEFAULT = 60;
 const HOST_PROMPT_LIMIT_MIN = 1;
 const HOST_PROMPT_LIMIT_MAX = 10_000;
@@ -551,6 +574,29 @@ const QUOTA_REASON_VALUES = new Set([
   'unconfirmed',
 ]);
 
+function readWakeAgentMode() {
+  const envMode = process.env.OPENCHAMBER_AGENT_ROOMS_WAKE_AGENT_MODE ?? process.env.WAKE_AGENT_MODE;
+  if (envMode !== undefined) {
+    if (envMode === 'off' || envMode === 'legacy') return envMode;
+    console.warn(`Agent Rooms plugin: wake.agentMode=${JSON.stringify(envMode)} is invalid (expected off or legacy); using off`);
+    return 'off';
+  }
+  try {
+    const parsed = JSON.parse(readFileSync(CONFIG_FILE, 'utf8'));
+    const mode = parsed?.wake?.agentMode;
+    if (mode === undefined) return 'off';
+    if (mode === 'off' || mode === 'legacy') return mode;
+    console.warn(`Agent Rooms plugin: config.json wake.agentMode=${JSON.stringify(mode)} is invalid (expected off or legacy); using off`);
+  } catch (error) {
+    if (error?.code !== 'ENOENT') console.warn(`Agent Rooms plugin: could not read ${CONFIG_FILE}; using wake.agentMode=off:`, error);
+  }
+  return 'off';
+}
+
+const WAKE_AGENT_MODE = readWakeAgentMode();
+const WAKE_HUMAN_LIMIT = WAKE_AGENT_MODE === 'legacy' ? 10 : 50;
+const WAKE_FORCE_LIMIT = WAKE_AGENT_MODE === 'legacy' ? 10 : 60;
+
 function configuredWakeLimit(value, min, max, field, fallback) {
   if (value === undefined) return fallback;
   if (typeof value === 'number' && Number.isInteger(value) && value >= min && value <= max) return value;
@@ -560,8 +606,8 @@ function configuredWakeLimit(value, min, max, field, fallback) {
 
 function readWakeLimitConfig() {
   const defaults = {
-    agentLimit: WAKE_AGENT_DEFAULT,
-    roomLimit: WAKE_ROOM_DEFAULT,
+    agentLimit: WAKE_AGENT_MODE === 'legacy' ? WAKE_AGENT_LEGACY_DEFAULT : WAKE_AGENT_DEFAULT,
+    roomLimit: WAKE_AGENT_MODE === 'legacy' ? WAKE_ROOM_LEGACY_DEFAULT : WAKE_ROOM_DEFAULT,
     hostPromptLimit: HOST_PROMPT_LIMIT_DEFAULT,
     hostPromptWindowMs: HOST_PROMPT_WINDOW_DEFAULT,
   };
@@ -585,8 +631,8 @@ function readWakeLimitConfig() {
     return defaults;
   }
   return {
-    agentLimit: configuredWakeLimit(wake.agentLimit, WAKE_AGENT_MIN, WAKE_AGENT_MAX, 'wake.agentLimit', WAKE_AGENT_DEFAULT),
-    roomLimit: configuredWakeLimit(wake.roomLimit, WAKE_ROOM_MIN, WAKE_ROOM_MAX, 'wake.roomLimit', WAKE_ROOM_DEFAULT),
+    agentLimit: configuredWakeLimit(wake.agentLimit, WAKE_AGENT_MODE === 'legacy' ? 1 : WAKE_AGENT_MIN, WAKE_AGENT_MAX, 'wake.agentLimit', defaults.agentLimit),
+    roomLimit: configuredWakeLimit(wake.roomLimit, WAKE_ROOM_MIN, WAKE_ROOM_MAX, 'wake.roomLimit', defaults.roomLimit),
     hostPromptLimit: configuredWakeLimit(
       wake.hostPromptLimit,
       HOST_PROMPT_LIMIT_MIN,
@@ -620,18 +666,18 @@ function envWakeLimit(names, fallback, min, max) {
 }
 
 const WAKE_CONFIG = readWakeLimitConfig();
-const WAKE_AGENT_LIMIT = envWakeLimit(
+const WAKE_AGENT_LIMIT = WAKE_AGENT_MODE === 'legacy' ? envWakeLimit(
   ['OPENCHAMBER_AGENT_ROOMS_WAKE_AGENT_LIMIT', 'WAKE_AGENT_LIMIT'],
   WAKE_CONFIG.agentLimit,
   WAKE_AGENT_MIN,
   WAKE_AGENT_MAX,
-);
-const WAKE_ROOM_LIMIT = envWakeLimit(
+) : 0;
+const WAKE_ROOM_LIMIT = WAKE_AGENT_MODE === 'legacy' ? envWakeLimit(
   ['OPENCHAMBER_AGENT_ROOMS_WAKE_ROOM_LIMIT', 'WAKE_ROOM_LIMIT'],
   WAKE_CONFIG.roomLimit,
   WAKE_ROOM_MIN,
   WAKE_ROOM_MAX,
-);
+) : 0;
 const WAKE_HOST_PROMPT_LIMIT = envWakeLimit(
   ['OPENCHAMBER_AGENT_ROOMS_HOST_PROMPT_LIMIT', 'HOST_PROMPT_LIMIT'],
   WAKE_CONFIG.hostPromptLimit,
@@ -668,6 +714,7 @@ async function readWakeState() {
 }
 
 function effectiveAgentLimit(state) {
+  if (WAKE_AGENT_MODE === 'off') return 0;
   const saved = Number(state?.limits?.agentLimit);
   return Number.isInteger(saved) && saved >= WAKE_AGENT_MIN && saved <= WAKE_AGENT_MAX
     ? saved
@@ -675,6 +722,7 @@ function effectiveAgentLimit(state) {
 }
 
 function effectiveRoomLimit(state) {
+  if (WAKE_AGENT_MODE === 'off') return 0;
   const saved = Number(state?.limits?.roomLimit);
   return Number.isInteger(saved) && saved >= WAKE_ROOM_MIN && saved <= WAKE_ROOM_MAX
     ? saved
@@ -838,9 +886,11 @@ function normalizeQuotaSnapshot(state, now = Date.now()) {
       : quotaInt(budget[name], 0, 0);
     const rawLimit = Number(raw?.limit);
     const minLimit = name === 'agent' ? 1 : 0;
-    const limit = Number.isInteger(rawLimit) && rawLimit >= minLimit && rawLimit <= 1_000
-      ? rawLimit
-      : poolLimits[name];
+    const limit = WAKE_AGENT_MODE === 'off' && name === 'agent'
+      ? 0
+      : Number.isInteger(rawLimit) && rawLimit >= minLimit && rawLimit <= 1_000
+        ? rawLimit
+        : poolLimits[name];
     pools[name] = makeQuotaPool(used, limit);
   }
   pools.total = {
@@ -856,7 +906,9 @@ function normalizeQuotaSnapshot(state, now = Date.now()) {
       if (!roomId || !raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
       const rawAgent = raw.agent && typeof raw.agent === 'object' ? raw.agent : null;
       const rawAgentLimit = Number(rawAgent?.limit);
-      const agentLimit = rawAgent
+      const agentLimit = WAKE_AGENT_MODE === 'off'
+        ? 0
+        : rawAgent
         && Number.isInteger(rawAgentLimit)
         && rawAgentLimit >= 0
         && rawAgentLimit <= WAKE_ROOM_MAX
@@ -1004,7 +1056,9 @@ function computeQuotaView(snapshot, roomEntries, primaryEntry = null) {
   };
 }
 
-const QUOTA_SHORT_GUIDANCE = '紧急事项可改为直接私聊对方负责人，非紧急等待自动重试；在房间保留工单/文档记录。';
+const QUOTA_SHORT_GUIDANCE = WAKE_AGENT_MODE === 'off'
+  ? '宿主额度留给用户，agent 协作请走私聊；用户额度紧张时可稍候重试。'
+  : '紧急事项可改为直接私聊对方负责人，非紧急等待自动重试；在房间保留工单/文档记录。';
 
 function formatHostPart(host, warnPercent) {
   const base = `宿主 ${host.used}/${host.limit}`;
@@ -1034,6 +1088,16 @@ function formatQuotaBlock(view, options = {}) {
   const snapshot = view.snapshot;
   const warnPercent = snapshot.warnPercent;
   const pools = snapshot.pools;
+  if (WAKE_AGENT_MODE === 'off' && snapshot.pools.agent.limit === 0) {
+    const host = snapshot.hostPrompt;
+    const limit = Math.max(0, Number(host.limit) || WAKE_HOST_PROMPT_LIMIT);
+    const used = Math.max(0, Number(host.used) || 0);
+    const state = host.limited && used < limit
+      ? '宿主限流'
+      : used >= limit ? '已满' : used * 100 >= limit * warnPercent ? '接近上限' : '';
+    const line = `宿主唤醒额度（用户专用）：已用 ${used}/${limit}（剩 ${Math.max(0, limit - used)}）${state ? ` · ${state}` : ''} · 用户提及 ${pools.human.used}/${pools.human.limit} · 审批/优先 ${pools.force.used}/${pools.force.limit} · 排队 ${view.queued.mentions}。宿主额度留给用户，agent 协作请走私聊（可用 room_members 查询本房 sessionId）。`;
+    return view.guidance.level === 'normal' && !state && !view.queued.mentions ? line : `${line}\n${QUOTA_SHORT_GUIDANCE}`;
+  }
   const parts = [
     formatHostPart(snapshot.hostPrompt, warnPercent),
     formatPoolPart('agent', pools.agent, warnPercent),
@@ -1267,10 +1331,33 @@ function memberList(room) {
 }
 
 function roomLine(room, viewer) {
-  const you = viewer ? ` — you are @${viewer.handle}` : '';
+  const you = viewer ? ` — you are @${viewer.handle} (${isLead(room, viewer.sessionId) ? 'room owner' : 'member'})` : '';
   const human = humanMentionHandle(room);
   const humanLine = human ? `; the user is @${human}` : '';
   return `#${room.name} (${room.id}) — ${room.members.length} member${room.members.length === 1 ? '' : 's'}: ${memberList(room)}${you}${humanLine}`;
+}
+
+function transientSessionMarker(sessionId, entries) {
+  if (typeof sessionId !== 'string' || !/^ses_[A-Za-z0-9]+$/.test(sessionId)) return '[SESSION_ID]';
+  const marker = `__AR_PRIVATE_SESSION_${randomBytes(16).toString('hex')}__`;
+  entries.push({ marker, sessionId });
+  return marker;
+}
+
+function memberSessionLines(room, members, viewerSessionId, transientSessionIds = []) {
+  return members
+    .filter((member) => member && member.sessionId && member.sessionId !== viewerSessionId)
+    .map((member) => `${member.handle} -> ${transientSessionMarker(member.sessionId, transientSessionIds)}`);
+}
+
+function privateWakeGuidance(lines) {
+  if (!lines.length) return '';
+  return `\n如需对方行动，请用 session.send 私聊（每次最多通知 2 人；sessionId 仅用于本次私聊，勿写入房间/工单/文档/面板）：\n${lines.map((line) => `- ${line}`).join('\n')}\n门铃后请对方 room_read 并在房间回复；不要把讨论搬进私聊，也不要为纯知会或“收到/谢谢”私聊。`;
+}
+
+function agentRoomWriteReceipt(room, targets, viewerSessionId, transientSessionIds) {
+  const lines = memberSessionLines(room, targets, viewerSessionId, transientSessionIds);
+  return `\n已写入 #${room.name}（不触发房间唤醒——宿主额度留给用户，agent 协作请走私聊）。${privateWakeGuidance(lines)}`;
 }
 
 function formatTranscript(messages) {
@@ -1309,12 +1396,12 @@ const TICKET_PRIORITY_WEIGHT = { urgent: 0, high: 1, normal: 2, low: 3 };
 const USER_ASSIGNEE_HANDLE = 'you';
 
 function isUserAssignee(assignee) {
-  return Boolean(assignee) && !assignee?.sessionId;
+  return Boolean(assignee) && assignee.handle === USER_ASSIGNEE_HANDLE;
 }
 
 function sameTicketAssignee(a, b) {
   if (!a || !b) return a === b;
-  return a.sessionId === b.sessionId && a.handle === b.handle;
+  return a.handle === b.handle;
 }
 
 function ticketFile(roomId) {
@@ -1336,6 +1423,9 @@ async function readTicketStore(roomId) {
         ))
         .map((ticket) => ({
           ...ticket,
+          assignee: sanitizeTicketAssignee(ticket.assignee),
+          createdBy: sanitizeTicketActor(ticket.createdBy),
+          events: ticket.events.map((event) => ({ ...event, by: sanitizeTicketActor(event.by) })),
           // Older stores have no revision; the event count keeps the first new
           // update distinct without rewriting untouched tickets.
           version: Math.max(1, Number(ticket.version) || ticket.events.length),
@@ -1351,7 +1441,16 @@ async function writeTicketStore(roomId, store) {
   await fs.mkdir(TICKETS_DIR, { recursive: true });
   const target = ticketFile(roomId);
   const tmp = `${target}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(store, null, 2), 'utf8');
+  const safeStore = {
+    ...store,
+    tickets: store.tickets.map((ticket) => ({
+      ...ticket,
+      assignee: sanitizeTicketAssignee(ticket.assignee),
+      createdBy: sanitizeTicketActor(ticket.createdBy),
+      events: ticket.events.map((event) => ({ ...event, by: sanitizeTicketActor(event.by) })),
+    })),
+  };
+  await fs.writeFile(tmp, JSON.stringify(safeStore, null, 2), 'utf8');
   await fs.rename(tmp, target);
 }
 
@@ -1369,6 +1468,7 @@ function findTicket(store, ref) {
 
 function cleanTicketTitle(value) {
   const title = String(value ?? '').trim().replace(/\s+/g, ' ');
+  assertNoSessionIdText(title, 'Ticket title');
   if (!title) throw new Error('ticket title is required.');
   if (title.length > MAX_TICKET_TITLE) throw new Error(`ticket title is longer than ${MAX_TICKET_TITLE} characters.`);
   return title;
@@ -1376,6 +1476,7 @@ function cleanTicketTitle(value) {
 
 function cleanTicketDescription(value) {
   const description = String(value ?? '');
+  assertNoSessionIdText(description, 'Ticket description');
   if (description.length > MAX_TICKET_DESCRIPTION) {
     throw new Error(`ticket description is longer than ${MAX_TICKET_DESCRIPTION} characters.`);
   }
@@ -1384,6 +1485,7 @@ function cleanTicketDescription(value) {
 
 function cleanTicketComment(value) {
   const comment = String(value ?? '').trim();
+  assertNoSessionIdText(comment, 'Ticket comment');
   if (!comment) throw new Error('the note is empty.');
   if (comment.length > MAX_TICKET_COMMENT) throw new Error(`a note is limited to ${MAX_TICKET_COMMENT} characters.`);
   return comment;
@@ -1422,6 +1524,42 @@ function findMemberRef(room, ref) {
   return room.members.find((member) => member.sessionId === raw || member.handle === handle) ?? null;
 }
 
+function sanitizeTicketActor(actor) {
+  if (!actor || typeof actor !== 'object') return actor;
+  const { sessionId: _sessionId, ...safe } = actor;
+  return safe;
+}
+
+function sanitizeTicketAssignee(assignee) {
+  if (!assignee || typeof assignee !== 'object') return assignee ?? null;
+  const { sessionId: _sessionId, ...safe } = assignee;
+  return safe;
+}
+
+function ticketTargetMember(room, target) {
+  if (!target) return null;
+  return room.members.find((entry) => (
+    (target.handle && entry.handle === target.handle)
+    || (target.sessionId && entry.sessionId === target.sessionId)
+  )) ?? null;
+}
+
+function ticketActionTargets(room, ticket, assignmentChanged = false, statusChangedTo = null) {
+  const targets = [];
+  if (assignmentChanged && ticket.assignee && !isUserAssignee(ticket.assignee)) {
+    const assigned = ticketTargetMember(room, ticket.assignee);
+    if (assigned) targets.push(assigned);
+  }
+  if (statusChangedTo === 'blocked') {
+    const owner = ticketTargetMember(room, ticket.assignee);
+    if (owner) targets.push(owner);
+  } else if (statusChangedTo === 'done') {
+    const creator = ticketTargetMember(room, ticket.createdBy);
+    if (creator) targets.push(creator);
+  }
+  return [...new Map(targets.map((member) => [member.sessionId, member])).values()];
+}
+
 function resolveTicketAssignee(room, value, member) {
   if (value === undefined) return undefined;
   if (value === null || value === '') return null;
@@ -1429,14 +1567,14 @@ function resolveTicketAssignee(room, value, member) {
   if (!raw || /^(none|unassigned)$/i.test(raw)) return null;
   const alias = raw.replace(/^@/, '').toLowerCase();
   if (alias === 'user' || alias === 'you' || alias === 'human') {
-    return { sessionId: null, handle: USER_ASSIGNEE_HANDLE };
+    return { handle: USER_ASSIGNEE_HANDLE };
   }
-  if (alias === 'me') return { sessionId: member.sessionId, handle: member.handle };
+  if (alias === 'me') return { handle: member.handle };
   const target = findMemberRef(room, raw);
   if (!target) {
     throw new Error(`assignee must be a room member, "user" for the human, or "me": ${room.members.map((entry) => `@${entry.handle}`).join(', ') || 'no members'}.`);
   }
-  return { sessionId: target.sessionId, handle: target.handle };
+  return { handle: target.handle };
 }
 
 function ticketSummary(ticket) {
@@ -1470,8 +1608,8 @@ function ticketSystemWake(ticket, kind, targetHandle) {
   };
 }
 
-async function appendTicketSignal(room, text, systemWake) {
-  const message = messageFor(room, { kind: 'system', handle: 'rooms' }, text, [], true, 'ticket');
+async function appendTicketSignal(room, text, systemWake, silent = true) {
+  const message = messageFor(room, { kind: 'system', handle: 'rooms' }, text, [], silent, 'ticket');
   if (systemWake) {
     message.systemWake = systemWake;
     message.wake = 'now';
@@ -1480,12 +1618,13 @@ async function appendTicketSignal(room, text, systemWake) {
   return message;
 }
 
-async function appendTicketAssignment(room, ticket, assignee, systemWake) {
+async function appendTicketAssignment(room, ticket, assignee, systemWake, silent = false) {
   const message = messageFor(
     room,
     { kind: 'system', handle: 'rooms' },
     `Ticket #${ticket.num} "${ticket.title}" (${ticket.id}) is assigned to ${ticketAssigneeLabel(assignee)}.`,
     isUserAssignee(assignee) ? [] : [assignee.handle],
+    silent,
   );
   if (systemWake) {
     message.systemWake = systemWake;
@@ -1514,7 +1653,7 @@ async function createTicketFor(room, member, input) {
   const priority = input?.priority === undefined ? 'normal' : cleanTicketPriority(input.priority);
   const assignee = resolveTicketAssignee(room, input?.assignee, member) ?? null;
   const now = Date.now();
-  const actor = { kind: 'agent', sessionId: member.sessionId, handle: member.handle };
+  const actor = ticketActor(room, member);
   const ticket = {
     id: newId('t'),
     roomId: room.id,
@@ -1538,9 +1677,13 @@ async function createTicketFor(room, member, input) {
   index.tickets.push(ticket);
   index.next += 1;
   await writeTicketStore(room.id, index);
-  if (assignee && assignee.sessionId !== member.sessionId) {
-    const event = assignee.sessionId ? ticketSystemWake(ticket, 'assigned', assignee.handle) : undefined;
-    await appendTicketAssignment(room, ticket, assignee, event);
+  const assigneeMember = ticketTargetMember(room, assignee);
+  if (assignee && (isUserAssignee(assignee) || assignee.handle !== member.handle)) {
+    const event = WAKE_AGENT_MODE === 'legacy' && assigneeMember
+      && !isUserAssignee(assignee)
+      ? ticketSystemWake(ticket, 'assigned', assignee.handle)
+      : undefined;
+    await appendTicketAssignment(room, ticket, assignee, event, WAKE_AGENT_MODE === 'off');
   } else {
     await appendTicketSignal(room, `Ticket #${ticket.num} "${ticket.title}" created (${ticket.id}).`);
   }
@@ -1552,7 +1695,7 @@ async function updateTicketFor(room, member, ticketRef, input) {
   const ticket = findTicket(index, ticketRef);
   if (!ticket) return { missing: true };
   const now = Date.now();
-  const actor = { kind: 'agent', sessionId: member.sessionId, handle: member.handle };
+  const actor = ticketActor(room, member);
   const events = [];
   let assignmentChanged = false;
   let nextAssignee = ticket.assignee;
@@ -1626,27 +1769,29 @@ async function updateTicketFor(room, member, ticketRef, input) {
   ticket.version += 1;
   await writeTicketStore(room.id, index);
   let wroteSpecific = false;
-  if (assignmentChanged && nextAssignee && nextAssignee.sessionId !== member.sessionId) {
-    const event = nextAssignee.sessionId
+  const nextAssigneeMember = ticketTargetMember(room, nextAssignee);
+  if (assignmentChanged && nextAssignee && nextAssignee.handle !== member.handle) {
+    const event = WAKE_AGENT_MODE === 'legacy' && nextAssigneeMember
       ? ticketSystemWake(ticket, 'assigned', nextAssignee.handle)
       : undefined;
-    await appendTicketAssignment(room, ticket, nextAssignee, event);
+    await appendTicketAssignment(room, ticket, nextAssignee, event, WAKE_AGENT_MODE === 'off');
     wroteSpecific = true;
   }
   if (statusChangedTo) {
     // blocked → the owner; done → the creator. An agent that is also the
     // target stays silent, and the service never sees a marker for it.
-    const target = statusChangedTo === 'blocked' ? ticket.assignee : ticket.createdBy;
+    const target = ticketTargetMember(room, statusChangedTo === 'blocked' ? ticket.assignee : ticket.createdBy);
     if (
-      target?.sessionId
+      target
       && target.sessionId !== member.sessionId
-      && room.members.some((entry) => entry.sessionId === target.sessionId)
     ) {
-      const event = ticketSystemWake(ticket, statusChangedTo, target.handle);
       const detail = statusChangedTo === 'blocked'
         ? `Ticket #${ticket.num} "${ticket.title}" is blocked (${ticket.id}); ${ticketAssigneeLabel(ticket.assignee)} owns the next step.`
         : `Ticket #${ticket.num} "${ticket.title}" is done (${ticket.id}); the creator should check the result.`;
-      await appendTicketSignal(room, detail, event);
+      const event = WAKE_AGENT_MODE === 'legacy'
+        ? ticketSystemWake(ticket, statusChangedTo, target.handle)
+        : undefined;
+      await appendTicketSignal(room, detail, event, WAKE_AGENT_MODE === 'off');
       wroteSpecific = true;
     }
   }
@@ -1657,7 +1802,7 @@ async function updateTicketFor(room, member, ticketRef, input) {
       `Ticket #${ticket.num} "${ticket.title}" updated: ${summary.length > 400 ? `${summary.slice(0, 400)}…` : summary}`,
     );
   }
-  return { ticket, assignmentChanged };
+  return { ticket, assignmentChanged, targets: ticketActionTargets(room, ticket, assignmentChanged, statusChangedTo) };
 }
 
 
@@ -1726,6 +1871,7 @@ function cleanApprovalKind(value) {
 
 function cleanApprovalTitle(value) {
   const title = String(value ?? '').trim().replace(/\s+/g, ' ');
+  assertNoSessionIdText(title, 'Approval title');
   if (!title) throw new Error('title is required.');
   if (title.length > MAX_APPROVAL_TITLE) throw new Error(`title is longer than ${MAX_APPROVAL_TITLE} characters.`);
   return title;
@@ -1733,6 +1879,7 @@ function cleanApprovalTitle(value) {
 
 function cleanApprovalBody(value) {
   const body = String(value ?? '');
+  assertNoSessionIdText(body, 'Approval body');
   if (body.length > MAX_APPROVAL_BODY) throw new Error(`body is longer than ${MAX_APPROVAL_BODY} characters.`);
   return body;
 }
@@ -1761,6 +1908,8 @@ function cleanApprovalOptions(value, kind) {
     }
     const optionValue = entry.value.trim();
     const label = entry.label.trim();
+    assertNoSessionIdText(optionValue, 'Approval option value');
+    assertNoSessionIdText(label, 'Approval option label');
     if (!optionValue || optionValue.length > MAX_APPROVAL_OPTION_VALUE) {
       throw new Error(`an option value must be 1-${MAX_APPROVAL_OPTION_VALUE} characters.`);
     }
@@ -1800,6 +1949,7 @@ function cleanInquiryQuestions(value) {
     seen.add(id);
     if (typeof entry.prompt !== 'string' || !entry.prompt.trim()) throw new Error(`${ref}: prompt is required.`);
     const prompt = entry.prompt.trim();
+    assertNoSessionIdText(prompt, 'Inquiry prompt');
     if (prompt.length > MAX_INQUIRY_QUESTION_PROMPT) {
       throw new Error(`${ref}: prompt is longer than ${MAX_INQUIRY_QUESTION_PROMPT} characters.`);
     }
@@ -1827,6 +1977,8 @@ function cleanInquiryQuestions(value) {
         }
         const optionValue = option.value.trim();
         const label = option.label.trim();
+        assertNoSessionIdText(optionValue, 'Inquiry option value');
+        assertNoSessionIdText(label, 'Inquiry option label');
         if (!optionValue || optionValue.length > MAX_APPROVAL_OPTION_VALUE) {
           throw new Error(`${ref}: an option value must be 1-${MAX_APPROVAL_OPTION_VALUE} characters.`);
         }
@@ -1850,6 +2002,7 @@ function cleanApprovalReason(value) {
   if (value === undefined || value === null) return undefined;
   if (typeof value !== 'string') throw new Error('reason must be a string.');
   const reason = value.trim();
+  assertNoSessionIdText(reason, 'Approval reason');
   if (!reason) return undefined;
   if (reason.length > MAX_APPROVAL_MESSAGE) throw new Error(`reason is longer than ${MAX_APPROVAL_MESSAGE} characters.`);
   return reason;
@@ -1881,8 +2034,8 @@ function approvalSummary(approval) {
     options: approval.options,
     ...(approval.kind === INQUIRY_GROUP_KIND ? { questions: approval.questions ?? [] } : {}),
     ...(approval.answers ? { answers: approval.answers } : {}),
-    requestedBy: approval.requestedBy,
-    assignee: approval.assignee,
+    requestedBy: { handle: approval.requestedBy.handle },
+    assignee: { handle: approval.assignee.handle },
     ...(approval.decision ? { decision: approval.decision } : {}),
     expiresAt: approval.expiresAt,
     version: approval.version,
@@ -2026,13 +2179,15 @@ async function cancelApprovalFor(room, member, approvalRef, reasonValue) {
 }
 
 
-const QUOTA_TOOL_GUIDANCE = '唤醒额度不足时的操作口径：紧急事项请用 session.list { leads: true } 找到对方负责人会话，并用 session.send 直接私聊对方负责人；同名负责人可能有多份，必须按房间成员、项目或会话上下文核对唯一目标，不能唯一确定时不猜 sessionId、不私聊，改为请用户代转或等自动重试。会话 id 只在本会话内使用，不写 ses_... 到房间、工单、文档或面板；留痕只用裸 handle 名 + HH:MM + 工单/文档号（不写带提及符的名字，避免再次触发 mention 唤醒）。私聊不占扩展 guest 的每小时共享上限（' + WAKE_HOST_PROMPT_LIMIT + '/h），也不占房间池，但会启动对方正常模型回合、消耗模型额度、受权限与用户设置约束、非保密，不能绕过权限。私聊后不要重复提醒；排队中的提及仍会自动重试。非紧急等待最早 HH:MM 自动重试。不写 lead brief 或 digest；room_quota 只读，不写文件、不会唤醒任何人、不产生额外 host prompt。';
-const ROOM_QUOTA_DESCRIPTION = 'Read-only wake quota snapshot for the caller: returns host wake quota, global agent/human/force pools and per-room agent usage for rooms this session belongs to; pass room (name or id) to read one room, or omit it for all own rooms. Normal state shows one count line; at 80% or more, full, queued or host-limited it adds direct-chat guidance and the hard boundaries. room_quota returns only the caller\'s rooms, never session ids, tokens, secrets, message text, file paths or other rooms; it writes no files, does not edit lead briefs or digests, wakes nobody and makes no host prompt call. ' + QUOTA_TOOL_GUIDANCE;
+const QUOTA_TOOL_GUIDANCE = WAKE_AGENT_MODE === 'off'
+  ? `0.4.0 默认 off：agent 的房间消息、工单与拉人只留房间记录，不消耗宿主 ${WAKE_HOST_PROMPT_LIMIT}/h，也不自动唤醒其他 agent。协作四步：先写房间留痕；确需对方行动时才用 session.send；门铃简短并引导对方 room_read 后回房间；单次最多通知 2 人。纯知会不私聊，不把讨论搬入私聊，不回发“收到/谢谢”。先用 room_list 确认归属房间，需要同房目标时调用 room_members；sessionId 只用于当前 session.send 调用，严禁写入消息、工单、文档、Panel、Hub 或留痕。私聊会启动对方模型回合、消耗模型额度、受宿主权限和用户设置约束，不绕过权限；不要重复提醒。`
+  : `legacy 模式保留旧房间唤醒/队列回执，宿主上限 ${WAKE_HOST_PROMPT_LIMIT}/h。额度不足时紧急事项可按 room_members 精确查询后 session.send；同名目标不确定时不猜。排队提及仍按回执自动重试。sessionId 只用于当前私聊，不写入房间记录；私聊同样消耗模型额度并受宿主权限约束。`;
+const ROOM_QUOTA_DESCRIPTION = `Read-only wake quota snapshot for the caller: returns host wake quota (configured host limit ${WAKE_HOST_PROMPT_LIMIT}/h) and caller-visible user/agent pools; pass room (name or id) for one room, or omit it for all own rooms. Off mode reports host usage reserved for user-triggered work and no agent wake pool; legacy snapshots retain legacy pool values. Warnings explain queue/retry status without claiming delivery. room_quota returns only the caller's rooms, never session ids, tokens, secrets, message text, file paths or other rooms; writes no files, wakes nobody and makes no host prompt call. ` + QUOTA_TOOL_GUIDANCE;
 
 const tools = [
   {
     name: 'room_list',
-    description: 'List the shared agent rooms this session belongs to, with unread counts, document and active ticket counts, and the latest message. Use it before room_read when you are unsure which rooms exist. ' + QUOTA_TOOL_GUIDANCE,
+    description: 'List all shared rooms this session currently belongs to. Zero-argument discovery for a new session or after context compression; every row includes roomId, your handle and lead/member role, member count, unread count, documents and active tickets. Use it before room_read when unsure of room membership. ' + QUOTA_TOOL_GUIDANCE,
     input: { type: 'object', properties: {}, additionalProperties: false },
     async execute(_input, context) {
       const sessionId = context?.sessionID;
@@ -2040,7 +2195,7 @@ const tools = [
       const store = await readStore();
       const mine = store.rooms.filter((room) => memberOf(room, sessionId));
       if (!mine.length) {
-        return ok('You are not in any room. A room\'s lead adds sessions with room_add; the user can also add this session from the Agent Rooms panel.');
+        return ok('You are not currently a member of any room. A room lead can add this session with room_add; the user can also add it from the Agent Rooms panel.');
       }
       const rows = [];
       for (const room of mine) {
@@ -2052,7 +2207,7 @@ const tools = [
         const unread = messages.filter((message) => (
           message.author.kind !== 'system'
           && message.ts > (member?.lastReadAt ?? 0)
-          && message.author.sessionId !== member?.sessionId
+          && message.author.handle !== member?.handle
         )).length;
         rows.push({
           room,
@@ -2071,7 +2226,39 @@ const tools = [
         return `- ${roomLine(room, member)} — ${unread} unread, ${docCount} document${docCount === 1 ? '' : 's'}, ${ticketCount} active ticket${ticketCount === 1 ? '' : 's'}\n  latest: ${preview}`;
       });
       const text = `${rows.length} room${rows.length === 1 ? '' : 's'}:\n${lines.join('\n')}\n\nRead a room with room_read { "room": "<name or id>" }. Long documents live in room_docs and tasks in room_ticket_list, not in messages.`;
-      return ok(await appendQuotaForRooms(text, mine));
+        return ok(await appendQuotaForRooms(text, mine));
+    },
+  },
+  {
+    name: 'room_members',
+    description: 'Read-only lookup of exact session ids for every member of one room. This tool only reveals members of a room that the caller currently belongs to. Use room_list to discover your rooms, then room_members when a peer needs an action. sessionId is only for a current session.send call; never copy it into room messages, tickets, docs, Panel or Hub. No files are written and nobody is woken.',
+    input: {
+      type: 'object',
+      properties: { room: { type: 'string', description: 'Required: room name, slug, or room id.' } },
+      required: ['room'],
+      additionalProperties: false,
+    },
+    async execute(input, context) {
+      const sessionId = context?.sessionID;
+      if (!sessionId) return fail('no session context was provided.');
+      const store = await readStore();
+      const requested = String(input?.room ?? '').trim();
+      const room = findRoom(store, requested);
+      const caller = room && memberOf(room, sessionId);
+      // Deliberately give missing and unauthorized rooms the same response; do
+      // not confirm another room's existence or disclose any member metadata.
+      if (!room || !caller) return fail('no matching room among your current rooms. Use room_list to see your rooms.');
+      const transientSessionIds = [];
+      const rows = room.members.map((member) => {
+        const role = isLead(room, member.sessionId) ? 'lead' : 'member';
+        const displayName = typeof member.displayName === 'string' && member.displayName.trim()
+          ? `, displayName: ${member.displayName.trim()}`
+          : '';
+        const privateId = transientSessionMarker(member.sessionId, transientSessionIds);
+        return `- @${member.handle}${member.sessionId === sessionId ? ' (you)' : ''} — ${privateId} — ${role} — joined ${member.joinedAt ?? 'unknown'}${displayName}`;
+      });
+      const ownRole = isLead(room, sessionId) ? 'lead / room owner' : 'member';
+      return ok(`#${room.name} (${room.id}) — you are @${caller.handle}, ${ownRole}. Members:\n${rows.join('\n')}\n\n提示：sessionId 仅用于当前会话调用 session.send 私聊，严禁写入房间消息、工单、文档或面板。`, transientSessionIds);
     },
   },
   {
@@ -2090,6 +2277,7 @@ const tools = [
       const sessionId = context?.sessionID;
       if (!sessionId) return fail('no session context was provided.');
       const name = String(input?.name ?? '').trim();
+      assertNoSessionIdText(name, 'Room name');
       if (!name || name.length > 60) return fail('name must be 1-60 characters.');
       const result = await withStore(async (store) => {
         const existing = findRoom(store, name);
@@ -2182,15 +2370,15 @@ const tools = [
   },
   {
     name: 'room_post',
-    description: 'Post a short message to a shared agent room. Members mentioned with @handle (or in mentions) are woken with a short prompt telling them to read the room. Mention the human with @user (aliases: @you, @human); their panel highlights the message and no session wake is used. The reply includes a wake receipt (delivered, scheduled or queued with a retry time); tell the user the truth when it is queued, including host-limit (wake quota full), pool-budget, room-budget, send-failed, unconfirmed and recipient-limit receipts. Document ids written in the text are stored as citation snapshots; pass docs for title-only references. Use room_read first to catch up. For documents longer than 2,000 characters, use room_doc_write and post a short note with the document id instead. ' + QUOTA_TOOL_GUIDANCE,
+    description: 'Post a short message to a shared agent room. Default 0.4.0 off mode records mentions and UI highlights only: zero queue and zero extension wake. When another member needs to act, the receipt supplies the same-room handle -> sessionId for session.send; do not privately notify for pure FYI. The human room handle is highlighted in the panel. Agent wake:"now" is rejected; it is reserved for the human panel. Document ids are citation snapshots; long content belongs in room_doc_write. ' + QUOTA_TOOL_GUIDANCE,
     input: {
       type: 'object',
       properties: {
         room: { type: 'string', description: 'Room name or id.' },
-        text: { type: 'string', description: 'Message text, 1-2000 characters. Mention members as @handle; mention the human with @user. Document ids in the text are cited automatically. Longer content belongs in room_doc_write.' },
-        mentions: { type: 'array', items: { type: 'string' }, description: 'Optional handles to wake, in addition to @handles in the text. Use "everyone" for all members; use "user" to address the human without a wake.' },
+        text: { type: 'string', description: 'Message text, 1-2000 characters. Mention members using their room handle; mention the human with the user handle. Document ids in the text are cited automatically. Longer content belongs in room_doc_write.' },
+        mentions: { type: 'array', items: { type: 'string' }, description: 'Optional member handles, in addition to handles written in the text. Use "everyone" for all members; use "user" to address the human without a wake.' },
         docs: { type: 'array', items: { type: 'string' }, description: 'Optional document ids or exact titles to cite, up to 8. Ids already in the text are extracted automatically.' },
-        wake: { type: 'string', enum: ['now'], description: 'Use "now" only when the user explicitly asks to wake the mentioned sessions immediately or to resend a queued wake. It skips the 120s (2-minute) agent coalescing window and spends the force pool (10/hour); "everyone" is not allowed with it.' },
+        wake: { type: 'string', enum: ['now'], description: 'Rejected for agents in default off mode; reserved for a human using the panel. Legacy mode only: explicit user request, force pool; cannot combine with everyone.' },
       },
       required: ['room', 'text'],
       additionalProperties: false,
@@ -2199,6 +2387,7 @@ const tools = [
       const sessionId = context?.sessionID;
       if (!sessionId) return fail('no session context was provided.');
       const text = String(input?.text ?? '').trim();
+      assertNoSessionIdText(text, 'Message text');
       if (!text) return fail('text is empty.');
       if (text.length > MAX_CHAT_TEXT) {
         return fail(`text is longer than ${MAX_CHAT_TEXT} characters. Store it with room_doc_write and post a short note with the document id instead.`);
@@ -2207,6 +2396,9 @@ const tools = [
         return fail('wake must be "now" when set.');
       }
       const wakeNow = input?.wake === 'now';
+      if (WAKE_AGENT_MODE === 'off' && wakeNow) {
+        return fail('wake:"now" is reserved for the human panel; agent collaboration should use room_post for room history and session.send only when another member needs to act.');
+      }
       const result = await withStore(async (store) => {
         const room = findRoom(store, input?.room);
         if (!room) return { missing: true };
@@ -2270,7 +2462,9 @@ const tools = [
         .map((handle) => result.room.members.find((entry) => entry.handle === handle))
         .filter(Boolean);
       let receipt = null;
-      if (targetMembers.length > MAX_WAKE_TARGETS) {
+      if (WAKE_AGENT_MODE === 'off') {
+        receipt = null;
+      } else if (targetMembers.length > MAX_WAKE_TARGETS) {
         receipt = {
           status: 'queued',
           pool: wakeNow ? 'force' : 'agent',
@@ -2285,7 +2479,11 @@ const tools = [
           wakeNow,
         });
       }
-      const wake = result.targets.length
+      const wake = WAKE_AGENT_MODE === 'off'
+        ? result.targets.length
+          ? `Mentioned: ${result.targets.map((handle) => `@${handle}`).join(', ')}. Room history only; no agent wake was queued.`
+          : result.humanMentioned ? 'No agents were mentioned.' : 'No members were mentioned; nobody will be woken.'
+        : result.targets.length
         ? `Mentioned: ${result.targets.map((handle) => `@${handle}`).join(', ')}. ${receipt ? wakeReceiptText(receipt, result.targets) : ''}`
         : result.humanMentioned
           ? 'No agents were mentioned.'
@@ -2303,13 +2501,17 @@ const tools = [
         ? `\nNot in the room: ${result.unknown.map((handle) => `@${handle}`).join(', ')}.`
         : '';
       const receiptLine = receipt ? `\nWake receipt: ${JSON.stringify(receipt)}` : '';
-      const output = `Posted to #${result.room.name} as @${result.member.handle} (message ${result.message.id}).\n${wake}${human}${cited}${unresolved}${unknown}${receiptLine}`;
-      return ok(await appendQuota(output, result.room));
+      const transientSessionIds = [];
+      const targetMapping = WAKE_AGENT_MODE === 'off'
+        ? agentRoomWriteReceipt(result.room, targetMembers, sessionId, transientSessionIds)
+        : '';
+      const output = `Posted to #${result.room.name} as @${result.member.handle} (message ${result.message.id}).\n${wake}${human}${cited}${unresolved}${unknown}${receiptLine}${targetMapping}`;
+      return ok(await appendQuota(output, result.room), transientSessionIds);
     },
   },
   {
     name: 'room_read',
-    description: 'Read messages from a shared agent room. By default returns unread messages oldest first and marks the returned ones read; pass since:"start" for history or since:"<message id>" for a cursor. ' + QUOTA_TOOL_GUIDANCE,
+    description: 'Read messages from a shared agent room. By default returns unread messages oldest first and marks the returned ones read; pass since:"start" for history or since:"<message id>" for a cursor. When you need the human to decide, address the human room handle so the panel highlights it. ' + QUOTA_TOOL_GUIDANCE,
     input: {
       type: 'object',
       properties: {
@@ -2366,7 +2568,7 @@ const tools = [
   },
   {
     name: 'room_add',
-    description: 'Add another session to a room and wake it. Only the room lead can add members, and only sessions marked as a lead (负责人) in OpenChamber can join. Use session.list to find a peer session id. ' + QUOTA_TOOL_GUIDANCE,
+    description: 'Add another session to a room. In default off mode the join notice is silent and does not trigger an extension wake; the receipt gives the new member sessionId, room identity and a short session.send entry-bell template. Only the room lead can add members, and only sessions marked as a lead (负责人) can join. ' + QUOTA_TOOL_GUIDANCE,
     input: {
       type: 'object',
       properties: {
@@ -2403,6 +2605,7 @@ const tools = [
           { kind: 'system', handle: 'rooms' },
           `@${member.handle} joined the room.`,
           [member.handle],
+          WAKE_AGENT_MODE === 'off',
         );
         await appendMessage(room.id, joined);
         member.lastReadAt = Math.max(member.lastReadAt, joined.ts);
@@ -2415,7 +2618,13 @@ const tools = [
       if (!result.added) {
         return ok(`That session is already @${result.member.handle} in #${result.room.name}.`);
       }
-      return ok(`Added ${result.member.sessionId} as @${result.member.handle} in #${result.room.name}. The service will send it a short prompt to read the room.\nMembers: ${memberList(result.room)}.`);
+      const addedTarget = WAKE_AGENT_MODE === 'off'
+        ? `Added ${result.member.handle} -> `
+        : 'Added ';
+      const transientSessionIds = [];
+      const mappedTarget = transientSessionMarker(result.member.sessionId, transientSessionIds);
+      const suffix = WAKE_AGENT_MODE === 'off' ? '' : ` as @${result.member.handle}`;
+      return ok(`${addedTarget}${mappedTarget}${suffix} in #${result.room.name} (${result.room.id}); ${WAKE_AGENT_MODE === 'off' ? 'the join notice is silent and does not wake the extension. ' : 'the legacy join notice requests an extension wake. '}If the new member needs to act, use session.send with a short room-entry bell naming #${result.room.name} (${result.room.id}) and ${result.member.handle}; ask them to record this room in their Lead Brief. sessionId is for this private send only and must not be written to room data.`, transientSessionIds);
     },
   },
   {
@@ -2583,7 +2792,10 @@ const tools = [
         const content = cleanDocContent(input?.content);
         const format = cleanDocFormat(input?.format, existing?.format ?? 'markdown');
         const now = Date.now();
-        const author = { kind: 'agent', sessionId, handle: member.handle };
+        const author = {
+          kind: 'agent',
+          handle: member.handle,
+        };
         const doc = existing
           ? {
             ...existing,
@@ -2651,7 +2863,7 @@ const tools = [
         const index = await readDocIndex(room.id);
         const doc = findDoc(index, String(input?.doc ?? '').trim());
         if (!doc) return { missingDoc: String(input?.doc), room };
-        const authored = doc.author?.kind === 'agent' && doc.author.sessionId === sessionId;
+        const authored = doc.author?.kind === 'agent' && doc.author.handle === member.handle;
         if (!authored && !isLead(room, sessionId)) {
           return { denied: true, room, doc };
         }
@@ -2713,7 +2925,7 @@ const tools = [
           if (!target) {
             return fail(`assignee "${raw}" is not a member of #${room.name}. Use "me" for your own tickets or "user" for the human. Members: ${room.members.map((entry) => `@${entry.handle}`).join(', ') || 'none'}.`);
           }
-          tickets = tickets.filter((ticket) => ticket.assignee?.sessionId === target.sessionId);
+          tickets = tickets.filter((ticket) => ticket.assignee?.handle === target.handle);
         }
       }
       tickets.sort(compareTickets);
@@ -2769,7 +2981,7 @@ const tools = [
   },
   {
     name: 'room_ticket_create',
-    description: 'Create a ticket in a room: a short task with an optional assignee, priority and description. Assigning it to another member requests one wake for that member (the room receipt is authoritative; the wake may queue when wake quota is full); "user" assigns it to the human without a wake. Use tickets for work items; long documents belong in room_doc_write. ' + QUOTA_TOOL_GUIDANCE,
+    description: 'Create a short task in a room with optional assignee, priority and description. In default off mode, assignment writes a silent room record without systemWake, queue or host wake; the receipt gives the same-room target handle -> sessionId for session.send only when action is needed. Legacy mode uses the old wake receipt. "user" assigns the human. ' + QUOTA_TOOL_GUIDANCE,
     input: {
       type: 'object',
       properties: {
@@ -2796,16 +3008,21 @@ const tools = [
       if (result.missing) return fail(`no room matches "${input?.room}". Use room_list to see your rooms.`);
       if (result.notMember) return fail(`this session is not a member of #${result.room.name}. Ask the room's lead to add it with room_add.`);
       const { room, ticket } = result;
-      const wake = ticket.assignee?.sessionId && ticket.assignee.sessionId !== sessionId
-        ? ` 已请求唤醒 ${ticket.assignee.handle}（以房间回执为准）。`
-        : '';
+      const target = ticketTargetMember(room, ticket.assignee);
+      const transientSessionIds = [];
+      const targetLine = target && target.sessionId !== sessionId
+        ? `${target.handle} -> ${transientSessionMarker(target.sessionId, transientSessionIds)}`
+        : null;
+      const wake = WAKE_AGENT_MODE === 'off'
+        ? `\n已写入 #${room.name}（不触发房间唤醒——宿主额度留给用户，agent 协作请走私聊）。${targetLine ? privateWakeGuidance([targetLine]) : ''}`
+        : target && target.sessionId !== sessionId ? ` 已请求唤醒 ${target.handle}（以房间回执为准）。` : '';
       const text = `Created ${ticketLine(ticket)} in #${room.name}.${wake}\nRead it with room_ticket_read { "room": ${JSON.stringify(room.id)}, "ticket": ${JSON.stringify(ticket.id)} }.\nUpdate status, priority, assignee or add a note with room_ticket_update.`;
-      return ok(await appendQuota(text, room));
+      return ok(await appendQuota(text, room), transientSessionIds);
     },
   },
   {
     name: 'room_ticket_update',
-    description: 'Update a ticket: status, priority, assignee, title, description, or add a history note. Reassigning to another member requests one wake for that member (the room receipt is authoritative; the wake may queue when wake quota is full); "user" assigns it to the human without a wake. Every change is recorded in the ticket history. ' + QUOTA_TOOL_GUIDANCE,
+    description: 'Update a ticket: status, priority, assignee, title, description or history note. In default off mode assignment/blocked/done records are silent: no systemWake, queue, force spend or host wake. The action receipt includes related same-room targets for session.send where action is needed. Legacy mode uses old wake receipts. ' + QUOTA_TOOL_GUIDANCE,
     input: {
       type: 'object',
       properties: {
@@ -2838,12 +3055,14 @@ const tools = [
       if (result.update.unchanged) {
         return ok(await appendQuota(`No change: ${ticketLine(result.update.ticket)}`, result.room));
       }
-      const { ticket, assignmentChanged } = result.update;
-      const wake = assignmentChanged && ticket.assignee?.sessionId && ticket.assignee.sessionId !== sessionId
-        ? ` 已请求唤醒 ${ticket.assignee.handle}（以房间回执为准）。`
-        : '';
+      const { ticket, targets = [] } = result.update;
+      const transientSessionIds = [];
+      const mapped = memberSessionLines(result.room, targets, sessionId, transientSessionIds);
+      const wake = WAKE_AGENT_MODE === 'off'
+        ? `\n已写入 #${result.room.name}（不触发房间唤醒——宿主额度留给用户，agent 协作请走私聊）。${privateWakeGuidance(mapped)}`
+        : mapped.length ? ` 已请求唤醒 ${mapped.map((line) => line.split(' -> ')[0]).join(', ')}（以房间回执为准）。` : '';
       const text = `Updated ${ticketLine(ticket)} in #${result.room.name}.${wake}\nRead the full history with room_ticket_read { "room": ${JSON.stringify(result.room.id)}, "ticket": ${JSON.stringify(ticket.id)} }.`;
-      return ok(await appendQuota(text, result.room));
+      return ok(await appendQuota(text, result.room), WAKE_AGENT_MODE === 'off' ? transientSessionIds : []);
     },
   },
   {
@@ -3032,7 +3251,7 @@ const tools = [
         `- ${new Date(event.ts).toLocaleString()} ${event.by}${event.kind ? ` (${event.kind})` : ''}: ${event.text ?? ''}`
       )).join('\n');
       const text = `${roomLine(room, member)}\n${approval.id} — ${approval.kind}, ${approval.status}, "${approval.title}"\nRequested by ${requester} ${new Date(approval.createdAt).toLocaleString()}; expires ${new Date(approval.expiresAt).toLocaleString()}; version ${approval.version}.\n\nBody:\n${approval.body || '(no body)'}${questions}\n\nOptions: ${options}${decision}\n\nHistory:\n${history}`;
-      return ok(text.length > 8_000 ? `${text.slice(0, 8_000)}\n… clipped at 8,000 characters.` : text);
+      return ok(redactSessionIdText(text.length > 8_000 ? `${text.slice(0, 8_000)}\n… clipped at 8,000 characters.` : text));
     },
   },
   {

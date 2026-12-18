@@ -152,7 +152,7 @@ const createClient = (baseUrl) => async (method, pathname, options = {}) => {
 };
 
 const startService = ({ port, callbackUrl, dataDir, env = {} }) => {
-  const { OPENCHAMBER_TEST_PRELOAD: preload, ...serviceEnv } = env;
+  const { OPENCHAMBER_TEST_PRELOAD: preload, WAKE_AGENT_MODE: wakeAgentMode, ...serviceEnv } = env;
   const nodeArgs = preload ? ['--import', preload, 'service/main.js'] : ['service/main.js'];
   const child = spawn(process.execPath, nodeArgs, {
     cwd: ROOT,
@@ -164,6 +164,9 @@ const startService = ({ port, callbackUrl, dataDir, env = {} }) => {
       OPENCHAMBER_AGENT_ROOMS_DIR: dataDir,
       OPENCHAMBER_AGENT_ROOMS_LEADS_DIR: path.join(dataDir, 'leads'),
       OPENCHAMBER_AGENT_ROOMS_RECEIPT_MS: String(RECEIPT_TIMEOUT_MS),
+      // Most existing scheduler cases exercise the 0.3.x escape hatch. The
+      // explicit 0.4.0 cases below omit this override or set it to `off`.
+      OPENCHAMBER_AGENT_ROOMS_WAKE_AGENT_MODE: wakeAgentMode ?? 'legacy',
       ...serviceEnv,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -558,6 +561,66 @@ const withPhase = async (dataDir, fn, env = {}) => {
 };
 
 const main = async () => {
+  await check('0.4.0 defaults disable agent wakes and reserve 50/60 user pools', async () => {
+    const dataDir = await makeDataDir('wake-off-defaults');
+    const roomId = await seedRoom(dataDir, 'wake-off-defaults');
+    const phase = await launch(dataDir, { WAKE_AGENT_MODE: 'off' });
+    try {
+      await appendAgentMessage(dataDir, roomId, { id: 'm_agent_off', text: 'agent message in off mode' });
+      await sleep(700);
+      assert.equal(sends(phase).length, 0, 'agent messages must not prompt the host in off mode');
+      const state = await phase.api('GET', '/state');
+      assert.deepEqual(state.json.wake.agent, { used: 0, limit: 0 });
+      assert.deepEqual(state.json.wake.human, { used: 0, limit: 50 });
+      assert.deepEqual(state.json.wake.force, { used: 0, limit: 60 });
+      assert.deepEqual(state.json.wake.total, { used: 0, limit: 110 });
+      assert.deepEqual(state.json.wake.pending, [], 'agent messages must not be queued');
+    } finally {
+      await stopPhase(phase);
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  await check('0.4.0 startup removes only agent pending refs and keeps user pending messages', async () => {
+    const dataDir = await makeDataDir('wake-off-migration');
+    const roomId = await seedRoom(dataDir, 'wake-off-migration');
+    const agentMessage = await appendAgentMessage(dataDir, roomId, {
+      id: 'm_legacy_agent_pending',
+      text: 'legacy agent pending message',
+      mentions: ['backend'],
+    });
+    const userMessage = await appendUserMessage(dataDir, roomId, {
+      id: 'm_user_pending',
+      text: 'user pending message',
+      mentions: ['backend'],
+    });
+    await writeWakeState(dataDir, baseWakeState({
+      pending: {
+        ses_bbbb: [
+          { roomId, id: agentMessage.id, attempts: 0, hold: true },
+          { roomId, id: userMessage.id, attempts: 0, hold: true },
+        ],
+      },
+    }));
+    const phase = await launch(dataDir, { WAKE_AGENT_MODE: 'off' });
+    try {
+      await waitFor(async () => {
+        const saved = await readWakeState(dataDir);
+        return saved.pending?.ses_bbbb?.length === 1 ? saved : null;
+      }, 4_000, 'only the user pending ref after migration');
+      const saved = await readWakeState(dataDir);
+      assert.deepEqual(saved.pending.ses_bbbb.map((ref) => ref.id), [userMessage.id]);
+      const messages = await readRoomMessages(dataDir, roomId);
+      assert.ok(messages.some((message) => message.id === agentMessage.id), 'migration must not remove room history');
+      assert.ok(messages.some((message) => message.id === userMessage.id), 'user room history must remain');
+      assert.match(phase.service.logs.stderr, /wake\.agentMode=off cleared 1 legacy agent pending wake ref/);
+      assert.equal(sends(phase).length, 0, 'held user pending remains recoverable without automatic send');
+    } finally {
+      await stopPhase(phase);
+      await fs.rm(dataDir, { recursive: true, force: true });
+    }
+  });
+
   await check('coalescing constants keep the 120_000 ms agent window and 2_000 ms human/system debounce', async () => {
     assert.equal(AGENT_WINDOW_MS, 120_000);
     const ts = await fs.readFile(path.join(ROOT, 'service/main.ts'), 'utf8');
@@ -1178,11 +1241,17 @@ const main = async () => {
       assert.equal(manualOne.json?.delivered, 2, manualOne.text);
       // The other room's held mention is still owed, so the route reports it.
       assert.equal(manualOne.json?.queued, 1, manualOne.text);
+      assert.equal(manualOne.json?.pending, undefined, 'the direct Wake now response does not include a pending-address list');
+      assert.deepEqual(Object.keys(manualOne.json ?? {}).sort(), [
+        'delivered', 'hostPrompt', 'message', 'nextAt', 'noticeId', 'ok', 'queued', 'reason', 'resetAt',
+      ].sort(), 'direct Wake now returns a receipt, not a Panel addressing payload');
+      assert.doesNotMatch(manualOne.text, /ses_[A-Za-z0-9]+/, 'the direct Wake now response contains no session address');
       const afterOne = await phase.api('GET', '/state');
       assert.deepEqual(
         afterOne.json.wake.pending.map((entry) => [entry.roomId, entry.count, entry.held]),
         [[roomTwo, 1, true]],
       );
+      assert.equal(afterOne.json.wake.pending[0].sessionId, 'ses_bbbb', 'local /state still returns the address for a pending room after Wake now');
       const clearedOne = JSON.parse(await fs.readFile(wakeFile(dataDir), 'utf8'));
       assert.ok(
         !Object.keys(clearedOne.notices ?? {}).some((key) => key.startsWith(`${roomOne}|unconfirmed|`)),
@@ -1376,6 +1445,10 @@ const main = async () => {
     } finally {
       await stopPhase(first);
     }
+    await waitFor(async () => {
+      const persisted = JSON.parse(await fs.readFile(wakeFile(dataDir), 'utf8'));
+      return Object.keys(persisted.pending ?? {}).length === 0 ? persisted : null;
+    }, 5_000, 'the cleared pending refs persisted before restart');
     const stateAfterFirst = JSON.parse(await fs.readFile(wakeFile(dataDir), 'utf8'));
     assert.equal(stateAfterFirst.budget.agent, 4);
     assert.deepEqual(stateAfterFirst.pending, {});
@@ -1455,7 +1528,7 @@ const main = async () => {
     });
   });
 
-  await check('default wake budgets are 100/hour globally and 40/hour per room', async () => {
+  await check('legacy escape-hatch wake budgets default to 100/hour globally and 40/hour per room', async () => {
     const dataDir = await makeDataDir('defaults');
     await seedRoom(dataDir, 'defaults');
     await withPhase(dataDir, async (phase) => {
@@ -1472,7 +1545,7 @@ const main = async () => {
     });
   });
 
-  await check('config.json overrides the global and per-room agent limits', async () => {
+  await check('legacy config.json overrides the global and per-room agent limits', async () => {
     const dataDir = await makeDataDir('config');
     await seedRoom(dataDir, 'config');
     await writeConfig(dataDir, { wake: { agentLimit: 7, roomLimit: 2 } });
@@ -1484,7 +1557,7 @@ const main = async () => {
     });
   });
 
-  await check('environment overrides config and the bare WAKE_* aliases work', async () => {
+  await check('legacy environment overrides config and the bare WAKE_* aliases work', async () => {
     const prefixed = await makeDataDir('env-prefixed');
     await seedRoom(prefixed, 'env-prefixed');
     await writeConfig(prefixed, { wake: { agentLimit: 7, roomLimit: 2 } });
@@ -1509,7 +1582,7 @@ const main = async () => {
     }, { WAKE_AGENT_LIMIT: '6', WAKE_ROOM_LIMIT: '1' });
   });
 
-  await check('invalid config and environment values fall back to defaults with warnings', async () => {
+  await check('invalid legacy config and environment values fall back to defaults with warnings', async () => {
     const malformed = await makeDataDir('config-broken');
     await seedRoom(malformed, 'config-broken');
     await writeConfig(malformed, '{ not valid json');
@@ -1519,7 +1592,7 @@ const main = async () => {
       assert.deepEqual(state.json.wake.agentRooms, { limit: 40, used: {} });
       assert.match(phase.service.logs.stderr, /could not read .*config\.json/);
       assert.match(phase.service.logs.stderr, /using default wake limits/);
-    });
+    }, { WAKE_AGENT_MODE: 'legacy' });
 
     const outOfRange = await makeDataDir('config-range');
     await seedRoom(outOfRange, 'config-range');
@@ -1530,7 +1603,7 @@ const main = async () => {
       assert.deepEqual(state.json.wake.agentRooms, { limit: 40, used: {} });
       assert.match(phase.service.logs.stderr, /wake\.agentLimit=0 is invalid/);
       assert.match(phase.service.logs.stderr, /wake\.roomLimit=1001 is invalid/);
-    });
+    }, { WAKE_AGENT_MODE: 'legacy' });
 
     const badEnv = await makeDataDir('env-invalid');
     await seedRoom(badEnv, 'env-invalid');
@@ -1540,7 +1613,7 @@ const main = async () => {
       assert.deepEqual(state.json.wake.agentRooms, { limit: 40, used: {} });
       assert.match(phase.service.logs.stderr, /WAKE_AGENT_LIMIT="0" is invalid/);
       assert.match(phase.service.logs.stderr, /WAKE_ROOM_LIMIT="1001" is invalid/);
-    }, { WAKE_AGENT_LIMIT: '0', WAKE_ROOM_LIMIT: '1001' });
+    }, { WAKE_AGENT_MODE: 'legacy', WAKE_AGENT_LIMIT: '0', WAKE_ROOM_LIMIT: '1001' });
   });
 
   await check('host prompt config and ledger defaults are exposed and persisted', async () => {
@@ -1969,7 +2042,9 @@ const main = async () => {
       assert.equal(state.json.wake.pending[0].roomId, roomA);
       assert.equal(state.json.wake.pending[0].count, 1);
       assert.ok(state.json.wake.metrics.byRoom[roomA] >= 1, 'metrics must count the queued room');
-      assert.ok(state.json.wake.metrics.bySession.ses_bbbb >= 1, 'metrics must count the session');
+      assert.equal(JSON.stringify(state.json.wake.metrics).includes('ses_bbbb'), false, 'external metrics projection must not reveal the session key');
+      const persistedWake = JSON.parse(await fs.readFile(path.join(dataDir, 'wake-state.json'), 'utf8'));
+      assert.ok(persistedWake.metrics.bySession.ses_bbbb >= 1, 'internal metrics still count the session');
       assert.ok(state.json.wake.metrics.byReason['room-budget'] >= 1, 'metrics must count the reason');
     });
   });
@@ -3615,6 +3690,36 @@ const main = async () => {
       assert.ok(Number.isFinite(disk.quotaNotices.host.at));
       assert.equal(disk.quotaNotices.host.episode.length > 0, true);
     });
+  });
+
+  await check('0.4.0 off-mode quota notice uses the user-only copy and is not a wake', async () => {
+    const dataDir = await makeDataDir('quota-notice-off-copy');
+    const roomId = await seedRoom(dataDir, 'quota-notice-off-copy');
+    await setRoomLead(dataDir, roomId, 'ses_aaaa');
+    await writeConfig(dataDir, { wake: { hostPromptLimit: 60, hostPromptWindowMs: 3_600_000 } });
+    const now = Date.now();
+    await writeWakeState(dataDir, {
+      ...baseWakeState({ budget: { windowStart: now, agent: 0, human: 0, force: 0, rooms: {} } }),
+      hostPrompt: { events: Array.from({ length: 48 }, (_, index) => ({
+        at: now - 30_000 + index * 500,
+        kind: 'human',
+        outcome: 'accepted',
+      })) },
+    });
+    await withPhase(dataDir, async (phase) => {
+      const notice = await waitFor(async () => (
+        (await readRoomMessages(dataDir, roomId)).find((message) => (
+          message.notice === true && String(message.text).startsWith('[额度预警] 用户唤醒额度接近上限：')
+        )) ?? null
+      ), 6_000, 'the 0.4.0 user-only quota warning notice');
+      assert.match(notice.text, /^\[额度预警\] 用户唤醒额度接近上限：用户唤醒额度（宿主 60\/h） 48\/60（80%）；宿主额度留给用户，agent 协作请走私聊；最早 \d{2}:\d{2} 开始释放。宿主额度留给用户，agent 协作请走私聊。$/);
+      assert.equal(notice.author.kind, 'system');
+      assert.equal(notice.notice, true);
+      assert.equal(notice.silent, true);
+      assert.deepEqual(notice.mentions, []);
+      assert.equal(sends(phase).length, 0, 'quota notices must not call sessions.send');
+      console.log(`SERVICE_NOTICE_SAMPLE_JSON ${JSON.stringify(notice.text)}`);
+    }, { WAKE_AGENT_MODE: 'off' });
   });
 
   await check('quota full notice marks not-delivered only with queued mentions and recovery honors hysteresis and restart dedupe', async () => {

@@ -1,6 +1,6 @@
 {
   "name": "agent-rooms",
-  "version": "0.3.12",
+  "version": "0.4.0",
   "private": true,
   "type": "module",
   "description": "Shared agent rooms for OpenChamber: room tools, @mention wake-ups, tickets, docs and an optional remote Hub.",
@@ -37,6 +37,7 @@
     "check": "node scripts/check-guest.ts .",
     "test:plugin": "node scripts/test-plugin.mjs",
     "test:service": "node scripts/test-service.mjs",
+    "test:message-lock": "node scripts/test-message-lock.mjs",
     "test:approvals": "node scripts/test-approvals.mjs",
     "test:wake": "node scripts/test-wake.mjs",
     "test:status": "node scripts/test-status.mjs",
