@@ -10,7 +10,10 @@ import {
   hostLimitBannerText,
   hostLimitReasonText,
   hostLimitSettleText,
+  memberRole,
+  memberRoleLabel,
   normalizeActivity,
+  normalizeHostLimit,
   parseStatusLine,
   QUOTA_GUIDANCE_TEXT,
   QUOTA_LEGACY_GUIDANCE_TEXT,
@@ -25,6 +28,7 @@ import {
   quotaLimitDetailText,
   quotaQueueReasonLabel,
   resolveMemberStatus,
+  safePanelText,
   shouldShowTruncatedHint,
   wakeBannerText,
   wakeFailedBannerText,
@@ -215,6 +219,7 @@ test('normalizeActivity maps busy/waiting/idle/unknown to zh-CN status words and
 function status(overrides = {}) {
   return resolveMemberStatus({
     handle: 'dev',
+    role: 'member',
     sessionId: 'ses_secret_123',
     sessionState: 'ready',
     session: { title: 'Dev / 开发', activity: 'idle', outcome: null, doneSuggested: false, updatedAt: NOW - 5 * 60_000 },
@@ -235,7 +240,7 @@ test('idle without status line / doneSuggested / failure is just 空闲 + 暂无
   assert.equal(result.conclusion.badgeLabel, '');
   assert.equal(result.conclusion.explanation, '暂无本轮结论。');
   assert.equal(result.conclusionTitle, '最近一轮结论');
-  assert.equal(result.cardMeta, 'Dev / 开发 · 最后活动 5 分钟前');
+  assert.equal(result.cardMeta, '@dev · 成员 · 最后活动 5 分钟前');
   const visible = JSON.stringify({ second: result.secondLine, conclusion: result.conclusion });
   assert.equal(visible.includes('完成'), false);
   assert.equal(visible.includes('可能完成'), false);
@@ -998,7 +1003,7 @@ test('card strings never contain the session id', () => {
   const haystack = [result.cardMeta, result.tooltipTitle, result.ariaLabel, result.secondLine, result.thirdLine ?? ''].join(' ');
   assert.equal(haystack.includes('ses_secret_123'), false);
   assert.equal(result.tooltipTitle.includes('最后活动'), true);
-  assert.equal(result.ariaLabel, '查看 @dev 的状态与最近结论，空闲，空闲 · 1 分钟前');
+  assert.equal(result.ariaLabel, '查看 Dev / 开发（成员，@dev） 的状态与最近结论，空闲，空闲 · 1 分钟前');
 });
 
 // ---------------------------------------------------------------------------
@@ -1059,6 +1064,224 @@ test('H1 truncation hint is hidden when zero messages were loaded', () => {
   assert.equal(shouldShowTruncatedHint(200, 200), false);
   assert.equal(shouldShowTruncatedHint(200, 212), true);
   assert.equal(shouldShowTruncatedHint(1, 2), true);
+});
+
+// ---------------------------------------------------------------------------
+// #51 member chip identity: title-first primary text and role badge
+// ---------------------------------------------------------------------------
+
+test('#51 memberRole derives lead from owner or leadSessionId case-insensitively and is safe for human/owner-less rooms', () => {
+  const members = [
+    { sessionId: 'fixture-a', handle: 'Agent-Tbya' },
+    { sessionId: 'fixture-b', handle: 'node-js' },
+    { sessionId: 'fixture-c', handle: 'chika' },
+  ];
+  assert.equal(memberRole({ leadSessionId: 'fixture-a', members }, { handle: 'agent-tbya' }), 'lead');
+  assert.equal(memberRole({ leadSessionId: 'fixture-a', members }, { handle: 'AGENT-TBYA' }), 'lead');
+  assert.equal(memberRole({ leadSessionId: 'fixture-a', members }, { handle: 'chika' }), 'member');
+  // Owner handle and leadSessionId can point at two different members: both are leads.
+  assert.equal(memberRole({ owner: 'node-js', leadSessionId: 'fixture-a', members }, { handle: 'NODE-JS' }), 'lead');
+  assert.equal(memberRole({ owner: 'node-js', leadSessionId: 'fixture-a', members }, { handle: 'agent-tbya' }), 'lead');
+  assert.equal(memberRole({ owner: 'node-js', leadSessionId: 'fixture-a', members }, { handle: 'chika' }), 'member');
+  assert.equal(memberRole({ owner: 'node-js', leadSessionId: null, members }, { handle: 'node-js' }), 'lead');
+  // Human-led rooms (owner user / no leadSessionId), owner-less rooms and unknown lead sessions: all members.
+  const nonLeadRooms = [
+    { owner: 'user', leadSessionId: null, members },
+    { owner: '', leadSessionId: null, members },
+    { owner: null, leadSessionId: null, members },
+    { owner: undefined, leadSessionId: undefined, members },
+    { leadSessionId: '', members },
+    { owner: 'user', leadSessionId: 'fixture-missing', members },
+  ];
+  for (const room of nonLeadRooms) {
+    for (const entry of members) assert.equal(memberRole(room, entry), 'member');
+  }
+  assert.equal(memberRoleLabel('lead'), '负责人');
+  assert.equal(memberRoleLabel('member'), '成员');
+});
+
+test('#51 role/title fields: titled lead/member, missing role defense and blank/loading/missing fallback', () => {
+  const lead = status({ role: 'lead' });
+  assert.equal(lead.role, 'lead');
+  assert.equal(lead.roleLabel, '负责人');
+  assert.equal(lead.title, 'Dev / 开发');
+  assert.equal(lead.primaryText, 'Dev / 开发');
+  assert.equal(lead.isFallback, false);
+
+  const member = status({ role: 'member' });
+  assert.equal(member.role, 'member');
+  assert.equal(member.roleLabel, '成员');
+  assert.equal(member.primaryText, 'Dev / 开发');
+  // Missing role is defended as member without touching the status rules.
+  const missingRole = status({ role: undefined });
+  assert.equal(missingRole.role, 'member');
+  assert.equal(missingRole.roleLabel, '成员');
+
+  // Title is trimmed before it becomes the primary text.
+  const padded = status({ session: { title: '  Dev / 开发  ', activity: 'idle', updatedAt: NOW - 5 * 60_000 } });
+  assert.equal(padded.primaryText, 'Dev / 开发');
+  assert.equal(padded.isFallback, false);
+
+  // Whitespace-only title falls back to the full @handle, never 未命名.
+  const blank = status({
+    role: 'lead',
+    session: { title: '  \t\n ', activity: 'idle', outcome: null, updatedAt: NOW - 2 * 60_000 },
+  });
+  assert.equal(blank.title, '');
+  assert.equal(blank.primaryText, '@dev');
+  assert.equal(blank.isFallback, true);
+  assert.equal(blank.roleLabel, '负责人');
+  assert.equal(JSON.stringify(blank).includes('未命名'), false);
+
+  // No session yet (loading) and missing session both fall back to @handle.
+  const loading = status({ session: null, sessionState: 'loading', statusLine: null });
+  assert.equal(loading.primaryText, '@dev');
+  assert.equal(loading.isFallback, true);
+  assert.equal(loading.role, 'member');
+  const missing = status({ session: null, sessionState: 'ready', statusLine: null });
+  assert.equal(missing.primaryText, '@dev');
+  assert.equal(missing.isFallback, true);
+});
+
+test('#51 §3.8 exact aria-label, tooltip and detail cardMeta for titled members', () => {
+  const lead = status({ role: 'lead' });
+  assert.equal(lead.ariaLabel, '查看 Dev / 开发（负责人，@dev） 的状态与最近结论，空闲，空闲 · 5 分钟前');
+  assert.equal(lead.tooltipTitle, 'Dev / 开发（@dev · 负责人） — 空闲 · 5 分钟前；最后活动 2026-12-15 11:55；点击查看最近结论');
+  assert.equal(lead.cardMeta, '@dev · 负责人 · 最后活动 5 分钟前');
+
+  const member = status();
+  assert.equal(member.ariaLabel, '查看 Dev / 开发（成员，@dev） 的状态与最近结论，空闲，空闲 · 5 分钟前');
+  assert.equal(member.tooltipTitle, 'Dev / 开发（@dev · 成员） — 空闲 · 5 分钟前；最后活动 2026-12-15 11:55；点击查看最近结论');
+  assert.equal(member.cardMeta, '@dev · 成员 · 最后活动 5 分钟前');
+});
+
+test('#51 §3.8 untitled / loading / missing fallback strings use the full @handle and role', () => {
+  const blank = status({
+    role: 'lead',
+    session: { title: '   ', activity: 'idle', outcome: null, updatedAt: NOW - 2 * 60_000 },
+  });
+  assert.equal(blank.ariaLabel, '查看 @dev（负责人） 的状态与最近结论，空闲，空闲 · 2 分钟前');
+  assert.equal(blank.tooltipTitle, '@dev（负责人） — 空闲 · 2 分钟前；最后活动 2026-12-15 11:58；点击查看最近结论');
+  assert.equal(blank.cardMeta, '负责人 · 最后活动 2 分钟前');
+
+  const missing = status({ role: 'lead', session: null, sessionState: 'ready', statusLine: null });
+  assert.equal(missing.ariaLabel, '查看 @dev（负责人） 的状态与最近结论，状态未知，状态未知');
+  assert.equal(missing.tooltipTitle, '@dev（负责人） — 状态未知；最后活动 未知；点击查看最近结论');
+  assert.equal(missing.cardMeta, '负责人 · 最后活动 未知');
+
+  const loading = status({ session: null, sessionState: 'loading', statusLine: null });
+  assert.equal(loading.ariaLabel, '查看 @dev（成员） 的状态与最近结论，状态加载中…，状态加载中…');
+  assert.equal(loading.tooltipTitle, '@dev（成员） — 状态加载中…；最后活动 未知；点击查看最近结论');
+  assert.equal(loading.cardMeta, '成员 · 最后活动 未知');
+});
+
+test('#51 long titles stay complete in primaryText, aria-label, tooltip and cardMeta', () => {
+  const longCn = '把成员芯片改成显示会话标题和负责人角色同时保留完整句柄与状态第二行不回归';
+  const cn = status({
+    role: 'lead',
+    session: { title: longCn, activity: 'running', outcome: null, updatedAt: NOW - 10_000 },
+  });
+  assert.equal(cn.primaryText, longCn);
+  assert.equal(cn.isFallback, false);
+  assert.equal(cn.ariaLabel, `查看 ${longCn}（负责人，@dev） 的状态与最近结论，运行中，运行中 · 刚刚`);
+  assert.equal(cn.tooltipTitle, `${longCn}（@dev · 负责人） — 运行中 · 刚刚；最后活动 2026-12-15 11:59；点击查看最近结论`);
+  assert.equal(cn.cardMeta, '@dev · 负责人 · 最后活动 刚刚');
+
+  const longEn = 'Refactor the remote pairing handshake and member presence pipeline for agent rooms';
+  const en = status({
+    session: { title: longEn, activity: 'waiting', outcome: null, updatedAt: NOW - 5 * 60_000 },
+  });
+  assert.equal(en.primaryText, longEn);
+  assert.equal(en.ariaLabel, `查看 ${longEn}（成员，@dev） 的状态与最近结论，等待中，等待中 · 5 分钟前`);
+  assert.equal(en.tooltipTitle, `${longEn}（@dev · 成员） — 等待中 · 5 分钟前；最后活动 2026-12-15 11:55；点击查看最近结论`);
+  assert.equal(en.cardMeta, '@dev · 成员 · 最后活动 5 分钟前');
+});
+
+test('#51 queued host-limit note keeps the §3.8 order in aria-label and tooltip', () => {
+  const queuedAt = new Date(2026, 11, 15, 12, 30, 0).getTime();
+  const result = status({
+    wake: {
+      count: 2,
+      oldestAt: NOW - 2 * 60_000,
+      nextAt: queuedAt,
+      failed: false,
+      held: false,
+      waking: false,
+      reason: 'host-limit',
+    },
+  });
+  assert.equal(
+    result.ariaLabel,
+    '查看 Dev / 开发（成员，@dev） 的状态与最近结论，空闲，额度已满 · 2 分钟前；最早 12:30 自动重试，不是已送达',
+  );
+  assert.equal(
+    result.tooltipTitle,
+    'Dev / 开发（@dev · 成员） — 额度已满 · 2 分钟前（空闲）；最早 12:30 自动重试，不是已送达；最后活动 2026-12-15 11:55；点击查看最近结论',
+  );
+  assert.equal(result.cardMeta, '@dev · 成员 · 最后活动 5 分钟前');
+});
+
+test('#51 HTML-like titles stay literal text and safePanelText masks ses_* tokens', () => {
+  const xss = '<img src=x onerror="alert(1)"> & "quoted"';
+  const result = status({
+    role: 'lead',
+    session: { title: xss, activity: 'idle', outcome: null, updatedAt: NOW - 60_000 },
+  });
+  assert.equal(result.title, xss);
+  assert.equal(result.primaryText, xss);
+  assert.equal(result.cardMeta, '@dev · 负责人 · 最后活动 1 分钟前');
+  assert.equal(result.ariaLabel, `查看 ${xss}（负责人，@dev） 的状态与最近结论，空闲，空闲 · 1 分钟前`);
+  assert.equal(result.tooltipTitle, `${xss}（@dev · 负责人） — 空闲 · 1 分钟前；最后活动 2026-12-15 11:59；点击查看最近结论`);
+
+  assert.equal(safePanelText('会话 ses_deadbeef 复盘'), '会话 [SESSION_ID] 复盘');
+  assert.equal(safePanelText('ses_alpha'), '[SESSION_ID]');
+  assert.equal(safePanelText('前缀-ses_abc123 后缀'), '前缀-[SESSION_ID] 后缀');
+  assert.equal(safePanelText('摘要ses_abc'), '摘要[SESSION_ID]');
+  assert.equal(safePanelText('notses_abc'), 'notses_abc');
+  assert.equal(safePanelText('no ids here'), 'no ids here');
+
+  const masked = status({
+    session: { title: safePanelText('修复 ses_secret123 失败'), activity: 'idle', outcome: null, updatedAt: NOW - 60_000 },
+  });
+  assert.equal(masked.primaryText, '修复 [SESSION_ID] 失败');
+  assert.equal(JSON.stringify(masked).includes('ses_secret123'), false);
+});
+
+test('#51 existing 0.4.0 status fields stay unchanged for member and lead roles', () => {
+  const legacyKeys = [
+    'handle', 'sessionId', 'sessionState', 'hasSession', 'statusClass', 'statusWord', 'statusActive', 'dotTone',
+    'title', 'updatedAt', 'lastActivityRelative', 'lastActivityAbsolute', 'wakeState', 'wakeCount', 'wakeOldestAt',
+    'wakeBlock', 'guidance', 'secondLine', 'secondTone', 'highlight', 'conclusion', 'conclusionRole',
+    'conclusionTitle', 'conclusionUnfinished', 'unknownNote',
+  ];
+  const pick = (value) => Object.fromEntries(legacyKeys.map((key) => [key, value[key]]));
+  const scenarios = [
+    {},
+    { session: { title: 'Dev / 开发', activity: 'running', outcome: null, updatedAt: NOW - 10_000 } },
+    { session: { title: '', activity: 'idle', outcome: null, updatedAt: NOW - 2 * 60_000 } },
+    { session: null, sessionState: 'loading', statusLine: null },
+    { session: null, sessionState: 'ready', statusLine: { ...parseStatusLine('状态：完成 | 进展：A'), messageId: 'm', ts: NOW - 3 * 60_000 } },
+    { wake: { count: 2, oldestAt: NOW - 2 * 60_000, nextAt: NOW + 30 * 60_000, failed: false, held: false, waking: false, reason: 'host-limit' } },
+    { wake: { count: 1, oldestAt: NOW - 60_000, nextAt: 0, failed: true, held: false, waking: false, reason: null } },
+    { quotaLevel: 'host-limit' },
+  ];
+  for (const overrides of scenarios) {
+    const asMember = status({ ...overrides, role: 'member' });
+    const asLead = status({ ...overrides, role: 'lead' });
+    const omitted = status({ ...overrides, role: undefined });
+    assert.deepEqual(pick(asLead), pick(asMember));
+    assert.deepEqual(pick(omitted), pick(asMember));
+  }
+  const idle = status();
+  assert.equal(idle.statusClass, 'idle');
+  assert.equal(idle.statusWord, '空闲');
+  assert.equal(idle.dotTone, 'info');
+  assert.equal(idle.secondLine, '空闲 · 5 分钟前');
+  assert.equal(idle.secondTone, 'neutral');
+  assert.equal(idle.highlight, 'none');
+  assert.equal(idle.conclusion.kind, 'none');
+  assert.equal(idle.guidance, '');
+  assert.equal(idle.unknownNote, '');
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

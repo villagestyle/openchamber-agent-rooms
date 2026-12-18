@@ -100,8 +100,47 @@ export type SessionStatusInput = {
 
 export type QuotaLevel = 'ok' | 'warn' | 'full' | 'host-limit';
 
+export type MemberRole = 'lead' | 'member';
+export type MemberRoleLabel = '负责人' | '成员';
+
+export type MemberRoleRoom = {
+  owner?: string | null;
+  leadSessionId?: string | null;
+  members: ReadonlyArray<{ sessionId: string; handle: string }>;
+};
+
+export type MemberRoleMember = {
+  handle: string;
+};
+
+// Panel text never carries a literal session id token; a ses_* token in
+// user-visible text renders as [SESSION_ID].
+export function safePanelText(value: string): string {
+  return value.replace(/(^|[^A-Za-z0-9_])ses_[A-Za-z0-9]+(?![A-Za-z0-9_])/g, '$1[SESSION_ID]');
+}
+
+// #51: one shared rule for who counts as the room lead, used by the mention
+// candidates and the member status chip. A room can have two leads (an owner
+// handle and the session pointed to by leadSessionId); a human-led room has no
+// leadSessionId and an owner that matches no agent, so every agent is a member.
+export function memberRole(room: MemberRoleRoom, member: MemberRoleMember): MemberRole {
+  const ownerHandle = String(room.owner ?? '').toLowerCase();
+  const leadHandle = room.leadSessionId
+    ? room.members.find((entry) => entry.sessionId === room.leadSessionId)?.handle ?? ''
+    : '';
+  const handle = String(member.handle ?? '').toLowerCase();
+  const isLead = (!!ownerHandle && handle === ownerHandle)
+    || (!!leadHandle && handle === leadHandle.toLowerCase());
+  return isLead ? 'lead' : 'member';
+}
+
+export function memberRoleLabel(role: MemberRole): MemberRoleLabel {
+  return role === 'lead' ? '负责人' : '成员';
+}
+
 export type MemberStatusInput = {
   handle: string;
+  role?: MemberRole;
   sessionId?: string;
   sessionState: SessionLoadState;
   session: SessionStatusInput | null;
@@ -113,6 +152,10 @@ export type MemberStatusInput = {
 
 export type MemberStatus = {
   handle: string;
+  role: MemberRole;
+  roleLabel: MemberRoleLabel;
+  primaryText: string;
+  isFallback: boolean;
   sessionId: string;
   sessionState: SessionLoadState;
   hasSession: boolean;
@@ -824,6 +867,10 @@ export function resolveMemberStatus(input: MemberStatusInput): MemberStatus {
   const statusActive = !loading && Boolean(session) && activity.active;
 
   const title = (session?.title ?? '').trim();
+  const role: MemberRole = input.role === 'lead' ? 'lead' : 'member';
+  const roleLabel = memberRoleLabel(role);
+  const primaryText = title || `@${input.handle}`;
+  const isFallback = !title;
   const updatedAt = session && typeof session.updatedAt === 'number'
     && Number.isFinite(session.updatedAt) && session.updatedAt > 0
     ? session.updatedAt
@@ -966,18 +1013,27 @@ export function resolveMemberStatus(input: MemberStatusInput): MemberStatus {
     || quotaLevelValue === 'host-limit'
     || wakeState === 'queued';
   const guidance = showGuidance ? QUOTA_GUIDANCE_TEXT : '';
-  const cardMeta = [title, `最后活动 ${lastActivityRelative || '未知'}`].filter(Boolean).join(' · ');
-  const who = title ? `${title} (@${input.handle})` : `@${input.handle}`;
+  const cardMeta = [
+    ...(title ? [`@${input.handle}`] : []),
+    roleLabel,
+    `最后活动 ${lastActivityRelative || '未知'}`,
+  ].join(' · ');
+  const whoAria = title ? `${title}（${roleLabel}，@${input.handle}）` : `@${input.handle}（${roleLabel}）`;
   const fullStatus = secondLine.includes(statusWord) ? secondLine : `${secondLine}（${statusWord}）`;
   const activityAbs = hasLastActivity ? lastActivityAbsolute : '';
   const queueWaitNote = wakeState === 'queued' && wake?.reason === 'host-limit' && wake.nextAt > 0
     ? `；最早 ${formatClock(wake.nextAt)} 自动重试，不是已送达`
     : '';
-  const tooltipTitle = `${who} — ${fullStatus}${queueWaitNote}；最后活动 ${activityAbs || '未知'}；点击查看最近结论`;
-  const ariaLabel = `查看 @${input.handle} 的状态与最近结论，${statusWord}，${secondLine}${queueWaitNote}`;
+  const whoTip = title ? `${title}（@${input.handle} · ${roleLabel}）` : `@${input.handle}（${roleLabel}）`;
+  const tooltipTitle = `${whoTip} — ${fullStatus}${queueWaitNote}；最后活动 ${activityAbs || '未知'}；点击查看最近结论`;
+  const ariaLabel = `查看 ${whoAria} 的状态与最近结论，${statusWord}，${secondLine}${queueWaitNote}`;
 
   return {
     handle: input.handle,
+    role,
+    roleLabel,
+    primaryText,
+    isFallback,
     sessionId: input.sessionId ?? '',
     sessionState: input.sessionState,
     hasSession: Boolean(session),

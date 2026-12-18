@@ -11,6 +11,8 @@ import {
   hostLimitBannerText,
   hostLimitReasonText,
   hostLimitSettleText,
+  memberRole,
+  memberRoleLabel,
   normalizeHostLimit,
   quotaAriaLabel,
   quotaDetailModel,
@@ -18,6 +20,7 @@ import {
   quotaQueueReasonLabel,
   quotaWarnPercent,
   resolveMemberStatus,
+  safePanelText,
   shouldShowTruncatedHint,
   wakeBannerText,
   wakeFailedBannerText,
@@ -2449,10 +2452,6 @@ function sessionTitle(sessionId: string | undefined): string {
   return safePanelText(sessions.get(sessionId)?.title?.trim() ?? '');
 }
 
-function safePanelText(value: string): string {
-  return value.replace(/(^|[^A-Za-z0-9_])ses_[A-Za-z0-9]+(?![A-Za-z0-9_])/g, '$1[SESSION_ID]');
-}
-
 // Stable hue per agent so the avatar and the message edge stay the same color
 // for the same member across renders.
 const AGENT_HUES = [212, 156, 32, 278, 4, 190, 322, 96];
@@ -2921,7 +2920,10 @@ function renderMembers(): void {
     ref.main.setAttribute('aria-label', status.ariaLabel);
     ref.main.title = status.tooltipTitle;
     ref.dot.dataset.tone = status.dotTone;
-    ref.handle.textContent = `@${member.handle}`;
+    ref.title.textContent = status.primaryText;
+    ref.title.dataset.fallback = status.isFallback ? 'true' : 'false';
+    ref.role.textContent = status.roleLabel;
+    ref.role.dataset.role = status.role;
     ref.second.textContent = status.secondLine;
     ref.second.dataset.tone = status.secondTone;
     ref.at.setAttribute('aria-label', `插入 @${member.handle} 到输入框`);
@@ -2957,7 +2959,8 @@ type ChipRef = {
   main: HTMLButtonElement;
   at: HTMLButtonElement;
   dot: HTMLSpanElement;
-  handle: HTMLSpanElement;
+  title: HTMLSpanElement;
+  role: HTMLSpanElement;
   second: HTMLSpanElement;
 };
 
@@ -3147,9 +3150,11 @@ function createChipRef(handle: string): ChipRef {
   row1.className = 'status-chip-row status-chip-row1';
   const dot = document.createElement('span');
   dot.className = 'status-dot';
-  const handleEl = document.createElement('span');
-  handleEl.className = 'status-chip-handle';
-  row1.append(dot, handleEl);
+  const titleEl = document.createElement('span');
+  titleEl.className = 'status-chip-title';
+  const roleEl = document.createElement('span');
+  roleEl.className = 'status-chip-role';
+  row1.append(dot, titleEl, roleEl);
   const second = document.createElement('span');
   second.className = 'status-chip-row status-chip-second';
   main.append(row1, second);
@@ -3167,7 +3172,7 @@ function createChipRef(handle: string): ChipRef {
   at.addEventListener('click', () => {
     insertMention(handle);
   });
-  return { root, main, at, dot, handle: handleEl, second };
+  return { root, main, at, dot, title: titleEl, role: roleEl, second };
 }
 
 function refreshStatusUi(): void {
@@ -3241,6 +3246,7 @@ function memberStatusFor(room: Room, member: Member): MemberStatus {
     : null;
   return resolveMemberStatus({
     handle: member.handle,
+    role: memberRole(room, member),
     sessionId: member.sessionId,
     sessionState,
     session: sessionInput,
@@ -3339,9 +3345,17 @@ function updateStatusDialogContent(): void {
   const focusAction = activeBefore && statusWakeEl.contains(activeBefore)
     ? activeBefore.dataset.statusAction ?? ''
     : '';
-  statusTitleTextEl.textContent = `@${status.handle}`;
+  statusTitleTextEl.textContent = status.primaryText;
   statusTitleDotEl.dataset.tone = status.dotTone;
-  statusMetaEl.textContent = status.cardMeta;
+  statusMetaEl.replaceChildren();
+  if (!status.isFallback && status.cardMeta.startsWith(`@${status.handle} · `)) {
+    const handleMeta = document.createElement('span');
+    handleMeta.className = 'status-dialog-handle-meta';
+    handleMeta.textContent = `@${status.handle}`;
+    statusMetaEl.append(handleMeta, document.createTextNode(status.cardMeta.slice(`@${status.handle}`.length)));
+  } else {
+    statusMetaEl.textContent = status.cardMeta;
+  }
   statusCurrentEl.dataset.status = status.statusClass;
   statusCurrentDotEl.dataset.tone = status.dotTone;
   statusCurrentWordEl.textContent = status.statusWord;
@@ -5340,19 +5354,13 @@ function insertMention(handle: string, target: HTMLTextAreaElement = inputEl, tr
 
 function localMentionCandidates(room: Room | null): MentionCandidate[] {
   if (!room) return [];
-  const leadHandle = room.leadSessionId
-    ? room.members.find((member) => member.sessionId === room.leadSessionId)?.handle ?? ''
-    : '';
-  const ownerHandle = String(room.owner ?? '').toLowerCase();
   const inputs = room.members.map((member) => {
     const session = sessions.get(member.sessionId);
-    const handle = member.handle.toLowerCase();
-    const isLead = (!!ownerHandle && handle === ownerHandle) || (!!leadHandle && handle === leadHandle.toLowerCase());
     const activity = session ? (ACTIVITY_LABEL[session.activity] ?? session.activity) : '';
     return {
       handle: member.handle,
       title: safePanelText(session?.title?.trim() || ''),
-      role: isLead ? '负责人' : '成员',
+      role: memberRoleLabel(memberRole(room, member)),
       detail: [activity, session ? safePanelText(session.projectName) : ''].filter(Boolean).join(' · '),
     };
   });

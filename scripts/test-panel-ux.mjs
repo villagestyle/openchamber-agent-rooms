@@ -24,6 +24,7 @@ import {
   moveMentionActiveIndex,
   normalizeMentionHandle,
 } from '../panel/composer-mentions.ts';
+import { memberRole, memberRoleLabel } from '../panel/status.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -540,6 +541,131 @@ test('#44 UI wiring and CSS: combobox/listbox ARIA, 44px options, composition gu
   assert.match(main, /removeAttribute\('aria-describedby'\)/);
   assert.match(css, /\.mention-option\s*\{[^}]*min-height:\s*44px/s);
   assert.match(css, /\.mention-popup\s*\{[^}]*position:\s*fixed/s);
+});
+
+test('#51 member chip CSS: 120-220 main, title/fallback/role badge, focus-within snap release, detail meta', () => {
+  const css = readFileSync(path.join(ROOT, 'panel', 'styles.css'), 'utf8');
+  const rule = (selector) => {
+    const index = css.indexOf(`${selector} {`);
+    assert.ok(index >= 0, `missing CSS rule ${selector}`);
+    return css.slice(index, css.indexOf('}', index));
+  };
+
+  const main = rule('.status-chip-main');
+  assert.match(main, /min-width:\s*120px/);
+  assert.match(main, /max-width:\s*220px/);
+
+  const title = rule('.status-chip-title');
+  assert.match(title, /flex:\s*0 1 auto/);
+  assert.match(title, /min-width:\s*0/);
+  assert.match(title, /overflow:\s*hidden/);
+  assert.match(title, /text-overflow:\s*ellipsis/);
+  assert.match(title, /white-space:\s*nowrap/);
+  assert.match(title, /font-size:\s*13px/);
+  assert.match(title, /font-weight:\s*600/);
+  assert.match(title, /line-height:\s*1\.2/);
+
+  const fallback = rule('.status-chip-title[data-fallback="true"]');
+  assert.match(fallback, /font-family:\s*var\(--oc-mono/);
+  assert.match(fallback, /font-size:\s*12\.5px/);
+  assert.match(fallback, /font-weight:\s*600/);
+
+  const role = rule('.status-chip-role');
+  assert.match(role, /flex:\s*0 0 auto/);
+  assert.match(role, /display:\s*inline-flex/);
+  assert.match(role, /align-items:\s*center/);
+  assert.match(role, /justify-content:\s*center/);
+  assert.match(role, /height:\s*16px/);
+  assert.match(role, /padding:\s*0 4px/);
+  assert.match(role, /border:\s*1px solid transparent/);
+  assert.match(role, /border-radius:\s*5px/);
+  assert.match(role, /color:\s*var\(--oc-fg/);
+  assert.match(role, /font-size:\s*10\.5px/);
+  assert.match(role, /font-weight:\s*600/);
+  assert.match(role, /line-height:\s*1/);
+  assert.match(role, /letter-spacing:\s*0\.01em/);
+  assert.match(role, /white-space:\s*nowrap/);
+
+  const leadRole = rule('.status-chip-role[data-role="lead"]');
+  assert.match(leadRole, /border-color:\s*color-mix\(in oklab, var\(--oc-primary[^)]*\) 45%, transparent\)/);
+  assert.match(leadRole, /background:\s*color-mix\(in oklab, var\(--oc-primary[^)]*\) 13%, transparent\)/);
+
+  const memberRoleRule = rule('.status-chip-role[data-role="member"]');
+  assert.match(memberRoleRule, /border-color:\s*color-mix\(in oklab, var\(--oc-fg[^)]*\) 16%, transparent\)/);
+  assert.match(memberRoleRule, /background:\s*transparent/);
+  assert.match(memberRoleRule, /font-weight:\s*500/);
+
+  // 0.4.0 second line is intentionally untouched.
+  const second = rule('.status-chip-second');
+  assert.match(second, /max-width:\s*calc\(100% - 14px\)/);
+  assert.match(second, /margin-left:\s*14px/);
+  assert.match(second, /font-size:\s*11px/);
+  assert.match(second, /line-height:\s*1\.2/);
+  assert.equal(css.includes('status-chip-handle'), false);
+
+  // #51: focus-within releases scroll-snap right after the dragging rule.
+  const draggingIndex = css.indexOf('.members.is-dragging {');
+  assert.ok(draggingIndex >= 0);
+  const draggingEnd = css.indexOf('}', draggingIndex);
+  const focusIndex = css.indexOf('.members:focus-within {', draggingEnd);
+  assert.ok(focusIndex > draggingEnd);
+  assert.ok(css.slice(draggingEnd, focusIndex).includes('#51'));
+  assert.match(rule('.members:focus-within'), /scroll-snap-type:\s*none/);
+  assert.ok(css.indexOf('}', focusIndex) < css.indexOf('.members.is-dragging .status-chip-main', focusIndex));
+
+  // Detail card: title wraps in full, @handle is a mono meta span.
+  const dialogHandle = rule('.status-dialog-handle');
+  assert.match(dialogHandle, /align-items:\s*flex-start/);
+  assert.match(dialogHandle, /font-size:\s*15px/);
+  assert.match(dialogHandle, /font-weight:\s*600/);
+  assert.match(dialogHandle, /line-height:\s*1\.35/);
+  assert.match(rule('.status-dialog-handle .status-dot'), /margin-top:\s*5px/);
+  assert.match(rule('.status-dialog-handle-text'), /overflow-wrap:\s*anywhere/);
+  const dialogMeta = rule('.status-dialog-meta');
+  assert.match(dialogMeta, /font-size:\s*12px/);
+  assert.match(dialogMeta, /line-height:\s*1\.45/);
+  assert.match(dialogMeta, /overflow-wrap:\s*anywhere/);
+  assert.match(dialogMeta, /color:\s*var\(--oc-muted/);
+  const handleMeta = rule('.status-dialog-handle-meta');
+  assert.match(handleMeta, /font-family:\s*var\(--oc-mono/);
+  assert.match(handleMeta, /font-size:\s*12px/);
+  assert.match(handleMeta, /color:\s*var\(--oc-fg/);
+
+  // #51 adds no --oc-* token declarations (host tokens stay untouched).
+  assert.equal(/--oc-[a-z0-9-]+\s*:/.test(css), false);
+});
+
+test('#51 main.ts wiring: shared memberRole, title/role chip refs, dialog title/meta and @ insertion', () => {
+  const main = readFileSync(path.join(ROOT, 'panel', 'main.ts'), 'utf8');
+  assert.match(main, /import \{[\s\S]*?memberRole,[\s\S]*?memberRoleLabel,[\s\S]*?\} from '\.\/status';/);
+  assert.match(main, /role: memberRole\(room, member\)/);
+  assert.match(main, /role: memberRoleLabel\(memberRole\(room, member\)\)/);
+  assert.match(main, /titleEl\.className = 'status-chip-title'/);
+  assert.match(main, /roleEl\.className = 'status-chip-role'/);
+  assert.match(main, /row1\.append\(dot, titleEl, roleEl\)/);
+  assert.match(main, /ref\.title\.textContent = status\.primaryText/);
+  assert.match(main, /ref\.title\.dataset\.fallback = status\.isFallback \? 'true' : 'false'/);
+  assert.match(main, /ref\.role\.textContent = status\.roleLabel/);
+  assert.match(main, /ref\.role\.dataset\.role = status\.role/);
+  assert.match(main, /statusTitleTextEl\.textContent = status\.primaryText/);
+  assert.match(main, /handleMeta\.className = 'status-dialog-handle-meta'/);
+  assert.match(main, /handleMeta\.textContent = `@\$\{status\.handle\}`/);
+  assert.equal(main.includes('status-chip-handle'), false);
+  // The @ button still inserts the exact raw handle.
+  assert.match(main, /at\.addEventListener\('click', \(\) => \{\s*insertMention\(handle\);/);
+  assert.match(main, /ref\.at\.setAttribute\('aria-label', `插入 @\$\{member\.handle\} 到输入框`\)/);
+
+  // Shared role rule: owner and leadSessionId can both be leads; human rooms are all members.
+  const members = [
+    { sessionId: 'fixture-a', handle: 'Lead-One' },
+    { sessionId: 'fixture-b', handle: 'owner-two' },
+    { sessionId: 'fixture-c', handle: 'member-three' },
+  ];
+  assert.equal(memberRole({ owner: 'owner-two', leadSessionId: 'fixture-a', members }, { handle: 'lead-one' }), 'lead');
+  assert.equal(memberRole({ owner: 'owner-two', leadSessionId: 'fixture-a', members }, { handle: 'OWNER-TWO' }), 'lead');
+  assert.equal(memberRole({ owner: 'owner-two', leadSessionId: 'fixture-a', members }, { handle: 'member-three' }), 'member');
+  assert.equal(memberRole({ owner: 'user', leadSessionId: null, members }, { handle: 'lead-one' }), 'member');
+  assert.equal(memberRoleLabel(memberRole({ leadSessionId: 'fixture-a', members }, { handle: 'lead-one' })), '负责人');
 });
 
 console.log(`\n${passed} passed, ${failed} failed.`);
