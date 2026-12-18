@@ -13,11 +13,11 @@ export const ATOMIC_RENAME_RETRY_DELAYS_MS = [25, 50, 100, 200];
 export const ATOMIC_RENAME_RETRYABLE_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
 
 // Orphan cleanup only considers temp files created by this service's
-// `${target}.${pid}.${8-hex}.tmp` naming, and only in the data directory root.
-// It is intentionally limited to the rooms store here; valid data files and
-// any non-matching file are never candidates.
+// `${target}.${pid}.${8-hex}.tmp` naming: the rooms store in the data
+// directory root and the plugin-status runtime telemetry in the runtime
+// directory. Valid data files and any non-matching file are never candidates.
 export const ORPHAN_TEMP_STALE_MS = 10 * 60_000;
-const ROOMS_TEMP_NAME_RE = /^rooms\.json\.([1-9][0-9]*)\.([0-9a-f]{8})\.tmp$/;
+const ORPHAN_TEMP_NAME_RE = /^(?:rooms\.json|plugin-status\.json)\.([1-9][0-9]*)\.([0-9a-f]{8})\.tmp$/;
 
 const defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -123,12 +123,13 @@ export function atomicWriteFile(target, content, options = {}) {
 }
 
 /**
- * Remove stale orphaned `rooms.json.<pid>.<8-hex>.tmp` files whose owner PID
- * is no longer alive. A temp file is removed only when its name matches the
- * service pattern, it is a regular file (not a directory/symlink), it is at
- * least `staleMs` old, and its owner PID is confirmed dead. Live PIDs (including
- * this process and a recycled PID) are always kept, so an in-use temp file is
- * never deleted. Errors are reported per file and never abort the sweep.
+ * Remove stale orphaned `rooms.json.<pid>.<8-hex>.tmp` / `plugin-status.json.<pid>.<8-hex>.tmp`
+ * files whose owner PID is no longer alive. A temp file is removed only when
+ * its name matches the service pattern, it is a regular file (not a
+ * directory/symlink), it is at least `staleMs` old, and its owner PID is
+ * confirmed dead. Live PIDs (including this process and a recycled PID) are
+ * always kept, so an in-use temp file is never deleted. Errors are reported
+ * per file and never abort the sweep.
  */
 export async function sweepOrphanedWriteTemps(directory, options = {}) {
   const staleMs = Number.isFinite(options.staleMs) && options.staleMs >= 0
@@ -156,7 +157,7 @@ export async function sweepOrphanedWriteTemps(directory, options = {}) {
 
   for (const entry of entries) {
     const name = typeof entry === 'string' ? entry : entry.name;
-    const match = ROOMS_TEMP_NAME_RE.exec(name);
+    const match = ORPHAN_TEMP_NAME_RE.exec(name);
     if (!match) continue;
     result.scanned += 1;
 

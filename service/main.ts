@@ -5,14 +5,24 @@
 // writes the same files, so the store works even while this process restarts.
 
 import http from 'node:http';
+import { spawn } from 'node:child_process';
 import { promises as fs, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 
 import { createServiceHost, type JsonValue } from '@openchamber/sdk';
 import { withMessageFileLock as lockMessageFile } from '../shared/message-file-lock.js';
 import { atomicWriteFile, ORPHAN_TEMP_STALE_MS, sweepOrphanedWriteTemps } from '../shared/atomic-write.js';
+import {
+  PLUGIN_STATUS_RELATIVE_PATH,
+  PLUGIN_STATUS_SCHEMA,
+  SEMVER_RE,
+  buildSystemStatus,
+  type SystemStatus,
+  type SysLoadCheckStatus,
+} from '../shared/system-status.ts';
 import {
   assertNoSessionIdText as assertSessionText,
   containsSessionIdText,
@@ -82,6 +92,32 @@ const WORKSPACE_DIR = path.join(DATA_DIR, 'workspace');
 const WAKE_FILE = path.join(DATA_DIR, 'wake-state.json');
 const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
 const LOCK_DIR = path.join(DATA_DIR, 'rooms.lock');
+
+// 0.4.2 H1/H2 (#56/#57). The service runs from <extension root>/service/main.js
+// and the installed package.json sits one level up. It reads the install
+// metadata, and merges a tiny `service` block into the plugin's runtime
+// telemetry file once at startup (plan A1, best-effort). It never writes
+// <extension root>/package.json or any existing store/wake-state file.
+const EXTENSION_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const EXTENSION_PACKAGE_FILE = path.join(EXTENSION_ROOT, 'package.json');
+const PLUGIN_ENTRY_FILE = path.join(EXTENSION_ROOT, 'plugin', 'index.js');
+const PLUGIN_STATUS_FILE = path.join(DATA_DIR, PLUGIN_STATUS_RELATIVE_PATH);
+const SERVICE_STARTED_AT = Date.now();
+const PLUGIN_LOAD_CHECK_TIMEOUT_MS = 5_000;
+// `node --input-type=module -e`: import the installed plugin entry only (no
+// setup), check the default export exposes setup, then exit. Isolated env,
+// HOME/APPDATA/XDG/TEMP and data dirs all point at a throwaway temp directory.
+const PLUGIN_LOAD_CHECK_SCRIPT = [
+  "const { pathToFileURL } = await import('node:url');",
+  "const entry = process.env.OPENCHAMBER_AGENT_ROOMS_LOAD_CHECK_ENTRY;",
+  'const mod = await import(pathToFileURL(entry).href);',
+  'const plugin = mod?.default;',
+  "if (!plugin || typeof plugin.setup !== 'function') process.exit(3);",
+].join(' ');
+
+type PluginLoadCheck = { status: SysLoadCheckStatus; code: 'AR_PLUGIN_LOAD_FAILED' | null };
+let loadCheck: PluginLoadCheck = { status: 'pending', code: null };
+let loadCheckRun: Promise<void> | null = null;
 
 // OpenChamber keeps one brief per lead (负责人) in <app data>/leads/<session>.md.
 // The host gives a service its own folder under that same data dir, so the app
@@ -746,17 +782,24 @@ async function ensureDirs(): Promise<void> {
   await fs.mkdir(MESSAGES_DIR, { recursive: true });
 }
 
+// 0.4.2 integration (#62 + A1): sweep stale orphaned temp files in the data
+// directory root (rooms.json) and in the runtime telemetry directory
+// (plugin-status.json, written by both the service and the plugin). Only
+// names matching the `${target}.${pid}.${8-hex}.tmp` pattern, older than the
+// stale threshold and owned by a confirmed-dead PID are removed.
 async function sweepOrphanedTemps(): Promise<void> {
-  try {
-    const result = await sweepOrphanedWriteTemps(DATA_DIR);
-    if (result.removed.length > 0) {
-      console.log(`Agent Rooms: removed ${result.removed.length} stale orphaned temporary file(s) from ${DATA_DIR}`);
+  for (const dir of [DATA_DIR, path.join(DATA_DIR, 'runtime')]) {
+    try {
+      const result = await sweepOrphanedWriteTemps(dir);
+      if (result.removed.length > 0) {
+        console.log(`Agent Rooms: removed ${result.removed.length} stale orphaned temporary file(s) from ${dir}`);
+      }
+      if (result.failed.length > 0) {
+        console.warn(`Agent Rooms: could not remove ${result.failed.length} orphaned temporary file(s) from ${dir}`);
+      }
+    } catch (error) {
+      console.warn('Agent Rooms: orphaned temporary file cleanup failed:', error);
     }
-    if (result.failed.length > 0) {
-      console.warn(`Agent Rooms: could not remove ${result.failed.length} orphaned temporary file(s) from ${DATA_DIR}`);
-    }
-  } catch (error) {
-    console.warn('Agent Rooms: orphaned temporary file cleanup failed:', error);
   }
 }
 
@@ -4544,6 +4587,211 @@ function roomView(room: Room, last: Message | null, messageCount: number) {
   };
 }
 
+// ---------------------------------------------------------------------------
+// 0.4.2 H1/H2 (#56/#57) system status
+//
+// Reading side only. The service compares its own SERVICE_VERSION and the
+// plugin's runtime telemetry against the installed <ext root>/package.json
+// version, then merges everything into one notice the panel can render. Any
+// missing / malformed / stale / future telemetry is treated as unknown and
+// never warns.
+
+async function readExtensionPackageVersionRaw(): Promise<unknown> {
+  try {
+    const raw = await fs.readFile(EXTENSION_PACKAGE_FILE, 'utf8');
+    const parsed = JSON.parse(raw) as { version?: unknown } | null;
+    return parsed && typeof parsed === 'object' ? parsed.version ?? null : null;
+  } catch {
+    return null;
+  }
+}
+
+async function readPluginStatusRaw(): Promise<unknown> {
+  try {
+    const raw = await fs.readFile(PLUGIN_STATUS_FILE, 'utf8');
+    return JSON.parse(raw) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+// Plan A1: the service stamps a tiny `service` block into the same runtime
+// file the plugin writes (DATA_DIR/runtime/plugin-status.json). It does this
+// once at startup, best-effort. The plugin's valid top-level fields are
+// preserved, invalid fields and unknown keys are dropped, and any failure is
+// swallowed so startup, /health and /state never depend on the write.
+function pluginFieldsForMerge(existing: unknown): Record<string, unknown> {
+  const fields: Record<string, unknown> = {};
+  if (!existing || typeof existing !== 'object' || Array.isArray(existing)) return fields;
+  const record = existing as Record<string, unknown>;
+  if (record.schema !== PLUGIN_STATUS_SCHEMA) return fields;
+  const runtimeVersion = typeof record.runtimeVersion === 'string' && SEMVER_RE.test(record.runtimeVersion.trim())
+    ? record.runtimeVersion.trim()
+    : null;
+  if (runtimeVersion) fields.runtimeVersion = runtimeVersion;
+  if (typeof record.updatedAt === 'number' && Number.isFinite(record.updatedAt) && record.updatedAt > 0) {
+    fields.updatedAt = record.updatedAt;
+  }
+  if (typeof record.startedAt === 'number' && Number.isFinite(record.startedAt) && record.startedAt > 0) {
+    fields.startedAt = record.startedAt;
+  }
+  if (record.tools === 'ready' || record.tools === 'unavailable') fields.tools = record.tools;
+  return fields;
+}
+
+function mergeServiceStatus(existing: unknown, now: number): Record<string, unknown> {
+  return {
+    schema: PLUGIN_STATUS_SCHEMA,
+    ...pluginFieldsForMerge(existing),
+    service: {
+      runtimeVersion: SERVICE_VERSION,
+      updatedAt: now,
+      startedAt: SERVICE_STARTED_AT,
+    },
+  };
+}
+
+// 0.4.2 integration (#56/#57 + #62): same atomic-write helper the rest of the
+// service uses (sibling temp + bounded rename retry + temp cleanup). The tiny
+// runtime telemetry write is best-effort and never throws.
+async function writeServiceStatus(): Promise<void> {
+  try {
+    let existing: unknown = null;
+    try {
+      existing = JSON.parse(await fs.readFile(PLUGIN_STATUS_FILE, 'utf8'));
+    } catch {
+      existing = null;
+    }
+    const payload = JSON.stringify(mergeServiceStatus(existing, Date.now()), null, 2);
+    await fs.mkdir(path.dirname(PLUGIN_STATUS_FILE), { recursive: true });
+    await atomicWriteFile(PLUGIN_STATUS_FILE, payload);
+  } catch {
+    // Best-effort telemetry only.
+  }
+}
+
+async function systemStatusAnswer(): Promise<SystemStatus> {
+  const [installedVersionRaw, pluginStatusRaw] = await Promise.all([
+    readExtensionPackageVersionRaw(),
+    readPluginStatusRaw(),
+  ]);
+  return buildSystemStatus({
+    installedVersionRaw,
+    serviceVersionRaw: SERVICE_VERSION,
+    pluginStatusRaw,
+    loadCheck: { status: loadCheck.status },
+    now: Date.now(),
+  });
+}
+
+// Runs once at startup, asynchronously: spawn `process.execPath` with
+// `--input-type=module` to import the installed plugin/index.js and check the
+// default export exposes setup(). It does not call setup, uses a throwaway
+// temp dir for cwd/HOME/APPDATA/data dirs, times out after 5s, cleans up, and
+// never blocks or fails service startup or listen. It only proves the disk
+// install is importable; it is not the in-process state of OpenCode's plugin
+// loader.
+function runPluginLoadCheck(): Promise<void> {
+  if (loadCheckRun) return loadCheckRun;
+  loadCheckRun = (async () => {
+    let tempDir: string | null = null;
+    let childCode: number | null = null;
+    try {
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agent-rooms-loadcheck-'));
+      tempDir = dir;
+      const tempHome = path.join(dir, 'home');
+      const tempAppData = path.join(dir, 'appdata');
+      const tempLocalAppData = path.join(dir, 'localappdata');
+      const tempXdgConfig = path.join(dir, 'xdg-config');
+      const tempXdgData = path.join(dir, 'xdg-data');
+      const tempXdgCache = path.join(dir, 'xdg-cache');
+      const tempTmp = path.join(dir, 'tmp');
+      const tempData = path.join(dir, 'data');
+      const tempLeads = path.join(dir, 'leads');
+      const tempServiceData = path.join(dir, 'service-data');
+      await Promise.all([
+        tempHome,
+        tempAppData,
+        tempLocalAppData,
+        tempXdgConfig,
+        tempXdgData,
+        tempXdgCache,
+        tempTmp,
+        tempData,
+        tempLeads,
+        tempServiceData,
+      ].map((entry) => fs.mkdir(entry, { recursive: true })));
+      const childEnv: NodeJS.ProcessEnv = {
+        HOME: tempHome,
+        USERPROFILE: tempHome,
+        APPDATA: tempAppData,
+        LOCALAPPDATA: tempLocalAppData,
+        XDG_CONFIG_HOME: tempXdgConfig,
+        XDG_DATA_HOME: tempXdgData,
+        XDG_CACHE_HOME: tempXdgCache,
+        TEMP: tempTmp,
+        TMP: tempTmp,
+        OPENCHAMBER_AGENT_ROOMS_DIR: tempData,
+        OPENCHAMBER_AGENT_ROOMS_LEADS_DIR: tempLeads,
+        OPENCHAMBER_SERVICE_DATA_DIR: tempServiceData,
+        OPENCHAMBER_AGENT_ROOMS_LOAD_CHECK_ENTRY: PLUGIN_ENTRY_FILE,
+      };
+      // Desktop hosts launch OpenCode through the Electron binary in Node mode
+      // (ELECTRON_RUN_AS_NODE=1). A child spawned with the same process.execPath
+      // must keep that flag or Electron would start the app instead of Node.
+      const electronRunAsNode = (process.versions as Record<string, string | undefined>).electron
+        ? '1'
+        : process.env.ELECTRON_RUN_AS_NODE;
+      if (electronRunAsNode) childEnv.ELECTRON_RUN_AS_NODE = electronRunAsNode;
+      // Keep only what the Node binary itself needs to start on each platform.
+      for (const key of ['PATH', 'Path', 'SystemRoot', 'windir', 'ComSpec', 'PATHEXT', 'NUMBER_OF_PROCESSORS']) {
+        if (process.env[key] !== undefined) childEnv[key] = process.env[key];
+      }
+      childCode = await new Promise<number | null>((resolve) => {
+        let settled = false;
+        const finish = (value: number | null): void => {
+          if (settled) return;
+          settled = true;
+          resolve(value);
+        };
+        try {
+          const child = spawn(process.execPath, ['--input-type=module', '-e', PLUGIN_LOAD_CHECK_SCRIPT], {
+            cwd: dir,
+            env: childEnv,
+            stdio: ['ignore', 'ignore', 'ignore'],
+            windowsHide: true,
+            timeout: PLUGIN_LOAD_CHECK_TIMEOUT_MS,
+            killSignal: 'SIGKILL',
+          });
+          child.once('error', () => finish(null));
+          child.once('exit', (code) => finish(code));
+        } catch {
+          finish(null);
+        }
+      });
+    } catch {
+      childCode = null;
+    }
+    loadCheck = childCode === 0
+      ? { status: 'ok', code: null }
+      : { status: 'failed', code: 'AR_PLUGIN_LOAD_FAILED' };
+    if (loadCheck.status === 'failed') {
+      console.warn('Agent Rooms: plugin load self-check failed (AR_PLUGIN_LOAD_FAILED).');
+    }
+    if (tempDir) {
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        try {
+          await fs.rm(tempDir, { recursive: true, force: true });
+          break;
+        } catch {
+          await sleep(50);
+        }
+      }
+    }
+  })();
+  return loadCheckRun;
+}
+
 async function stateAnswer() {
   const store = await readStore();
   const leadData = await leadSnapshot();
@@ -4584,6 +4832,7 @@ async function stateAnswer() {
     leadsDir: leadData.dir,
     pendingApprovals,
     rooms,
+    system: await systemStatusAnswer(),
   };
 }
 
@@ -6946,7 +7195,9 @@ const server = http.createServer((req, res) => {
   }
   const url = new URL(req.url ?? '/', 'http://127.0.0.1');
   if (url.pathname === '/health') {
-    json(res, 200, { ok: true, version: VERSION });
+    // `version` stays the store schema (1); `serviceVersion` is the running
+    // package version (0.4.2 H2, #57).
+    json(res, 200, { ok: true, version: VERSION, serviceVersion: SERVICE_VERSION });
     return;
   }
   readBody(req)
@@ -6982,8 +7233,14 @@ async function emit(topic: string, data: JsonValue): Promise<void> {
 }
 
 async function main(): Promise<void> {
+  // Start the plugin import self-check first: it is asynchronous, never blocks
+  // listen, and /state reports loadCheck.status='pending' until it settles.
+  void runPluginLoadCheck();
   await ensureDirs();
   await sweepOrphanedTemps();
+  // Plan A1: publish this process's running version into the plugin's runtime
+  // file once at startup (merged with any valid plugin fields). Best-effort.
+  await writeServiceStatus();
   await migrateLegacySessionIdMetadata();
   await loadWakeState();
   await restorePendingWakes();

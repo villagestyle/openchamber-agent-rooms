@@ -56,7 +56,8 @@
     "test:e2e-approvals": "node scripts/e2e-hub-approvals.mjs",
     "test:upgrade": "node scripts/test-upgrade.mjs",
     "test:compat-matrix": "node scripts/test-compat-matrix.mjs",
-    "test:inquiry-group-ux": "node scripts/test-inquiry-group-ux.mjs"
+    "test:inquiry-group-ux": "node scripts/test-inquiry-group-ux.mjs",
+    "test:h1h2": "node scripts/test-h1h2.mjs"
   },
   "dependencies": {
     "@openchamber/sdk": "2.9.1"

@@ -912,6 +912,7 @@ test('the package version is consistent across package, plugin, service and Hub'
   const pkg = JSON.parse(readFileSync(path.join(ROOT, 'package.json'), 'utf8'));
   const lock = JSON.parse(readFileSync(path.join(ROOT, 'package-lock.json'), 'utf8'));
   const pluginPkg = JSON.parse(readFileSync(path.join(ROOT, 'plugin/package.json'), 'utf8'));
+  const pluginSrc = readFileSync(path.join(ROOT, 'plugin/index.js'), 'utf8');
   const serviceMain = readFileSync(path.join(ROOT, 'service/main.ts'), 'utf8');
   const hubMainSrc = readFileSync(path.join(ROOT, 'hub/main.ts'), 'utf8');
   const version = pkg.version;
@@ -920,6 +921,9 @@ test('the package version is consistent across package, plugin, service and Hub'
   assert.equal(lock.version, version);
   assert.equal(lock.packages[''].version, version);
   assert.equal(pluginPkg.version, version);
+  // 0.4.2 H2 (#57): the plugin's running package version is explicit; it is
+  // never the store schema VERSION = 1.
+  assert.match(pluginSrc, new RegExp(`PLUGIN_VERSION\\s*=\\s*'${escaped}'`));
   assert.match(serviceMain, new RegExp(`SERVICE_VERSION\\s*=\\s*'${escaped}'`));
   assert.match(hubMainSrc, new RegExp(`HUB_VERSION\\s*=\\s*'${escaped}'`));
   const serviceJs = readFileSync(path.join(ROOT, 'service/main.js'), 'utf8');

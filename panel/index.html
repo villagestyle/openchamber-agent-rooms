@@ -15,10 +15,26 @@
           <button id="mode-remote" class="mode-btn" type="button" aria-pressed="false">远程 <span id="remote-badge" class="view-count"></span></button>
         </div>
         <select id="room-select" class="room-select" aria-label="Room"></select>
+        <button id="sys-badge" class="icon-btn sys-badge hidden" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="sys-popover" aria-label="系统提示" lang="zh-CN">
+          <span id="sys-badge-glyph" class="sys-badge-glyph" aria-hidden="true"></span>
+        </button>
         <button id="reading-size-open" class="icon-btn reading-size-btn" type="button" aria-label="阅读字号" title="阅读字号" aria-haspopup="dialog" aria-expanded="false" aria-controls="reading-size-popover">Aa</button>
         <button id="new-room" class="icon-btn" title="New room" aria-label="New room">+</button>
         <span id="remote-top-label" class="remote-top-label muted hidden"></span>
         <button id="remote-settings-open" class="icon-btn hidden" type="button" title="远程 Hub 设置" aria-label="Remote Hub settings">&#9881;</button>
+      </div>
+
+      <div id="sys-notice" class="sys-notice hidden" role="status" aria-live="polite" aria-atomic="true" lang="zh-CN">
+        <span class="sys-notice-icon" aria-hidden="true"><span id="sys-notice-glyph"></span></span>
+        <div class="sys-notice-body">
+          <span id="sys-notice-title" class="sys-notice-title"></span>
+          <span id="sys-notice-detail" class="sys-notice-detail"></span>
+          <span id="sys-notice-code" class="sys-notice-code"></span>
+        </div>
+        <div class="sys-notice-actions">
+          <button id="sys-notice-retry" class="sys-btn hidden" type="button">重试</button>
+          <button id="sys-notice-dismiss" class="sys-btn sys-btn-ghost sys-dismiss" type="button" aria-label="关闭提示" title="关闭提示">×</button>
+        </div>
       </div>
 
       <div id="new-room-form" class="new-room-form hidden">
@@ -32,7 +48,9 @@
       <div id="empty" class="empty hidden">
         <div class="empty-title">No rooms yet</div>
         <div class="empty-text">Create a room, then add agents from your sessions.</div>
+        <div id="empty-code" class="empty-code hidden"></div>
         <button id="empty-new" class="primary">New room</button>
+        <button id="empty-retry" class="sys-btn hidden" type="button">重试</button>
       </div>
 
       <div id="chat" class="chat hidden">
@@ -431,6 +449,17 @@
           <label class="reading-size-option"><input type="radio" name="ar-reading-size" value="xlarge"><span>特大</span></label>
         </div>
         <div class="reading-size-note">仅影响文档与消息正文；保存在本机。</div>
+      </div>
+
+      <div id="sys-popover" class="sys-popover hidden" role="dialog" aria-modal="false" aria-label="系统提示" tabindex="-1" lang="zh-CN">
+        <div class="sys-popover-head">
+          <div class="sys-popover-heading">
+            <span id="sys-popover-kicker" class="sys-popover-kicker"></span>
+            <span id="sys-popover-title" class="sys-popover-title"></span>
+          </div>
+          <button id="sys-popover-close" class="sys-popover-close" type="button" aria-label="关闭系统提示" title="关闭系统提示">×</button>
+        </div>
+        <div id="sys-popover-body"></div>
       </div>
     </div>
   </div>

@@ -233,7 +233,35 @@ const main = async () => {
     }
     await fs.utimes(path.join(dataDir, staleOrphan), oldTime, oldTime);
     await fs.utimes(path.join(dataDir, liveOrphan), oldTime, oldTime);
-    orphanFixtures = { staleOrphan, freshOrphan, liveOrphan, keptFixtures, initialRooms };
+    // 0.4.2 integration (#62 + A1): the same startup sweep also covers orphan
+    // temp files in the runtime telemetry directory written by the shared
+    // atomic-write helper (service) and the plugin's inline atomic write.
+    const runtimeDir = path.join(dataDir, 'runtime');
+    await fs.mkdir(runtimeDir, { recursive: true });
+    const staleRuntimeOrphan = `plugin-status.json.${deadPid}.0badf00d.tmp`;
+    const freshRuntimeOrphan = `plugin-status.json.${deadPid}.feedface.tmp`;
+    const liveRuntimeOrphan = `plugin-status.json.${process.pid}.cafebabe.tmp`;
+    const keptRuntimeFixtures = [
+      `plugin-status.json.${deadPid}.nothex.tmp`,
+      `wake-state.json.${deadPid}.deadbeef.tmp`,
+    ];
+    for (const name of [staleRuntimeOrphan, freshRuntimeOrphan, liveRuntimeOrphan, ...keptRuntimeFixtures]) {
+      await fs.writeFile(path.join(runtimeDir, name), 'orphan-fixture', 'utf8');
+    }
+    await fs.utimes(path.join(runtimeDir, staleRuntimeOrphan), oldTime, oldTime);
+    await fs.utimes(path.join(runtimeDir, liveRuntimeOrphan), oldTime, oldTime);
+    orphanFixtures = {
+      staleOrphan,
+      freshOrphan,
+      liveOrphan,
+      keptFixtures,
+      initialRooms,
+      runtimeDir,
+      staleRuntimeOrphan,
+      freshRuntimeOrphan,
+      liveRuntimeOrphan,
+      keptRuntimeFixtures,
+    };
     dummy = startDummyHost();
     const dummyPort = await listen(dummy.server);
     const servicePort = await freePort();
@@ -258,10 +286,36 @@ const main = async () => {
       );
     });
 
-    await check('GET /health -> 200 {ok:true,version:1}', async () => {
+    await check('startup sweep also covers stale dead-owner runtime plugin-status temp fixtures', async () => {
+      const names = await fs.readdir(orphanFixtures.runtimeDir);
+      assert.equal(names.includes(orphanFixtures.staleRuntimeOrphan), false, 'stale dead-owner runtime temp must be removed');
+      assert.equal(names.includes(orphanFixtures.freshRuntimeOrphan), true, 'fresh dead-owner runtime temp must be kept');
+      assert.equal(names.includes(orphanFixtures.liveRuntimeOrphan), true, 'live-owner runtime temp must be kept');
+      for (const name of orphanFixtures.keptRuntimeFixtures) {
+        assert.equal(names.includes(name), true, `non-matching runtime ${name} must be kept`);
+      }
+      // The service stamped its A1 `service` block through the shared
+      // atomic-write helper: valid JSON, no temp file left behind.
+      const status = JSON.parse(await fs.readFile(path.join(orphanFixtures.runtimeDir, 'plugin-status.json'), 'utf8'));
+      assert.equal(status.schema, 1);
+      assert.equal(status.service.runtimeVersion, '0.4.1');
+      assert.ok(typeof status.service.updatedAt === 'number' && status.service.updatedAt > 0);
+      assert.ok(typeof status.service.startedAt === 'number' && status.service.startedAt > 0);
+      const unexpected = names.filter((name) => ![
+        'plugin-status.json',
+        orphanFixtures.freshRuntimeOrphan,
+        orphanFixtures.liveRuntimeOrphan,
+        ...orphanFixtures.keptRuntimeFixtures,
+      ].includes(name));
+      assert.deepEqual(unexpected, [], 'runtime/ contains no unexpected files after startup (no temp left by the A1 write)');
+    });
+
+    await check('GET /health -> 200 {ok:true,version:1,serviceVersion}', async () => {
       const response = await api('GET', '/health');
       assertStatus(response, 200);
-      assert.deepEqual(response.json, { ok: true, version: 1 });
+      // 0.4.2 H2 (#57): `version` stays the store schema 1; `serviceVersion`
+      // is the running package version.
+      assert.deepEqual(response.json, { ok: true, version: 1, serviceVersion: '0.4.1' });
     });
 
     await check('GET /health without bearer -> 401', async () => {
@@ -548,7 +602,7 @@ const main = async () => {
 
       const health = await api('GET', '/health');
       assertStatus(health, 200);
-      assert.deepEqual(health.json, { ok: true, version: 1 });
+      assert.deepEqual(health.json, { ok: true, version: 1, serviceVersion: '0.4.1' });
 
       const sends = dummy.calls.filter((call) => call.method === 'sessions.send');
       assert.ok(sends.length >= 1, `dummy callback never saw sessions.send; calls=${JSON.stringify(dummy.calls)}`);

@@ -40,6 +40,7 @@ import {
 } from './status';
 import { renderMarkdown } from '../shared/markdown-render';
 import { refreshTableLayouts } from '../shared/markdown-render';
+import { readSystemSnapshot, type SysNotice, type SysTone } from '../shared/system-status';
 import { attachMemberStripPan } from './member-strip';
 import {
   applyMentionTrigger,
@@ -349,6 +350,10 @@ type StateAnswer = {
   leads: string[];
   leadsDir: string | null;
   pendingApprovals: number;
+  // 0.4.2 H1/H2 (#56/#57): merged system status from the service. Kept as
+  // `unknown` here and validated by readSystemSnapshot (anything missing or
+  // malformed is unknown and never raises a notice).
+  system?: unknown;
 };
 type SessionRow = GuestSessionRecord & { projectName: string; doneSuggested?: boolean };
 
@@ -370,6 +375,22 @@ const cancelRoomBtn = $<HTMLButtonElement>('#cancel-room');
 const banner = $<HTMLDivElement>('#banner');
 const emptyEl = $<HTMLDivElement>('#empty');
 const emptyNewBtn = $<HTMLButtonElement>('#empty-new');
+const emptyCodeEl = $<HTMLDivElement>('#empty-code');
+const emptyRetryBtn = $<HTMLButtonElement>('#empty-retry');
+const sysBadgeEl = $<HTMLButtonElement>('#sys-badge');
+const sysBadgeGlyphEl = $<HTMLSpanElement>('#sys-badge-glyph');
+const sysNoticeEl = $<HTMLDivElement>('#sys-notice');
+const sysNoticeGlyphEl = $<HTMLSpanElement>('#sys-notice-glyph');
+const sysNoticeTitleEl = $<HTMLSpanElement>('#sys-notice-title');
+const sysNoticeDetailEl = $<HTMLSpanElement>('#sys-notice-detail');
+const sysNoticeCodeEl = $<HTMLSpanElement>('#sys-notice-code');
+const sysNoticeRetryBtn = $<HTMLButtonElement>('#sys-notice-retry');
+const sysNoticeDismissBtn = $<HTMLButtonElement>('#sys-notice-dismiss');
+const sysPopoverEl = $<HTMLDivElement>('#sys-popover');
+const sysPopoverKickerEl = $<HTMLSpanElement>('#sys-popover-kicker');
+const sysPopoverTitleEl = $<HTMLSpanElement>('#sys-popover-title');
+const sysPopoverCloseBtn = $<HTMLButtonElement>('#sys-popover-close');
+const sysPopoverBodyEl = $<HTMLDivElement>('#sys-popover-body');
 const chatEl = $<HTMLDivElement>('#chat');
 const roomNameEl = $<HTMLSpanElement>('#room-name');
 const roomMetaEl = $<HTMLSpanElement>('#room-meta');
@@ -2733,6 +2754,553 @@ window.addEventListener('scroll', () => {
   if (readingSizeOpen) positionReadingSizePopover();
 }, true);
 
+// ---------------------------------------------------------------------------
+// 0.4.2 H1/H2 system status (#56/#57), direction C
+//
+// App-level chrome: a warning/error strip directly under the topbar plus a
+// 44x44 status badge in the topbar with a non-modal detail popover. The panel
+// only renders the merged `system.notice` from GET /state (the service does
+// the semver comparison and the priority merge). A /state failure the panel
+// observes on its own maps to AR_SERVICE_UNAVAILABLE: boot-blocked empty state
+// (badge only, no strip) or a strip over the last loaded content. Nothing here
+// touches the Hub, CSP, wake semantics or room data.
+
+const SYS_DISMISS_KEY = 'ar_sys_notice_dismissed';
+const SYS_POLL_PENDING_MS = 1_000;
+const SYS_POLL_BOOT_MS = 2_000;
+const SYS_POLL_IDLE_MS = 10_000;
+const SYS_POLL_PENDING_MAX_TRIES = 15;
+const SYS_GLYPH: Record<SysTone, string> = { warning: '↻', error: '!' };
+
+type SysItem = {
+  // Stable identity for text/popover rewrites: state + versions + code.
+  key: string;
+  tone: SysTone;
+  code: string;
+  title: string;
+  detail: string;
+  badgeLabel: string;
+  popoverTitle: string;
+  popoverLines: string[];
+  popoverSteps: string[];
+  popoverNote: string;
+  retry: boolean;
+  // Boot-blocked item: badge + empty state only, never a strip.
+  boot: boolean;
+  // H2 dismissal key `CODE|run>installed`; null for H1/local items.
+  h2Key: string | null;
+};
+
+let sysBootBlocked = false;
+let sysServiceUnavailable = false;
+let sysNoticeFromService: SysNotice | null = null;
+let sysLoadCheckPending = false;
+let sysPendingPolls = 0;
+let sysDismissedH2: Record<string, number> = {};
+const sysDismissedH1 = new Set<string>();
+let sysPopoverOpen = false;
+let sysPollTimer: number | null = null;
+let sysPollInFlight = false;
+let sysRetryInFlight: Promise<void> | null = null;
+let sysNoticeTextKey = '';
+let sysPopoverItemKey = '';
+
+function sysH2Key(code: string, runtime: string | null, installed: string | null): string | null {
+  if (!runtime || !installed) return null;
+  return `${code}|${runtime}>${installed}`;
+}
+
+function sysNoticeH2Key(notice: SysNotice): string | null {
+  return sysH2Key(notice.code, notice.runtimeVersion, notice.installedVersion);
+}
+
+function sysItemFromNotice(notice: SysNotice): SysItem {
+  const installed = notice.installedVersion ?? '';
+  const pluginRun = notice.pluginRuntimeVersion ?? '';
+  const serviceRun = notice.serviceRuntimeVersion ?? '';
+  const runtime = notice.runtimeVersion ?? '';
+  switch (notice.state) {
+    case 'plugin-stale':
+      return {
+        key: `plugin-stale|${runtime}|${serviceRun}|${installed}`,
+        tone: notice.tone,
+        code: notice.code,
+        title: '插件已更新，需重启 OpenCode 生效',
+        detail: `运行 v${runtime} · 已安装 v${installed}。重启 OpenCode 后提示自动消失。`,
+        badgeLabel: '系统提示：插件已更新，需重启 OpenCode 生效',
+        popoverTitle: '插件已更新，需重启 OpenCode 生效',
+        popoverLines: [
+          `运行：插件 v${pluginRun} · 服务 v${serviceRun}`,
+          `已安装：v${installed}`,
+        ],
+        popoverSteps: [],
+        popoverNote: '重启 OpenCode 后提示自动消失',
+        retry: false,
+        boot: false,
+        h2Key: sysNoticeH2Key(notice),
+      };
+    case 'service-stale':
+      return {
+        key: `service-stale|${runtime}|${installed}`,
+        tone: notice.tone,
+        code: notice.code,
+        title: '房间服务已更新，需重启 OpenCode 生效',
+        detail: `运行 v${runtime} · 已安装 v${installed}。重启 OpenCode 后提示自动消失。`,
+        badgeLabel: '系统提示：房间服务已更新，需重启 OpenCode 生效',
+        popoverTitle: '房间服务已更新，需重启 OpenCode 生效',
+        popoverLines: [
+          `运行：房间服务 v${serviceRun}`,
+          `已安装：v${installed}`,
+        ],
+        popoverSteps: [],
+        popoverNote: '重启 OpenCode 后提示自动消失',
+        retry: false,
+        boot: false,
+        h2Key: sysNoticeH2Key(notice),
+      };
+    case 'both-stale':
+      return {
+        key: `both-stale|${pluginRun}|${serviceRun}|${installed}`,
+        tone: notice.tone,
+        code: notice.code,
+        title: '插件已更新，需重启 OpenCode 生效',
+        detail: `房间服务也已更新：运行 v${runtime} · 已安装 v${installed}。重启 OpenCode 后提示自动消失。`,
+        badgeLabel: '系统提示：插件和服务已更新，需重启 OpenCode 生效',
+        popoverTitle: '插件已更新，需重启 OpenCode 生效',
+        popoverLines: [
+          `运行：插件 v${pluginRun} · 服务 v${serviceRun}`,
+          `已安装：v${installed}`,
+          '插件与房间服务均需重启后生效。',
+        ],
+        popoverSteps: [],
+        popoverNote: '重启 OpenCode 后提示自动消失',
+        retry: false,
+        boot: false,
+        h2Key: sysNoticeH2Key(notice),
+      };
+    case 'tools-unavailable':
+      return {
+        key: 'tools-unavailable',
+        tone: notice.tone,
+        code: notice.code,
+        title: '房间工具当前不可用',
+        detail: 'agent 暂时无法调用 room_* 工具；房间数据未受影响。重启 OpenCode 后重试。',
+        badgeLabel: '系统提示：房间工具当前不可用',
+        popoverTitle: '房间工具当前不可用',
+        popoverLines: ['agent 暂时无法调用 room_* 工具。已保存的消息、文档和工单不受影响。'],
+        popoverSteps: [
+          '重启 OpenCode（或重新加载 Agent Rooms 扩展）。',
+          '回到会话后重试刚才的操作。',
+        ],
+        popoverNote: '重启 OpenCode 后重试',
+        retry: true,
+        boot: false,
+        h2Key: null,
+      };
+    case 'plugin-load-failed':
+    default:
+      return {
+        key: 'plugin-load-failed',
+        tone: 'error',
+        code: 'AR_PLUGIN_LOAD_FAILED',
+        title: '房间插件加载失败',
+        detail: '扩展安装可能不完整。请重新安装当前版本 Agent Rooms，然后重启 OpenCode。',
+        badgeLabel: '系统提示：房间插件加载失败',
+        popoverTitle: '房间插件加载失败',
+        popoverLines: ['Agent Rooms 扩展未能完整加载，可能是安装缺少文件。'],
+        popoverSteps: [
+          '重新安装当前版本 Agent Rooms 扩展（确认安装完整）。',
+          '重启 OpenCode 后重试。',
+        ],
+        popoverNote: '重启 OpenCode 后重试',
+        retry: false,
+        boot: false,
+        h2Key: null,
+      };
+  }
+}
+
+// Observed by the panel itself when /state stops answering after content was
+// already loaded.
+const SYS_SERVICE_UNAVAILABLE_ITEM: SysItem = {
+  key: 'local|service-unavailable',
+  tone: 'error',
+  code: 'AR_SERVICE_UNAVAILABLE',
+  title: '房间服务未响应',
+  detail: '房间数据未丢失；当前显示上次加载的内容。重启 OpenCode 后重试。',
+  badgeLabel: '系统提示：房间服务未响应',
+  popoverTitle: '房间服务未响应',
+  popoverLines: ['本地房间服务没有响应。已保存的消息、文档和工单不会丢失。'],
+  popoverSteps: [
+    '重启 OpenCode（或重新加载 Agent Rooms 扩展）。',
+    '重新打开面板，或点击“重试”。',
+  ],
+  popoverNote: '重启 OpenCode 后重试',
+  retry: true,
+  boot: false,
+  h2Key: null,
+};
+
+// Buttons in the popover body need the retry handler, which is a hoisted
+// function declaration below.
+function renderSysPopoverBody(item: SysItem): void {
+  sysPopoverBodyEl.replaceChildren();
+  if (item.popoverLines.length) {
+    const detail = document.createElement('p');
+    detail.className = 'sys-popover-detail';
+    item.popoverLines.forEach((line, index) => {
+      if (index) detail.append(document.createElement('br'));
+      detail.append(document.createTextNode(line));
+    });
+    sysPopoverBodyEl.append(detail);
+  }
+  if (item.popoverSteps.length) {
+    const steps = document.createElement('ol');
+    steps.className = 'sys-popover-steps';
+    for (const step of item.popoverSteps) {
+      const li = document.createElement('li');
+      li.textContent = step;
+      steps.append(li);
+    }
+    sysPopoverBodyEl.append(steps);
+  }
+  const code = document.createElement('div');
+  code.className = 'sys-popover-code';
+  code.textContent = `诊断码：${item.code}`;
+  sysPopoverBodyEl.append(code);
+  const foot = document.createElement('div');
+  foot.className = 'sys-popover-foot';
+  if (item.retry) {
+    const retry = document.createElement('button');
+    retry.id = 'sys-popover-retry';
+    retry.className = 'sys-btn';
+    retry.type = 'button';
+    retry.textContent = '重试';
+    retry.addEventListener('click', () => { void retrySystemCheck(); });
+    foot.append(retry);
+  } else {
+    foot.append(document.createElement('span'));
+  }
+  const note = document.createElement('span');
+  note.className = 'sys-popover-note';
+  note.textContent = item.popoverNote;
+  foot.append(note);
+  sysPopoverBodyEl.append(foot);
+}
+
+const SYS_BOOT_ITEM: SysItem = { ...SYS_SERVICE_UNAVAILABLE_ITEM, key: 'local|boot-unavailable', boot: true };
+
+function currentSysItem(): SysItem | null {
+  if (sysBootBlocked) return SYS_BOOT_ITEM;
+  if (sysServiceUnavailable) return SYS_SERVICE_UNAVAILABLE_ITEM;
+  if (sysNoticeFromService) return sysItemFromNotice(sysNoticeFromService);
+  return null;
+}
+
+function sysItemDismissed(item: SysItem): boolean {
+  if (item.tone === 'warning' && item.h2Key !== null) return Object.hasOwn(sysDismissedH2, item.h2Key);
+  if (item.tone === 'error') return sysDismissedH1.has(item.code);
+  return false;
+}
+
+function pruneSysDismissedH1(item: SysItem | null): void {
+  if (!item || item.tone !== 'error') {
+    sysDismissedH1.clear();
+    return;
+  }
+  for (const code of [...sysDismissedH1]) {
+    if (code !== item.code) sysDismissedH1.delete(code);
+  }
+}
+
+function persistSysDismissedH2(): void {
+  try {
+    void host.storage.set(SYS_DISMISS_KEY, { ...sysDismissedH2 }).catch(() => undefined);
+  } catch {
+    // Storage write failures keep the dismissal for this session only.
+  }
+}
+
+// Cleanup once the state agrees again (or the version pair moved on). While an
+// H1 error is active the dismissed H2 pair is kept: the versions are not yet
+// consistent again, and the H1 strip/badge is what the user sees.
+function reconcileSysDismissedH2(notice: SysNotice | null): void {
+  if (!Object.keys(sysDismissedH2).length) return;
+  let next: Record<string, number>;
+  if (!notice) {
+    next = {};
+  } else if (notice.tone === 'warning') {
+    const key = sysNoticeH2Key(notice);
+    next = key && Object.hasOwn(sysDismissedH2, key) ? { [key]: sysDismissedH2[key] } : {};
+  } else {
+    return;
+  }
+  if (JSON.stringify(next) !== JSON.stringify(sysDismissedH2)) {
+    sysDismissedH2 = next;
+    persistSysDismissedH2();
+  }
+}
+
+// Focus must not fall to <body> when its control disappears (recovery, strip
+// dismissal, popover close): land on .room-select or the first focusable
+// control in .topbar.
+function focusTopbarHome(): void {
+  const candidates: HTMLElement[] = [roomSelect];
+  const topbar = document.querySelector<HTMLElement>('.topbar');
+  if (topbar) {
+    candidates.push(...Array.from(topbar.querySelectorAll<HTMLElement>('button, select, input, textarea, a[href], [tabindex]')));
+  }
+  for (const el of candidates) {
+    if (!el.isConnected) continue;
+    if (el.classList.contains('hidden')) continue;
+    if ((el as HTMLButtonElement).disabled) continue;
+    if (el === roomSelect && roomSelect.disabled) continue;
+    if (el.getClientRects().length === 0) continue;
+    el.focus({ preventScroll: true });
+    return;
+  }
+}
+
+function focusLostToHidden(active: HTMLElement | null): boolean {
+  return Boolean(active && active !== document.body && active.isConnected && active.getClientRects().length === 0);
+}
+
+function renderSystemStatus(): void {
+  const active = document.activeElement as HTMLElement | null;
+  const activeWasSystem = Boolean(active && (
+    active === sysBadgeEl
+    || sysNoticeEl.contains(active)
+    || sysPopoverEl.contains(active)
+    || emptyEl.contains(active)
+  ));
+  const item = currentSysItem();
+  pruneSysDismissedH1(item);
+  if (!item) sysPopoverOpen = false;
+
+  // Badge (always present while there is a system item) --------------------
+  if (item) {
+    sysBadgeEl.classList.remove('hidden');
+    sysBadgeEl.dataset.tone = item.tone;
+    sysBadgeEl.setAttribute('aria-label', item.badgeLabel);
+    sysBadgeEl.setAttribute('aria-expanded', sysPopoverOpen ? 'true' : 'false');
+    if (sysBadgeGlyphEl.textContent !== SYS_GLYPH[item.tone]) sysBadgeGlyphEl.textContent = SYS_GLYPH[item.tone];
+  } else {
+    sysBadgeEl.classList.add('hidden');
+    sysBadgeEl.removeAttribute('data-tone');
+    sysBadgeEl.setAttribute('aria-expanded', 'false');
+    sysBadgeGlyphEl.textContent = '';
+  }
+
+  // Strip (independent of #banner; never touched by hideBanner) ------------
+  const stripVisible = Boolean(item && !item.boot && !sysItemDismissed(item));
+  if (stripVisible && item) {
+    sysNoticeEl.classList.remove('hidden');
+    sysNoticeEl.dataset.tone = item.tone;
+    const role = item.tone === 'error' ? 'alert' : 'status';
+    const live = item.tone === 'error' ? 'assertive' : 'polite';
+    if (sysNoticeEl.getAttribute('role') !== role) sysNoticeEl.setAttribute('role', role);
+    if (sysNoticeEl.getAttribute('aria-live') !== live) sysNoticeEl.setAttribute('aria-live', live);
+    sysNoticeEl.setAttribute('aria-atomic', 'true');
+    const dismissLabel = item.tone === 'error' ? '关闭提示（收起到顶栏状态徽标）' : '关闭提示';
+    if (sysNoticeDismissBtn.getAttribute('aria-label') !== dismissLabel) {
+      sysNoticeDismissBtn.setAttribute('aria-label', dismissLabel);
+      sysNoticeDismissBtn.title = dismissLabel;
+    }
+    sysNoticeRetryBtn.classList.toggle('hidden', !item.retry);
+    const textKey = `${item.key}|${item.code}`;
+    // Same code + version pair on a later poll: keep the DOM text untouched
+    // so a live region does not announce it again.
+    if (sysNoticeTextKey !== textKey) {
+      sysNoticeGlyphEl.textContent = SYS_GLYPH[item.tone];
+      sysNoticeTitleEl.textContent = item.title;
+      sysNoticeDetailEl.textContent = item.detail;
+      sysNoticeCodeEl.textContent = `诊断码：${item.code}`;
+      sysNoticeTextKey = textKey;
+    }
+  } else {
+    sysNoticeEl.classList.add('hidden');
+    sysNoticeTextKey = '';
+  }
+
+  // Detail popover ----------------------------------------------------------
+  const popoverOpen = Boolean(item && sysPopoverOpen);
+  if (popoverOpen && item) {
+    if (sysPopoverItemKey !== item.key) {
+      sysPopoverKickerEl.textContent = item.tone === 'error' ? '系统错误' : '系统提示';
+      sysPopoverTitleEl.textContent = item.popoverTitle;
+      renderSysPopoverBody(item);
+      sysPopoverItemKey = item.key;
+    }
+    sysPopoverEl.classList.remove('hidden');
+  } else {
+    sysPopoverEl.classList.add('hidden');
+    sysPopoverItemKey = '';
+  }
+
+  if (activeWasSystem && focusLostToHidden(active)) focusTopbarHome();
+}
+
+function openSysPopover(): void {
+  if (!currentSysItem()) return;
+  sysPopoverOpen = true;
+  renderSystemStatus();
+  sysPopoverCloseBtn.focus({ preventScroll: true });
+}
+
+function closeSysPopover(restoreFocus: boolean): void {
+  if (!sysPopoverOpen) return;
+  const active = document.activeElement as HTMLElement | null;
+  const focusInside = Boolean(active && sysPopoverEl.contains(active));
+  sysPopoverOpen = false;
+  renderSystemStatus();
+  if (restoreFocus || focusInside) {
+    if (!sysBadgeEl.classList.contains('hidden')) sysBadgeEl.focus({ preventScroll: true });
+    else focusTopbarHome();
+  }
+}
+
+function applySystemPayload(system: unknown): void {
+  const snapshot = readSystemSnapshot(system);
+  sysNoticeFromService = snapshot.notice;
+  if (snapshot.loadCheck === 'pending') {
+    sysLoadCheckPending = true;
+  } else {
+    sysLoadCheckPending = false;
+    sysPendingPolls = 0;
+  }
+  reconcileSysDismissedH2(sysNoticeFromService);
+  renderSystemStatus();
+}
+
+function handleStateRefreshFailure(error: unknown): void {
+  console.warn('Agent Rooms: the rooms service did not answer.', error);
+  if (sysBootBlocked || state === null) return;
+  sysServiceUnavailable = true;
+  renderSystemStatus();
+}
+
+function systemPollDelay(): number {
+  if (sysBootBlocked) return SYS_POLL_BOOT_MS;
+  if (sysLoadCheckPending && sysPendingPolls < SYS_POLL_PENDING_MAX_TRIES) return SYS_POLL_PENDING_MS;
+  return SYS_POLL_IDLE_MS;
+}
+
+function scheduleSystemPolling(): void {
+  if (sysPollTimer !== null) return;
+  sysPollTimer = window.setTimeout(() => {
+    sysPollTimer = null;
+    void pollSystemStatus().finally(() => { scheduleSystemPolling(); });
+  }, systemPollDelay());
+}
+
+function startSystemStatusPolling(): void {
+  scheduleSystemPolling();
+}
+
+// Lightweight app-level poll: reads /state only to refresh the system notice
+// (never re-renders rooms, never clears drafts). Hidden panels skip the work.
+// If boot was blocked, the first answer restarts the normal boot path.
+async function pollSystemStatus(): Promise<void> {
+  if (document.hidden || sysPollInFlight) return;
+  sysPollInFlight = true;
+  try {
+    const next = await service<StateAnswer>('GET', '/state');
+    if (sysLoadCheckPending) sysPendingPolls += 1;
+    if (sysBootBlocked) {
+      void boot();
+      return;
+    }
+    sysServiceUnavailable = false;
+    if (state) state = { ...state, system: next.system };
+    applySystemPayload(next.system);
+  } catch (error) {
+    if (!sysBootBlocked && state !== null) {
+      if (!sysServiceUnavailable) console.warn('Agent Rooms: the rooms service did not answer.', error);
+      sysServiceUnavailable = true;
+      renderSystemStatus();
+    }
+  } finally {
+    sysPollInFlight = false;
+  }
+}
+
+// "重试" for H1 tools / service and the boot-blocked empty state. Repeated
+// clicks share one request; buttons stay focusable while it runs.
+function retrySystemCheck(): Promise<void> {
+  if (sysRetryInFlight) return sysRetryInFlight;
+  sysRetryInFlight = (async () => {
+    try {
+      if (sysBootBlocked) {
+        await boot();
+        return;
+      }
+      try {
+        const loaded = await refreshState();
+        if (!loaded && selectedId && selectedId === loadedRoomId) await refreshMessages();
+        void loadSessions(true).catch(() => undefined);
+      } catch (error) {
+        console.warn('Agent Rooms: the rooms service did not answer.', error);
+        if (state !== null) {
+          sysServiceUnavailable = true;
+          renderSystemStatus();
+        }
+      }
+    } finally {
+      sysRetryInFlight = null;
+    }
+  })();
+  return sysRetryInFlight;
+}
+
+sysBadgeEl.addEventListener('click', () => {
+  if (sysPopoverOpen) closeSysPopover(true);
+  else openSysPopover();
+});
+
+sysPopoverCloseBtn.addEventListener('click', () => closeSysPopover(true));
+
+sysNoticeDismissBtn.addEventListener('click', () => {
+  const item = currentSysItem();
+  if (!item || item.boot) return;
+  if (item.tone === 'warning') {
+    if (item.h2Key) {
+      sysDismissedH2 = { ...sysDismissedH2, [item.h2Key]: Date.now() };
+      persistSysDismissedH2();
+    }
+  } else {
+    sysDismissedH1.add(item.code);
+  }
+  sysPopoverOpen = false;
+  renderSystemStatus();
+  if (!sysBadgeEl.classList.contains('hidden')) sysBadgeEl.focus({ preventScroll: true });
+  else focusTopbarHome();
+});
+
+sysNoticeRetryBtn.addEventListener('click', () => { void retrySystemCheck(); });
+emptyRetryBtn.addEventListener('click', () => { void retrySystemCheck(); });
+
+document.addEventListener('pointerdown', (event) => {
+  if (!sysPopoverOpen) return;
+  const target = event.target as Node | null;
+  if (target && (sysPopoverEl.contains(target) || sysBadgeEl.contains(target))) return;
+  closeSysPopover(false);
+}, true);
+
+function showBootUnavailable(): void {
+  setEmptyCopy(
+    '房间服务不可用',
+    '本地房间服务没有响应。已保存的消息、文档和工单不会丢失。重启 OpenCode 后点击“重试”。',
+    false,
+    '诊断码：AR_SERVICE_UNAVAILABLE',
+    true,
+  );
+  emptyEl.setAttribute('lang', 'zh-CN');
+  roomSelect.disabled = true;
+  chatEl.classList.add('hidden');
+  emptyEl.classList.remove('hidden');
+  syncReadingSizeEntry();
+}
+
 async function loadPrefs(): Promise<void> {
   if (prefsLoaded) return;
   try {
@@ -2752,6 +3320,20 @@ async function loadPrefs(): Promise<void> {
     applyReadingSize(normalizeReadingSize(storedSize));
   } catch {
     applyReadingSize('large');
+  }
+  try {
+    const dismissed = await host.storage.get(SYS_DISMISS_KEY);
+    if (dismissed && typeof dismissed === 'object' && !Array.isArray(dismissed)) {
+      const next: Record<string, number> = {};
+      for (const [key, value] of Object.entries(dismissed)) {
+        if (typeof value !== 'number' || !Number.isFinite(value)) continue;
+        if (!/^[A-Z0-9_|.>]+$/.test(key)) continue;
+        next[key] = value;
+      }
+      sysDismissedH2 = next;
+    }
+  } catch {
+    // Unreadable dismissal memory counts as not dismissed (fail-visible).
   }
   prefsLoaded = true;
 }
@@ -2851,8 +3433,11 @@ function renderHeader(): void {
     syncReadingSizeEntry();
     return;
   }
+  const active = document.activeElement as HTMLElement | null;
+  const activeInEmpty = Boolean(active && emptyEl.contains(active));
   chatEl.classList.remove('hidden');
   emptyEl.classList.add('hidden');
+  if (activeInEmpty && focusLostToHidden(active)) focusTopbarHome();
   syncReadingSizeEntry();
   roomNameEl.textContent = `#${room.name}`;
   const lead = humanLeads(room)
@@ -3972,6 +4557,9 @@ function renderMessages(stickToBottom: boolean): void {
 }
 
 function showEmpty(): void {
+  // Disable before rewriting the empty state so focus recovery never lands on
+  // a control that is about to become disabled.
+  roomSelect.disabled = true;
   setEmptyCopy(
     'No rooms yet',
     'Create a room, then add agents from your sessions.',
@@ -3979,16 +4567,28 @@ function showEmpty(): void {
   );
   chatEl.classList.add('hidden');
   emptyEl.classList.remove('hidden');
-  roomSelect.disabled = true;
   syncReadingSizeEntry();
 }
 
-function setEmptyCopy(title: string, text: string, showButton: boolean): void {
+function setEmptyCopy(
+  title: string,
+  text: string,
+  showButton: boolean,
+  systemCode: string | null = null,
+  showRetry = false,
+): void {
+  const active = document.activeElement as HTMLElement | null;
+  const activeInEmpty = Boolean(active && emptyEl.contains(active));
   const titleEl = emptyEl.querySelector('.empty-title');
   const textEl = emptyEl.querySelector('.empty-text');
   if (titleEl) titleEl.textContent = title;
   if (textEl) textEl.textContent = text;
   emptyNewBtn.classList.toggle('hidden', !showButton);
+  emptyCodeEl.textContent = systemCode ?? '';
+  emptyCodeEl.classList.toggle('hidden', !systemCode);
+  emptyRetryBtn.classList.toggle('hidden', !showRetry);
+  if (!showRetry) emptyEl.removeAttribute('lang');
+  if (activeInEmpty && focusLostToHidden(active)) focusTopbarHome();
 }
 
 function showLoading(): void {
@@ -4003,6 +4603,9 @@ async function refreshState(): Promise<boolean> {
   const next = await service<StateAnswer>('GET', '/state');
   if (token !== stateToken) return false;
   state = next;
+  sysBootBlocked = false;
+  sysServiceUnavailable = false;
+  applySystemPayload(next.system);
   pruneWakeReasons();
   updateApprovalBadge();
   hideBanner();
@@ -6931,7 +7534,7 @@ function setMode(next: 'local' | 'remote'): void {
       await refreshState();
       if (selectedId) await refreshMessages();
     } catch (error) {
-      toastError(error);
+      handleStateRefreshFailure(error);
     }
   })();
 }
@@ -8147,8 +8750,13 @@ function scheduleSync(): void {
     syncTimer = null;
     void (async () => {
       try {
-        const loaded = await refreshState();
-        if (!loaded && selectedId && selectedId === loadedRoomId) await refreshMessages();
+        try {
+          const loaded = await refreshState();
+          if (!loaded && selectedId && selectedId === loadedRoomId) await refreshMessages();
+        } catch (error) {
+          handleStateRefreshFailure(error);
+          return;
+        }
         const room = selectedRoom();
         if (room && view === 'docs' && (
           docsLoadedFor !== room.id
@@ -8185,8 +8793,10 @@ function scheduleSync(): void {
 }
 
 async function boot(): Promise<void> {
-  showLoading();
+  const hadState = state !== null;
+  if (!hadState) showLoading();
   startStatusTicker();
+  startSystemStatusPolling();
   try {
     await loadPrefs();
     const loaded = await refreshState();
@@ -8194,11 +8804,19 @@ async function boot(): Promise<void> {
     void loadSessions().catch(() => undefined);
     if (selectedId) inputEl.focus();
   } catch (error) {
-    setEmptyCopy('Rooms are unavailable', 'The rooms service did not answer. Use Retry above.', false);
-    emptyEl.classList.remove('hidden');
-    chatEl.classList.add('hidden');
-    syncReadingSizeEntry();
-    showBanner(errorMessage(error), 'error', () => { void boot(); });
+    // 0.4.2 H1 (#56): the old English banner + raw exception text is replaced
+    // by the Chinese boot-blocked empty state with an error badge. The raw
+    // exception only goes to the console.
+    console.warn('Agent Rooms: the rooms service did not answer.', error);
+    if (hadState) {
+      sysServiceUnavailable = true;
+      renderSystemStatus();
+    } else {
+      sysBootBlocked = true;
+      sysServiceUnavailable = false;
+      showBootUnavailable();
+      renderSystemStatus();
+    }
   }
   // Remote status is best-effort: an unconfigured Hub must not affect local rooms.
   try {
@@ -8565,8 +9183,8 @@ remoteConfirmInputEl.addEventListener('keydown', (event) => {
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState !== 'visible') return;
   void (async () => {
-    try {
-      if (mode === 'remote') {
+    if (mode === 'remote') {
+      try {
         if (!remoteStatus?.configured) return;
         if (remoteKey) {
           await loadRemoteRoom();
@@ -8574,13 +9192,17 @@ document.addEventListener('visibilitychange', () => {
         } else {
           await loadRemoteLists();
         }
-        return;
+      } catch (error) {
+        toastError(error);
       }
+      return;
+    }
+    try {
       const loaded = await refreshState();
       if (!loaded && selectedId && selectedId === loadedRoomId) await refreshMessages();
       void loadSessions(true).catch(() => undefined);
     } catch (error) {
-      toastError(error);
+      handleStateRefreshFailure(error);
     }
   })();
 });
@@ -8660,6 +9282,11 @@ host.onReady((context) => {
 // The overlay starts hidden; make sure Escape also closes the new-room form.
 document.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape') return;
+  if (sysPopoverOpen) {
+    event.preventDefault();
+    closeSysPopover(true);
+    return;
+  }
   if (readingSizeOpen) {
     event.preventDefault();
     closeReadingSizePopover(true);

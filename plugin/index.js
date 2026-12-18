@@ -24,6 +24,11 @@ import {
 } from '../shared/hub-capability.js';
 
 const VERSION = 1;
+// 0.4.2 H2 (#57): PLUGIN_VERSION is the package version of this running
+// module. VERSION above stays the store schema. Read the installed version
+// from the extension root package.json at runtime (never a static JSON
+// import, so a hot reload query string and disk updates both resolve).
+const PLUGIN_VERSION = '0.4.1';
 const DATA_DIR = process.env.OPENCHAMBER_AGENT_ROOMS_DIR?.trim()
   || path.join(os.homedir(), '.openchamber-agent-rooms');
 const ROOMS_FILE = path.join(DATA_DIR, 'rooms.json');
@@ -33,6 +38,23 @@ const MESSAGES_DIR = path.join(DATA_DIR, 'messages');
 const WORKSPACE_DIR = path.join(DATA_DIR, 'workspace');
 const TICKETS_DIR = path.join(DATA_DIR, 'tickets');
 const LOCK_DIR = path.join(DATA_DIR, 'rooms.lock');
+// 0.4.2 H2 (#57): the only new runtime file. Best-effort telemetry for the
+// service/panel; never holds session ids, tokens, paths or room content.
+const RUNTIME_DIR = path.join(DATA_DIR, 'runtime');
+const PLUGIN_STATUS_FILE = path.join(RUNTIME_DIR, 'plugin-status.json');
+const PLUGIN_STATUS_SCHEMA = 1;
+const PLUGIN_STATUS_WRITE_MIN_INTERVAL_MS = 60_000;
+const PLUGIN_STATUS_TTL_MS = 24 * 60 * 60 * 1_000;
+const PLUGIN_STATUS_FUTURE_SKEW_MS = 5 * 60 * 1_000;
+const PLUGIN_STATUS_RENAME_RETRY_MS = [20, 40, 80, 160];
+const SEMVER_RE = /^\d+\.\d+\.\d+$/;
+const PACKAGE_FILE_URL = new URL('../package.json', import.meta.url);
+const REQUIRED_RUNTIME_FILES = [
+  new URL('../shared/hub-capability.js', import.meta.url),
+  new URL('../shared/message-file-lock.js', import.meta.url),
+  new URL('../shared/session-id-text.js', import.meta.url),
+];
+const PLUGIN_STARTED_AT = Date.now();
 
 const HANDLE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const HUMAN_ALIASES = new Set(['user', 'you', 'human']);
@@ -85,10 +107,16 @@ const MAX_TRANSCRIPT = 20_000;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+// 0.4.2 H1/H2 (#56/#57). Success results stay the plain `{ content }` shape;
+// the WeakSet only marks results produced by ok() so the execute wrapper can
+// append the non-blocking H2 warning line without changing the shape.
+const okResults = new WeakSet();
 const ok = (content, transientSessionIds = []) => {
   let safe = redactSessionIdText(String(content));
   for (const entry of transientSessionIds) safe = safe.replaceAll(entry.marker, entry.sessionId);
-  return { content: safe };
+  const result = { content: safe };
+  okResults.add(result);
+  return result;
 };
 const fail = (message) => ({ content: `Agent Rooms: ${redactSessionIdText(String(message))}` });
 
@@ -184,6 +212,183 @@ export function assertNoGarbledQuestionMarks(value, field = 'Message text') {
   if (inspectQuestionMarkGarbling(value).garbled) {
     throw new Error(garbledQuestionMarkError(field));
   }
+}
+
+// H1 errors replace the whole result with two lines (verbatim 0.4.2 spec
+// §3.1): what happened + data unchanged, then the recovery step. No prefix
+// and no H2 line is ever appended to them.
+const H1_ERROR_CONTENT = {
+  AR_TOOL_UNAVAILABLE: 'Agent Rooms [AR_TOOL_UNAVAILABLE]: 房间工具当前不可用，本次操作未执行，房间数据未更改。\n恢复：重启 OpenCode（或重新加载 Agent Rooms 扩展）后重试；若仍失败，请把诊断码 AR_TOOL_UNAVAILABLE 告知用户。',
+  AR_SERVICE_UNAVAILABLE: 'Agent Rooms [AR_SERVICE_UNAVAILABLE]: 房间服务未响应，本次操作未执行，房间数据未更改。\n恢复：重启 OpenCode 后重试；若仍失败，请把诊断码 AR_SERVICE_UNAVAILABLE 告知用户。',
+  AR_PLUGIN_LOAD_FAILED: 'Agent Rooms [AR_PLUGIN_LOAD_FAILED]: 房间插件加载失败，本次操作未执行，房间数据未更改。\n恢复：重新安装当前版本 Agent Rooms 扩展，然后重启 OpenCode；若仍失败，请把诊断码 AR_PLUGIN_LOAD_FAILED 告知用户。',
+};
+const h1Error = (code) => ({ content: H1_ERROR_CONTENT[code] });
+const SERVICE_UNAVAILABLE_CODES = new Set(['AR_SERVICE_UNAVAILABLE', 'SERVICE_FAILED', 'NO_SERVICE']);
+
+function compareSemver(left, right) {
+  const a = left.split('.').map(Number);
+  const b = right.split('.').map(Number);
+  for (let index = 0; index < 3; index += 1) {
+    if (a[index] !== b[index]) return a[index] < b[index] ? -1 : 1;
+  }
+  return 0;
+}
+
+function normalizeSemver(value) {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return SEMVER_RE.test(trimmed) ? trimmed : null;
+}
+
+// Installed package version: extension root package.json, read fresh so a
+// disk update is noticed by a running process. Missing/invalid -> null.
+async function readInstalledVersion() {
+  try {
+    const parsed = JSON.parse(await fs.readFile(PACKAGE_FILE_URL, 'utf8'));
+    return normalizeSemver(parsed?.version);
+  } catch {
+    return null;
+  }
+}
+
+async function readStatusFileRaw() {
+  try {
+    const parsed = JSON.parse(await fs.readFile(PLUGIN_STATUS_FILE, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+// Plan A1: the service merges a tiny `service` block ({ runtimeVersion,
+// updatedAt, startedAt }) into this same runtime file once at startup. Keep a
+// structurally valid block when the plugin rewrites the file; missing, corrupt
+// or invalid fields are dropped (then the service version is simply unknown).
+function sanitizeServiceStatus(record) {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) return null;
+  if (record.schema !== PLUGIN_STATUS_SCHEMA) return null;
+  const raw = record.service;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const runtimeVersion = normalizeSemver(raw.runtimeVersion);
+  if (!runtimeVersion) return null;
+  const updatedAt = raw.updatedAt;
+  if (typeof updatedAt !== 'number' || !Number.isFinite(updatedAt) || updatedAt <= 0) return null;
+  const startedAt = typeof raw.startedAt === 'number' && Number.isFinite(raw.startedAt) && raw.startedAt > 0
+    ? raw.startedAt
+    : null;
+  return { runtimeVersion, updatedAt, startedAt };
+}
+
+// Running service version: runtime/plugin-status.json `service.runtimeVersion`
+// (plan A1; no existing file is touched). Only a fresh, valid block counts;
+// missing / invalid / stale / future -> null -> unknown, never a false alarm.
+async function readServiceRuntimeVersion() {
+  const service = sanitizeServiceStatus(await readStatusFileRaw());
+  if (!service) return null;
+  const age = Date.now() - service.updatedAt;
+  if (age > PLUGIN_STATUS_TTL_MS || age < -PLUGIN_STATUS_FUTURE_SKEW_MS) return null;
+  return service.runtimeVersion;
+}
+
+// H2 tool warning: appended to a successful result with a blank line in
+// front. Returns null when versions agree, are missing/invalid, or the
+// running side is newer (ahead). Never claims service staleness when the
+// service did not report its version.
+async function pluginStaleLine() {
+  try {
+    const installed = await readInstalledVersion();
+    if (!installed) return null;
+    const pluginStale = compareSemver(PLUGIN_VERSION, installed) < 0;
+    const serviceVersion = await readServiceRuntimeVersion();
+    const serviceStale = serviceVersion !== null && compareSemver(serviceVersion, installed) < 0;
+    if (!pluginStale && !serviceStale) return null;
+    if (pluginStale && serviceStale) {
+      return `Agent Rooms [AR_PLUGIN_STALE]: 插件已更新，需重启 OpenCode 生效（运行 v${PLUGIN_VERSION} · 已安装 v${installed}；房间服务同样待重启）。本次操作已按运行版本完成。`;
+    }
+    if (pluginStale) {
+      return `Agent Rooms [AR_PLUGIN_STALE]: 插件已更新，需重启 OpenCode 生效（运行 v${PLUGIN_VERSION} · 已安装 v${installed}）。本次操作已按运行版本完成。`;
+    }
+    return `Agent Rooms [AR_SERVICE_STALE]: 房间服务已更新，需重启 OpenCode 生效（运行 v${serviceVersion} · 已安装 v${installed}）。本次操作已按运行版本完成。`;
+  } catch {
+    return null;
+  }
+}
+
+// Setup must have completed before a registered tool runs; when it did not
+// (or registration stopped part-way) the wrapper reports AR_TOOL_UNAVAILABLE
+// instead of executing against a half-initialized plugin.
+let pluginReady = false;
+
+// Install completeness check for the callable entry (root cause of the 0.3.12
+// incident: a missing shared/* file). The three static imports are already in
+// memory, so a missing file means the on-disk install is broken and the next
+// reload will fail: refuse to run and ask for a reinstall instead of silently
+// writing with a broken install.
+async function installationComplete() {
+  try {
+    for (const file of REQUIRED_RUNTIME_FILES) await fs.access(file);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+let lastStatusWriteAt = 0;
+let statusWriteInFlight = null;
+
+// Throttled atomic write of DATA_DIR/runtime/plugin-status.json. Temp file +
+// same-directory rename; On Windows a rename can briefly hit EPERM/EACCES/
+// EBUSY (antivirus, indexer) so retry a few times and always clean the temp
+// file. Every failure is swallowed: telemetry never affects a tool call.
+async function writePluginStatus(force = false) {
+  const now = Date.now();
+  if (!force && now - lastStatusWriteAt < PLUGIN_STATUS_WRITE_MIN_INTERVAL_MS) return;
+  if (statusWriteInFlight) return statusWriteInFlight;
+  lastStatusWriteAt = now;
+  statusWriteInFlight = (async () => {
+    let tmp = null;
+    try {
+      // Plan A1: read-modify-write, keeping a valid `service` block the
+      // service merged at startup. A missing/corrupt file or invalid block is
+      // simply dropped (the service side then reads as unknown).
+      const service = sanitizeServiceStatus(await readStatusFileRaw());
+      const status = {
+        schema: PLUGIN_STATUS_SCHEMA,
+        runtimeVersion: PLUGIN_VERSION,
+        updatedAt: now,
+        startedAt: PLUGIN_STARTED_AT,
+        tools: pluginReady ? 'ready' : 'unavailable',
+      };
+      if (service) status.service = service;
+      const payload = JSON.stringify(status, null, 2);
+      await fs.mkdir(RUNTIME_DIR, { recursive: true });
+      tmp = `${PLUGIN_STATUS_FILE}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
+      await fs.writeFile(tmp, payload, 'utf8');
+      for (let attempt = 0; ; attempt += 1) {
+        try {
+          await fs.rename(tmp, PLUGIN_STATUS_FILE);
+          tmp = null;
+          return;
+        } catch (error) {
+          const code = error?.code;
+          const retryable = code === 'EPERM' || code === 'EACCES' || code === 'EBUSY';
+          if (retryable && attempt < PLUGIN_STATUS_RENAME_RETRY_MS.length) {
+            await sleep(PLUGIN_STATUS_RENAME_RETRY_MS[attempt]);
+            continue;
+          }
+          throw error;
+        }
+      }
+    } catch {
+      // Best-effort telemetry only.
+    } finally {
+      if (tmp) {
+        try { await fs.rm(tmp, { force: true }); } catch { /* ignore */ }
+      }
+      statusWriteInFlight = null;
+    }
+  })();
+  return statusWriteInFlight;
 }
 
 const normalize = (value) => String(value ?? '').trim().toLowerCase();
@@ -3390,25 +3595,70 @@ const tools = [
   },
 ];
 
+// 0.4.2 H1/H2 (#56/#57): shared execute wrapper. Order matters:
+//   1. H1 guard, before tool.execute (so it never writes room data):
+//      setup incomplete -> AR_TOOL_UNAVAILABLE
+//      install incomplete -> AR_PLUGIN_LOAD_FAILED
+//   2. H2 warning is evaluated only for successful ok() results and appended
+//      as one line after a blank line; fail() results and H1 errors never
+//      receive it (H1 wins over H2).
+//   3. A thrown service-unavailable error maps to AR_SERVICE_UNAVAILABLE; any
+//      other thrown error keeps the existing `Agent Rooms: <message>` shape.
+function wrapTool(tool) {
+  return {
+    name: tool.name,
+    description: tool.description,
+    options: { codemode: false },
+    input: tool.input,
+    async execute(input, context) {
+      try {
+        if (!pluginReady) return h1Error('AR_TOOL_UNAVAILABLE');
+        if (!(await installationComplete())) return h1Error('AR_PLUGIN_LOAD_FAILED');
+        const result = await tool.execute(input ?? {}, context ?? {});
+        try {
+          await writePluginStatus(false);
+        } catch {
+          // Telemetry is best-effort and must not affect the tool result.
+        }
+        if (result && typeof result === 'object' && okResults.has(result)) {
+          const warning = await pluginStaleLine();
+          if (warning) return { content: `${result.content}\n\n${warning}` };
+        }
+        return result;
+      } catch (error) {
+        if (error && typeof error === 'object' && SERVICE_UNAVAILABLE_CODES.has(error.code)) {
+          return h1Error('AR_SERVICE_UNAVAILABLE');
+        }
+        return fail(error instanceof Error ? error.message : String(error));
+      }
+    },
+  };
+}
+
 export default {
   id: 'agent-rooms',
   setup: async (ctx) => {
-    await ctx.tool.transform((registry) => {
-      for (const tool of tools) {
-        registry.add({
-          name: tool.name,
-          description: tool.description,
-          options: { codemode: false },
-          input: tool.input,
-          async execute(input, context) {
-            try {
-              return await tool.execute(input ?? {}, context ?? {});
-            } catch (error) {
-              return fail(error instanceof Error ? error.message : String(error));
-            }
-          },
-        });
-      }
-    });
+    let registered = 0;
+    try {
+      await ctx.tool.transform((registry) => {
+        registered = 0;
+        for (const tool of tools) {
+          // Keep registering the remaining tools after one failure, but the
+          // plugin stays unready: every wrapper then answers
+          // AR_TOOL_UNAVAILABLE instead of running half-initialized.
+          try {
+            registry.add(wrapTool(tool));
+            registered += 1;
+          } catch (error) {
+            console.warn(`Agent Rooms plugin: could not register ${tool.name}:`, error instanceof Error ? error.message : String(error));
+          }
+        }
+      });
+      pluginReady = registered === tools.length;
+    } catch (error) {
+      pluginReady = false;
+      console.warn('Agent Rooms plugin: tool registration did not complete; room_* tools will report AR_TOOL_UNAVAILABLE:', error instanceof Error ? error.message : String(error));
+    }
+    await writePluginStatus(true);
   },
 };

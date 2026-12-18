@@ -1,8 +1,10 @@
 // service/main.ts
 import http2 from "node:http";
+import { spawn } from "node:child_process";
 import { promises as fs6, readFileSync } from "node:fs";
 import os from "node:os";
 import path6 from "node:path";
+import { fileURLToPath } from "node:url";
 import { randomBytes as randomBytes5, timingSafeEqual } from "node:crypto";
 
 // node_modules/@openchamber/sdk/dist/scrollbar-style.js
@@ -313,7 +315,7 @@ var ATOMIC_RENAME_RETRY_WINDOW_MS = 1e3;
 var ATOMIC_RENAME_RETRY_DELAYS_MS = [25, 50, 100, 200];
 var ATOMIC_RENAME_RETRYABLE_CODES = /* @__PURE__ */ new Set(["EPERM", "EACCES", "EBUSY"]);
 var ORPHAN_TEMP_STALE_MS = 10 * 6e4;
-var ROOMS_TEMP_NAME_RE = /^rooms\.json\.([1-9][0-9]*)\.([0-9a-f]{8})\.tmp$/;
+var ORPHAN_TEMP_NAME_RE = /^(?:rooms\.json|plugin-status\.json)\.([1-9][0-9]*)\.([0-9a-f]{8})\.tmp$/;
 var defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 function defaultIsProcessAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return true;
@@ -412,7 +414,7 @@ async function sweepOrphanedWriteTemps(directory, options = {}) {
   }
   for (const entry of entries) {
     const name = typeof entry === "string" ? entry : entry.name;
-    const match = ROOMS_TEMP_NAME_RE.exec(name);
+    const match = ORPHAN_TEMP_NAME_RE.exec(name);
     if (!match) continue;
     result.scanned += 1;
     const pid = Number(match[1]);
@@ -454,6 +456,189 @@ async function sweepOrphanedWriteTemps(directory, options = {}) {
     }
   }
   return result;
+}
+
+// shared/system-status.ts
+var PLUGIN_STATUS_RELATIVE_PATH = "runtime/plugin-status.json";
+var PLUGIN_STATUS_SCHEMA = 1;
+var PLUGIN_STATUS_TTL_MS = 24 * 60 * 60 * 1e3;
+var PLUGIN_STATUS_FUTURE_SKEW_MS = 5 * 60 * 1e3;
+var AR_VERSION_UNKNOWN = "AR_VERSION_UNKNOWN";
+var AR_VERSION_AHEAD = "AR_VERSION_AHEAD";
+var AR_PLUGIN_STALE = "AR_PLUGIN_STALE";
+var AR_SERVICE_STALE = "AR_SERVICE_STALE";
+var AR_PLUGIN_LOAD_FAILED = "AR_PLUGIN_LOAD_FAILED";
+var SEMVER_RE = /^\d+\.\d+\.\d+$/;
+function normalizeSemver(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return SEMVER_RE.test(trimmed) ? trimmed : null;
+}
+function compareSemver(left, right) {
+  const a = left.split(".").map((part) => Number(part));
+  const b = right.split(".").map((part) => Number(part));
+  for (let index = 0; index < 3; index += 1) {
+    const x = a[index] ?? 0;
+    const y = b[index] ?? 0;
+    if (x !== y) return x < y ? -1 : 1;
+  }
+  return 0;
+}
+function classifyRuntimeVersion(runtimeValue, installedValue, staleCode) {
+  const runtimeVersion = normalizeSemver(runtimeValue);
+  const installedVersion = normalizeSemver(installedValue);
+  if (!runtimeVersion || !installedVersion) {
+    return { runtimeVersion, installedVersion, status: "unknown", diagnostic: AR_VERSION_UNKNOWN };
+  }
+  const order = compareSemver(runtimeVersion, installedVersion);
+  if (order === 0) return { runtimeVersion, installedVersion, status: "ok", diagnostic: null };
+  if (order < 0) return { runtimeVersion, installedVersion, status: "stale", diagnostic: staleCode };
+  return { runtimeVersion, installedVersion, status: "ahead", diagnostic: AR_VERSION_AHEAD };
+}
+function isFreshWindow(updatedAt, now) {
+  const age = now - updatedAt;
+  return age <= PLUGIN_STATUS_TTL_MS && age >= -PLUGIN_STATUS_FUTURE_SKEW_MS;
+}
+var EMPTY_SERVICE_STATUS = {
+  fresh: false,
+  runtimeVersion: null,
+  updatedAt: null,
+  startedAt: null
+};
+function parseServiceStatus(record, now) {
+  const raw = record.service;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ...EMPTY_SERVICE_STATUS };
+  const service = raw;
+  const updatedAtRaw = service.updatedAt;
+  if (typeof updatedAtRaw !== "number" || !Number.isFinite(updatedAtRaw) || updatedAtRaw <= 0) {
+    return { ...EMPTY_SERVICE_STATUS };
+  }
+  const startedAtRaw = service.startedAt;
+  const startedAt = typeof startedAtRaw === "number" && Number.isFinite(startedAtRaw) && startedAtRaw > 0 ? startedAtRaw : null;
+  return {
+    fresh: isFreshWindow(updatedAtRaw, now),
+    runtimeVersion: normalizeSemver(service.runtimeVersion),
+    updatedAt: updatedAtRaw,
+    startedAt
+  };
+}
+function parsePluginStatus(value, now) {
+  const empty = {
+    schemaOk: false,
+    fresh: false,
+    runtimeVersion: null,
+    updatedAt: null,
+    startedAt: null,
+    tools: "unknown",
+    service: { ...EMPTY_SERVICE_STATUS }
+  };
+  if (!value || typeof value !== "object" || Array.isArray(value)) return empty;
+  const record = value;
+  if (record.schema !== PLUGIN_STATUS_SCHEMA) return empty;
+  const service = parseServiceStatus(record, now);
+  const updatedAtRaw = record.updatedAt;
+  if (typeof updatedAtRaw !== "number" || !Number.isFinite(updatedAtRaw) || updatedAtRaw <= 0) {
+    return { ...empty, schemaOk: true, service };
+  }
+  const fresh = isFreshWindow(updatedAtRaw, now);
+  const startedAtRaw = record.startedAt;
+  const startedAt = typeof startedAtRaw === "number" && Number.isFinite(startedAtRaw) && startedAtRaw > 0 ? startedAtRaw : null;
+  const tools = record.tools === "ready" || record.tools === "unavailable" ? record.tools : "unknown";
+  return {
+    schemaOk: true,
+    fresh,
+    runtimeVersion: normalizeSemver(record.runtimeVersion),
+    updatedAt: updatedAtRaw,
+    startedAt,
+    tools,
+    service
+  };
+}
+function buildSystemStatus(input) {
+  const installedVersion = normalizeSemver(input.installedVersionRaw);
+  const diagnostics = [];
+  const note = (code) => {
+    if (code && !diagnostics.includes(code)) diagnostics.push(code);
+  };
+  const serviceClass = classifyRuntimeVersion(input.serviceVersionRaw, installedVersion, AR_SERVICE_STALE);
+  note(serviceClass.diagnostic);
+  const service = {
+    version: serviceClass.runtimeVersion,
+    status: serviceClass.status,
+    diagnostic: serviceClass.diagnostic
+  };
+  const parsed = parsePluginStatus(input.pluginStatusRaw, input.now);
+  let pluginStatus = "unknown";
+  let pluginRuntime = null;
+  let pluginDiagnostic = AR_VERSION_UNKNOWN;
+  let pluginTools = "unknown";
+  if (parsed.fresh) {
+    const pluginClass = classifyRuntimeVersion(parsed.runtimeVersion, installedVersion, AR_PLUGIN_STALE);
+    pluginStatus = pluginClass.status;
+    pluginRuntime = pluginClass.runtimeVersion;
+    pluginDiagnostic = pluginClass.diagnostic;
+    pluginTools = parsed.tools;
+    note(pluginClass.diagnostic);
+  } else {
+    note(AR_VERSION_UNKNOWN);
+  }
+  const plugin = {
+    runtimeVersion: pluginRuntime,
+    status: pluginStatus,
+    fresh: parsed.fresh,
+    updatedAt: parsed.fresh ? parsed.updatedAt : null,
+    tools: pluginTools,
+    diagnostic: pluginDiagnostic
+  };
+  const loadCheck2 = input.loadCheck.status === "failed" ? { status: "failed", code: AR_PLUGIN_LOAD_FAILED } : input.loadCheck.status === "ok" ? { status: "ok", code: null } : { status: "pending", code: null };
+  let notice = null;
+  const base = {
+    installedVersion,
+    pluginRuntimeVersion: plugin.runtimeVersion,
+    serviceRuntimeVersion: service.version
+  };
+  if (loadCheck2.status === "failed") {
+    notice = {
+      code: "AR_PLUGIN_LOAD_FAILED",
+      tone: "error",
+      state: "plugin-load-failed",
+      runtimeVersion: plugin.runtimeVersion,
+      ...base
+    };
+  } else if (pluginTools === "unavailable" && plugin.status !== "unknown") {
+    notice = {
+      code: "AR_TOOL_UNAVAILABLE",
+      tone: "error",
+      state: "tools-unavailable",
+      runtimeVersion: plugin.runtimeVersion,
+      ...base
+    };
+  } else if (plugin.status === "stale" && service.status === "stale") {
+    notice = {
+      code: AR_PLUGIN_STALE,
+      tone: "warning",
+      state: "both-stale",
+      runtimeVersion: plugin.runtimeVersion,
+      ...base
+    };
+  } else if (plugin.status === "stale") {
+    notice = {
+      code: AR_PLUGIN_STALE,
+      tone: "warning",
+      state: "plugin-stale",
+      runtimeVersion: plugin.runtimeVersion,
+      ...base
+    };
+  } else if (service.status === "stale") {
+    notice = {
+      code: AR_SERVICE_STALE,
+      tone: "warning",
+      state: "service-stale",
+      runtimeVersion: service.version,
+      ...base
+    };
+  }
+  return { installedVersion, service, plugin, loadCheck: loadCheck2, notice, diagnostics };
 }
 
 // shared/session-id-text.js
@@ -2664,6 +2849,21 @@ var WORKSPACE_DIR = path6.join(DATA_DIR, "workspace");
 var WAKE_FILE = path6.join(DATA_DIR, "wake-state.json");
 var CONFIG_FILE3 = path6.join(DATA_DIR, "config.json");
 var LOCK_DIR = path6.join(DATA_DIR, "rooms.lock");
+var EXTENSION_ROOT = path6.resolve(path6.dirname(fileURLToPath(import.meta.url)), "..");
+var EXTENSION_PACKAGE_FILE = path6.join(EXTENSION_ROOT, "package.json");
+var PLUGIN_ENTRY_FILE = path6.join(EXTENSION_ROOT, "plugin", "index.js");
+var PLUGIN_STATUS_FILE = path6.join(DATA_DIR, PLUGIN_STATUS_RELATIVE_PATH);
+var SERVICE_STARTED_AT = Date.now();
+var PLUGIN_LOAD_CHECK_TIMEOUT_MS = 5e3;
+var PLUGIN_LOAD_CHECK_SCRIPT = [
+  "const { pathToFileURL } = await import('node:url');",
+  "const entry = process.env.OPENCHAMBER_AGENT_ROOMS_LOAD_CHECK_ENTRY;",
+  "const mod = await import(pathToFileURL(entry).href);",
+  "const plugin = mod?.default;",
+  "if (!plugin || typeof plugin.setup !== 'function') process.exit(3);"
+].join(" ");
+var loadCheck = { status: "pending", code: null };
+var loadCheckRun = null;
 var SERVICE_DATA_DIR = process.env.OPENCHAMBER_SERVICE_DATA_DIR?.trim();
 var LEADS_DIR_OVERRIDE = process.env.OPENCHAMBER_AGENT_ROOMS_LEADS_DIR?.trim();
 var LEAD_ID_RE = /^ses_[A-Za-z0-9]+$/;
@@ -2946,16 +3146,18 @@ async function ensureDirs() {
   await fs6.mkdir(MESSAGES_DIR, { recursive: true });
 }
 async function sweepOrphanedTemps() {
-  try {
-    const result = await sweepOrphanedWriteTemps(DATA_DIR);
-    if (result.removed.length > 0) {
-      console.log(`Agent Rooms: removed ${result.removed.length} stale orphaned temporary file(s) from ${DATA_DIR}`);
+  for (const dir of [DATA_DIR, path6.join(DATA_DIR, "runtime")]) {
+    try {
+      const result = await sweepOrphanedWriteTemps(dir);
+      if (result.removed.length > 0) {
+        console.log(`Agent Rooms: removed ${result.removed.length} stale orphaned temporary file(s) from ${dir}`);
+      }
+      if (result.failed.length > 0) {
+        console.warn(`Agent Rooms: could not remove ${result.failed.length} orphaned temporary file(s) from ${dir}`);
+      }
+    } catch (error) {
+      console.warn("Agent Rooms: orphaned temporary file cleanup failed:", error);
     }
-    if (result.failed.length > 0) {
-      console.warn(`Agent Rooms: could not remove ${result.failed.length} orphaned temporary file(s) from ${DATA_DIR}`);
-    }
-  } catch (error) {
-    console.warn("Agent Rooms: orphaned temporary file cleanup failed:", error);
   }
 }
 var knownRoomIds = [];
@@ -6011,6 +6213,169 @@ function roomView(room, last, messageCount) {
     } : null
   };
 }
+async function readExtensionPackageVersionRaw() {
+  try {
+    const raw = await fs6.readFile(EXTENSION_PACKAGE_FILE, "utf8");
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed.version ?? null : null;
+  } catch {
+    return null;
+  }
+}
+async function readPluginStatusRaw() {
+  try {
+    const raw = await fs6.readFile(PLUGIN_STATUS_FILE, "utf8");
+    return JSON.parse(raw);
+  } catch {
+    return null;
+  }
+}
+function pluginFieldsForMerge(existing) {
+  const fields = {};
+  if (!existing || typeof existing !== "object" || Array.isArray(existing)) return fields;
+  const record = existing;
+  if (record.schema !== PLUGIN_STATUS_SCHEMA) return fields;
+  const runtimeVersion = typeof record.runtimeVersion === "string" && SEMVER_RE.test(record.runtimeVersion.trim()) ? record.runtimeVersion.trim() : null;
+  if (runtimeVersion) fields.runtimeVersion = runtimeVersion;
+  if (typeof record.updatedAt === "number" && Number.isFinite(record.updatedAt) && record.updatedAt > 0) {
+    fields.updatedAt = record.updatedAt;
+  }
+  if (typeof record.startedAt === "number" && Number.isFinite(record.startedAt) && record.startedAt > 0) {
+    fields.startedAt = record.startedAt;
+  }
+  if (record.tools === "ready" || record.tools === "unavailable") fields.tools = record.tools;
+  return fields;
+}
+function mergeServiceStatus(existing, now) {
+  return {
+    schema: PLUGIN_STATUS_SCHEMA,
+    ...pluginFieldsForMerge(existing),
+    service: {
+      runtimeVersion: SERVICE_VERSION,
+      updatedAt: now,
+      startedAt: SERVICE_STARTED_AT
+    }
+  };
+}
+async function writeServiceStatus() {
+  try {
+    let existing = null;
+    try {
+      existing = JSON.parse(await fs6.readFile(PLUGIN_STATUS_FILE, "utf8"));
+    } catch {
+      existing = null;
+    }
+    const payload = JSON.stringify(mergeServiceStatus(existing, Date.now()), null, 2);
+    await fs6.mkdir(path6.dirname(PLUGIN_STATUS_FILE), { recursive: true });
+    await atomicWriteFile(PLUGIN_STATUS_FILE, payload);
+  } catch {
+  }
+}
+async function systemStatusAnswer() {
+  const [installedVersionRaw, pluginStatusRaw] = await Promise.all([
+    readExtensionPackageVersionRaw(),
+    readPluginStatusRaw()
+  ]);
+  return buildSystemStatus({
+    installedVersionRaw,
+    serviceVersionRaw: SERVICE_VERSION,
+    pluginStatusRaw,
+    loadCheck: { status: loadCheck.status },
+    now: Date.now()
+  });
+}
+function runPluginLoadCheck() {
+  if (loadCheckRun) return loadCheckRun;
+  loadCheckRun = (async () => {
+    let tempDir = null;
+    let childCode = null;
+    try {
+      const dir = await fs6.mkdtemp(path6.join(os.tmpdir(), "agent-rooms-loadcheck-"));
+      tempDir = dir;
+      const tempHome = path6.join(dir, "home");
+      const tempAppData = path6.join(dir, "appdata");
+      const tempLocalAppData = path6.join(dir, "localappdata");
+      const tempXdgConfig = path6.join(dir, "xdg-config");
+      const tempXdgData = path6.join(dir, "xdg-data");
+      const tempXdgCache = path6.join(dir, "xdg-cache");
+      const tempTmp = path6.join(dir, "tmp");
+      const tempData = path6.join(dir, "data");
+      const tempLeads = path6.join(dir, "leads");
+      const tempServiceData = path6.join(dir, "service-data");
+      await Promise.all([
+        tempHome,
+        tempAppData,
+        tempLocalAppData,
+        tempXdgConfig,
+        tempXdgData,
+        tempXdgCache,
+        tempTmp,
+        tempData,
+        tempLeads,
+        tempServiceData
+      ].map((entry) => fs6.mkdir(entry, { recursive: true })));
+      const childEnv = {
+        HOME: tempHome,
+        USERPROFILE: tempHome,
+        APPDATA: tempAppData,
+        LOCALAPPDATA: tempLocalAppData,
+        XDG_CONFIG_HOME: tempXdgConfig,
+        XDG_DATA_HOME: tempXdgData,
+        XDG_CACHE_HOME: tempXdgCache,
+        TEMP: tempTmp,
+        TMP: tempTmp,
+        OPENCHAMBER_AGENT_ROOMS_DIR: tempData,
+        OPENCHAMBER_AGENT_ROOMS_LEADS_DIR: tempLeads,
+        OPENCHAMBER_SERVICE_DATA_DIR: tempServiceData,
+        OPENCHAMBER_AGENT_ROOMS_LOAD_CHECK_ENTRY: PLUGIN_ENTRY_FILE
+      };
+      const electronRunAsNode = process.versions.electron ? "1" : process.env.ELECTRON_RUN_AS_NODE;
+      if (electronRunAsNode) childEnv.ELECTRON_RUN_AS_NODE = electronRunAsNode;
+      for (const key of ["PATH", "Path", "SystemRoot", "windir", "ComSpec", "PATHEXT", "NUMBER_OF_PROCESSORS"]) {
+        if (process.env[key] !== void 0) childEnv[key] = process.env[key];
+      }
+      childCode = await new Promise((resolve) => {
+        let settled = false;
+        const finish = (value) => {
+          if (settled) return;
+          settled = true;
+          resolve(value);
+        };
+        try {
+          const child = spawn(process.execPath, ["--input-type=module", "-e", PLUGIN_LOAD_CHECK_SCRIPT], {
+            cwd: dir,
+            env: childEnv,
+            stdio: ["ignore", "ignore", "ignore"],
+            windowsHide: true,
+            timeout: PLUGIN_LOAD_CHECK_TIMEOUT_MS,
+            killSignal: "SIGKILL"
+          });
+          child.once("error", () => finish(null));
+          child.once("exit", (code) => finish(code));
+        } catch {
+          finish(null);
+        }
+      });
+    } catch {
+      childCode = null;
+    }
+    loadCheck = childCode === 0 ? { status: "ok", code: null } : { status: "failed", code: "AR_PLUGIN_LOAD_FAILED" };
+    if (loadCheck.status === "failed") {
+      console.warn("Agent Rooms: plugin load self-check failed (AR_PLUGIN_LOAD_FAILED).");
+    }
+    if (tempDir) {
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        try {
+          await fs6.rm(tempDir, { recursive: true, force: true });
+          break;
+        } catch {
+          await sleep3(50);
+        }
+      }
+    }
+  })();
+  return loadCheckRun;
+}
 async function stateAnswer() {
   const store = await readStore();
   const leadData = await leadSnapshot();
@@ -6050,7 +6415,8 @@ async function stateAnswer() {
     leads: leadData.ids,
     leadsDir: leadData.dir,
     pendingApprovals,
-    rooms
+    rooms,
+    system: await systemStatusAnswer()
   };
 }
 async function listDocs(roomId) {
@@ -8056,7 +8422,7 @@ var server = http2.createServer((req, res) => {
   }
   const url = new URL(req.url ?? "/", "http://127.0.0.1");
   if (url.pathname === "/health") {
-    json(res, 200, { ok: true, version: VERSION });
+    json(res, 200, { ok: true, version: VERSION, serviceVersion: SERVICE_VERSION });
     return;
   }
   readBody(req).then((body) => route(req.method ?? "GET", url, body)).then((answer) => {
@@ -8084,8 +8450,10 @@ async function emit(topic, data) {
   }
 }
 async function main() {
+  void runPluginLoadCheck();
   await ensureDirs();
   await sweepOrphanedTemps();
+  await writeServiceStatus();
   await migrateLegacySessionIdMetadata();
   await loadWakeState();
   await restorePendingWakes();
