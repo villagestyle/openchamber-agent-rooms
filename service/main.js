@@ -2841,7 +2841,7 @@ function hubAdminRevoke(dataDir, nodeId) {
 
 // service/main.ts
 var VERSION = 1;
-var SERVICE_VERSION = "0.4.1";
+var SERVICE_VERSION = "0.4.2";
 var DATA_DIR = process.env.OPENCHAMBER_AGENT_ROOMS_DIR?.trim() || path6.join(os.homedir(), ".openchamber-agent-rooms");
 var ROOMS_FILE = path6.join(DATA_DIR, "rooms.json");
 var MESSAGES_DIR = path6.join(DATA_DIR, "messages");
@@ -2855,6 +2855,8 @@ var PLUGIN_ENTRY_FILE = path6.join(EXTENSION_ROOT, "plugin", "index.js");
 var PLUGIN_STATUS_FILE = path6.join(DATA_DIR, PLUGIN_STATUS_RELATIVE_PATH);
 var SERVICE_STARTED_AT = Date.now();
 var PLUGIN_LOAD_CHECK_TIMEOUT_MS = 5e3;
+var LOAD_CHECK_TEMP_PREFIX = "agent-rooms-loadcheck-";
+var LOAD_CHECK_STALE_MS = 60 * 60 * 1e3;
 var PLUGIN_LOAD_CHECK_SCRIPT = [
   "const { pathToFileURL } = await import('node:url');",
   "const entry = process.env.OPENCHAMBER_AGENT_ROOMS_LOAD_CHECK_ENTRY;",
@@ -6284,13 +6286,31 @@ async function systemStatusAnswer() {
     now: Date.now()
   });
 }
+async function sweepStaleLoadCheckDirs() {
+  try {
+    const now = Date.now();
+    const entries = await fs6.readdir(os.tmpdir(), { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !entry.name.startsWith(LOAD_CHECK_TEMP_PREFIX)) continue;
+      const dir = path6.join(os.tmpdir(), entry.name);
+      try {
+        const stat = await fs6.stat(dir);
+        if (now - stat.mtimeMs <= LOAD_CHECK_STALE_MS) continue;
+        await fs6.rm(dir, { recursive: true, force: true });
+      } catch {
+      }
+    }
+  } catch {
+  }
+}
 function runPluginLoadCheck() {
   if (loadCheckRun) return loadCheckRun;
   loadCheckRun = (async () => {
     let tempDir = null;
     let childCode = null;
+    await sweepStaleLoadCheckDirs();
     try {
-      const dir = await fs6.mkdtemp(path6.join(os.tmpdir(), "agent-rooms-loadcheck-"));
+      const dir = await fs6.mkdtemp(path6.join(os.tmpdir(), LOAD_CHECK_TEMP_PREFIX));
       tempDir = dir;
       const tempHome = path6.join(dir, "home");
       const tempAppData = path6.join(dir, "appdata");
@@ -6359,10 +6379,6 @@ function runPluginLoadCheck() {
     } catch {
       childCode = null;
     }
-    loadCheck = childCode === 0 ? { status: "ok", code: null } : { status: "failed", code: "AR_PLUGIN_LOAD_FAILED" };
-    if (loadCheck.status === "failed") {
-      console.warn("Agent Rooms: plugin load self-check failed (AR_PLUGIN_LOAD_FAILED).");
-    }
     if (tempDir) {
       for (let attempt = 0; attempt < 4; attempt += 1) {
         try {
@@ -6372,6 +6388,10 @@ function runPluginLoadCheck() {
           await sleep3(50);
         }
       }
+    }
+    loadCheck = childCode === 0 ? { status: "ok", code: null } : { status: "failed", code: "AR_PLUGIN_LOAD_FAILED" };
+    if (loadCheck.status === "failed") {
+      console.warn("Agent Rooms: plugin load self-check failed (AR_PLUGIN_LOAD_FAILED).");
     }
   })();
   return loadCheckRun;

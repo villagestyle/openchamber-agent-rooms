@@ -83,7 +83,7 @@ import {
 } from './hub-admin.ts';
 
 const VERSION = 1;
-const SERVICE_VERSION = '0.4.1';
+const SERVICE_VERSION = '0.4.2';
 const DATA_DIR = process.env.OPENCHAMBER_AGENT_ROOMS_DIR?.trim()
   || path.join(os.homedir(), '.openchamber-agent-rooms');
 const ROOMS_FILE = path.join(DATA_DIR, 'rooms.json');
@@ -104,6 +104,11 @@ const PLUGIN_ENTRY_FILE = path.join(EXTENSION_ROOT, 'plugin', 'index.js');
 const PLUGIN_STATUS_FILE = path.join(DATA_DIR, PLUGIN_STATUS_RELATIVE_PATH);
 const SERVICE_STARTED_AT = Date.now();
 const PLUGIN_LOAD_CHECK_TIMEOUT_MS = 5_000;
+// Throwaway self-check dirs use this prefix. At startup, dirs with this prefix
+// whose mtime is older than 1h (leftovers from a killed service) are swept;
+// fresh dirs (an active self-check) and anything without the prefix are kept.
+const LOAD_CHECK_TEMP_PREFIX = 'agent-rooms-loadcheck-';
+const LOAD_CHECK_STALE_MS = 60 * 60 * 1_000;
 // `node --input-type=module -e`: import the installed plugin entry only (no
 // setup), check the default export exposes setup, then exit. Isolated env,
 // HOME/APPDATA/XDG/TEMP and data dirs all point at a throwaway temp directory.
@@ -4684,6 +4689,29 @@ async function systemStatusAnswer(): Promise<SystemStatus> {
   });
 }
 
+// Startup sweep for leftover self-check dirs (e.g. after a killed service):
+// removes only `agent-rooms-loadcheck-*` entries older than 1h. Fresh dirs and
+// any directory without the prefix are kept. Best effort, never throws.
+async function sweepStaleLoadCheckDirs(): Promise<void> {
+  try {
+    const now = Date.now();
+    const entries = await fs.readdir(os.tmpdir(), { withFileTypes: true });
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !entry.name.startsWith(LOAD_CHECK_TEMP_PREFIX)) continue;
+      const dir = path.join(os.tmpdir(), entry.name);
+      try {
+        const stat = await fs.stat(dir);
+        if (now - stat.mtimeMs <= LOAD_CHECK_STALE_MS) continue;
+        await fs.rm(dir, { recursive: true, force: true });
+      } catch {
+        // Best effort: a concurrent removal or locked entry never fails startup.
+      }
+    }
+  } catch {
+    // Best effort: an unreadable temp root never fails startup.
+  }
+}
+
 // Runs once at startup, asynchronously: spawn `process.execPath` with
 // `--input-type=module` to import the installed plugin/index.js and check the
 // default export exposes setup(). It does not call setup, uses a throwaway
@@ -4696,8 +4724,9 @@ function runPluginLoadCheck(): Promise<void> {
   loadCheckRun = (async () => {
     let tempDir: string | null = null;
     let childCode: number | null = null;
+    await sweepStaleLoadCheckDirs();
     try {
-      const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'agent-rooms-loadcheck-'));
+      const dir = await fs.mkdtemp(path.join(os.tmpdir(), LOAD_CHECK_TEMP_PREFIX));
       tempDir = dir;
       const tempHome = path.join(dir, 'home');
       const tempAppData = path.join(dir, 'appdata');
@@ -4772,12 +4801,8 @@ function runPluginLoadCheck(): Promise<void> {
     } catch {
       childCode = null;
     }
-    loadCheck = childCode === 0
-      ? { status: 'ok', code: null }
-      : { status: 'failed', code: 'AR_PLUGIN_LOAD_FAILED' };
-    if (loadCheck.status === 'failed') {
-      console.warn('Agent Rooms: plugin load self-check failed (AR_PLUGIN_LOAD_FAILED).');
-    }
+    // Remove the throwaway dir BEFORE publishing loadCheck, so a caller that
+    // observes loadCheck leaving `pending` also observes the dir already gone.
     if (tempDir) {
       for (let attempt = 0; attempt < 4; attempt += 1) {
         try {
@@ -4787,6 +4812,12 @@ function runPluginLoadCheck(): Promise<void> {
           await sleep(50);
         }
       }
+    }
+    loadCheck = childCode === 0
+      ? { status: 'ok', code: null }
+      : { status: 'failed', code: 'AR_PLUGIN_LOAD_FAILED' };
+    if (loadCheck.status === 'failed') {
+      console.warn('Agent Rooms: plugin load self-check failed (AR_PLUGIN_LOAD_FAILED).');
     }
   })();
   return loadCheckRun;
