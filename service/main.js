@@ -1,9 +1,9 @@
 // service/main.ts
 import http2 from "node:http";
-import { promises as fs5, readFileSync } from "node:fs";
+import { promises as fs6, readFileSync } from "node:fs";
 import os from "node:os";
-import path5 from "node:path";
-import { randomBytes as randomBytes4, timingSafeEqual } from "node:crypto";
+import path6 from "node:path";
+import { randomBytes as randomBytes5, timingSafeEqual } from "node:crypto";
 
 // node_modules/@openchamber/sdk/dist/scrollbar-style.js
 var GUEST_SCROLLING_ATTRIBUTE = "data-oc-scrolling";
@@ -304,6 +304,158 @@ async function withMessageFileLock(file, action) {
   }
 }
 
+// shared/atomic-write.js
+import { promises as fs2 } from "node:fs";
+import path2 from "node:path";
+import { randomBytes as randomBytes2 } from "node:crypto";
+var ATOMIC_RENAME_MAX_ATTEMPTS = 5;
+var ATOMIC_RENAME_RETRY_WINDOW_MS = 1e3;
+var ATOMIC_RENAME_RETRY_DELAYS_MS = [25, 50, 100, 200];
+var ATOMIC_RENAME_RETRYABLE_CODES = /* @__PURE__ */ new Set(["EPERM", "EACCES", "EBUSY"]);
+var ORPHAN_TEMP_STALE_MS = 10 * 6e4;
+var ROOMS_TEMP_NAME_RE = /^rooms\.json\.([1-9][0-9]*)\.([0-9a-f]{8})\.tmp$/;
+var defaultSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+function defaultIsProcessAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return true;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return error?.code !== "ESRCH";
+  }
+}
+function createWriteTempPath(target) {
+  return `${target}.${process.pid}.${randomBytes2(4).toString("hex")}.tmp`;
+}
+async function renameWithRetry(from, to, options = {}) {
+  const rename = options.rename ?? fs2.rename;
+  const maxAttempts = Math.max(1, Math.floor(options.maxAttempts ?? ATOMIC_RENAME_MAX_ATTEMPTS));
+  const windowMs = Math.max(0, options.retryWindowMs ?? ATOMIC_RENAME_RETRY_WINDOW_MS);
+  const delays = Array.isArray(options.retryDelaysMs) && options.retryDelaysMs.length ? options.retryDelaysMs : ATOMIC_RENAME_RETRY_DELAYS_MS;
+  const sleep4 = options.sleep ?? defaultSleep;
+  const now = options.now ?? Date.now;
+  const startedAt = now();
+  let attempts = 0;
+  let lastError2;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    attempts = attempt;
+    try {
+      await rename(from, to);
+      return { attempts };
+    } catch (error2) {
+      lastError2 = error2;
+      if (!ATOMIC_RENAME_RETRYABLE_CODES.has(error2?.code)) throw error2;
+      if (attempt >= maxAttempts) break;
+      const elapsed = now() - startedAt;
+      if (elapsed >= windowMs) break;
+      const requested = Number(delays[Math.min(attempt - 1, delays.length - 1)]);
+      const delay = Number.isFinite(requested) && requested > 0 ? requested : 0;
+      const wait = Math.min(delay, windowMs - elapsed);
+      if (wait > 0) await sleep4(wait);
+    }
+  }
+  const code = lastError2?.code ?? "UNKNOWN";
+  const detail = lastError2?.message ?? String(lastError2);
+  const error = new Error(
+    `Could not atomically replace ${path2.basename(to)} after ${attempts} attempt${attempts === 1 ? "" : "s"} (${code}): ${detail}`,
+    { cause: lastError2 }
+  );
+  error.code = lastError2?.code;
+  error.attempts = attempts;
+  throw error;
+}
+var targetWriteQueues = /* @__PURE__ */ new Map();
+function enqueueTargetWrite(target, task) {
+  const key = path2.resolve(target);
+  const previous = targetWriteQueues.get(key) ?? Promise.resolve();
+  const run = previous.then(task);
+  const tail = run.then(() => void 0, () => void 0);
+  targetWriteQueues.set(key, tail);
+  return run.finally(() => {
+    if (targetWriteQueues.get(key) === tail) targetWriteQueues.delete(key);
+  });
+}
+function atomicWriteFile(target, content, options = {}) {
+  return enqueueTargetWrite(target, async () => {
+    const encoding = options.encoding ?? "utf8";
+    const writeFile = options.writeFile ?? fs2.writeFile;
+    const rm = options.rm ?? fs2.rm;
+    const tmp = createWriteTempPath(target);
+    try {
+      await writeFile(tmp, content, { encoding });
+      await renameWithRetry(tmp, target, options);
+    } catch (error) {
+      await rm(tmp, { force: true }).catch(() => void 0);
+      throw error;
+    }
+  });
+}
+async function sweepOrphanedWriteTemps(directory, options = {}) {
+  const staleMs = Number.isFinite(options.staleMs) && options.staleMs >= 0 ? options.staleMs : ORPHAN_TEMP_STALE_MS;
+  const now = options.now ?? Date.now();
+  const selfPid = options.selfPid ?? process.pid;
+  const isProcessAlive = options.isProcessAlive ?? defaultIsProcessAlive;
+  const result = {
+    scanned: 0,
+    removed: [],
+    keptRecent: 0,
+    keptLive: 0,
+    skipped: 0,
+    failed: []
+  };
+  let entries;
+  try {
+    entries = await fs2.readdir(directory, { withFileTypes: true });
+  } catch (error) {
+    if (error?.code === "ENOENT") return result;
+    throw error;
+  }
+  for (const entry of entries) {
+    const name = typeof entry === "string" ? entry : entry.name;
+    const match = ROOMS_TEMP_NAME_RE.exec(name);
+    if (!match) continue;
+    result.scanned += 1;
+    const pid = Number(match[1]);
+    if (!Number.isSafeInteger(pid) || pid <= 0) {
+      result.skipped += 1;
+      continue;
+    }
+    const file = path2.join(directory, name);
+    let stat;
+    try {
+      stat = await fs2.lstat(file);
+    } catch (error) {
+      if (error?.code === "ENOENT") continue;
+      result.failed.push({ name, code: error?.code ?? "UNKNOWN" });
+      continue;
+    }
+    if (!stat.isFile() || stat.isSymbolicLink()) {
+      result.skipped += 1;
+      continue;
+    }
+    if (now - stat.mtimeMs < staleMs) {
+      result.keptRecent += 1;
+      continue;
+    }
+    if (pid === selfPid || isProcessAlive(pid)) {
+      result.keptLive += 1;
+      continue;
+    }
+    if (isProcessAlive(pid)) {
+      result.keptLive += 1;
+      continue;
+    }
+    try {
+      await fs2.unlink(file);
+      result.removed.push(name);
+    } catch (error) {
+      if (error?.code === "ENOENT") continue;
+      result.failed.push({ name, code: error?.code ?? "UNKNOWN" });
+    }
+  }
+  return result;
+}
+
 // shared/session-id-text.js
 var containsSessionIdText = (value) => /(^|[^A-Za-z0-9_])ses_[A-Za-z0-9]+(?![A-Za-z0-9_])/.test(value);
 var redactSessionIdText = (value) => value.replace(/(^|[^A-Za-z0-9_])ses_[A-Za-z0-9]+(?![A-Za-z0-9_])/g, "$1[SESSION_ID]");
@@ -336,18 +488,18 @@ var SEMANTIC_FIELDS = /* @__PURE__ */ new Set([
 function redactIdentifier(value) {
   return value.replace(/(^|[^A-Za-z0-9_])ses_([A-Za-z0-9]+)(?![A-Za-z0-9_])/g, "$1private_$2");
 }
-function externalSessionPayload(value, field = "", path6 = "") {
+function externalSessionPayload(value, field = "", path7 = "") {
   if (typeof value === "string") return SEMANTIC_FIELDS.has(field) ? redactIdentifier(value) : redactSessionIdText(value);
-  if (Array.isArray(value)) return value.map((entry) => externalSessionPayload(entry, field, `${path6}[]`));
+  if (Array.isArray(value)) return value.map((entry) => externalSessionPayload(entry, field, `${path7}[]`));
   if (!value || typeof value !== "object") return value;
   const result = {};
   for (const [key, child] of Object.entries(value)) {
     if (containsSessionIdText(key)) continue;
     if (/sessionid/i.test(key)) {
-      if (key === "sessionId" && child === null && /(?:^|\.)(?:approval|approvals\[\])\.assignee$/.test(path6)) result[key] = null;
+      if (key === "sessionId" && child === null && /(?:^|\.)(?:approval|approvals\[\])\.assignee$/.test(path7)) result[key] = null;
       continue;
     }
-    result[key] = externalSessionPayload(child, key, path6 ? `${path6}.${key}` : key);
+    result[key] = externalSessionPayload(child, key, path7 ? `${path7}.${key}` : key);
   }
   return result;
 }
@@ -584,9 +736,9 @@ function isApprovalDecidePayload(value) {
 }
 
 // service/remote.ts
-import { promises as fs2 } from "node:fs";
-import path2 from "node:path";
-import { randomBytes as randomBytes2 } from "node:crypto";
+import { promises as fs3 } from "node:fs";
+import path3 from "node:path";
+import { randomBytes as randomBytes3 } from "node:crypto";
 
 // shared/vpn.ts
 import { isIP } from "node:net";
@@ -1055,7 +1207,7 @@ var MESSAGE_PAGE_SIZE = 200;
 var MAX_PENDING_EVENTS = 2e4;
 var MAX_UNSYNCABLE_EVENTS = 1e3;
 var sleep2 = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-var newId = (prefix) => `${prefix}_${Date.now().toString(36)}_${randomBytes2(4).toString("hex")}`;
+var newId = (prefix) => `${prefix}_${Date.now().toString(36)}_${randomBytes3(4).toString("hex")}`;
 function emptyState(hubUrl2, name) {
   return {
     v: 1,
@@ -1133,28 +1285,28 @@ function docAuthorOf(value) {
 }
 async function readJson(file) {
   try {
-    return JSON.parse(await fs2.readFile(file, "utf8"));
+    return JSON.parse(await fs3.readFile(file, "utf8"));
   } catch (error) {
     const code = error?.code;
     if (code === "ENOENT") return null;
     if (error instanceof SyntaxError) {
-      console.warn(`Agent Rooms Hub: ${path2.basename(file)} is not valid JSON; ignoring it.`);
+      console.warn(`Agent Rooms Hub: ${path3.basename(file)} is not valid JSON; ignoring it.`);
       return null;
     }
     throw error;
   }
 }
 async function atomicWrite(file, value) {
-  const tmp = `${file}.${process.pid}.${randomBytes2(4).toString("hex")}.tmp`;
-  await fs2.mkdir(path2.dirname(file), { recursive: true });
-  await fs2.writeFile(tmp, value, { encoding: "utf8", mode: 384 });
-  await fs2.rename(tmp, file);
+  const tmp = `${file}.${process.pid}.${randomBytes3(4).toString("hex")}.tmp`;
+  await fs3.mkdir(path3.dirname(file), { recursive: true });
+  await fs3.writeFile(tmp, value, { encoding: "utf8", mode: 384 });
+  await fs3.rename(tmp, file);
 }
 var RemoteStop = class extends Error {
 };
 async function startRemote(options) {
-  const configFile2 = path2.join(options.dataDir, CONFIG_FILE);
-  const stateFile = path2.join(options.dataDir, STATE_FILE);
+  const configFile2 = path3.join(options.dataDir, CONFIG_FILE);
+  const stateFile = path3.join(options.dataDir, STATE_FILE);
   let stopped = false;
   let state = null;
   let stateLoadedFrom = "";
@@ -1977,8 +2129,8 @@ async function startRemote(options) {
 }
 
 // service/hub-capabilities.ts
-import { promises as fs3 } from "node:fs";
-import path3 from "node:path";
+import { promises as fs4 } from "node:fs";
+import path4 from "node:path";
 var CONFIG_FILE2 = "hub.json";
 var PROBE_TIMEOUT_MS = 5e3;
 function parseProxy(raw) {
@@ -1995,7 +2147,7 @@ function parseProxy(raw) {
 async function assertHubSupportsInquiryGroup(dataDir, timeoutMs = PROBE_TIMEOUT_MS) {
   let raw;
   try {
-    raw = JSON.parse(await fs3.readFile(path3.join(dataDir, CONFIG_FILE2), "utf8"));
+    raw = JSON.parse(await fs4.readFile(path4.join(dataDir, CONFIG_FILE2), "utf8"));
   } catch (error) {
     const code = error?.code;
     throw new HubCapabilityError(
@@ -2156,9 +2308,9 @@ function findLatestStatusLine(messages, member) {
 
 // service/hub-admin.ts
 import { execFile } from "node:child_process";
-import { randomBytes as randomBytes3 } from "node:crypto";
-import { promises as fs4 } from "node:fs";
-import path4 from "node:path";
+import { randomBytes as randomBytes4 } from "node:crypto";
+import { promises as fs5 } from "node:fs";
+import path5 from "node:path";
 var ADMIN_CONFIG_FILE = "hub-admin.json";
 var ADMIN_TIMEOUT_MS = 1e4;
 var MAX_TOKEN = 1024;
@@ -2181,7 +2333,7 @@ function resetProbe() {
   lastError = "";
 }
 function configFile(dataDir) {
-  return path4.join(dataDir, ADMIN_CONFIG_FILE);
+  return path5.join(dataDir, ADMIN_CONFIG_FILE);
 }
 function cleanName(value, url) {
   const text = typeof value === "string" ? value.trim() : "";
@@ -2259,7 +2411,7 @@ function transportError(error) {
 async function proxyFromNodeConfig(dataDir) {
   let raw = null;
   try {
-    raw = JSON.parse(await fs4.readFile(path4.join(dataDir, "hub.json"), "utf8"));
+    raw = JSON.parse(await fs5.readFile(path5.join(dataDir, "hub.json"), "utf8"));
   } catch {
     return void 0;
   }
@@ -2353,7 +2505,7 @@ function markFailure(error) {
 }
 async function readConfig(dataDir) {
   try {
-    const raw = JSON.parse(await fs4.readFile(configFile(dataDir), "utf8"));
+    const raw = JSON.parse(await fs5.readFile(configFile(dataDir), "utf8"));
     if (!raw || typeof raw.url !== "string" || typeof raw.token !== "string" || !raw.token) return null;
     return {
       v: 1,
@@ -2375,11 +2527,11 @@ function winAcl(file) {
 }
 async function writeConfig(dataDir, config) {
   const file = configFile(dataDir);
-  const tmp = `${file}.${process.pid}.${randomBytes3(4).toString("hex")}.tmp`;
-  await fs4.mkdir(path4.dirname(file), { recursive: true });
-  await fs4.writeFile(tmp, JSON.stringify(config), { encoding: "utf8", mode: 384 });
-  await fs4.rename(tmp, file);
-  if (process.platform !== "win32") await fs4.chmod(file, 384);
+  const tmp = `${file}.${process.pid}.${randomBytes4(4).toString("hex")}.tmp`;
+  await fs5.mkdir(path5.dirname(file), { recursive: true });
+  await fs5.writeFile(tmp, JSON.stringify(config), { encoding: "utf8", mode: 384 });
+  await fs5.rename(tmp, file);
+  if (process.platform !== "win32") await fs5.chmod(file, 384);
   else winAcl(file);
 }
 async function requireConfig(dataDir) {
@@ -2453,7 +2605,7 @@ async function hubAdminConnect(dataDir, input, replace = false) {
   return { ...await hubAdminStatus(dataDir), nodeCount };
 }
 async function hubAdminDisconnect(dataDir) {
-  await fs4.rm(configFile(dataDir), { force: true });
+  await fs5.rm(configFile(dataDir), { force: true });
   resetProbe();
   return { ok: true };
 }
@@ -2505,13 +2657,13 @@ function hubAdminRevoke(dataDir, nodeId) {
 // service/main.ts
 var VERSION = 1;
 var SERVICE_VERSION = "0.4.1";
-var DATA_DIR = process.env.OPENCHAMBER_AGENT_ROOMS_DIR?.trim() || path5.join(os.homedir(), ".openchamber-agent-rooms");
-var ROOMS_FILE = path5.join(DATA_DIR, "rooms.json");
-var MESSAGES_DIR = path5.join(DATA_DIR, "messages");
-var WORKSPACE_DIR = path5.join(DATA_DIR, "workspace");
-var WAKE_FILE = path5.join(DATA_DIR, "wake-state.json");
-var CONFIG_FILE3 = path5.join(DATA_DIR, "config.json");
-var LOCK_DIR = path5.join(DATA_DIR, "rooms.lock");
+var DATA_DIR = process.env.OPENCHAMBER_AGENT_ROOMS_DIR?.trim() || path6.join(os.homedir(), ".openchamber-agent-rooms");
+var ROOMS_FILE = path6.join(DATA_DIR, "rooms.json");
+var MESSAGES_DIR = path6.join(DATA_DIR, "messages");
+var WORKSPACE_DIR = path6.join(DATA_DIR, "workspace");
+var WAKE_FILE = path6.join(DATA_DIR, "wake-state.json");
+var CONFIG_FILE3 = path6.join(DATA_DIR, "config.json");
+var LOCK_DIR = path6.join(DATA_DIR, "rooms.lock");
 var SERVICE_DATA_DIR = process.env.OPENCHAMBER_SERVICE_DATA_DIR?.trim();
 var LEADS_DIR_OVERRIDE = process.env.OPENCHAMBER_AGENT_ROOMS_LEADS_DIR?.trim();
 var LEAD_ID_RE = /^ses_[A-Za-z0-9]+$/;
@@ -2707,7 +2859,7 @@ var MAX_DOC_TITLE = 120;
 var MAX_DOC_SUMMARY = 240;
 var MAX_DOC_REFS = 8;
 var DOC_ID_RE = /^d_[a-z0-9_]+$/;
-var TICKETS_DIR = path5.join(DATA_DIR, "tickets");
+var TICKETS_DIR = path6.join(DATA_DIR, "tickets");
 var MAX_TICKETS_PER_ROOM = 500;
 var MAX_TICKET_TITLE2 = 160;
 var MAX_TICKET_DESCRIPTION2 = 2e4;
@@ -2716,7 +2868,7 @@ var MAX_TICKET_EVENTS = 500;
 var TICKET_ID_RE = /^t_[a-z0-9_]+$/;
 var TICKET_STATUSES = ["open", "doing", "blocked", "done", "cancelled"];
 var TICKET_PRIORITIES = ["low", "normal", "high", "urgent"];
-var APPROVALS_DIR = path5.join(DATA_DIR, "approvals");
+var APPROVALS_DIR = path6.join(DATA_DIR, "approvals");
 var MAX_APPROVALS_PER_ROOM = 500;
 var APPROVAL_KINDS = ["approval", "inquiry", INQUIRY_GROUP_KIND];
 var APPROVAL_STATUSES = ["pending", "approved", "denied", "answered", "expired", "cancelled"];
@@ -2728,6 +2880,7 @@ var APPROVAL_SWEEP_MS = (() => {
   return Number.isFinite(raw) && raw >= 500 ? Math.min(raw, 6e4) : 6e4;
 })();
 var POLL_MS = 1200;
+var ORPHAN_TEMP_SWEEP_MS = ORPHAN_TEMP_STALE_MS;
 var MARK_REFRESH_MS = 5e3;
 var MARK_TEXT_MAX = 200;
 var MAX_MARK_UPDATES = 3;
@@ -2755,7 +2908,7 @@ function readCountRecord(value) {
   return counts;
 }
 var slugify = (value) => normalize(value).replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40);
-var newId2 = (prefix) => `${prefix}_${Date.now().toString(36)}_${randomBytes4(3).toString("hex")}`;
+var newId2 = (prefix) => `${prefix}_${Date.now().toString(36)}_${randomBytes5(3).toString("hex")}`;
 function formatBytes(bytes) {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
@@ -2790,7 +2943,20 @@ var defaultWakeState = () => ({
   quotaNotices: {}
 });
 async function ensureDirs() {
-  await fs5.mkdir(MESSAGES_DIR, { recursive: true });
+  await fs6.mkdir(MESSAGES_DIR, { recursive: true });
+}
+async function sweepOrphanedTemps() {
+  try {
+    const result = await sweepOrphanedWriteTemps(DATA_DIR);
+    if (result.removed.length > 0) {
+      console.log(`Agent Rooms: removed ${result.removed.length} stale orphaned temporary file(s) from ${DATA_DIR}`);
+    }
+    if (result.failed.length > 0) {
+      console.warn(`Agent Rooms: could not remove ${result.failed.length} orphaned temporary file(s) from ${DATA_DIR}`);
+    }
+  } catch (error) {
+    console.warn("Agent Rooms: orphaned temporary file cleanup failed:", error);
+  }
 }
 var knownRoomIds = [];
 function rememberRoomIds(store) {
@@ -2800,7 +2966,7 @@ function rememberRoomIds(store) {
 }
 async function readStore() {
   try {
-    const raw = await fs5.readFile(ROOMS_FILE, "utf8");
+    const raw = await fs6.readFile(ROOMS_FILE, "utf8");
     const parsed = JSON.parse(raw);
     if (!parsed || parsed.v !== VERSION || !Array.isArray(parsed.rooms)) {
       knownRoomIds = [];
@@ -2818,9 +2984,7 @@ async function readStore() {
 }
 async function writeStore(store) {
   await ensureDirs();
-  const tmp = `${ROOMS_FILE}.${process.pid}.${randomBytes4(4).toString("hex")}.tmp`;
-  await fs5.writeFile(tmp, JSON.stringify(store, null, 2), "utf8");
-  await fs5.rename(tmp, ROOMS_FILE);
+  await atomicWriteFile(ROOMS_FILE, JSON.stringify(store, null, 2));
   rememberRoomIds(store);
   scheduleSave();
 }
@@ -2829,14 +2993,14 @@ async function acquireLock() {
   const started = Date.now();
   for (; ; ) {
     try {
-      await fs5.mkdir(LOCK_DIR);
+      await fs6.mkdir(LOCK_DIR);
       return;
     } catch (error) {
       if (error?.code !== "EEXIST") throw error;
       try {
-        const stat = await fs5.stat(LOCK_DIR);
+        const stat = await fs6.stat(LOCK_DIR);
         if (Date.now() - stat.mtimeMs > 5e3) {
-          await fs5.rm(LOCK_DIR, { recursive: true, force: true });
+          await fs6.rm(LOCK_DIR, { recursive: true, force: true });
           continue;
         }
       } catch {
@@ -2847,7 +3011,7 @@ async function acquireLock() {
   }
 }
 async function releaseLock() {
-  await fs5.rm(LOCK_DIR, { recursive: true, force: true }).catch(() => void 0);
+  await fs6.rm(LOCK_DIR, { recursive: true, force: true }).catch(() => void 0);
 }
 async function withStore(mutate) {
   await acquireLock();
@@ -2866,17 +3030,17 @@ function findRoom(store, ref) {
   return store.rooms.find((room) => room.id === ref || normalize(room.name) === needle || slugify(room.name) === needle) ?? null;
 }
 function workspaceDir(roomId) {
-  return path5.join(WORKSPACE_DIR, roomId);
+  return path6.join(WORKSPACE_DIR, roomId);
 }
 function docIndexFile(roomId) {
-  return path5.join(workspaceDir(roomId), "index.json");
+  return path6.join(workspaceDir(roomId), "index.json");
 }
 function emptyDocIndex() {
   return { v: 1, docs: [] };
 }
 async function readDocIndex(roomId) {
   try {
-    const raw = await fs5.readFile(docIndexFile(roomId), "utf8");
+    const raw = await fs6.readFile(docIndexFile(roomId), "utf8");
     const parsed = JSON.parse(raw);
     if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.docs)) return emptyDocIndex();
     return {
@@ -2890,9 +3054,8 @@ async function readDocIndex(roomId) {
 }
 async function writeDocIndex(roomId, index) {
   const dir = workspaceDir(roomId);
-  await fs5.mkdir(dir, { recursive: true });
+  await fs6.mkdir(dir, { recursive: true });
   const target = docIndexFile(roomId);
-  const tmp = `${target}.${process.pid}.${randomBytes4(4).toString("hex")}.tmp`;
   const safeIndex = {
     ...index,
     docs: index.docs.map((doc) => ({
@@ -2901,16 +3064,15 @@ async function writeDocIndex(roomId, index) {
       updatedBy: { kind: doc.updatedBy.kind, handle: doc.updatedBy.handle }
     }))
   };
-  await fs5.writeFile(tmp, JSON.stringify(safeIndex, null, 2), "utf8");
-  await fs5.rename(tmp, target);
+  await atomicWriteFile(target, JSON.stringify(safeIndex, null, 2));
 }
 function docContentFile(roomId, doc) {
   if (!DOC_ID_RE.test(doc.id)) throw new HttpError(400, "The document id is not valid.");
-  return path5.join(workspaceDir(roomId), `${doc.id}.${doc.format === "text" ? "txt" : "md"}`);
+  return path6.join(workspaceDir(roomId), `${doc.id}.${doc.format === "text" ? "txt" : "md"}`);
 }
 async function readDocContent(roomId, doc) {
   try {
-    return await fs5.readFile(docContentFile(roomId, doc), "utf8");
+    return await fs6.readFile(docContentFile(roomId, doc), "utf8");
   } catch (error) {
     if (error?.code === "ENOENT") return "";
     throw error;
@@ -2919,14 +3081,12 @@ async function readDocContent(roomId, doc) {
 async function writeDocContent(roomId, doc, content) {
   assertNoSessionIdText2(content, "Document content");
   const dir = workspaceDir(roomId);
-  await fs5.mkdir(dir, { recursive: true });
+  await fs6.mkdir(dir, { recursive: true });
   const target = docContentFile(roomId, doc);
-  const tmp = `${target}.${process.pid}.${randomBytes4(4).toString("hex")}.tmp`;
-  await fs5.writeFile(tmp, content, "utf8");
-  await fs5.rename(tmp, target);
+  await atomicWriteFile(target, content);
 }
 async function removeDocContent(roomId, doc) {
-  await fs5.rm(docContentFile(roomId, doc), { force: true }).catch(() => void 0);
+  await fs6.rm(docContentFile(roomId, doc), { force: true }).catch(() => void 0);
 }
 function findDoc(index, ref) {
   const needle = normalize(ref);
@@ -3029,12 +3189,12 @@ function leadsCandidates() {
   if (LEADS_DIR_OVERRIDE) return [LEADS_DIR_OVERRIDE];
   const candidates = [];
   if (SERVICE_DATA_DIR) {
-    candidates.push(path5.join(path5.resolve(SERVICE_DATA_DIR, "..", ".."), "leads"));
+    candidates.push(path6.join(path6.resolve(SERVICE_DATA_DIR, "..", ".."), "leads"));
   }
-  const configHome = process.env.XDG_CONFIG_HOME?.trim() || path5.join(os.homedir(), ".config");
-  candidates.push(path5.join(configHome, "openchamber", "leads"));
-  if (process.env.APPDATA) candidates.push(path5.join(process.env.APPDATA, "OpenChamber", "leads"));
-  candidates.push(path5.join(os.homedir(), "Library", "Application Support", "openchamber", "leads"));
+  const configHome = process.env.XDG_CONFIG_HOME?.trim() || path6.join(os.homedir(), ".config");
+  candidates.push(path6.join(configHome, "openchamber", "leads"));
+  if (process.env.APPDATA) candidates.push(path6.join(process.env.APPDATA, "OpenChamber", "leads"));
+  candidates.push(path6.join(os.homedir(), "Library", "Application Support", "openchamber", "leads"));
   return [...new Set(candidates)];
 }
 var leadCache = { at: 0, dir: null, ids: [] };
@@ -3043,7 +3203,7 @@ async function leadSnapshot() {
   let dir = null;
   for (const candidate of leadsCandidates()) {
     try {
-      const stat = await fs5.stat(candidate);
+      const stat = await fs6.stat(candidate);
       if (stat.isDirectory()) {
         dir = candidate;
         break;
@@ -3054,7 +3214,7 @@ async function leadSnapshot() {
   let ids = [];
   if (dir) {
     try {
-      ids = (await fs5.readdir(dir)).filter((name) => name.endsWith(".md")).map((name) => name.endsWith(".entry.md") ? name.slice(0, -".entry.md".length) : name.slice(0, -".md".length)).filter((id) => LEAD_ID_RE.test(id)).sort();
+      ids = (await fs6.readdir(dir)).filter((name) => name.endsWith(".md")).map((name) => name.endsWith(".entry.md") ? name.slice(0, -".entry.md".length) : name.slice(0, -".md".length)).filter((id) => LEAD_ID_RE.test(id)).sort();
     } catch {
       ids = [];
     }
@@ -3074,7 +3234,7 @@ function uniqueHandle(room, desired, sessionId) {
   return candidate;
 }
 function roomFile(roomId) {
-  return path5.join(MESSAGES_DIR, `${roomId}.jsonl`);
+  return path6.join(MESSAGES_DIR, `${roomId}.jsonl`);
 }
 var LOCAL_SESSION_ID_PATHS = /* @__PURE__ */ new Set([
   "rooms[].members[].sessionId",
@@ -3088,19 +3248,19 @@ var LOCAL_SESSION_ID_PATHS = /* @__PURE__ */ new Set([
 ]);
 function redactApiPayload(value, allowLocalAddressing = false) {
   if (!allowLocalAddressing) return externalSessionPayload(value);
-  const visit = (entry, path6) => {
+  const visit = (entry, path7) => {
     if (typeof entry === "string") {
-      const allowed = allowLocalAddressing && LOCAL_SESSION_ID_PATHS.has(path6);
+      const allowed = allowLocalAddressing && LOCAL_SESSION_ID_PATHS.has(path7);
       return allowed && /^ses_[A-Za-z0-9]+$/.test(entry) ? entry : redactSessionIdText(entry);
     }
     if (Array.isArray(entry)) {
-      const arrayPath = `${path6}[]`;
+      const arrayPath = `${path7}[]`;
       return entry.map((child) => visit(child, arrayPath));
     }
     if (!entry || typeof entry !== "object") return entry;
     const result = {};
     for (const [key, child] of Object.entries(entry)) {
-      const childPath = path6 ? `${path6}.${key}` : key;
+      const childPath = path7 ? `${path7}.${key}` : key;
       const allowed = allowLocalAddressing && LOCAL_SESSION_ID_PATHS.has(childPath);
       if (/sessionid/i.test(key) && !allowed || containsSessionIdText(key)) continue;
       result[key] = visit(child, childPath);
@@ -3174,7 +3334,7 @@ function stripMessageAuthorSessionId(message) {
 async function migrateMessageAuthorSessionIds() {
   let files;
   try {
-    files = await fs5.readdir(MESSAGES_DIR);
+    files = await fs6.readdir(MESSAGES_DIR);
   } catch (error) {
     if (error?.code === "ENOENT") return 0;
     throw error;
@@ -3185,7 +3345,7 @@ async function migrateMessageAuthorSessionIds() {
     const roomId = name.slice(0, -".jsonl".length);
     await withMessageFileLock2(roomId, async () => {
       const target = roomFile(roomId);
-      const raw = await fs5.readFile(target, "utf8");
+      const raw = await fs6.readFile(target, "utf8");
       const lines = raw.split("\n");
       let changed = false;
       const next = lines.map((line) => {
@@ -3202,15 +3362,8 @@ async function migrateMessageAuthorSessionIds() {
         }
       });
       if (!changed) return;
-      const tmp = `${target}.${process.pid}.${randomBytes4(4).toString("hex")}.tmp`;
-      try {
-        await fs5.writeFile(tmp, next.join("\n"), "utf8");
-        await fs5.rename(tmp, target);
-        migrated += 1;
-      } catch (error) {
-        await fs5.rm(tmp, { force: true }).catch(() => void 0);
-        throw error;
-      }
+      await atomicWriteFile(target, next.join("\n"));
+      migrated += 1;
     });
   }
   return migrated;
@@ -3221,14 +3374,7 @@ function removeOwnSessionId(value) {
   return { value: safe, changed: true };
 }
 async function atomicWriteJson(target, value) {
-  const tmp = `${target}.${process.pid}.${randomBytes4(4).toString("hex")}.tmp`;
-  try {
-    await fs5.writeFile(tmp, JSON.stringify(value, null, 2), "utf8");
-    await fs5.rename(tmp, target);
-  } catch (error) {
-    await fs5.rm(tmp, { force: true }).catch(() => void 0);
-    throw error;
-  }
+  await atomicWriteFile(target, JSON.stringify(value, null, 2));
 }
 async function migrateLegacyActorMetadata() {
   const counts = { documents: 0, tickets: 0, approvals: 0 };
@@ -3240,20 +3386,20 @@ async function migrateLegacyActorMetadata() {
   const migrateFiles = async (directory, pattern, migrate, key) => {
     let names;
     try {
-      names = await fs5.readdir(directory);
+      names = await fs6.readdir(directory);
     } catch (error) {
       if (error?.code === "ENOENT") return;
       throw error;
     }
     for (const name of names) {
       if (!pattern.test(name)) continue;
-      const target = path5.join(directory, name);
-      const raw = await fs5.readFile(target, "utf8");
+      const target = path6.join(directory, name);
+      const raw = await fs6.readFile(target, "utf8");
       let parsed;
       try {
         parsed = JSON.parse(raw);
       } catch (error) {
-        throw new Error(`Could not migrate legacy metadata in ${path5.basename(directory)}/${name}: invalid JSON`, { cause: error });
+        throw new Error(`Could not migrate legacy metadata in ${path6.basename(directory)}/${name}: invalid JSON`, { cause: error });
       }
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
       if (migrate(parsed, name)) {
@@ -3264,7 +3410,7 @@ async function migrateLegacyActorMetadata() {
   };
   let workspaceRooms = [];
   try {
-    workspaceRooms = await fs5.readdir(WORKSPACE_DIR);
+    workspaceRooms = await fs6.readdir(WORKSPACE_DIR);
   } catch (error) {
     if (error?.code !== "ENOENT") throw error;
   }
@@ -3273,7 +3419,7 @@ async function migrateLegacyActorMetadata() {
     const target = docIndexFile(roomId);
     let raw;
     try {
-      raw = await fs5.readFile(target, "utf8");
+      raw = await fs6.readFile(target, "utf8");
     } catch (error) {
       if (error?.code === "ENOENT") continue;
       throw error;
@@ -3410,13 +3556,13 @@ async function appendMessage(roomId, message) {
     const safe = stripMessageAuthorSessionId(message).message;
     assertNoSessionIdText2(safe.text, "Message text");
     redactPersistedTextRecord(safe);
-    await fs5.appendFile(roomFile(roomId), `${JSON.stringify(safe)}
+    await fs6.appendFile(roomFile(roomId), `${JSON.stringify(safe)}
 `, "utf8");
   });
 }
 async function readMessages(roomId) {
   try {
-    const raw = await fs5.readFile(roomFile(roomId), "utf8");
+    const raw = await fs6.readFile(roomFile(roomId), "utf8");
     const messages = [];
     for (const line of raw.split("\n")) {
       if (!line.trim()) continue;
@@ -3571,7 +3717,7 @@ function readQuotaNotices(value) {
 }
 async function loadWakeState() {
   try {
-    const raw = await fs5.readFile(WAKE_FILE, "utf8");
+    const raw = await fs6.readFile(WAKE_FILE, "utf8");
     const parsed = JSON.parse(raw);
     if (!parsed || parsed.v !== VERSION) return;
     const saved = parsed.budget ?? { windowStart: Date.now(), agent: 0, human: 0, force: 0 };
@@ -3706,9 +3852,7 @@ function flushWakeState() {
     wakeState.quota = quotaSnapshotFor({ now });
     const payload = JSON.stringify(wakeState, null, 2);
     await ensureDirs();
-    const tmp = `${WAKE_FILE}.${process.pid}.${randomBytes4(4).toString("hex")}.tmp`;
-    await fs5.writeFile(tmp, payload, "utf8");
-    await fs5.rename(tmp, WAKE_FILE);
+    await atomicWriteFile(WAKE_FILE, payload);
   }).catch((error) => {
     console.warn("Agent Rooms: could not save wake state:", error);
   });
@@ -5749,7 +5893,7 @@ async function scan() {
   try {
     let roomsChanged = false;
     try {
-      const stat = await fs5.stat(ROOMS_FILE);
+      const stat = await fs6.stat(ROOMS_FILE);
       if (stat.mtimeMs !== storeMtime) {
         storeMtime = stat.mtimeMs;
         roomsChanged = true;
@@ -6053,14 +6197,14 @@ var TICKET_PRIORITY_WEIGHT = {
 };
 function ticketFile(roomId) {
   if (!/^r_[a-z0-9_]+$/.test(roomId)) throw new HttpError(400, "The room id is not valid.");
-  return path5.join(TICKETS_DIR, `${roomId}.json`);
+  return path6.join(TICKETS_DIR, `${roomId}.json`);
 }
 function emptyTicketStore() {
   return { v: 1, next: 1, tickets: [] };
 }
 async function readTicketStore(roomId) {
   try {
-    const raw = await fs5.readFile(ticketFile(roomId), "utf8");
+    const raw = await fs6.readFile(ticketFile(roomId), "utf8");
     const parsed = JSON.parse(raw);
     if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.tickets)) return emptyTicketStore();
     return {
@@ -6079,9 +6223,8 @@ async function readTicketStore(roomId) {
   }
 }
 async function writeTicketStore(roomId, store) {
-  await fs5.mkdir(TICKETS_DIR, { recursive: true });
+  await fs6.mkdir(TICKETS_DIR, { recursive: true });
   const target = ticketFile(roomId);
-  const tmp = `${target}.${process.pid}.${randomBytes4(4).toString("hex")}.tmp`;
   const safeStore = {
     ...store,
     tickets: store.tickets.map((ticket) => ({
@@ -6094,8 +6237,7 @@ async function writeTicketStore(roomId, store) {
       }))
     }))
   };
-  await fs5.writeFile(tmp, JSON.stringify(safeStore, null, 2), "utf8");
-  await fs5.rename(tmp, target);
+  await atomicWriteFile(target, JSON.stringify(safeStore, null, 2));
 }
 function findTicket(store, ref) {
   const raw = String(ref ?? "").trim();
@@ -6458,7 +6600,7 @@ async function updateTicket(roomId, ticketRef, input, actor = PANEL_AUTHOR) {
 }
 function approvalFile(roomId) {
   if (!/^r_[a-z0-9_]+$/.test(roomId)) throw new HttpError(400, "The room id is not valid.");
-  return path5.join(APPROVALS_DIR, `${roomId}.json`);
+  return path6.join(APPROVALS_DIR, `${roomId}.json`);
 }
 function emptyApprovalStore() {
   return { v: 1, approvals: [] };
@@ -6468,7 +6610,7 @@ function validApprovalOption(value) {
 }
 async function readApprovalStore(roomId) {
   try {
-    const raw = await fs5.readFile(approvalFile(roomId), "utf8");
+    const raw = await fs6.readFile(approvalFile(roomId), "utf8");
     const parsed = JSON.parse(raw);
     if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.approvals)) return emptyApprovalStore();
     return {
@@ -6481,11 +6623,9 @@ async function readApprovalStore(roomId) {
   }
 }
 async function writeApprovalStore(roomId, store) {
-  await fs5.mkdir(APPROVALS_DIR, { recursive: true });
+  await fs6.mkdir(APPROVALS_DIR, { recursive: true });
   const target = approvalFile(roomId);
-  const tmp = `${target}.${process.pid}.${randomBytes4(4).toString("hex")}.tmp`;
-  await fs5.writeFile(tmp, JSON.stringify(store, null, 2), "utf8");
-  await fs5.rename(tmp, target);
+  await atomicWriteFile(target, JSON.stringify(store, null, 2));
 }
 function findApproval(store, ref) {
   const raw = String(ref ?? "").trim();
@@ -6823,7 +6963,7 @@ async function createApproval(roomId, input, actor) {
     const now = Date.now();
     const expiresAt = approvalExpiry(kind, input.expiresInMinutes);
     const approval = {
-      id: `a_${randomBytes4(6).toString("hex")}`,
+      id: `a_${randomBytes5(6).toString("hex")}`,
       roomId: room.id,
       kind,
       status: "pending",
@@ -7110,7 +7250,7 @@ async function readApproval(roomId, approvalRef) {
 async function expireApprovals() {
   let files;
   try {
-    files = await fs5.readdir(APPROVALS_DIR);
+    files = await fs6.readdir(APPROVALS_DIR);
   } catch (error) {
     if (error?.code === "ENOENT") return 0;
     throw error;
@@ -7945,6 +8085,7 @@ async function emit(topic, data) {
 }
 async function main() {
   await ensureDirs();
+  await sweepOrphanedTemps();
   await migrateLegacySessionIdMetadata();
   await loadWakeState();
   await restorePendingWakes();
@@ -7979,6 +8120,9 @@ async function main() {
       console.warn("Agent Rooms: approval expiry sweep failed:", error);
     });
   }, APPROVAL_SWEEP_MS);
+  setInterval(() => {
+    void sweepOrphanedTemps();
+  }, ORPHAN_TEMP_SWEEP_MS);
 }
 for (const signal of ["SIGTERM", "SIGINT"]) {
   process.on(signal, () => {

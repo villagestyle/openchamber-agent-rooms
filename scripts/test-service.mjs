@@ -197,6 +197,7 @@ const main = async () => {
   let api = null;
 
   const created = { roomId: null, userMessageId: null, lastId: null, opsRoomId: null, docId: null, ticketId: null };
+  let orphanFixtures = null;
   const roomId = () => {
     assert.ok(created.roomId, 'room id unavailable because POST /rooms failed');
     return created.roomId;
@@ -211,6 +212,28 @@ const main = async () => {
       const name = id === 'ses_aaaa' ? `${id}.entry.md` : `${id}.md`;
       await fs.writeFile(path.join(dataDir, 'leads', name), '# Lead brief\n', 'utf8');
     }
+    // Seed orphan temp fixtures before the service starts to verify the
+    // startup sweep end-to-end. All are inside this temporary fixture store.
+    const deadPid = spawnSync(process.execPath, ['-e', ''], { windowsHide: true }).pid;
+    assert.ok(Number.isInteger(deadPid) && deadPid > 0, 'could not obtain a dead fixture pid');
+    const oldTime = new Date(Date.now() - 60 * 60_000);
+    const staleOrphan = `rooms.json.${deadPid}.0badf00d.tmp`;
+    const freshOrphan = `rooms.json.${deadPid}.feedface.tmp`;
+    const liveOrphan = `rooms.json.${process.pid}.cafebabe.tmp`;
+    const keptFixtures = [
+      'rooms.json.tmp',
+      'rooms.json.keep',
+      `rooms.json.${deadPid}.nothex.tmp`,
+      `wake-state.json.${deadPid}.deadbeef.tmp`,
+    ];
+    const initialRooms = JSON.stringify({ v: 1, rooms: [] }, null, 2);
+    await fs.writeFile(path.join(dataDir, 'rooms.json'), initialRooms, 'utf8');
+    for (const name of [staleOrphan, freshOrphan, liveOrphan, ...keptFixtures]) {
+      await fs.writeFile(path.join(dataDir, name), 'orphan-fixture', 'utf8');
+    }
+    await fs.utimes(path.join(dataDir, staleOrphan), oldTime, oldTime);
+    await fs.utimes(path.join(dataDir, liveOrphan), oldTime, oldTime);
+    orphanFixtures = { staleOrphan, freshOrphan, liveOrphan, keptFixtures, initialRooms };
     dummy = startDummyHost();
     const dummyPort = await listen(dummy.server);
     const servicePort = await freePort();
@@ -219,6 +242,21 @@ const main = async () => {
     api = createClient(`http://127.0.0.1:${servicePort}`);
 
     await waitForHealth(api, service);
+
+    await check('startup sweep removes only stale dead-owner rooms.json temp fixtures', async () => {
+      const names = await fs.readdir(dataDir);
+      assert.equal(names.includes(orphanFixtures.staleOrphan), false, 'stale dead-owner temp must be removed');
+      assert.equal(names.includes(orphanFixtures.freshOrphan), true, 'fresh dead-owner temp must be kept');
+      assert.equal(names.includes(orphanFixtures.liveOrphan), true, 'live-owner temp must be kept');
+      for (const name of orphanFixtures.keptFixtures) {
+        assert.equal(names.includes(name), true, `non-matching ${name} must be kept`);
+      }
+      assert.equal(
+        await fs.readFile(path.join(dataDir, 'rooms.json'), 'utf8'),
+        orphanFixtures.initialRooms,
+        'valid rooms.json data must not be touched by cleanup',
+      );
+    });
 
     await check('GET /health -> 200 {ok:true,version:1}', async () => {
       const response = await api('GET', '/health');

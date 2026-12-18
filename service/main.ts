@@ -12,6 +12,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 
 import { createServiceHost, type JsonValue } from '@openchamber/sdk';
 import { withMessageFileLock as lockMessageFile } from '../shared/message-file-lock.js';
+import { atomicWriteFile, ORPHAN_TEMP_STALE_MS, sweepOrphanedWriteTemps } from '../shared/atomic-write.js';
 import {
   assertNoSessionIdText as assertSessionText,
   containsSessionIdText,
@@ -359,6 +360,7 @@ const APPROVAL_SWEEP_MS = (() => {
   return Number.isFinite(raw) && raw >= 500 ? Math.min(raw, 60_000) : 60_000;
 })();
 const POLL_MS = 1_200;
+const ORPHAN_TEMP_SWEEP_MS = ORPHAN_TEMP_STALE_MS;
 const MARK_REFRESH_MS = 5_000;
 const MARK_TEXT_MAX = 200;
 const MAX_MARK_UPDATES = 3;
@@ -744,6 +746,20 @@ async function ensureDirs(): Promise<void> {
   await fs.mkdir(MESSAGES_DIR, { recursive: true });
 }
 
+async function sweepOrphanedTemps(): Promise<void> {
+  try {
+    const result = await sweepOrphanedWriteTemps(DATA_DIR);
+    if (result.removed.length > 0) {
+      console.log(`Agent Rooms: removed ${result.removed.length} stale orphaned temporary file(s) from ${DATA_DIR}`);
+    }
+    if (result.failed.length > 0) {
+      console.warn(`Agent Rooms: could not remove ${result.failed.length} orphaned temporary file(s) from ${DATA_DIR}`);
+    }
+  } catch (error) {
+    console.warn('Agent Rooms: orphaned temporary file cleanup failed:', error);
+  }
+}
+
 // The quota snapshot is also persisted synchronously from places that do not
 // read the room store. Keep the current room ids in memory so the snapshot can
 // list every room without another async read; session ids and room names never
@@ -778,9 +794,7 @@ async function readStore(): Promise<Store> {
 
 async function writeStore(store: Store): Promise<void> {
   await ensureDirs();
-  const tmp = `${ROOMS_FILE}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(store, null, 2), 'utf8');
-  await fs.rename(tmp, ROOMS_FILE);
+  await atomicWriteFile(ROOMS_FILE, JSON.stringify(store, null, 2));
   rememberRoomIds(store);
   scheduleSave();
 }
@@ -878,7 +892,6 @@ async function writeDocIndex(roomId: string, index: DocIndex): Promise<void> {
   const dir = workspaceDir(roomId);
   await fs.mkdir(dir, { recursive: true });
   const target = docIndexFile(roomId);
-  const tmp = `${target}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
   const safeIndex: DocIndex = {
     ...index,
     docs: index.docs.map((doc) => ({
@@ -887,8 +900,7 @@ async function writeDocIndex(roomId: string, index: DocIndex): Promise<void> {
       updatedBy: { kind: doc.updatedBy.kind, handle: doc.updatedBy.handle },
     })),
   };
-  await fs.writeFile(tmp, JSON.stringify(safeIndex, null, 2), 'utf8');
-  await fs.rename(tmp, target);
+  await atomicWriteFile(target, JSON.stringify(safeIndex, null, 2));
 }
 
 function docContentFile(roomId: string, doc: Doc): string {
@@ -910,9 +922,7 @@ async function writeDocContent(roomId: string, doc: Doc, content: string): Promi
   const dir = workspaceDir(roomId);
   await fs.mkdir(dir, { recursive: true });
   const target = docContentFile(roomId, doc);
-  const tmp = `${target}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-  await fs.writeFile(tmp, content, 'utf8');
-  await fs.rename(tmp, target);
+  await atomicWriteFile(target, content);
 }
 
 async function removeDocContent(roomId: string, doc: Doc): Promise<void> {
@@ -1236,15 +1246,8 @@ async function migrateMessageAuthorSessionIds(): Promise<number> {
         }
       });
       if (!changed) return;
-      const tmp = `${target}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-      try {
-        await fs.writeFile(tmp, next.join('\n'), 'utf8');
-        await fs.rename(tmp, target);
-        migrated += 1;
-      } catch (error) {
-        await fs.rm(tmp, { force: true }).catch(() => undefined);
-        throw error;
-      }
+      await atomicWriteFile(target, next.join('\n'));
+      migrated += 1;
     });
   }
   return migrated;
@@ -1258,14 +1261,7 @@ function removeOwnSessionId(value: unknown): { value: unknown; changed: boolean 
 }
 
 async function atomicWriteJson(target: string, value: unknown): Promise<void> {
-  const tmp = `${target}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-  try {
-    await fs.writeFile(tmp, JSON.stringify(value, null, 2), 'utf8');
-    await fs.rename(tmp, target);
-  } catch (error) {
-    await fs.rm(tmp, { force: true }).catch(() => undefined);
-    throw error;
-  }
+  await atomicWriteFile(target, JSON.stringify(value, null, 2));
 }
 
 async function migrateLegacyActorMetadata(): Promise<{ documents: number; tickets: number; approvals: number }> {
@@ -1846,9 +1842,7 @@ function flushWakeState(): Promise<void> {
     wakeState.quota = quotaSnapshotFor({ now });
     const payload = JSON.stringify(wakeState, null, 2);
     await ensureDirs();
-    const tmp = `${WAKE_FILE}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-    await fs.writeFile(tmp, payload, 'utf8');
-    await fs.rename(tmp, WAKE_FILE);
+    await atomicWriteFile(WAKE_FILE, payload);
   }).catch((error) => {
     console.warn('Agent Rooms: could not save wake state:', error);
   });
@@ -4805,7 +4799,6 @@ async function readTicketStore(roomId: string): Promise<TicketStore> {
 async function writeTicketStore(roomId: string, store: TicketStore): Promise<void> {
   await fs.mkdir(TICKETS_DIR, { recursive: true });
   const target = ticketFile(roomId);
-  const tmp = `${target}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
   const safeStore: TicketStore = {
     ...store,
     tickets: store.tickets.map((ticket) => ({
@@ -4818,8 +4811,7 @@ async function writeTicketStore(roomId: string, store: TicketStore): Promise<voi
       })),
     })),
   };
-  await fs.writeFile(tmp, JSON.stringify(safeStore, null, 2), 'utf8');
-  await fs.rename(tmp, target);
+  await atomicWriteFile(target, JSON.stringify(safeStore, null, 2));
 }
 
 function findTicket(store: TicketStore, ref: string): Ticket | null {
@@ -5318,9 +5310,7 @@ async function readApprovalStore(roomId: string): Promise<ApprovalStore> {
 async function writeApprovalStore(roomId: string, store: ApprovalStore): Promise<void> {
   await fs.mkdir(APPROVALS_DIR, { recursive: true });
   const target = approvalFile(roomId);
-  const tmp = `${target}.${process.pid}.${randomBytes(4).toString('hex')}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(store, null, 2), 'utf8');
-  await fs.rename(tmp, target);
+  await atomicWriteFile(target, JSON.stringify(store, null, 2));
 }
 
 function findApproval(store: ApprovalStore, ref: string): Approval | null {
@@ -6993,6 +6983,7 @@ async function emit(topic: string, data: JsonValue): Promise<void> {
 
 async function main(): Promise<void> {
   await ensureDirs();
+  await sweepOrphanedTemps();
   await migrateLegacySessionIdMetadata();
   await loadWakeState();
   await restorePendingWakes();
@@ -7027,6 +7018,7 @@ async function main(): Promise<void> {
       console.warn('Agent Rooms: approval expiry sweep failed:', error);
     });
   }, APPROVAL_SWEEP_MS);
+  setInterval(() => { void sweepOrphanedTemps(); }, ORPHAN_TEMP_SWEEP_MS);
 }
 
 for (const signal of ['SIGTERM', 'SIGINT'] as const) {

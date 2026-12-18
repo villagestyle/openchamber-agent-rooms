@@ -39,6 +39,7 @@
     "test:plugin": "node scripts/test-plugin.mjs",
     "test:service": "node scripts/test-service.mjs",
     "test:message-lock": "node scripts/test-message-lock.mjs",
+    "test:atomic-write": "node scripts/test-atomic-write.mjs",
     "test:approvals": "node scripts/test-approvals.mjs",
     "test:wake": "node scripts/test-wake.mjs",
     "test:status": "node scripts/test-status.mjs",
