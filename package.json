@@ -35,6 +35,7 @@
   "scripts": {
     "build": "node scripts/build.mjs",
     "check": "node scripts/check-guest.ts .",
+    "test:check-guest": "node scripts/test-check-guest.mjs",
     "test:plugin": "node scripts/test-plugin.mjs",
     "test:service": "node scripts/test-service.mjs",
     "test:message-lock": "node scripts/test-message-lock.mjs",
