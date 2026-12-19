@@ -317,7 +317,34 @@ async function pluginStaleLine() {
 // Setup must have completed before a registered tool runs; when it did not
 // (or registration stopped part-way) the wrapper reports AR_TOOL_UNAVAILABLE
 // instead of executing against a half-initialized plugin.
+//
+// Registration is authoritative at the transform callback, not at the end of
+// setup: the host records the callback and may run it on the next State.get
+// (0.4.2 defers it past setup's await). `registrationAttempted` keeps the
+// "callback has not run yet" state separate from a real partial/complete
+// failure, so telemetry never reports a false unavailable before the host
+// actually tried to register the tools.
 let pluginReady = false;
+let registrationAttempted = false;
+let publishedToolsState = null;
+
+function toolsState() {
+  if (!registrationAttempted) return 'unknown';
+  return pluginReady ? 'ready' : 'unavailable';
+}
+
+// Publish only when the observed registration result changes, so repeated
+// State.get callbacks (the host runs them several times per reload) do not
+// rewrite the file over and over. Best-effort like every status write.
+async function publishPluginStatus() {
+  const state = toolsState();
+  if (state === publishedToolsState) {
+    if (statusWriteInFlight) await statusWriteInFlight.catch(() => {});
+    return;
+  }
+  publishedToolsState = state;
+  await writePluginStatus(true);
+}
 
 // Install completeness check for the callable entry (root cause of the 0.3.12
 // incident: a missing shared/* file). The three static imports are already in
@@ -357,7 +384,7 @@ async function writePluginStatus(force = false) {
         runtimeVersion: PLUGIN_VERSION,
         updatedAt: now,
         startedAt: PLUGIN_STARTED_AT,
-        tools: pluginReady ? 'ready' : 'unavailable',
+        tools: toolsState(),
       };
       if (service) status.service = service;
       const payload = JSON.stringify(status, null, 2);
@@ -3638,27 +3665,50 @@ function wrapTool(tool) {
 export default {
   id: 'agent-rooms',
   setup: async (ctx) => {
-    let registered = 0;
-    try {
-      await ctx.tool.transform((registry) => {
-        registered = 0;
-        for (const tool of tools) {
-          // Keep registering the remaining tools after one failure, but the
-          // plugin stays unready: every wrapper then answers
-          // AR_TOOL_UNAVAILABLE instead of running half-initialized.
-          try {
-            registry.add(wrapTool(tool));
-            registered += 1;
-          } catch (error) {
-            console.warn(`Agent Rooms plugin: could not register ${tool.name}:`, error instanceof Error ? error.message : String(error));
-          }
+    // The host runs this callback whenever it materializes the tool registry
+    // (0.4.2: on the next State.get, after setup's await has already
+    // resolved). Every run is the real registration result, so readiness and
+    // telemetry are updated here rather than inferred from setup timing.
+    const registerTools = (registry) => {
+      let registered = 0;
+      for (const tool of tools) {
+        // Keep registering the remaining tools after one failure, but the
+        // plugin stays unready: every wrapper then answers
+        // AR_TOOL_UNAVAILABLE instead of running half-initialized.
+        try {
+          registry.add(wrapTool(tool));
+          registered += 1;
+        } catch (error) {
+          console.warn(`Agent Rooms plugin: could not register ${tool.name}:`, error instanceof Error ? error.message : String(error));
         }
-      });
+      }
+      registrationAttempted = true;
       pluginReady = registered === tools.length;
+      publishPluginStatus().catch(() => {});
+    };
+
+    try {
+      await ctx.tool.transform(registerTools);
     } catch (error) {
+      registrationAttempted = true;
       pluginReady = false;
       console.warn('Agent Rooms plugin: tool registration did not complete; room_* tools will report AR_TOOL_UNAVAILABLE:', error instanceof Error ? error.message : String(error));
     }
-    await writePluginStatus(true);
+
+    // 0.4.2 records the transform callback and only runs it on the next
+    // State.get, so the await above can settle before a single tool was
+    // registered (registered = 0) while the callback later succeeds. Force
+    // one read of the registry to run the callback now and decide readiness
+    // from the real result. Hosts without tool.list still converge: the
+    // callback publishes the result when it eventually runs.
+    if (!registrationAttempted && typeof ctx.tool.list === 'function') {
+      try {
+        await ctx.tool.list();
+      } catch (error) {
+        console.warn('Agent Rooms plugin: could not flush tool registration; waiting for the host to run it:', error instanceof Error ? error.message : String(error));
+      }
+    }
+
+    await publishPluginStatus();
   },
 };

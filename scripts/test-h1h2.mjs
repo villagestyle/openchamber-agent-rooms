@@ -520,26 +520,46 @@ const mod = await import(pathToFileURL(cfg.pluginPath).href + reloadSuffix);
 const plugin = mod.default;
 
 const registered = [];
-const ctx = {
-  tool: {
-    transform: async (fn) => {
-      if (cfg.transformThrows) throw new Error('registry unavailable');
-      return fn({
-        add: (tool) => {
-          if (cfg.failAddTool && tool.name === cfg.failAddTool) throw new Error('add failed for ' + tool.name);
-          registered.push(tool);
-        },
-      });
+const pendingTransforms = [];
+function makeRegistry() {
+  return {
+    add: (tool) => {
+      if (cfg.failAddTool && tool.name === cfg.failAddTool) throw new Error('add failed for ' + tool.name);
+      registered.push(tool);
     },
+  };
+}
+function runPendingTransforms() {
+  // Models the host's State.get: editors (transform callbacks) run here.
+  while (pendingTransforms.length > 0) pendingTransforms.shift()(makeRegistry());
+}
+const toolCtx = {
+  transform: async (fn) => {
+    if (cfg.transformThrows) throw new Error('registry unavailable');
+    // 0.4.2 host: transform only records the callback; it runs on the next
+    // State.get (tool.list / reload), long after transform's promise settles.
+    if (cfg.deferredTransform) {
+      pendingTransforms.push(fn);
+      return { dispose: () => {} };
+    }
+    return fn(makeRegistry());
   },
 };
+if (!cfg.noList) {
+  toolCtx.list = async () => {
+    if (cfg.listThrows) throw new Error('tool list unavailable');
+    runPendingTransforms();
+    return registered.map((tool) => ({ name: tool.name }));
+  };
+}
+const ctx = { tool: toolCtx };
 try {
   await plugin.setup(ctx);
 } catch (error) {
   out.setupError = String(error && error.message ? error.message : error);
 }
-const tools = new Map(registered.map((tool) => [tool.name, tool]));
-out.toolNames = registered.map((tool) => tool.name);
+const findTool = (name) => registered.find((tool) => tool.name === name);
+out.transformMode = cfg.deferredTransform ? 'deferred' : 'sync';
 
 async function snapshotData() {
   const list = [];
@@ -559,7 +579,7 @@ async function snapshotData() {
 
 for (const op of cfg.ops || []) {
   if (op.op === 'call') {
-    const tool = tools.get(op.name);
+    const tool = findTool(op.name);
     if (!tool) { out.calls.push({ op: 'call', name: op.name, missing: true }); continue; }
     const result = await tool.execute(op.input ?? {}, op.sessionID ? { sessionID: op.sessionID } : {});
     out.calls.push({
@@ -570,7 +590,7 @@ for (const op of cfg.ops || []) {
     });
   } else if (op.op === 'parallel') {
     const contents = await Promise.all(op.calls.map(async (c) => {
-      const tool = tools.get(c.name);
+      const tool = findTool(c.name);
       const result = await tool.execute(c.input ?? {}, c.sessionID ? { sessionID: c.sessionID } : {});
       return result && result.content;
     }));
@@ -589,11 +609,19 @@ for (const op of cfg.ops || []) {
   } else if (op.op === 'writeStatus') {
     await writeStatus(op.value);
     out.calls.push({ op: 'writeStatus' });
+  } else if (op.op === 'runTransforms') {
+    const before = registered.length;
+    runPendingTransforms();
+    // The callback publishes telemetry asynchronously; give it a beat, like
+    // the host's next poll would.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    out.calls.push({ op: 'runTransforms', added: registered.length - before });
   } else if (op.op === 'advanceClock') {
     globalThis.__h1h2Advance(op.ms);
   }
 }
 
+out.toolNames = registered.map((tool) => tool.name);
 console.log('H1H2_RESULT ' + JSON.stringify(out));
 `;
 
@@ -1082,6 +1110,81 @@ async function runPluginTests() {
     assert.deepEqual(thrown.toolNames, []);
     const thrownStatus = JSON.parse(callsOf(thrown)[0].raw);
     assert.equal(thrownStatus.tools, 'unavailable');
+  });
+
+  await check('plugin: deferred host transform — setup flush registers every tool and reports ready', async () => {
+    const extDir = await makeExt('h1h2-deferred', { version: '0.4.2', runtimeVersion: '0.4.1' });
+    const storeDir = await makeStore('h1h2-deferred');
+    const result = runPlugin({
+      pluginPath: path.join(extDir, 'plugin', 'index.js'),
+      extDir,
+      storeDir,
+      deferredTransform: true,
+      ops: [
+        { op: 'runTransforms' },
+        { op: 'readStatus' },
+        { op: 'call', name: 'room_list', input: {}, sessionID: LEAD_SESSION },
+      ],
+    });
+    assert.equal(result.setupError, null);
+    assert.equal(result.transformMode, 'deferred');
+    assert.ok(result.toolNames.length > 5, 'deferred registration did not add tools');
+    const calls = callsOf(result);
+    const status = JSON.parse(calls.find((entry) => entry.op === 'readStatus').raw);
+    assert.equal(status.tools, 'ready', 'a deferred transform must not report tools unavailable after registration');
+    const list = calls.find((entry) => entry.op === 'call' && entry.name === 'room_list');
+    assert.notEqual(list.content, TEXT.tool.AR_TOOL_UNAVAILABLE, 'a registered tool must not answer AR_TOOL_UNAVAILABLE');
+  });
+
+  await check('plugin: late transform callback (no tool.list) converges to ready instead of a stale unavailable', async () => {
+    const extDir = await makeExt('h1h2-late', { version: '0.4.2', runtimeVersion: '0.4.1' });
+    const storeDir = await makeStore('h1h2-late');
+    const result = runPlugin({
+      pluginPath: path.join(extDir, 'plugin', 'index.js'),
+      extDir,
+      storeDir,
+      deferredTransform: true,
+      noList: true,
+      ops: [
+        { op: 'readStatus' },
+        { op: 'runTransforms' },
+        { op: 'readStatus' },
+        { op: 'call', name: 'room_list', input: {}, sessionID: LEAD_SESSION },
+      ],
+    });
+    assert.equal(result.setupError, null);
+    const calls = callsOf(result);
+    const statuses = calls.filter((entry) => entry.op === 'readStatus');
+    const atSetup = JSON.parse(statuses[0].raw);
+    assert.notEqual(atSetup.tools, 'unavailable', 'setup must not claim failure before the callback ran');
+    const afterLate = JSON.parse(statuses[1].raw);
+    assert.equal(afterLate.tools, 'ready', 'the late callback must update readiness/telemetry');
+    const list = calls.find((entry) => entry.op === 'call' && entry.name === 'room_list');
+    assert.notEqual(list.content, TEXT.tool.AR_TOOL_UNAVAILABLE, 'late registration must make the tool usable');
+  });
+
+  await check('plugin: deferred transform with a rejected add still reports tools unavailable', async () => {
+    const extDir = await makeExt('h1h2-deferred-fail', { version: '0.4.2', runtimeVersion: '0.4.1' });
+    const storeDir = await makeStore('h1h2-deferred-fail');
+    const result = runPlugin({
+      pluginPath: path.join(extDir, 'plugin', 'index.js'),
+      extDir,
+      storeDir,
+      deferredTransform: true,
+      failAddTool: 'room_quota',
+      ops: [
+        { op: 'runTransforms' },
+        { op: 'readStatus' },
+        { op: 'call', name: 'room_create', input: { name: 'must-not-exist' }, sessionID: LEAD_SESSION },
+      ],
+    });
+    assert.equal(result.setupError, null);
+    assert.equal(result.toolNames.includes('room_quota'), false);
+    const calls = callsOf(result);
+    const status = JSON.parse(calls.find((entry) => entry.op === 'readStatus').raw);
+    assert.equal(status.tools, 'unavailable');
+    const create = calls.find((entry) => entry.op === 'call' && entry.name === 'room_create');
+    assert.equal(create.content, TEXT.tool.AR_TOOL_UNAVAILABLE);
   });
 
   await check('plugin: H1 AR_PLUGIN_LOAD_FAILED — incomplete install guard, verbatim 2 lines, no writes', async () => {
