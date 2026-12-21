@@ -2,11 +2,11 @@
 // #53 four-quadrant Hub compatibility matrix.
 //
 // Materializes the real 0.3.10 Hub and node bundles from git commit 61ac988 and
-// runs all four combinations against the built 0.4.2 artifacts:
+// runs all four combinations against the built 0.4.3 artifacts:
 //
-//   new node (0.4.2) x new Hub (0.4.2)
-//   new node (0.4.2) x old Hub (0.3.10)
-//   old node (0.3.10) x new Hub (0.4.2)
+//   new node (0.4.3) x new Hub (0.4.3)
+//   new node (0.4.3) x old Hub (0.3.10)
+//   old node (0.3.10) x new Hub (0.4.3)
 //   old node (0.3.10) x old Hub (0.3.10)
 //
 // On new node x old Hub it also proves:
@@ -29,6 +29,9 @@ import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+// 0.4.3: the current build version comes from package.json; the old side
+// stays pinned to the 0.3.10 commit.
+const REPO_VERSION = JSON.parse(await fs.readFile(path.join(ROOT, 'package.json'), 'utf8')).version;
 const OLD_COMMIT = '61ac988';
 const ADMIN = 'compat-matrix-admin-token-0123456789abcdefghijklmnopqrstuvwxyz';
 const LOCAL_TOKEN = 'compat-matrix-service-token';
@@ -356,11 +359,11 @@ const main = async () => {
     // -----------------------------------------------------------------------
     const nn = await makePair('new-new', 'new', 'new');
     await check('new node x new Hub: /health advertises inquiry-group and a shared group syncs', async () => {
-      assert.equal(nn.hubHealth.data.version, '0.4.2');
+      assert.equal(nn.hubHealth.data.version, REPO_VERSION);
       assert.deepEqual(nn.hubHealth.data.capabilities, ['inquiry-group']);
-      assert.equal(await nn.nodeVersionOnHub(), '0.4.2');
+      assert.equal(await nn.nodeVersionOnHub(), REPO_VERSION);
       matrix.push({
-        quadrant: 'new node 0.4.2 x new Hub 0.4.2',
+        quadrant: `new node ${REPO_VERSION} x new Hub ${REPO_VERSION}`,
         hubHealth: { version: nn.hubHealth.data.version, capabilities: nn.hubHealth.data.capabilities },
         result: 'inquiry-group allowed',
       });
@@ -389,7 +392,7 @@ const main = async () => {
     await check('new node x old Hub 0.3.10: /health has no capabilities and both create paths refuse groups', async () => {
       assert.equal(no.hubHealth.data.version, '0.3.10');
       assert.equal(no.hubHealth.data.capabilities, undefined);
-      assert.equal(await no.nodeVersionOnHub(), '0.4.2');
+      assert.equal(await no.nodeVersionOnHub(), REPO_VERSION);
       const { roomId, nodeId } = await setupSharedRoom(no);
       const approvalsFile = path.join(no.nodeData, 'approvals', `${roomId}.json`);
       const messagesFile = path.join(no.nodeData, 'messages', `${roomId}.jsonl`);
@@ -426,7 +429,7 @@ const main = async () => {
       const hubApprovals = await no.admin('GET', '/v1/admin/approvals');
       assert.equal(hubApprovals.data.approvals.some((entry) => entry.kind === 'inquiry-group'), false);
       matrix.push({
-        quadrant: 'new node 0.4.2 x old Hub 0.3.10',
+        quadrant: `new node ${REPO_VERSION} x old Hub 0.3.10`,
         hubHealth: { version: no.hubHealth.data.version, capabilities: no.hubHealth.data.capabilities ?? null },
         serviceCreate: { status: viaService.status, code: viaService.data.code, error: viaService.data.error },
         pluginCreate: { content: viaPlugin },
@@ -547,7 +550,7 @@ const main = async () => {
         validEventDelivered: true,
         followupMessageSynced: true,
       };
-      const matrixRow = matrix.find((entry) => entry.quadrant === 'new node 0.4.2 x old Hub 0.3.10');
+      const matrixRow = matrix.find((entry) => entry.quadrant === `new node ${REPO_VERSION} x old Hub 0.3.10`);
       if (matrixRow) matrixRow.poisonIsolation = poisonResult;
     });
     await no.stop();
@@ -556,8 +559,8 @@ const main = async () => {
     // Quadrant 3: old node x new Hub
     // -----------------------------------------------------------------------
     const on = await makePair('old-new', 'new', 'old');
-    await check('old node 0.3.10 x new Hub 0.4.2: room, message and legacy approval still sync', async () => {
-      assert.equal(on.hubHealth.data.version, '0.4.2');
+    await check(`old node 0.3.10 x new Hub ${REPO_VERSION}: room, message and legacy approval still sync`, async () => {
+      assert.equal(on.hubHealth.data.version, REPO_VERSION);
       assert.deepEqual(on.hubHealth.data.capabilities, ['inquiry-group']);
       assert.equal(await on.nodeVersionOnHub(), '0.3.10');
       const { roomId, nodeId } = await setupSharedRoom(on);
@@ -571,7 +574,7 @@ const main = async () => {
       assert.equal(row.kind, 'approval');
       assert.equal(row.status, 'pending');
       matrix.push({
-        quadrant: 'old node 0.3.10 x new Hub 0.4.2',
+        quadrant: `old node 0.3.10 x new Hub ${REPO_VERSION}`,
         hubHealth: { version: on.hubHealth.data.version, capabilities: on.hubHealth.data.capabilities },
         nodeVersion: await on.nodeVersionOnHub(),
         legacyApproval: { status: approval.status, kind: row.kind, synced: true },

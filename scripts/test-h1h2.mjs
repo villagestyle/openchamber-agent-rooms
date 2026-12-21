@@ -28,6 +28,11 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const FIXTURE_DIR = path.join(ROOT, 'scripts', 'fixtures', 'h1h2-ui');
 const TMP_ROOT = path.join(os.tmpdir(), 'opencode', `ar-h1h2-test-${process.pid}`);
 const shared = await import(pathToFileURL(path.join(ROOT, 'shared', 'system-status.ts')).href);
+// 0.4.3: the current build version comes from the repo package.json so a
+// future bump only has to touch package.json, plugin/package.json and the
+// built bundles. Relative-version fixtures (0.4.0 / 0.4.1 / 0.4.2) stay
+// literal and are pinned explicitly where they mean stale/ahead.
+const REPO_VERSION = JSON.parse(await fs.readFile(path.join(ROOT, 'package.json'), 'utf8')).version;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -627,9 +632,11 @@ console.log('H1H2_RESULT ' + JSON.stringify(out));
 
 let runnerPath = '';
 
-// 0.4.2 bump: the repo build is now 0.4.2. Stale-version fixtures keep the
-// "running 0.4.1 · installed 0.4.2" pair by pinning the copied plugin (or
-// copied service) runtime version back to 0.4.1 while package.json says 0.4.2.
+// 0.4.3 bump: the repo build is now 0.4.3 (read as REPO_VERSION from
+// package.json). Stale/ahead fixtures keep their relative meaning by pinning
+// the copied plugin (or copied service) runtime version: e.g. installed 0.4.3
+// with the copied plugin pinned to 0.4.2 is the "running 0.4.2 · installed
+// 0.4.3" stale pair.
 function pinPluginVersion(version) {
   return (source) => {
     const patched = source.replace(/const PLUGIN_VERSION = '[^']*';/, `const PLUGIN_VERSION = '${version}';`);
@@ -756,7 +763,7 @@ function probePluginPatch(source) {
 
 async function runPluginTests() {
   await check('plugin: setup writes runtime/plugin-status.json atomically with only the telemetry fields', async () => {
-    const extDir = await makeExt('status-basic', { version: '0.4.2' });
+    const extDir = await makeExt('status-basic', { version: REPO_VERSION });
     const storeDir = await makeStore('status-basic');
     const result = runPlugin({
       pluginPath: path.join(extDir, 'plugin', 'index.js'),
@@ -772,7 +779,7 @@ async function runPluginTests() {
     const parsed = JSON.parse(status.raw);
     assert.deepEqual(Object.keys(parsed).sort(), ['runtimeVersion', 'schema', 'startedAt', 'tools', 'updatedAt']);
     assert.equal(parsed.schema, 1);
-    assert.equal(parsed.runtimeVersion, '0.4.2');
+    assert.equal(parsed.runtimeVersion, REPO_VERSION);
     assert.equal(parsed.tools, 'ready');
     assert.ok(Number.isFinite(parsed.updatedAt) && Math.abs(parsed.updatedAt - Date.now()) < 30_000);
     assert.ok(Number.isFinite(parsed.startedAt) && parsed.startedAt <= parsed.updatedAt);
@@ -782,7 +789,7 @@ async function runPluginTests() {
   });
 
   await check('plugin: plugin-status write is throttled to 60s after the mandatory setup write', async () => {
-    const extDir = await makeExt('status-throttle', { version: '0.4.2' });
+    const extDir = await makeExt('status-throttle', { version: REPO_VERSION });
     const storeDir = await makeStore('status-throttle');
     const result = runPlugin({
       pluginPath: path.join(extDir, 'plugin', 'index.js'),
@@ -818,13 +825,13 @@ async function runPluginTests() {
   await check('plugin: A1 H2 matrix — plugin stale / both stale / service stale exact lines', async () => {
     // Baseline content (consistent versions, fresh matching service block) to
     // compare against.
-    const baseExt = await makeExt('h2-base', { version: '0.4.2' });
+    const baseExt = await makeExt('h2-base', { version: REPO_VERSION });
     const baseStore = await makeStore('h2-base');
     const base = runPlugin({
       pluginPath: path.join(baseExt, 'plugin', 'index.js'),
       extDir: baseExt,
       storeDir: baseStore,
-      statusBefore: serviceFile(serviceBlock('0.4.2')),
+      statusBefore: serviceFile(serviceBlock(REPO_VERSION)),
       ops: [
         { op: 'call', name: 'room_list', input: {}, sessionID: LEAD_SESSION },
         { op: 'call', name: 'room_create', input: { name: 'h2-base-room' }, sessionID: LEAD_SESSION },
@@ -844,16 +851,17 @@ async function runPluginTests() {
       assert.equal(content, `${baseContent}\n\n${line}`, `unexpected H2 tool result: ${JSON.stringify(content)}`);
     };
 
-    // Installed package version 0.4.2 while the running plugin code is 0.4.1
-    // (pinned below: the repo build is 0.4.2, so the stale pair is explicit).
-    const ext042 = await makeExt('h2-042', { version: '0.4.2', runtimeVersion: '0.4.1' });
+    // Installed package version 0.4.3 (REPO_VERSION) while the running plugin
+    // code is pinned to 0.4.2 (the repo build is 0.4.3, so the stale pair is
+    // explicit: 0.4.2 < 0.4.3).
+    const extStale = await makeExt('h2-042', { version: REPO_VERSION, runtimeVersion: '0.4.2' });
 
     // (a) plugin stale only, service block absent -> service version unknown,
     // so the result must NOT mention the service at all.
     const pluginStaleStore = await makeStore('h2-plugin');
     const pluginStale = runPlugin({
-      pluginPath: path.join(ext042, 'plugin', 'index.js'),
-      extDir: ext042,
+      pluginPath: path.join(extStale, 'plugin', 'index.js'),
+      extDir: extStale,
       storeDir: pluginStaleStore,
       ops: [
         { op: 'call', name: 'room_list', input: {}, sessionID: LEAD_SESSION },
@@ -861,7 +869,7 @@ async function runPluginTests() {
       ],
     });
     const [psList, psFail] = callsOf(pluginStale).filter((entry) => entry.op === 'call');
-    expectAppended(psList.content, TEXT.h2PluginStale('0.4.1', '0.4.2'), baseList.content);
+    expectAppended(psList.content, TEXT.h2PluginStale('0.4.2', REPO_VERSION), baseList.content);
     assert.equal(psList.content.includes('房间服务同样待重启'), false, 'unknown service version must not claim service restart');
     assert.equal(psList.content.includes('AR_SERVICE_STALE'), false);
     assert.deepEqual(psList.keys, ['content'], 'result shape must stay { content }');
@@ -871,83 +879,83 @@ async function runPluginTests() {
     // timestamp 25h old (stale) -> service unknown -> still form (a) only.
     const staleBlockStore = await makeStore('h2-plugin-stale-block');
     const staleBlock = runPlugin({
-      pluginPath: path.join(ext042, 'plugin', 'index.js'),
-      extDir: ext042,
+      pluginPath: path.join(extStale, 'plugin', 'index.js'),
+      extDir: extStale,
       storeDir: staleBlockStore,
-      statusBefore: serviceFile(serviceBlock('0.4.1', Date.now() - shared.PLUGIN_STATUS_TTL_MS - 60_000)),
+      statusBefore: serviceFile(serviceBlock('0.4.2', Date.now() - shared.PLUGIN_STATUS_TTL_MS - 60_000)),
       ops: [{ op: 'call', name: 'room_list', input: {}, sessionID: LEAD_SESSION }],
     });
-    expectAppended(callsOf(staleBlock)[0].content, TEXT.h2PluginStale('0.4.1', '0.4.2'), baseList.content);
+    expectAppended(callsOf(staleBlock)[0].content, TEXT.h2PluginStale('0.4.2', REPO_VERSION), baseList.content);
 
     // (a3) plugin stale only, service block timestamp beyond +5min future
     // skew -> service unknown -> form (a) only.
     const futureBlockStore = await makeStore('h2-plugin-future-block');
     const futureBlock = runPlugin({
-      pluginPath: path.join(ext042, 'plugin', 'index.js'),
-      extDir: ext042,
+      pluginPath: path.join(extStale, 'plugin', 'index.js'),
+      extDir: extStale,
       storeDir: futureBlockStore,
-      statusBefore: serviceFile(serviceBlock('0.4.1', Date.now() + shared.PLUGIN_STATUS_FUTURE_SKEW_MS + 60_000)),
+      statusBefore: serviceFile(serviceBlock('0.4.2', Date.now() + shared.PLUGIN_STATUS_FUTURE_SKEW_MS + 60_000)),
       ops: [{ op: 'call', name: 'room_list', input: {}, sessionID: LEAD_SESSION }],
     });
-    expectAppended(callsOf(futureBlock)[0].content, TEXT.h2PluginStale('0.4.1', '0.4.2'), baseList.content);
+    expectAppended(callsOf(futureBlock)[0].content, TEXT.h2PluginStale('0.4.2', REPO_VERSION), baseList.content);
 
-    // (a4) plugin stale + service running newer than installed (ahead) ->
-    // no service-stale half, form (a) only.
+    // (a4) plugin stale + service running newer than installed (ahead:
+    // 0.4.4 > 0.4.3) -> no service-stale half, form (a) only.
     const aheadBlockStore = await makeStore('h2-plugin-ahead-block');
     const aheadBlock = runPlugin({
-      pluginPath: path.join(ext042, 'plugin', 'index.js'),
-      extDir: ext042,
+      pluginPath: path.join(extStale, 'plugin', 'index.js'),
+      extDir: extStale,
       storeDir: aheadBlockStore,
-      statusBefore: serviceFile(serviceBlock('0.4.3')),
+      statusBefore: serviceFile(serviceBlock('0.4.4')),
       ops: [{ op: 'call', name: 'room_list', input: {}, sessionID: LEAD_SESSION }],
     });
-    expectAppended(callsOf(aheadBlock)[0].content, TEXT.h2PluginStale('0.4.1', '0.4.2'), baseList.content);
+    expectAppended(callsOf(aheadBlock)[0].content, TEXT.h2PluginStale('0.4.2', REPO_VERSION), baseList.content);
 
-    // (b) both stale: plugin 0.4.1 < 0.4.2 and fresh service block 0.4.1 < 0.4.2.
+    // (b) both stale: plugin 0.4.2 < 0.4.3 and fresh service block 0.4.2 < 0.4.3.
     const bothStore = await makeStore('h2-both');
     const both = runPlugin({
-      pluginPath: path.join(ext042, 'plugin', 'index.js'),
-      extDir: ext042,
+      pluginPath: path.join(extStale, 'plugin', 'index.js'),
+      extDir: extStale,
       storeDir: bothStore,
-      statusBefore: serviceFile(serviceBlock('0.4.1')),
+      statusBefore: serviceFile(serviceBlock('0.4.2')),
       ops: [{ op: 'call', name: 'room_list', input: {}, sessionID: LEAD_SESSION }],
     });
-    expectAppended(callsOf(both)[0].content, TEXT.h2BothStale('0.4.1', '0.4.2'), baseList.content);
-    assert.ok(callsOf(both)[0].content.includes('（运行 v0.4.1 · 已安装 v0.4.2；房间服务同样待重启）。'));
+    expectAppended(callsOf(both)[0].content, TEXT.h2BothStale('0.4.2', REPO_VERSION), baseList.content);
+    assert.ok(callsOf(both)[0].content.includes(`（运行 v0.4.2 · 已安装 v${REPO_VERSION}；房间服务同样待重启）。`));
 
-    // (c) service stale only: plugin matches installed 0.4.2, fresh service 0.4.0.
-    const extSame = await makeExt('h2-service', { version: '0.4.2' });
+    // (c) service stale only: plugin matches installed 0.4.3, fresh service 0.4.2.
+    const extSame = await makeExt('h2-service', { version: REPO_VERSION });
     const serviceStore = await makeStore('h2-service');
     const serviceOnly = runPlugin({
       pluginPath: path.join(extSame, 'plugin', 'index.js'),
       extDir: extSame,
       storeDir: serviceStore,
-      statusBefore: serviceFile(serviceBlock('0.4.0')),
+      statusBefore: serviceFile(serviceBlock('0.4.2')),
       ops: [{ op: 'call', name: 'room_list', input: {}, sessionID: LEAD_SESSION }],
     });
-    expectAppended(callsOf(serviceOnly)[0].content, TEXT.h2ServiceStale('0.4.0', '0.4.2'), baseList.content);
+    expectAppended(callsOf(serviceOnly)[0].content, TEXT.h2ServiceStale('0.4.2', REPO_VERSION), baseList.content);
 
     // (d) reload query string (?__opencode_reload=...) still resolves package.json.
     const reloadStore = await makeStore('h2-reload');
     const reload = runPlugin({
-      pluginPath: path.join(ext042, 'plugin', 'index.js'),
-      extDir: ext042,
+      pluginPath: path.join(extStale, 'plugin', 'index.js'),
+      extDir: extStale,
       storeDir: reloadStore,
-      statusBefore: serviceFile(serviceBlock('0.4.1')),
+      statusBefore: serviceFile(serviceBlock('0.4.2')),
       reloadQuery: '__opencode_reload=1740000000',
       ops: [{ op: 'call', name: 'room_list', input: {}, sessionID: LEAD_SESSION }],
     });
-    expectAppended(callsOf(reload)[0].content, TEXT.h2BothStale('0.4.1', '0.4.2'), baseList.content);
+    expectAppended(callsOf(reload)[0].content, TEXT.h2BothStale('0.4.2', REPO_VERSION), baseList.content);
   });
 
   await check('plugin: H2 zero-warning cases — missing/invalid/stale service block or install versions', async () => {
-    const extSame = await makeExt('h2-zero-same', { version: '0.4.2' });
+    const extSame = await makeExt('h2-zero-same', { version: REPO_VERSION });
     const extAhead = await makeExt('h2-zero-ahead', { version: '0.4.0' });
     const extBad = await makeExt('h2-zero-bad', { version: '0.4' });
     const extMissing = await makeExt('h2-zero-missing', { version: null });
     const now = Date.now();
     const pluginFields = {
-      runtimeVersion: '0.4.2',
+      runtimeVersion: REPO_VERSION,
       updatedAt: now,
       startedAt: now - 1_000,
       tools: 'ready',
@@ -987,14 +995,14 @@ async function runPluginTests() {
   });
 
   await check('plugin: A1 write preserves a valid service block, drops invalid ones, and recovers from corrupt files', async () => {
-    const ext = await makeExt('a1-preserve', { version: '0.4.2' });
+    const ext = await makeExt('a1-preserve', { version: REPO_VERSION });
     const now = Date.now();
 
     // Valid service block written by the service survives plugin setup and a
     // later throttled tool-call rewrite; its timestamps stay untouched.
     const storeKeep = await makeStore('a1-keep');
     const keepFile = await fs.mkdir(path.join(storeKeep, 'runtime'), { recursive: true }).then(() => path.join(storeKeep, 'runtime', 'plugin-status.json'));
-    const keepService = serviceBlock('0.4.1', now - 5_000, now - 10_000);
+    const keepService = serviceBlock('0.4.2', now - 5_000, now - 10_000);
     await fs.writeFile(keepFile, JSON.stringify(serviceFile(keepService), null, 2), 'utf8');
     const kept = runPlugin({
       pluginPath: path.join(ext, 'plugin', 'index.js'),
@@ -1060,13 +1068,13 @@ async function runPluginTests() {
     assert.deepEqual(recoveredStatus.files, ['plugin-status.json']);
     const recoveredParsed = JSON.parse(recoveredStatus.raw);
     assert.equal(recoveredParsed.schema, 1);
-    assert.equal(recoveredParsed.runtimeVersion, '0.4.2');
+    assert.equal(recoveredParsed.runtimeVersion, REPO_VERSION);
     assert.equal(recoveredParsed.tools, 'ready');
     assert.equal(Object.hasOwn(recoveredParsed, 'service'), false);
   });
 
   await check('plugin: H1 AR_TOOL_UNAVAILABLE — partial registration guard, verbatim 2 lines, no writes, H1 beats H2', async () => {
-    const extDir = await makeExt('h1-tools', { version: '0.4.2', runtimeVersion: '0.4.1' });
+    const extDir = await makeExt('h1-tools', { version: REPO_VERSION, runtimeVersion: '0.4.1' });
     const storeDir = await makeStore('h1-tools');
     const result = runPlugin({
       pluginPath: path.join(extDir, 'plugin', 'index.js'),
@@ -1097,7 +1105,7 @@ async function runPluginTests() {
     assert.deepEqual(files.filter((file) => file.startsWith('messages/')), [], 'guard must not write messages');
 
     // Transform throwing outright: setup still resolves, status says unavailable.
-    const extThrow = await makeExt('h1-tools-throw', { version: '0.4.2', runtimeVersion: '0.4.1' });
+    const extThrow = await makeExt('h1-tools-throw', { version: REPO_VERSION, runtimeVersion: '0.4.1' });
     const storeThrow = await makeStore('h1-tools-throw');
     const thrown = runPlugin({
       pluginPath: path.join(extThrow, 'plugin', 'index.js'),
@@ -1113,7 +1121,7 @@ async function runPluginTests() {
   });
 
   await check('plugin: deferred host transform — setup flush registers every tool and reports ready', async () => {
-    const extDir = await makeExt('h1h2-deferred', { version: '0.4.2', runtimeVersion: '0.4.1' });
+    const extDir = await makeExt('h1h2-deferred', { version: REPO_VERSION, runtimeVersion: '0.4.1' });
     const storeDir = await makeStore('h1h2-deferred');
     const result = runPlugin({
       pluginPath: path.join(extDir, 'plugin', 'index.js'),
@@ -1137,7 +1145,7 @@ async function runPluginTests() {
   });
 
   await check('plugin: late transform callback (no tool.list) converges to ready instead of a stale unavailable', async () => {
-    const extDir = await makeExt('h1h2-late', { version: '0.4.2', runtimeVersion: '0.4.1' });
+    const extDir = await makeExt('h1h2-late', { version: REPO_VERSION, runtimeVersion: '0.4.1' });
     const storeDir = await makeStore('h1h2-late');
     const result = runPlugin({
       pluginPath: path.join(extDir, 'plugin', 'index.js'),
@@ -1164,7 +1172,7 @@ async function runPluginTests() {
   });
 
   await check('plugin: deferred transform with a rejected add still reports tools unavailable', async () => {
-    const extDir = await makeExt('h1h2-deferred-fail', { version: '0.4.2', runtimeVersion: '0.4.1' });
+    const extDir = await makeExt('h1h2-deferred-fail', { version: REPO_VERSION, runtimeVersion: '0.4.1' });
     const storeDir = await makeStore('h1h2-deferred-fail');
     const result = runPlugin({
       pluginPath: path.join(extDir, 'plugin', 'index.js'),
@@ -1188,7 +1196,7 @@ async function runPluginTests() {
   });
 
   await check('plugin: H1 AR_PLUGIN_LOAD_FAILED — incomplete install guard, verbatim 2 lines, no writes', async () => {
-    const extDir = await makeExt('h1-load', { version: '0.4.2', runtimeVersion: '0.4.1' });
+    const extDir = await makeExt('h1-load', { version: REPO_VERSION, runtimeVersion: '0.4.1' });
     const storeDir = await makeStore('h1-load');
     const result = runPlugin({
       pluginPath: path.join(extDir, 'plugin', 'index.js'),
@@ -1215,7 +1223,7 @@ async function runPluginTests() {
   });
 
   await check('plugin: AR_SERVICE_UNAVAILABLE mapping for thrown service codes; plain errors keep the old shape', async () => {
-    const extDir = await makeExt('h1-service-map', { version: '0.4.2', runtimeVersion: '0.4.1', pluginPatch: probePluginPatch });
+    const extDir = await makeExt('h1-service-map', { version: REPO_VERSION, runtimeVersion: '0.4.1', pluginPatch: probePluginPatch });
     const storeDir = await makeStore('h1-service-map');
     const result = runPlugin({
       pluginPath: path.join(extDir, 'plugin', 'index.js'),
@@ -1242,7 +1250,7 @@ async function runPluginTests() {
   await check('plugin: plugin-status write failures are swallowed; concurrent calls leave no temp files', async () => {
     // Block the runtime directory with a regular file: mkdir/write must fail
     // silently and the tool call (plus its H2 line) still completes.
-    const extDir = await makeExt('h1h2-writefail', { version: '0.4.2', runtimeVersion: '0.4.1' });
+    const extDir = await makeExt('h1h2-writefail', { version: REPO_VERSION, runtimeVersion: '0.4.1' });
     const storeDir = await makeStore('h1h2-writefail');
     await fs.writeFile(path.join(storeDir, 'runtime'), 'not a directory', 'utf8');
     const blocked = runPlugin({
@@ -1257,11 +1265,11 @@ async function runPluginTests() {
     assert.equal(blocked.setupError, null, 'a plugin-status write failure must not fail setup');
     const [blockedCreate, blockedList] = callsOf(blocked).filter((entry) => entry.op === 'call');
     assert.ok(blockedCreate.content.includes('Created #blocked-runtime'), blockedCreate.content);
-    assert.ok(blockedCreate.content.endsWith(`\n\n${TEXT.h2PluginStale('0.4.1', '0.4.2')}`), 'tool result lost its H2 line after a telemetry write failure');
+    assert.ok(blockedCreate.content.endsWith(`\n\n${TEXT.h2PluginStale('0.4.1', REPO_VERSION)}`), 'tool result lost its H2 line after a telemetry write failure');
     assert.ok(blockedList.content.length > 0);
 
     // Ten parallel calls: one valid status file, no leftover temp files.
-    const extPar = await makeExt('h1h2-parallel', { version: '0.4.2' });
+    const extPar = await makeExt('h1h2-parallel', { version: REPO_VERSION });
     const storePar = await makeStore('h1h2-parallel');
     const parallel = runPlugin({
       pluginPath: path.join(extPar, 'plugin', 'index.js'),
@@ -1408,7 +1416,7 @@ async function makeServiceExt(name, options = {}) {
   return root;
 }
 
-const nowStatus = (over = {}) => freshPluginStatus({ updatedAt: Date.now(), startedAt: Date.now() - 1_000, runtimeVersion: '0.4.2', ...over });
+const nowStatus = (over = {}) => freshPluginStatus({ updatedAt: Date.now(), startedAt: Date.now() - 1_000, runtimeVersion: REPO_VERSION, ...over });
 
 // Test-only plugin patch for the self-check child: writes the env it actually
 // received to a file outside the isolated temp dir so the test can verify the
@@ -1460,14 +1468,14 @@ async function runServiceTests() {
   const dummyPort = await listen(dummy);
   const callbackUrl = `http://127.0.0.1:${dummyPort}`;
 
-  // --- repo install (0.4.2) ------------------------------------------------
+  // --- repo install (0.4.3) ------------------------------------------------
   await check('service: /health keeps version:1 + serviceVersion; wake-state keeps baseline keys; startup stamps the service block', async () => {
     const dataDir = await makeStore('svc-health');
     const service = await startServiceProcess({ extRoot: ROOT, dataDir, callbackUrl });
     try {
       const health = await service.api('GET', '/health');
       assert.equal(health.status, 200);
-      assert.deepEqual(health.json, { ok: true, version: 1, serviceVersion: '0.4.2' });
+      assert.deepEqual(health.json, { ok: true, version: 1, serviceVersion: REPO_VERSION });
       const denied = await service.api('GET', '/health', { auth: false });
       assert.equal(denied.status, 401);
       const state = await service.api('GET', '/state');
@@ -1483,7 +1491,7 @@ async function runServiceTests() {
       assert.deepEqual(Object.keys(status).sort(), ['schema', 'service']);
       assert.equal(status.schema, 1);
       assert.deepEqual(Object.keys(status.service).sort(), ['runtimeVersion', 'startedAt', 'updatedAt']);
-      assert.equal(status.service.runtimeVersion, '0.4.2');
+      assert.equal(status.service.runtimeVersion, REPO_VERSION);
       assert.ok(Number.isFinite(status.service.updatedAt) && Math.abs(status.service.updatedAt - Date.now()) < 30_000);
       assert.ok(Number.isFinite(status.service.startedAt) && status.service.startedAt <= status.service.updatedAt);
       const statusText = JSON.stringify(status);
@@ -1515,7 +1523,7 @@ async function runServiceTests() {
     await fs.mkdir(mergeRuntime, { recursive: true });
     const pluginFields = {
       schema: 1,
-      runtimeVersion: '0.4.2',
+      runtimeVersion: REPO_VERSION,
       updatedAt: now - 1_000,
       startedAt: now - 5_000,
       tools: 'ready',
@@ -1528,8 +1536,8 @@ async function runServiceTests() {
     let service = await startServiceProcess({ extRoot: ROOT, dataDir: mergeStore, callbackUrl });
     try {
       const system = await waitLoadCheck(service, 'ok');
-      assert.equal(system.installedVersion, '0.4.2');
-      assert.equal(system.plugin.runtimeVersion, '0.4.2');
+      assert.equal(system.installedVersion, REPO_VERSION);
+      assert.equal(system.plugin.runtimeVersion, REPO_VERSION);
       assert.equal(system.plugin.status, 'ok');
       assert.equal(system.notice, null);
       const raw = await fs.readFile(path.join(mergeRuntime, 'plugin-status.json'), 'utf8');
@@ -1540,7 +1548,7 @@ async function runServiceTests() {
       assert.equal(parsed.updatedAt, pluginFields.updatedAt, 'service rewrite must keep the plugin updatedAt');
       assert.equal(parsed.startedAt, pluginFields.startedAt);
       assert.equal(parsed.tools, 'ready');
-      assert.equal(parsed.service.runtimeVersion, '0.4.2');
+      assert.equal(parsed.service.runtimeVersion, REPO_VERSION);
       assert.ok(Number.isFinite(parsed.service.updatedAt) && Number.isFinite(parsed.service.startedAt));
       assert.equal(raw.includes('must-not-survive'), false, 'unknown keys must be dropped');
       assert.equal(raw.includes('secret'), false, 'unknown keys must be dropped');
@@ -1560,7 +1568,7 @@ async function runServiceTests() {
       const parsed = JSON.parse(await fs.readFile(path.join(corruptRuntime, 'plugin-status.json'), 'utf8'));
       assert.deepEqual(Object.keys(parsed).sort(), ['schema', 'service']);
       assert.equal(parsed.schema, 1);
-      assert.equal(parsed.service.runtimeVersion, '0.4.2');
+      assert.equal(parsed.service.runtimeVersion, REPO_VERSION);
       assert.deepEqual((await fs.readdir(corruptRuntime)).sort(), ['plugin-status.json']);
     } finally {
       await stopServiceProcess(service);
@@ -1575,7 +1583,7 @@ async function runServiceTests() {
       assert.equal((await service.api('GET', '/health')).status, 200);
       const state = await service.api('GET', '/state');
       assert.equal(state.status, 200);
-      assert.equal(state.json.system.service.version, '0.4.2');
+      assert.equal(state.json.system.service.version, REPO_VERSION);
       assert.equal(state.json.system.plugin.status, 'unknown');
       assert.equal(state.json.system.notice, null);
       assert.equal(service.state.exited, false);
@@ -1590,8 +1598,8 @@ async function runServiceTests() {
     try {
       const settled = await waitLoadCheck(service, 'ok');
       assert.deepEqual(settled, {
-        installedVersion: '0.4.2',
-        service: { version: '0.4.2', status: 'ok', diagnostic: null },
+        installedVersion: REPO_VERSION,
+        service: { version: REPO_VERSION, status: 'ok', diagnostic: null },
         plugin: {
           runtimeVersion: null,
           status: 'unknown',
@@ -1671,7 +1679,7 @@ async function runServiceTests() {
       assert.equal(system.notice, null);
       assert.deepEqual(system.diagnostics, []);
       assert.deepEqual(system.plugin, {
-        runtimeVersion: '0.4.2', status: 'ok', fresh: true, updatedAt: system.plugin.updatedAt, tools: 'ready', diagnostic: null,
+        runtimeVersion: REPO_VERSION, status: 'ok', fresh: true, updatedAt: system.plugin.updatedAt, tools: 'ready', diagnostic: null,
       });
       assert.ok(Number.isFinite(system.plugin.updatedAt));
 
@@ -1683,15 +1691,15 @@ async function runServiceTests() {
         tone: 'warning',
         state: 'plugin-stale',
         runtimeVersion: '0.4.0',
-        installedVersion: '0.4.2',
+        installedVersion: REPO_VERSION,
         pluginRuntimeVersion: '0.4.0',
-        serviceRuntimeVersion: '0.4.2',
+        serviceRuntimeVersion: REPO_VERSION,
       });
       assert.equal(system.plugin.status, 'stale');
       assert.deepEqual(system.diagnostics, ['AR_PLUGIN_STALE']);
 
       // Plugin ahead -> silent + diagnostic only.
-      await writePluginStatusFile(dataDir, nowStatus({ runtimeVersion: '0.4.3' }));
+      await writePluginStatusFile(dataDir, nowStatus({ runtimeVersion: '0.4.4' }));
       system = await readSystem(service);
       assert.equal(system.notice, null);
       assert.equal(system.plugin.status, 'ahead');
@@ -1704,10 +1712,10 @@ async function runServiceTests() {
         code: 'AR_TOOL_UNAVAILABLE',
         tone: 'error',
         state: 'tools-unavailable',
-        runtimeVersion: '0.4.2',
-        installedVersion: '0.4.2',
-        pluginRuntimeVersion: '0.4.2',
-        serviceRuntimeVersion: '0.4.2',
+        runtimeVersion: REPO_VERSION,
+        installedVersion: REPO_VERSION,
+        pluginRuntimeVersion: REPO_VERSION,
+        serviceRuntimeVersion: REPO_VERSION,
       });
       assert.equal(system.plugin.tools, 'unavailable');
 
@@ -1746,59 +1754,59 @@ async function runServiceTests() {
     }
   });
 
-  // --- installed 0.4.2 copy (service still 0.4.1) ---------------------------
-  await check('service: /state.system — installed 0.4.2 yields both-stale, service-stale and H1 precedence', async () => {
-    const extRoot = await makeServiceExt('svc-042', { version: '0.4.2', serviceVersion: '0.4.1' });
+  // --- installed 0.4.3 copy (service still 0.4.2) ---------------------------
+  await check('service: /state.system — installed 0.4.3 yields both-stale, service-stale and H1 precedence', async () => {
+    const extRoot = await makeServiceExt('svc-042', { version: REPO_VERSION, serviceVersion: '0.4.2' });
     const dataDir = await makeStore('svc-042');
     const service = await startServiceProcess({ extRoot, dataDir, callbackUrl });
     try {
       const settled = await waitLoadCheck(service, 'ok');
-      assert.equal(settled.installedVersion, '0.4.2');
-      assert.equal(settled.service.version, '0.4.1');
+      assert.equal(settled.installedVersion, REPO_VERSION);
+      assert.equal(settled.service.version, '0.4.2');
       assert.equal(settled.loadCheck.code, null);
 
-      await writePluginStatusFile(dataDir, nowStatus({ runtimeVersion: '0.4.1' }));
+      await writePluginStatusFile(dataDir, nowStatus({ runtimeVersion: '0.4.2' }));
       let system = await readSystem(service);
       assert.deepEqual(system.notice, {
         code: 'AR_PLUGIN_STALE',
         tone: 'warning',
         state: 'both-stale',
-        runtimeVersion: '0.4.1',
-        installedVersion: '0.4.2',
-        pluginRuntimeVersion: '0.4.1',
-        serviceRuntimeVersion: '0.4.1',
+        runtimeVersion: '0.4.2',
+        installedVersion: REPO_VERSION,
+        pluginRuntimeVersion: '0.4.2',
+        serviceRuntimeVersion: '0.4.2',
       });
       assert.deepEqual(sorted(system.diagnostics), ['AR_PLUGIN_STALE', 'AR_SERVICE_STALE']);
 
-      // Restarted plugin reports 0.4.2; only the service is still behind.
-      await writePluginStatusFile(dataDir, nowStatus({ runtimeVersion: '0.4.2' }));
+      // Restarted plugin reports 0.4.3; only the service is still behind.
+      await writePluginStatusFile(dataDir, nowStatus({ runtimeVersion: REPO_VERSION }));
       system = await readSystem(service);
       assert.deepEqual(system.notice, {
         code: 'AR_SERVICE_STALE',
         tone: 'warning',
         state: 'service-stale',
-        runtimeVersion: '0.4.1',
-        installedVersion: '0.4.2',
-        pluginRuntimeVersion: '0.4.2',
-        serviceRuntimeVersion: '0.4.1',
+        runtimeVersion: '0.4.2',
+        installedVersion: REPO_VERSION,
+        pluginRuntimeVersion: REPO_VERSION,
+        serviceRuntimeVersion: '0.4.2',
       });
       assert.deepEqual(system.diagnostics, ['AR_SERVICE_STALE']);
       assert.equal(system.plugin.status, 'ok');
       assert.equal(system.service.status, 'stale');
 
       // Tools unavailable beats both warnings.
-      await writePluginStatusFile(dataDir, nowStatus({ runtimeVersion: '0.4.1', tools: 'unavailable' }));
+      await writePluginStatusFile(dataDir, nowStatus({ runtimeVersion: '0.4.2', tools: 'unavailable' }));
       system = await readSystem(service);
       assert.deepEqual(system.notice, {
         code: 'AR_TOOL_UNAVAILABLE',
         tone: 'error',
         state: 'tools-unavailable',
-        runtimeVersion: '0.4.1',
-        installedVersion: '0.4.2',
-        pluginRuntimeVersion: '0.4.1',
-        serviceRuntimeVersion: '0.4.1',
+        runtimeVersion: '0.4.2',
+        installedVersion: REPO_VERSION,
+        pluginRuntimeVersion: '0.4.2',
+        serviceRuntimeVersion: '0.4.2',
       });
-      await writePluginStatusFile(dataDir, nowStatus({ runtimeVersion: '0.4.2', tools: 'unavailable' }));
+      await writePluginStatusFile(dataDir, nowStatus({ runtimeVersion: REPO_VERSION, tools: 'unavailable' }));
       system = await readSystem(service);
       assert.equal(system.notice.code, 'AR_TOOL_UNAVAILABLE');
       assert.equal(system.notice.state, 'tools-unavailable');
@@ -1809,7 +1817,7 @@ async function runServiceTests() {
 
   // --- broken install: plugin directory missing ----------------------------
   await check('service: plugin load self-check failure -> AR_PLUGIN_LOAD_FAILED, service keeps serving, temp dir cleaned', async () => {
-    const extRoot = await makeServiceExt('svc-noplugin', { version: '0.4.2', omitPlugin: true });
+    const extRoot = await makeServiceExt('svc-noplugin', { version: REPO_VERSION, omitPlugin: true });
     const dataDir = await makeStore('svc-noplugin');
     const before = new Set((await fs.readdir(os.tmpdir())).filter((name) => name.startsWith('agent-rooms-loadcheck-')));
     const service = await startServiceProcess({ extRoot, dataDir, callbackUrl });
@@ -1821,9 +1829,9 @@ async function runServiceTests() {
         tone: 'error',
         state: 'plugin-load-failed',
         runtimeVersion: null,
-        installedVersion: '0.4.2',
+        installedVersion: REPO_VERSION,
         pluginRuntimeVersion: null,
-        serviceRuntimeVersion: '0.4.2',
+        serviceRuntimeVersion: REPO_VERSION,
       });
       // The failed self-check does not stop the service from answering.
       assert.equal((await service.api('GET', '/health')).status, 200);
@@ -1864,7 +1872,7 @@ async function runServiceTests() {
     const old = new Date(Date.now() - 2 * 60 * 60 * 1_000);
     await fs.utimes(staleDir, old, old);
     await fs.utimes(unrelatedDir, old, old);
-    const extRoot = await makeServiceExt('svc-sweep', { version: '0.4.2' });
+    const extRoot = await makeServiceExt('svc-sweep', { version: REPO_VERSION });
     const dataDir = await makeStore('svc-sweep');
     const service = await startServiceProcess({ extRoot, dataDir, callbackUrl });
     try {
@@ -1884,7 +1892,7 @@ async function runServiceTests() {
   // --- slow plugin: listen is not blocked, loadCheck pending -> ok ----------
   await check('service: self-check is asynchronous — health answers and loadCheck is pending while the import runs', async () => {
     const extRoot = await makeServiceExt('svc-slow', {
-      version: '0.4.2',
+      version: REPO_VERSION,
       pluginPatch: (source) => `await new Promise((resolve) => setTimeout(resolve, 2000));\n${source}`,
     });
     const dataDir = await makeStore('svc-slow');
@@ -1910,7 +1918,7 @@ async function runServiceTests() {
   // --- hanging plugin: 5s timeout turns into AR_PLUGIN_LOAD_FAILED ----------
   await check('service: self-check timeout (5s) marks the load failed without blocking or crashing the service', async () => {
     const extRoot = await makeServiceExt('svc-hang', {
-      version: '0.4.2',
+      version: REPO_VERSION,
       pluginPatch: (source) => `await new Promise(() => { setInterval(() => {}, 1000); });\n${source}`,
     });
     const dataDir = await makeStore('svc-hang');
@@ -1996,7 +2004,7 @@ async function runServiceTests() {
 
     // 1. Plain Node host with ELECTRON_RUN_AS_NODE=1 in its env: passed through.
     const dumpPass = path.join(TMP_ROOT, 'env-dump-pass.json');
-    const extPass = await makeServiceExt('svc-env-pass', { version: '0.4.2', pluginPatch: envDumpPatch(dumpPass) });
+    const extPass = await makeServiceExt('svc-env-pass', { version: REPO_VERSION, pluginPatch: envDumpPatch(dumpPass) });
     const storePass = await makeStore('svc-env-pass');
     const svcPass = await startServiceProcess({
       extRoot: extPass,
@@ -2020,7 +2028,7 @@ async function runServiceTests() {
       'utf8',
     );
     const dumpElectron = path.join(TMP_ROOT, 'env-dump-electron.json');
-    const extElectron = await makeServiceExt('svc-env-electron', { version: '0.4.2', pluginPatch: envDumpPatch(dumpElectron) });
+    const extElectron = await makeServiceExt('svc-env-electron', { version: REPO_VERSION, pluginPatch: envDumpPatch(dumpElectron) });
     const storeElectron = await makeStore('svc-env-electron');
     const svcElectron = await startServiceProcess({
       extRoot: extElectron,
@@ -2039,7 +2047,7 @@ async function runServiceTests() {
 
   // --- A1 alternating + concurrent writers -----------------------------------
   await check('service+plugin: A1 runtime file survives alternating/concurrent writers, stays valid JSON, no temp files', async () => {
-    const ext = await makeServiceExt('a1-alt', { version: '0.4.2' });
+    const ext = await makeServiceExt('a1-alt', { version: REPO_VERSION });
     const pluginPath = path.join(ext, 'plugin', 'index.js');
     const store = await makeStore('a1-alt');
     const runtimeDir = path.join(store, 'runtime');
@@ -2052,14 +2060,14 @@ async function runServiceTests() {
     const validService = (service, label) => {
       assert.ok(service && typeof service === 'object' && !Array.isArray(service), `${label}: service block missing`);
       assert.deepEqual(Object.keys(service).sort(), ['runtimeVersion', 'startedAt', 'updatedAt'], `${label}: service keys`);
-      assert.equal(service.runtimeVersion, '0.4.2', `${label}: service runtimeVersion`);
+      assert.equal(service.runtimeVersion, REPO_VERSION, `${label}: service runtimeVersion`);
       assert.ok(Number.isFinite(service.updatedAt) && service.updatedAt > 0, `${label}: service updatedAt`);
       assert.ok(Number.isFinite(service.startedAt) && service.startedAt > 0, `${label}: service startedAt`);
       return service;
     };
     const validPlugin = (parsed, label) => {
       assert.equal(parsed.schema, 1, `${label}: schema`);
-      assert.equal(parsed.runtimeVersion, '0.4.2', `${label}: plugin runtimeVersion`);
+      assert.equal(parsed.runtimeVersion, REPO_VERSION, `${label}: plugin runtimeVersion`);
       assert.equal(parsed.tools, 'ready', `${label}: tools`);
       assert.ok(Number.isFinite(parsed.updatedAt) && parsed.updatedAt > 0, `${label}: plugin updatedAt`);
       assert.ok(Number.isFinite(parsed.startedAt) && parsed.startedAt > 0, `${label}: plugin startedAt`);
@@ -2186,7 +2194,7 @@ async function runServiceTests() {
     assert.ok(reads > 0, 'concurrent reader never observed the runtime file');
     const final = JSON.parse(await fs.readFile(fileC, 'utf8'));
     assert.equal(final.schema, 1);
-    assert.equal(final.runtimeVersion, '0.4.2');
+    assert.equal(final.runtimeVersion, REPO_VERSION);
     assert.equal(final.tools, 'ready');
     assert.ok(Number.isFinite(final.updatedAt) && final.updatedAt > 0);
     if (Object.hasOwn(final, 'service')) validService(final.service, 'concurrent final service');
@@ -2649,7 +2657,7 @@ async function runUiTests() {
         assert.equal(clean.stripVisible, false, 'clean state must not show a strip');
         assert.equal(clean.bodyText.includes('AR_'), false, 'clean state must not expose diagnostic codes');
 
-        // Write plugin telemetry 0.4.0 (running) while package.json stays 0.4.2.
+        // Write plugin telemetry 0.4.0 (running) while package.json stays 0.4.3.
         await writePluginStatusFile(dataDir, nowStatus({ runtimeVersion: '0.4.0' }));
         await uiReloadPanel(cdp);
         const s = await uiWaitPanel(cdp, (x) => x.stripVisible, 'plugin-stale strip');
@@ -2659,7 +2667,7 @@ async function runUiTests() {
         assert.equal(s.stripLang, 'zh-CN');
         assert.equal(s.stripTone, 'warning');
         assert.equal(s.stripTitle, UI_TEXT.h2PluginTitle);
-        assert.equal(s.stripDetail, UI_TEXT.h2PluginDetail('0.4.0', '0.4.2'));
+        assert.equal(s.stripDetail, UI_TEXT.h2PluginDetail('0.4.0', REPO_VERSION));
         assert.equal(s.stripCode, '诊断码：AR_PLUGIN_STALE');
         assert.equal(s.stripGlyph, '↻');
         assert.equal(s.stripIconHidden, 'true');
@@ -2697,8 +2705,8 @@ async function runUiTests() {
         assert.equal(open.popoverTabindex, '-1');
         assert.equal(open.popoverKicker, '系统提示');
         assert.equal(open.popoverTitle, UI_TEXT.h2PluginTitle);
-        assert.ok(open.popoverBody.includes(UI_TEXT.h2PluginPopoverLine1('0.4.0', '0.4.2')), open.popoverBody);
-        assert.ok(open.popoverBody.includes(UI_TEXT.h2InstalledLine('0.4.2')), open.popoverBody);
+        assert.ok(open.popoverBody.includes(UI_TEXT.h2PluginPopoverLine1('0.4.0', REPO_VERSION)), open.popoverBody);
+        assert.ok(open.popoverBody.includes(UI_TEXT.h2InstalledLine(REPO_VERSION)), open.popoverBody);
         assert.ok(open.popoverBody.includes('诊断码：AR_PLUGIN_STALE'), open.popoverBody);
         assert.ok(open.popoverBody.includes(UI_TEXT.h2Note), open.popoverBody);
         assert.equal(open.popoverRetryVisible, false, 'H2 popover must not offer retry');
@@ -2741,7 +2749,7 @@ async function runUiTests() {
         assert.equal(dismissed.activeId, 'sys-badge', 'focus must move to the badge after dismissal');
         await waitFor(async () => {
           const stored = await uiStorage(cdp);
-          return stored.ar_sys_notice_dismissed && Object.hasOwn(stored.ar_sys_notice_dismissed, 'AR_PLUGIN_STALE|0.4.0>0.4.2');
+          return stored.ar_sys_notice_dismissed && Object.hasOwn(stored.ar_sys_notice_dismissed, `AR_PLUGIN_STALE|0.4.0>${REPO_VERSION}`);
         }, 5_000, 'dismissal persisted to host storage');
 
         // Reopen the panel with the same version pair: badge only, no strip.
@@ -2756,12 +2764,12 @@ async function runUiTests() {
         await writePluginStatusFile(dataDir, nowStatus({ runtimeVersion: '0.3.9' }));
         await uiReloadPanel(cdp);
         const newPair = await uiWaitPanel(cdp, (x) => x.stripVisible, 'strip for a new version pair');
-        assert.equal(newPair.stripDetail, UI_TEXT.h2PluginDetail('0.3.9', '0.4.2'));
+        assert.equal(newPair.stripDetail, UI_TEXT.h2PluginDetail('0.3.9', REPO_VERSION));
         const storedNew = await uiStorage(cdp);
-        assert.equal(Object.hasOwn(storedNew.ar_sys_notice_dismissed || {}, 'AR_PLUGIN_STALE|0.3.9>0.4.2'), false, 'old pair key must be pruned');
+        assert.equal(Object.hasOwn(storedNew.ar_sys_notice_dismissed || {}, `AR_PLUGIN_STALE|0.3.9>${REPO_VERSION}`), false, 'old pair key must be pruned');
 
         // Back to consistent versions: badge and strip disappear, stored keys are cleaned.
-        await writePluginStatusFile(dataDir, nowStatus({ runtimeVersion: '0.4.2' }));
+        await writePluginStatusFile(dataDir, nowStatus({ runtimeVersion: REPO_VERSION }));
         await uiReloadPanel(cdp);
         await uiOpenHarnessWait(cdp);
         const restored = await uiWaitPanel(cdp, (x) => !x.badgeVisible && !x.stripVisible && x.emptyTitle !== 'Loading rooms…', 'restored consistent panel');
@@ -2777,9 +2785,9 @@ async function runUiTests() {
       }
     });
 
-    // ---- B. installed 0.4.2: both-stale, service-stale, H1 precedence ----
-    await check('ui: installed 0.4.2 shows both-stale, then service-stale, and H1 wins over H2', async () => {
-      const extRoot = await makeServiceExt('ui-042-ext', { version: '0.4.2', serviceVersion: '0.4.1' });
+    // ---- B. installed 0.4.3: both-stale, service-stale, H1 precedence ----
+    await check('ui: installed 0.4.3 shows both-stale, then service-stale, and H1 wins over H2', async () => {
+      const extRoot = await makeServiceExt('ui-042-ext', { version: REPO_VERSION, serviceVersion: '0.4.2' });
       const { service, dataDir } = await uiStartService('both', { callbackUrl, extRoot });
       const harness = await startUiHarness(service.port, uiConfig());
       try {
@@ -2787,37 +2795,37 @@ async function runUiTests() {
         await uiWaitPanel(cdp, (x) => x.emptyTitle !== 'Loading rooms…', 'initial panel');
         await uiViewport(cdp, 1280, 900);
 
-        // Installed 0.4.2, running plugin 0.4.1 + service 0.4.1 -> both stale.
-        await writePluginStatusFile(dataDir, nowStatus({ runtimeVersion: '0.4.1' }));
+        // Installed 0.4.3, running plugin 0.4.2 + service 0.4.2 -> both stale.
+        await writePluginStatusFile(dataDir, nowStatus({ runtimeVersion: '0.4.2' }));
         await uiReloadPanel(cdp);
         const both = await uiWaitPanel(cdp, (x) => x.stripVisible, 'both-stale strip');
         assert.equal(both.stripTitle, UI_TEXT.h2PluginTitle);
-        assert.equal(both.stripDetail, UI_TEXT.h2BothDetail('0.4.1', '0.4.2'));
+        assert.equal(both.stripDetail, UI_TEXT.h2BothDetail('0.4.2', REPO_VERSION));
         assert.equal(both.stripCode, '诊断码：AR_PLUGIN_STALE');
         assert.equal(both.stripTone, 'warning');
         assert.equal(both.badgeLabel, UI_TEXT.h2BothBadge);
         assert.equal(both.badgeGlyph, '↻');
         await uiClick(cdp, '#sys-badge');
         const bothPop = await uiWaitPanel(cdp, (x) => x.popoverOpen, 'both-stale popover');
-        assert.ok(bothPop.popoverBody.includes(UI_TEXT.h2PluginPopoverLine1('0.4.1', '0.4.1')), bothPop.popoverBody);
-        assert.ok(bothPop.popoverBody.includes(UI_TEXT.h2InstalledLine('0.4.2')), bothPop.popoverBody);
+        assert.ok(bothPop.popoverBody.includes(UI_TEXT.h2PluginPopoverLine1('0.4.2', '0.4.2')), bothPop.popoverBody);
+        assert.ok(bothPop.popoverBody.includes(UI_TEXT.h2InstalledLine(REPO_VERSION)), bothPop.popoverBody);
         assert.ok(bothPop.popoverBody.includes(UI_TEXT.h2BothExtra), bothPop.popoverBody);
         assert.ok(bothPop.popoverBody.includes('诊断码：AR_PLUGIN_STALE'), bothPop.popoverBody);
         await uiKey(cdp, 'Escape');
         await uiWaitPanel(cdp, (x) => !x.popoverOpen, 'popover closed');
 
-        // Restarted plugin reports 0.4.2; service still 0.4.1 -> service stale only.
-        await writePluginStatusFile(dataDir, nowStatus({ runtimeVersion: '0.4.2' }));
+        // Restarted plugin reports 0.4.3; service still 0.4.2 -> service stale only.
+        await writePluginStatusFile(dataDir, nowStatus({ runtimeVersion: REPO_VERSION }));
         await uiReloadPanel(cdp);
         const stale = await uiWaitPanel(cdp, (x) => x.stripVisible && x.stripTitle === UI_TEXT.h2ServiceTitle, 'service-stale strip');
-        assert.equal(stale.stripDetail, UI_TEXT.h2PluginDetail('0.4.1', '0.4.2'));
+        assert.equal(stale.stripDetail, UI_TEXT.h2PluginDetail('0.4.2', REPO_VERSION));
         assert.equal(stale.stripCode, '诊断码：AR_SERVICE_STALE');
         assert.equal(stale.badgeLabel, UI_TEXT.h2ServiceBadge);
         assert.equal(stale.badgeGlyph, '↻');
         await uiClick(cdp, '#sys-badge');
         const svcPop = await uiWaitPanel(cdp, (x) => x.popoverOpen, 'service-stale popover');
-        assert.ok(svcPop.popoverBody.includes(UI_TEXT.h2ServicePopoverLine('0.4.1')), svcPop.popoverBody);
-        assert.ok(svcPop.popoverBody.includes(UI_TEXT.h2InstalledLine('0.4.2')), svcPop.popoverBody);
+        assert.ok(svcPop.popoverBody.includes(UI_TEXT.h2ServicePopoverLine('0.4.2')), svcPop.popoverBody);
+        assert.ok(svcPop.popoverBody.includes(UI_TEXT.h2InstalledLine(REPO_VERSION)), svcPop.popoverBody);
         assert.ok(svcPop.popoverBody.includes('诊断码：AR_SERVICE_STALE'), svcPop.popoverBody);
         assert.ok(svcPop.popoverBody.includes(UI_TEXT.h2Note), svcPop.popoverBody);
         await uiKey(cdp, 'Escape');
@@ -2831,7 +2839,7 @@ async function runUiTests() {
         assert.equal(svcOnly.bodyText.includes('AR_VERSION_UNKNOWN'), false, 'diagnostics must never surface in the UI');
 
         // Plugin tools unavailable beats both H2 warnings (H1 > H2).
-        await writePluginStatusFile(dataDir, nowStatus({ runtimeVersion: '0.4.1', tools: 'unavailable' }));
+        await writePluginStatusFile(dataDir, nowStatus({ runtimeVersion: '0.4.2', tools: 'unavailable' }));
         await uiReloadPanel(cdp);
         const h1 = await uiWaitPanel(cdp, (x) => x.stripVisible && x.stripTitle === UI_TEXT.h1ToolsTitle, 'H1 tools over H2');
         assert.equal(h1.stripCode, '诊断码：AR_TOOL_UNAVAILABLE');
@@ -2853,7 +2861,7 @@ async function runUiTests() {
         await uiOpenHarness(cdp, harness);
         await uiWaitPanel(cdp, (x) => x.emptyTitle !== 'Loading rooms…', 'initial panel');
         await uiViewport(cdp, 1280, 900);
-        await writePluginStatusFile(dataDir, nowStatus({ runtimeVersion: '0.4.2', tools: 'unavailable' }));
+        await writePluginStatusFile(dataDir, nowStatus({ runtimeVersion: REPO_VERSION, tools: 'unavailable' }));
         await uiReloadPanel(cdp);
         const s = await uiWaitPanel(cdp, (x) => x.stripVisible, 'tools-unavailable strip');
         assert.equal(s.stripRole, 'alert');
@@ -2915,7 +2923,7 @@ async function runUiTests() {
 
         // Recover: focus retry, then telemetry becomes ready and retry succeeds -> strip + badge removed,
         // focus lands on a topbar control rather than <body>.
-        await writePluginStatusFile(dataDir, nowStatus({ runtimeVersion: '0.4.2' }));
+        await writePluginStatusFile(dataDir, nowStatus({ runtimeVersion: REPO_VERSION }));
         await uiPanelEval(cdp, `(() => { doc.querySelector('#sys-notice-retry').focus(); return true; })()`);
         await uiClick(cdp, '#sys-notice-retry');
         await uiOpenHarnessWait(cdp);
@@ -3089,7 +3097,7 @@ async function runUiTests() {
 
     // ---- F. H1 plugin load failed (service self-check) ----
     await check('ui: plugin-load-failed strip/popover has no retry and no stored dismissal', async () => {
-      const extRoot = await makeServiceExt('ui-load-failed-ext', { version: '0.4.2', omitPlugin: true });
+      const extRoot = await makeServiceExt('ui-load-failed-ext', { version: REPO_VERSION, omitPlugin: true });
       const { service } = await uiStartService('h1-load', { callbackUrl, extRoot, loadCheck: 'failed' });
       const harness = await startUiHarness(service.port, uiConfig());
       try {
@@ -3138,7 +3146,7 @@ async function runUiTests() {
       try {
         await uiOpenHarness(cdp, harness);
         await uiWaitPanel(cdp, (x) => x.emptyTitle !== 'Loading rooms…', 'initial panel');
-        await writePluginStatusFile(dataDir, nowStatus({ runtimeVersion: '0.4.2', tools: 'unavailable' }));
+        await writePluginStatusFile(dataDir, nowStatus({ runtimeVersion: REPO_VERSION, tools: 'unavailable' }));
         await uiReloadPanel(cdp);
 
         for (const [width, height] of [[480, 900], [1280, 900]]) {
@@ -3166,11 +3174,11 @@ async function runUiTests() {
         }
 
         // H2 both-stale at 480 must wrap without horizontal overflow.
-        const extRoot = await makeServiceExt('ui-geo-042-ext', { version: '0.4.2', serviceVersion: '0.4.1' });
+        const extRoot = await makeServiceExt('ui-geo-042-ext', { version: REPO_VERSION, serviceVersion: '0.4.2' });
         const other = await uiStartService('geometry-both', { callbackUrl, extRoot });
         const harness2 = await startUiHarness(other.service.port, uiConfig());
         try {
-          await writePluginStatusFile(other.dataDir, nowStatus({ runtimeVersion: '0.4.1' }));
+          await writePluginStatusFile(other.dataDir, nowStatus({ runtimeVersion: '0.4.2' }));
           await uiViewport(cdp, 480, 900);
           await uiOpenHarness(cdp, harness2);
           const both = await uiWaitPanel(cdp, (x) => x.stripVisible && x.stripTitle === UI_TEXT.h2PluginTitle, 'both-stale at 480');

@@ -14,6 +14,9 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+// 0.4.3: current build version comes from package.json so test assertions
+// follow a version bump without a second edit.
+const REPO_VERSION = JSON.parse(await fs.readFile(path.join(ROOT, 'package.json'), 'utf8')).version;
 const TOKEN = 'test-token';
 const HEALTH_TIMEOUT_MS = 10_000;
 const WAKE_WAIT_MS = 5_500;
@@ -298,7 +301,7 @@ const main = async () => {
       // atomic-write helper: valid JSON, no temp file left behind.
       const status = JSON.parse(await fs.readFile(path.join(orphanFixtures.runtimeDir, 'plugin-status.json'), 'utf8'));
       assert.equal(status.schema, 1);
-      assert.equal(status.service.runtimeVersion, '0.4.2');
+      assert.equal(status.service.runtimeVersion, REPO_VERSION);
       assert.ok(typeof status.service.updatedAt === 'number' && status.service.updatedAt > 0);
       assert.ok(typeof status.service.startedAt === 'number' && status.service.startedAt > 0);
       const unexpected = names.filter((name) => ![
@@ -315,7 +318,7 @@ const main = async () => {
       assertStatus(response, 200);
       // 0.4.2 H2 (#57): `version` stays the store schema 1; `serviceVersion`
       // is the running package version.
-      assert.deepEqual(response.json, { ok: true, version: 1, serviceVersion: '0.4.2' });
+      assert.deepEqual(response.json, { ok: true, version: 1, serviceVersion: REPO_VERSION });
     });
 
     await check('GET /health without bearer -> 401', async () => {
@@ -602,7 +605,7 @@ const main = async () => {
 
       const health = await api('GET', '/health');
       assertStatus(health, 200);
-      assert.deepEqual(health.json, { ok: true, version: 1, serviceVersion: '0.4.2' });
+      assert.deepEqual(health.json, { ok: true, version: 1, serviceVersion: REPO_VERSION });
 
       const sends = dummy.calls.filter((call) => call.method === 'sessions.send');
       assert.ok(sends.length >= 1, `dummy callback never saw sessions.send; calls=${JSON.stringify(dummy.calls)}`);

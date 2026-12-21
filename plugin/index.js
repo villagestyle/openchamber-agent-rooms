@@ -28,7 +28,7 @@ const VERSION = 1;
 // module. VERSION above stays the store schema. Read the installed version
 // from the extension root package.json at runtime (never a static JSON
 // import, so a hot reload query string and disk updates both resolve).
-const PLUGIN_VERSION = '0.4.2';
+const PLUGIN_VERSION = '0.4.3';
 const DATA_DIR = process.env.OPENCHAMBER_AGENT_ROOMS_DIR?.trim()
   || path.join(os.homedir(), '.openchamber-agent-rooms');
 const ROOMS_FILE = path.join(DATA_DIR, 'rooms.json');
