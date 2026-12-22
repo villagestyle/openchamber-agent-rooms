@@ -2841,7 +2841,7 @@ function hubAdminRevoke(dataDir, nodeId) {
 
 // service/main.ts
 var VERSION = 1;
-var SERVICE_VERSION = "0.4.3";
+var SERVICE_VERSION = "0.4.4";
 var DATA_DIR = process.env.OPENCHAMBER_AGENT_ROOMS_DIR?.trim() || path6.join(os.homedir(), ".openchamber-agent-rooms");
 var ROOMS_FILE = path6.join(DATA_DIR, "rooms.json");
 var MESSAGES_DIR = path6.join(DATA_DIR, "messages");

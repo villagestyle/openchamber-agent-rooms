@@ -2,11 +2,11 @@
 // #53 four-quadrant Hub compatibility matrix.
 //
 // Materializes the real 0.3.10 Hub and node bundles from git commit 61ac988 and
-// runs all four combinations against the built 0.4.3 artifacts:
+// runs all four combinations against the built 0.4.4 artifacts:
 //
-//   new node (0.4.3) x new Hub (0.4.3)
-//   new node (0.4.3) x old Hub (0.3.10)
-//   old node (0.3.10) x new Hub (0.4.3)
+//   new node (0.4.4) x new Hub (0.4.4)
+//   new node (0.4.4) x old Hub (0.3.10)
+//   old node (0.3.10) x new Hub (0.4.4)
 //   old node (0.3.10) x old Hub (0.3.10)
 //
 // On new node x old Hub it also proves:
@@ -29,7 +29,7 @@ import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-// 0.4.3: the current build version comes from package.json; the old side
+// 0.4.4: the current build version comes from package.json; the old side
 // stays pinned to the 0.3.10 commit.
 const REPO_VERSION = JSON.parse(await fs.readFile(path.join(ROOT, 'package.json'), 'utf8')).version;
 const OLD_COMMIT = '61ac988';
