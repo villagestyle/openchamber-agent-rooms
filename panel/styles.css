@@ -5258,7 +5258,11 @@ textarea::placeholder,
   object-fit: cover;
 }
 
-.attach-chip[data-state="uploading"] .attach-chip-img {
+/* Uploading dims like the failed chip: `opacity` goes on the image, never on
+   the frame. The frame owns the 1px border that §7.4 freezes at 3.33:1 light /
+   3.55:1 dark (floor 3:1); opacity on the frame composites that border against
+   the fill beneath it too, landing at ~1.92:1 light / ~2.08:1 dark. */
+.attach-chip[data-state="uploading"] .attach-thumb {
   opacity: 0.6;
 }
 
@@ -5278,8 +5282,8 @@ textarea::placeholder,
    `filter` stays on the frame so the whole preview greys, but `opacity` must
    NOT go on the frame: the frame owns the 1px border that §7.4 freezes at
    3.33:1 light / 3.55:1 dark (floor 3:1), and opacity on the frame composites
-   that border against the fill beneath it too, landing at 1.91:1 light /
-   2.08:1 dark (measured from Chrome pixels). It goes on the image instead.
+   that border against the fill beneath it too, landing at ~1.92:1 light /
+   ~2.08:1 dark (measured from Chrome pixels). It goes on the image instead.
    The opacity is the visible payload, not decoration: grayscale(1) on an
    already-grey screenshot is an identity transform. */
 .attach-chip[data-state="failed"] .attach-chip-img {

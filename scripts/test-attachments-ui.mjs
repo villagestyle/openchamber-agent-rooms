@@ -1272,21 +1272,49 @@ test('stylesheet uses the frozen geometry, tokens and copy for chips and the lig
   // so the whole preview greys, but `opacity` must NOT be declared here: the frame
   // owns the 1px border §7.4 freezes at 3.33:1 light / 3.55:1 dark (floor 3:1),
   // and opacity on the frame composites that border against the fill beneath it
-  // too, landing at 1.91:1 / 2.08:1 (measured from Chrome pixels with 0.4.4 live
-  // tokens) - a new contrast regression, not a greyscale.
+  // too, landing at ~1.92:1 light / ~2.08:1 dark (measured from Chrome pixels) -
+  // a new contrast regression, not a greyscale.
   const failedFrame = rule('.attach-chip[data-state="failed"] .attach-chip-img');
   const failedThumb = rule('.attach-chip[data-state="failed"] .attach-thumb');
   assert.match(failedFrame, /filter:\s*grayscale\(1\)/);
   assert.equal(
     /(^|[^-\w])opacity\s*:/.test(failedFrame),
     false,
-    'opacity on .attach-chip-img composites the §7.4 border against the fill beneath it: it drops the frozen 3.33:1/3.55:1 border to 1.91:1/2.08:1. Put it on .attach-thumb.',
+    'opacity on .attach-chip-img composites the §7.4 border against the fill beneath it: it drops the frozen 3.33:1/3.55:1 border to ~1.92:1/~2.08:1. Put it on .attach-thumb.',
   );
   assert.match(failedThumb, /opacity:\s*(?:0\.6|\.6)(?!\d)/);
 
-  // The frame keeps its identity in every state: the failed rules recolour only.
+  // rev5: the uploading state had the same defect - its opacity sat on the
+  // frame. It dims the same way the failed chip does: on the image only.
+  const uploadingThumb = rule('.attach-chip[data-state="uploading"] .attach-thumb');
+  assert.match(uploadingThumb, /opacity:\s*(?:0\.6|\.6)(?!\d)/);
+
+  // State-independent guard: NO rule that targets the frame as a class may
+  // declare `opacity`, whether shipped (ready / uploading / failed) or added
+  // later. The frame owns the 1px border §7.4 freezes at 3.33:1 light /
+  // 3.55:1 dark (floor 3:1); opacity on it composites that border against the
+  // fill beneath, dropping it to ~1.92:1 light / ~2.08:1 dark.
+  const frameTargets = [...blockClean.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter((entry) =>
+    entry[1].split(',').some((part) => /(^|[^-\w])\.attach-chip-img(?![\w-])/.test(part)),
+  );
+  assert.ok(frameTargets.length >= 1, 'the .attach-chip-img frame rules must be present in the attachment block');
+  for (const entry of frameTargets) {
+    const selectorText = entry[1].trim().replace(/\s+/g, ' ');
+    assert.equal(
+      /(^|[^-\w])opacity\s*:/.test(entry[2]),
+      false,
+      `${selectorText} declares opacity on the frame: .attach-chip-img owns the §7.4 frozen border (3.33:1 light / 3.55:1 dark) and opacity on it composites the border against the fill beneath, dropping it to ~1.92:1/2.08:1. Put opacity on .attach-thumb.`,
+    );
+  }
+
+  // The frame keeps its identity in every state: the failed/uploading rules
+  // only touch the image (`filter` / `opacity`), never the fill or the border.
   assert.match(frame, /background:\s*var\(--oc-elevated/);
-  for (const [selector, body] of [['failed .attach-chip-img', failedFrame], ['failed .attach-thumb', failedThumb]]) {
+  for (const [selector, body] of [
+    ['failed .attach-chip-img', failedFrame],
+    ['failed .attach-thumb', failedThumb],
+    ['uploading .attach-thumb', uploadingThumb],
+  ]) {
     for (const property of ['background', 'border', 'border-color']) {
       assert.equal(
         new RegExp(`(^|[^-\\w])${property}\\s*:`).test(body),
