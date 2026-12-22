@@ -950,6 +950,95 @@ test('#16 main.ts wiring: attachment intake, send payload, message strip and lig
   assert.equal(html.includes('composer-attach-row'), false, 'the attach row must not be in index.html');
   assert.equal(html.includes('attach-status'), false, 'the status line must not be in index.html');
   assert.equal(html.split('id="attach-btn"').length - 1, 1, 'index.html carries exactly one attach button');
+
+  // 11) @ui UI gate round 2 (2026-12-22 23:20). Each assertion below maps to one
+  //     of the five findings; the point is that the fix cannot be commented out
+  //     or reverted while the suite stays green.
+
+  // S1 (@product decision, UI gate rev3 / criterion L1): the 13 triage branches
+  // must announce retryable failures politely. The old code returned 'alert' for
+  // every one of them, which made this `else` branch unreachable and left
+  // "正在上传…" on screen. Asserted in test:attachments-ui over the real function;
+  // here we pin that main.ts consumes the distinction.
+  const failFnStart = main.indexOf('function failPendingAttachment');
+  const failFnEnd = main.indexOf('function removePendingAttachment');
+  assert.ok(failFnStart > 0 && failFnEnd > failFnStart, 'failPendingAttachment is missing');
+  const failFn = main.slice(failFnStart, failFnEnd);
+  assert.match(failFn, /if \(failure\.announce === 'alert'\) \{/);
+  assert.match(failFn, /hideAttachError\(attachErrorRefs\);\s*\n\s*setAttachStatus\(failure\.message, 'failure'\);/);
+  assert.match(failFn, /const ready = pendingAttachments\.filter\(\(entry\) => entry\.state === 'ready'\)\.length;/);
+
+  // L1 (@product decision, UI gate rev3 §3.2): a polite failure outranks later
+  // progress writes. Every write site must carry the right kind, or the failure
+  // gets eaten by a sibling chip finishing.
+  assert.match(main, /let attachStatusPending: string \| null = null;/);
+  assert.match(main, /const plan = planAttachStatusWrite\(\{ next: text, kind, pending: attachStatusPending \}\);/);
+  assert.match(main, /attachStatusPending = plan\.pending;/);
+  // The failure write is 'failure'.
+  assert.match(failFn, /setAttachStatus\(failure\.message, 'failure'\)/);
+  // idle / done progress must stay 'progress' (not 'clear'), so it cannot erase.
+  assert.match(failFn, /setAttachStatus\(ready > 0 \? attachmentProgressText\('done', ready\) : '', 'progress'\)/);
+  // User changes clear it: typing, removing a chip, retry, a new intake.
+  assert.match(main, /inputEl\.addEventListener\('input', \(\) => \{[\s\S]{0,400}setAttachStatus\('', 'clear'\);/);
+  assert.match(main, /if \(!isAttachFull\(\)\) setAttachStatus\('', 'clear'\);/);
+  assert.match(main, /setAttachStatus\('', 'clear'\);\s*\n\s*void startUpload\(pending\);/);
+  // A new intake is a user change even when it is rejected outright.
+  assert.match(main, /async function addAttachmentFiles[\s\S]{0,900}setAttachStatus\('', 'clear'\);/);
+  // An explicit press/drop/paste re-announces the ceiling and may clear.
+  assert.match(main, /if \(isAttachFull\(\)\) \{\s*\n\s*\/\/[^\n]*\n\s*showAttachNotice\(undefined, 'clear'\);|if \(isAttachFull\(\)\) \{\s*\n\s*showAttachNotice\(undefined, 'clear'\);/);
+
+  // S2: a successful (re)upload clears the red B-layer line, and typing does too.
+  const uploadFnStart = main.indexOf('async function startUpload(');
+  const uploadFnEnd = main.indexOf('function announceAttachProgress');
+  assert.ok(uploadFnStart > 0 && uploadFnEnd > uploadFnStart, 'startUpload is missing');
+  const uploadFn = main.slice(uploadFnStart, uploadFnEnd);
+  assert.match(uploadFn, /pending\.state = 'ready';[\s\S]{0,400}hideAttachError\(attachErrorRefs\);/);
+  assert.match(main, /if \(!rejection\) hideAttachError\(attachErrorRefs\);/);
+  assert.match(main, /inputEl\.addEventListener\('input', \(\) => \{\s*\n\s*autosize\(\);[\s\S]{0,500}hideAttachError\(attachErrorRefs\);[\s\S]{0,500}setAttachStatus\('', 'clear'\);[\s\S]{0,20}\n\}\);/);
+
+  // G4: resume. The service flattens its details into the body top level, so
+  // reading `parsed.details` would silently always be undefined. The offset must
+  // be lifted from `expected`, the id remembered before success, and the retry
+  // must choose "继续" only with a real resume point.
+  assert.match(main, /if \('expected' in body\) extra\.expected = body\.expected;/);
+  assert.equal(
+    main.includes('error.details = (parsed as { details: unknown }).details;'),
+    false,
+    'the details key does not exist on the wire; reading it would never resume',
+  );
+  assert.match(main, /if \(typeof fileId === 'string' && fileId\) pending\.uploadedId = fileId;/);
+  assert.match(main, /const resume = pending\.resumeFrom && pending\.resumeFrom\.offset > 0 \? pending\.resumeFrom : null;/);
+  assert.match(main, /resume,\s*\n\s*onProgress:/);
+  assert.match(main, /const resumable = failure\.resume\s*\n\s*&& pending\.resumeFrom !== null\s*\n\s*&& pending\.resumeFrom\.offset > 0;/);
+  assert.match(main, /pending\.resumeFrom = \{ id: haveId, offset: expectedRaw \};/);
+  assert.match(main, /pending\.resumeFrom = \{ id: haveId, offset: fallback \};/);
+
+  // D4: the strip must not stretch a short image's button to the tallest cell.
+  const css = readFileSync(path.join(ROOT, 'panel', 'styles.css'), 'utf8');
+  const stripStart = css.indexOf('.msg-attachments {');
+  assert.ok(stripStart > 0, '.msg-attachments rule is missing');
+  const stripRule = css.slice(stripStart, css.indexOf('}', stripStart));
+  assert.match(stripRule, /align-items: start;/);
+  assert.match(stripRule, /justify-content: start;/);
+
+  // D3: CLS = 0 needs the final box pinned inline. The width/height attributes
+  // are the ORIGINAL pixels (D2) and only feed aspect-ratio, which is why the
+  // unsized single image jumped 135.094x68.547 -> 202x102.
+  const uiSource = readFileSync(path.join(ROOT, 'panel', 'attachments-ui.ts'), 'utf8');
+  // D3 must not touch multi-image cells: their width comes from the grid and
+  // their height from the attributes' ratio. A pinned height there would fight
+  // the ratio on every resize and distort the image. Asserted behaviourally in
+  // test:attachments-ui (a strip of 2 carries no inline box); pinned here only as
+  // a guard on the code path the pure test cannot reach.
+  assert.match(uiSource, /if \(known && !multi\) \{/);
+  // D3 (@product decision, UI gate rev3): an explicit border-box reserve, because
+  // Chrome sizes an unsized img from its alt text and `box-sizing: border-box`
+  // counts the 1px border. `attachmentReserveBox` is the pure decision; the
+  // browser-measured values are asserted in test:attachments-ui.
+  assert.match(uiSource, /export const ATTACHMENT_IMG_BORDER_PX = 1;/);
+  assert.match(uiSource, /const reserve = attachmentReserveBox\(width, height\);/);
+  assert.match(uiSource, /img.style.width = `\$\{reserve.width\}px`;/);
+  assert.match(uiSource, /img.style.height = `\$\{reserve.height\}px`;/);
 });
 
 console.log(`\n${passed} passed, ${failed} failed.`);

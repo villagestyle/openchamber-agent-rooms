@@ -5401,7 +5401,9 @@ textarea::placeholder,
   gap: 8px;
   min-height: 44px;
   color: var(--oc-error-text, var(--oc-error, #d64545));
-  font-size: 0.75rem;
+  /* §6 / S3: explicit 12px. It used to be 0.75rem, which is 10.5px under the
+     host's real 14px root font, so the required 12px was never met. */
+  font-size: 12px;
 }
 
 .composer-attach-error[data-empty="true"] {
@@ -5457,6 +5459,11 @@ textarea::placeholder,
   justify-content: start;
   max-width: 100%;
   min-width: 0;
+  /* D4: grid defaults to `align-items: normal` (= stretch), which pulls a short
+     image's button to the tallest cell (up to 320px) and leaves ~101px of blank
+     above and below that is still part of the button — a click there opened the
+     lightbox. Starting each cell at the top keeps the button on the image. */
+  align-items: start;
 }
 
 .msg-attachments[data-count="1"] {

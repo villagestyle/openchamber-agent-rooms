@@ -19,6 +19,7 @@ import {
   ATTACH_DISMISS_LABEL,
   ATTACH_NEXT_LABEL,
   ATTACH_PREV_LABEL,
+  ATTACHMENT_IMG_BORDER_PX,
   MAX_MESSAGE_ATTACHMENTS,
   MESSAGE_FULL_TEXT,
   OFFLINE_TEXT,
@@ -37,6 +38,7 @@ import {
   attachmentExtension,
   attachmentGridPlan,
   attachmentProgressText,
+  attachmentReserveBox,
   buildAttachmentStrip,
   checksumText,
   clipboardImageItems,
@@ -71,6 +73,7 @@ import {
   unsupportedText,
   watchdogExpired,
   attachmentFullNotice,
+  planAttachStatusWrite,
   writeAttachStatus,
 } from '../panel/attachments-ui.ts';
 
@@ -104,6 +107,9 @@ class FakeElement {
     this.className = '';
     this.textContent = '';
     this.listeners = new Map();
+    // Inline style is what D3 relies on: the final display box must be pinned
+    // before `src` arrives, so the builders write px values here.
+    this.style = {};
   }
 
   setAttribute(name, value) {
@@ -272,6 +278,14 @@ test('strip <img> width/height attributes are the original pixels, not the displ
   assert.equal(box.displayWidth, 320);
   assert.equal(box.displayHeight, 180);
   assert.notEqual(img.getAttribute('width'), String(box.displayWidth));
+  // D3 (CLS = 0): the final box is pinned inline, in px, so the element has its
+  // full size before `src` exists. Chrome sizes an unsized img from its alt text
+  // (measured 2x2 -> 314.5x158.3 for the same attributes), so attributes alone
+  // are never enough, and `* { box-sizing: border-box }` plus the 1px border
+  // means the number written is the BORDER box.
+  const reserve = attachmentReserveBox(1280, 720);
+  assert.equal(img.style.width, `${reserve.width}px`);
+  assert.equal(img.style.height, `${reserve.height}px`);
   assert.equal(img.getAttribute('loading'), 'lazy');
   assert.equal(img.getAttribute('decoding'), 'async');
   assert.equal(img.getAttribute('alt'), 'shot.png');
@@ -320,6 +334,81 @@ test('single-image scale = min(1, 320/w, 320/h) and integer display box', () => 
   // Missing/zero dimensions never produce NaN or a 0 box.
   assert.deepEqual(computeAttachmentBox(0, 0), { scale: 1, displayWidth: 0, displayHeight: 0 });
   assert.deepEqual(computeAttachmentBox(Number.NaN, 10), { scale: 1, displayWidth: 0, displayHeight: 0 });
+});
+
+// ---------------------------------------------------------------------------
+// 2b. D3: the border-box to reserve before `src` exists
+// ---------------------------------------------------------------------------
+
+test('reserve box equals the border-box Chrome measures for the loaded image', () => {
+  // These four numbers are MEASURED in real Chrome against panel/main.css
+  // (`* { box-sizing: border-box }`, `.msg-image-btn img { border: 1px solid }`,
+  // `max-width/height: 320px`). The test pins the pure function to them so a
+  // future "simplification" cannot silently reintroduce a sub-pixel shift.
+  const cases = [
+    // [natural w, h, measured border-box w, h]
+    [200, 100, 202, 102], // under the cap: content + 2px border
+    [1280, 720, 320, 180.875], // width capped, height follows the CONTENT width
+    [200, 1000, 65.594, 320], // height capped, width follows the CONTENT height
+    [320, 320, 320, 320], // exactly at the cap
+  ];
+  for (const [w, h, wantW, wantH] of cases) {
+    const box = attachmentReserveBox(w, h);
+    // Chrome quantizes layout to LayoutUnit (1/64 px), so the measured value can
+    // differ from the exact formula by up to that step (65.59375 reads 65.594).
+    // 0.02 px is tighter than any visible shift and looser than 1/64.
+    assert.ok(Math.abs(box.width - wantW) < 0.02, `${w}x${h}: width ${box.width} != measured ${wantW}`);
+    assert.ok(Math.abs(box.height - wantH) < 0.02, `${w}x${h}: height ${box.height} != measured ${wantH}`);
+  }
+
+  // Never exceeds the 320 stage on either axis (D1), and never collapses.
+  for (const [w, h] of [[1000, 1000], [4000, 10], [10, 4000], [1, 1]]) {
+    const box = attachmentReserveBox(w, h);
+    assert.ok(box.width > 0 && box.height > 0, `${w}x${h} must not collapse`);
+    assert.ok(box.width <= 320 && box.height <= 320, `${w}x${h} exceeded 320: ${box.width}x${box.height}`);
+  }
+
+  // Unknown dimensions reserve nothing (the caller then leaves the box alone).
+  assert.deepEqual(attachmentReserveBox(0, 100), { width: 0, height: 0 });
+  assert.deepEqual(attachmentReserveBox(Number.NaN, Number.NaN), { width: 0, height: 0 });
+});
+
+test('multi-image cells carry no inline box (the grid owns their width)', () => {
+  // Why this is behavioural: a pinned height on a `width:100%` cell fights the
+  // aspect ratio on every resize. Only the single-image case is pinned, and this
+  // test fails if that guard is dropped.
+  const strip = buildAttachmentStrip({
+    doc: fakeDoc,
+    refs: [
+      { id: 'f_a', name: 'a.png', width: 1280, height: 720 },
+      { id: 'f_b', name: 'b.png', width: 200, height: 1000 },
+    ],
+    containerWidth: 506,
+    resolveUrl: () => 'blob:x',
+    onOpen: () => {},
+  });
+  const images = descendants(strip).filter((node) => node.tagName === 'IMG');
+  assert.equal(images.length, 2);
+  for (const img of images) {
+    assert.equal(img.style.width ?? '', '', 'a multi-image cell must not pin width');
+    assert.equal(img.style.height ?? '', '', 'a multi-image cell must not pin height');
+    // The original pixels still ride on the attributes (D2).
+    assert.ok(Number(img.getAttribute('width')) > 0);
+    assert.ok(Number(img.getAttribute('height')) > 0);
+  }
+
+  // The single-image case in the same builder DOES pin, so the guard is what
+  // separates the two rather than the caller forgetting to set anything.
+  const single = buildAttachmentStrip({
+    doc: fakeDoc,
+    refs: [{ id: 'f_c', name: 'c.png', width: 1280, height: 720 }],
+    containerWidth: 506,
+    resolveUrl: () => 'blob:y',
+    onOpen: () => {},
+  });
+  const only = descendants(single).find((node) => node.tagName === 'IMG');
+  assert.match(String(only.style.width), /px$/);
+  assert.match(String(only.style.height), /px$/);
 });
 
 // ---------------------------------------------------------------------------
@@ -1187,6 +1276,16 @@ test('stylesheet status regions are placed and announced correctly', () => {
   assert.match(block, /\.composer-attach-error\s*\{[^}]*min-height:\s*44px/s);
   const errorBlock = /\.composer-attach-error\s*\{([^}]*)\}/.exec(block)?.[1] ?? '';
   assert.match(errorBlock, /var\(--oc-error/);
+  // S3 (@product decision, UI gate rev3): the assertive line is an explicit
+  // 12px. `0.75rem` reads 10.5px under the host's real 14px root, which is the
+  // exact defect that was found. It must also stay larger than the polite line
+  // below so the §9.4 volume hierarchy is real, not nominal.
+  assert.match(errorBlock, /font-size:\s*12px;/);
+  assert.equal(
+    /font-size:\s*[\d.]+rem/.test(errorBlock),
+    false,
+    'the assertive line must not size itself in rem (root-dependent)',
+  );
   // Both regions collapse when empty so they never reserve space.
   assert.match(block, /#attach-status\[data-empty="true"\]\s*\{\s*display:\s*none;/);
   assert.match(block, /\.composer-attach-error\[data-empty="true"\]\s*\{\s*display:\s*none;/);
@@ -1238,19 +1337,44 @@ test('§6 row 8: the four-image ceiling is a polite status notice, not an alert'
     assert.equal(attachmentFullNotice(value).text, MESSAGE_FULL_TEXT, String(value));
   }
 
-  // The rest of the failures stay assertive: the ceiling is the only polite one.
-  const codes = [
+  // §9.4 (spec L610/L614): retryable single-file failures are POLITE; only the
+  // batch-breaking rejections are assertive. The previous version of this test
+  // asserted every failure was 'alert', which is what made main.ts's
+  // `else setAttachStatus(...)` unreachable and left "正在上传…" on screen after
+  // a failure (@product, UI gate rev3, finding S1 / new criterion L1).
+  const blocked = [
     'AR_ATTACHMENT_TOO_LARGE', 'AR_ATTACHMENT_NOT_IMAGE', 'AR_ATTACHMENT_ROOM_FULL',
-    'AR_ATTACHMENT_TOO_MANY_PENDING', 'AR_ATTACHMENT_OFFSET', 'AR_ATTACHMENT_CONFLICT',
-    'AR_ATTACHMENT_CHECKSUM', 'AR_ATTACHMENT_EXPIRED', 'AR_ATTACHMENT_NOT_FOUND',
+    'AR_ATTACHMENT_TOO_MANY_PENDING',
+    'AR_ATTACHMENT_EXPIRED', 'AR_ATTACHMENT_NOT_FOUND',
     'AR_ATTACHMENT_ALREADY_SENT', 'AR_ATTACHMENT_INCOMPLETE', 'AR_ATTACHMENT_INVALID_NAME',
     'AR_ATTACHMENT_INVALID_ID', 'AR_ATTACHMENT_INVALID_REQUEST',
   ];
-  for (const code of codes) {
+  for (const code of blocked) {
     assert.equal(triageAttachmentFailure({ code, name: 'x.png' }).announce, 'alert', code);
   }
-  assert.equal(triageAttachmentFailure({ name: 'x.png' }).announce, 'alert');
-  assert.equal(triageAttachmentFailure({ name: 'x.png', timeout: true }).announce, 'alert');
+  assert.equal(triageAttachmentFailure({ name: 'x.png', status: 400 }).announce, 'alert');
+
+  // Retryable ones go to the polite status region.
+  const retryable = [
+    'AR_ATTACHMENT_OFFSET', 'AR_ATTACHMENT_CONFLICT', 'AR_ATTACHMENT_CHECKSUM',
+  ];
+  for (const code of retryable) {
+    const failure = triageAttachmentFailure({ code, name: 'x.png', received: 2048, total: 4096 });
+    assert.equal(failure.announce, 'status', code);
+    assert.equal(failure.retryable, true, `${code} must stay retryable`);
+  }
+  assert.equal(triageAttachmentFailure({ name: 'x.png' }).announce, 'status');
+  assert.equal(triageAttachmentFailure({ name: 'x.png', status: 503 }).announce, 'status');
+  assert.equal(triageAttachmentFailure({ name: 'x.png', timeout: true }).announce, 'status');
+
+  // L1: every announce decision must follow retryability, with one deliberate
+  // exception — a non-retryable code announces assertively.
+  const allCodes = [...blocked, ...retryable];
+  for (const code of allCodes) {
+    const failure = triageAttachmentFailure({ code, name: 'x.png', received: 1, total: 2 });
+    const expected = failure.retryable ? 'status' : 'alert';
+    assert.equal(failure.announce, expected, `${code}: retryable=${failure.retryable} must announce ${expected}`);
+  }
 });
 
 test('main.ts creates #attach-status as a polite status region and never inlines it', () => {
@@ -1268,18 +1392,30 @@ test('main.ts creates #attach-status as a polite status region and never inlines
   // Hidden while empty, and never via :empty. The reveal happens through the
   // shared writer (attachments-ui.ts), not a private copy of the rule.
   assert.match(main, /attachStatusEl\.dataset\.empty = 'true'/);
-  assert.match(main, /writeAttachStatus\(attachStatusEl, text, \(run\) => \{/);
+  // The writer goes through the shared `setAttachStatus` wrapper, which applies
+  // the L1 precedence rule before delegating to the shared helper.
+  assert.match(main, /function setAttachStatus\(text: string, kind: AttachStatusWriteKind = 'progress'\): void \{/);
+  assert.match(main, /const plan = planAttachStatusWrite\(\{ next: text, kind, pending: attachStatusPending \}\);/);
+  assert.match(main, /writeAttachStatus\(attachStatusEl, plan\.text, \(run\) => \{/);
   assert.equal(/attachStatusEl[^;]*:empty/.test(main), false);
   // Positioned after the chip row.
   assert.match(main, /inputEl\.before\(attachRowEl, attachStatusEl, attachErrorRefs\.box\)/);
-  // The gate asks for a 12px line under the chip row; styles.css is outside this
-  // batch's whitelist, so the node carries the override.
-  assert.match(main, /attachStatusEl\.style\.fontSize = '0\.75rem'/);
+  // S3 (@product decision, UI gate rev3): the node must NOT carry an inline
+  // font-size. The old override said "the gate asks for 12px" but wrote
+  // 0.75rem, which is 10.5px under the host's 14px root, and it made
+  // `styles.css: #attach-status { font-size: 0.6875rem }` dead. Size now comes
+  // from the stylesheet only, so the polite line stays smaller than the 12px
+  // assertive line (§9.4 volume hierarchy).
+  assert.equal(
+    /attachStatusEl\.style\.fontSize/.test(main),
+    false,
+    'the status line must not override its font-size inline',
+  );
 
   // The ceiling copy goes through the shared pure decision, and the panel never
   // writes MESSAGE_FULL_TEXT straight into the assertive error line.
   assert.match(main, /const notice = attachmentFullNotice\(added\)/);
-  assert.match(main, /if \(notice\.region === 'status'\) \{\s*setAttachStatus\(notice\.text\)/);
+  assert.match(main, /if \(notice\.region === 'status'\) \{\s*setAttachStatus\(notice\.text, kind\)/);
   assert.equal(/showAttachError\(attachErrorRefs, MESSAGE_FULL_TEXT\)/.test(main), false);
   assert.equal(/showAttachError\(attachErrorRefs, attachmentFullNotice/.test(main), false);
   // Every full path reports through the notice helper.
@@ -1333,8 +1469,10 @@ test('writeAttachStatus: content, visibility and a real re-announcement on repea
 
 test('main.ts routes the ceiling through the pure notice and never inlines it', () => {
   const main = readFileSync(path.join(ROOT, 'panel', 'main.ts'), 'utf8');
-  // The status writer is the shared helpers, not a private copy of the rule.
-  assert.match(main, /writeAttachStatus\(attachStatusEl, text, \(run\) => \{/);
+  // The status writer is the shared helpers, not a private copy of the rule, and
+  // it routes every write through the L1 precedence plan.
+  assert.match(main, /const plan = planAttachStatusWrite\(\{ next: text, kind, pending: attachStatusPending \}\);/);
+  assert.match(main, /writeAttachStatus\(attachStatusEl, plan\.text, \(run\) => \{/);
   // Cache invalidation happens before each write so a repeat is audible.
   assert.match(main, /if \(attachStatusTimer !== null\) \{\s*window\.clearTimeout\(attachStatusTimer\);\s*attachStatusTimer = null;/);
   // The full path always lands in #attach-status: the notice decides 'status',
@@ -1342,7 +1480,7 @@ test('main.ts routes the ceiling through the pure notice and never inlines it', 
   const full = main.slice(main.indexOf('function showAttachNotice('));
   const noticeFn = full.slice(0, full.search(/\r?\n\}\r?\n/));
   assert.match(noticeFn, /const notice = attachmentFullNotice\(added\)/);
-  assert.match(noticeFn, /if \(notice\.region === 'status'\) \{\s*setAttachStatus\(notice\.text\);\s*return;/);
+  assert.match(noticeFn, /if \(notice\.region === 'status'\) \{\s*setAttachStatus\(notice\.text, kind\);\s*return;/);
   // attachmentFullNotice only ever returns 'status' (proved above), so the alert
   // branch below it is unreachable for the ceiling.
   assert.equal(attachmentFullNotice().region, 'status');
@@ -1388,6 +1526,82 @@ test('#attach-status: element creation, visibility flip and the ceiling sentence
   writeAttachStatus(el, attachmentFullNotice(2).text, schedule);
   assert.equal(el.textContent, '一条消息最多 4 张图片，已添加前 2 张');
   assert.equal(el.dataset.empty, 'false');
+});
+
+// ---------------------------------------------------------------------------
+// L1 (@product decision, UI gate rev3 §3.2): a polite failure outranks progress
+// ---------------------------------------------------------------------------
+
+test('L1: a polite failure outranks later progress writes and clears on user change', () => {
+  // The bug this pins: A fails politely, then B finishes and
+  // announceAttachProgress() wrote 「1 张图片已添加」 over A's failure. That is
+  // the mirror image of S2 (S2: the error never goes; this: the error is eaten).
+  const failureText = '截图.png 传到 12.4 MiB / 20 MiB 断了，可以继续。';
+
+  // A failure establishes the pending text.
+  let plan = planAttachStatusWrite({ next: failureText, kind: 'failure', pending: null });
+  assert.equal(plan.text, failureText);
+  assert.equal(plan.pending, failureText);
+
+  // A sibling chip finishing must NOT replace it.
+  plan = planAttachStatusWrite({ next: '1 张图片已添加', kind: 'progress', pending: failureText });
+  assert.equal(plan.text, failureText, 'progress must not talk over an unhandled failure');
+  assert.equal(plan.pending, failureText, 'the pending failure must survive the progress write');
+
+  // A ceiling notice driven by progress is not a user change either.
+  plan = planAttachStatusWrite({ next: MESSAGE_FULL_TEXT, kind: 'progress', pending: failureText });
+  assert.equal(plan.text, failureText, 'a progress-driven notice must not erase the failure');
+
+  // User changes clear it: typing, removing a chip, retry, a new intake, a press.
+  for (const next of ['', '正在上传 1 张图片…', MESSAGE_FULL_TEXT]) {
+    plan = planAttachStatusWrite({ next, kind: 'clear', pending: failureText });
+    assert.equal(plan.text, next.trim(), `clear must take the new text (${JSON.stringify(next)})`);
+    assert.equal(plan.pending, null, 'clear must drop the pending failure');
+  }
+
+  // With nothing pending, progress writes land normally.
+  plan = planAttachStatusWrite({ next: '2 张图片已添加', kind: 'progress', pending: null });
+  assert.equal(plan.text, '2 张图片已添加');
+  assert.equal(plan.pending, null);
+
+  // The newest failure wins, and a blank failure never becomes sticky.
+  plan = planAttachStatusWrite({ next: '第二张也断了', kind: 'failure', pending: failureText });
+  assert.equal(plan.text, '第二张也断了');
+  assert.equal(plan.pending, '第二张也断了');
+  plan = planAttachStatusWrite({ next: '   ', kind: 'failure', pending: failureText });
+  assert.equal(plan.text, '');
+  assert.equal(plan.pending, null, 'a blank failure must not become a sticky pending value');
+});
+
+test('a sibling chip finishing leaves the failure sentence on screen', () => {
+  // Behavioural guard on the real writer: replay main.ts's two writes in order.
+  const el = { textContent: '', dataset: {} };
+  const scheduled = [];
+  let pending = null;
+  const write = (text, kind) => {
+    const plan = planAttachStatusWrite({ next: text, kind, pending });
+    pending = plan.pending;
+    writeAttachStatus(el, plan.text, (run) => scheduled.push(run));
+    // `writeAttachStatus` blanks then re-writes an identical string so a live
+    // region re-announces it; the real code does that through a 30ms timer. Run
+    // the scheduled callback so this replay observes the settled text.
+    while (scheduled.length) scheduled.shift()();
+  };
+
+  write('截图.png 传到 12.4 MiB / 20 MiB 断了，可以继续。', 'failure');
+  assert.equal(el.textContent, '截图.png 传到 12.4 MiB / 20 MiB 断了，可以继续。');
+  assert.equal(el.dataset.empty, 'false');
+
+  // announceAttachProgress() after a sibling turns ready.
+  write(attachmentProgressText('done', 1), 'progress');
+  assert.equal(el.textContent, '截图.png 传到 12.4 MiB / 20 MiB 断了，可以继续。',
+    'the failure sentence must still be on screen after a sibling chip finished');
+  assert.equal(el.dataset.empty, 'false');
+
+  // Typing clears it.
+  write('', 'clear');
+  assert.equal(el.textContent, '');
+  assert.equal(el.dataset.empty, 'true');
 });
 
 console.log(`\n${passed} passed, ${failed} failed.`);

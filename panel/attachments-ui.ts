@@ -16,6 +16,10 @@ export const MAX_MESSAGE_ATTACHMENTS = 4;
 export const MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 export const ATTACHMENT_STAGE_MAX_PX = 320;
 export const ATTACHMENT_GRID_GAP_PX = 4;
+// `.msg-image-btn img` carries `border: 1px solid`, and `* { box-sizing:
+// border-box }` means every measured box includes it. Both reserves must work in
+// border-box space or the image is stretched.
+export const ATTACHMENT_IMG_BORDER_PX = 1;
 export const ATTACHMENT_WATCHDOG_MS = 30_000;
 
 const IMAGE_EXTENSIONS = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif']);
@@ -181,7 +185,64 @@ export function computeAttachmentBox(width: unknown, height: unknown, max = ATTA
 }
 
 export type AttachmentGridCell = { column: number; row: number };
-export type AttachmentGridPlan = { columns: number; rows: number; cells: AttachmentGridCell[] };
+export type AttachmentReserveBox = { width: number; height: number };
+
+// D3: the exact border-box to reserve for a single message image, BEFORE `src`
+// exists. The value written is the BORDER box (not the content box) because
+// `* { box-sizing: border-box }` and `.msg-image-btn img` carries a 1px border.
+//
+// Why the box has to be written here at all — the cause is a cancelled hint, not
+// a browser quirk. `width`/`height` ATTRIBUTES do reserve a box on their own:
+// 400x200 attributes with no src measure 400x200, and `alt=""` vs a long alt give
+// the SAME value. What kills that reservation is the stylesheet declaring
+// `width:auto;height:auto`, which overrides the attribute hint; only then does the
+// width fall back to the alt text (height keeps following the attribute ratio).
+// So the spec's original recipe — "write the attributes AND use
+// width:auto;height:auto" — cancels itself, and a pure-CSS fix is impossible:
+// keeping the attribute hint alive and clamping to 320 are mutually exclusive.
+// (Measured: 8 shapes x 5 sizes = 40 combinations, 0 CSS-only winners.)
+//
+// The real sequence is THREE stages, not two: insert (no src) -> assign src (the
+// box collapses to the 2px border) -> decode (clamped). Measured with
+// 1280x720: 190.688x108.125 -> 2x2 -> 320x180.875, CLS 0.25245. Pinning the box
+// makes all three equal to the decoded value.
+//
+// Measured in real Chrome against panel/main.css (200x100, 1280x720, 200x1000,
+// 320x320): the decoded border-box is `202x102`, `320x180.875`, `65.594x320`, so
+// the browser keeps sub-pixel precision and enforces `max-width`/`max-height` as
+// border-box constraints. Rounding to whole pixels leaves a shift, and adding the
+// border without re-deriving the other axis stretches the image. So: clamp in
+// border-box space, then derive the free axis from the clamped CONTENT size.
+export function attachmentReserveBox(
+  width: unknown,
+  height: unknown,
+  max = ATTACHMENT_STAGE_MAX_PX,
+  border = ATTACHMENT_IMG_BORDER_PX,
+): AttachmentReserveBox {
+  const w = Number(width);
+  const h = Number(height);
+  if (!Number.isFinite(w) || !Number.isFinite(h) || w <= 0 || h <= 0) {
+    return { width: 0, height: 0 };
+  }
+  const stage = Number.isFinite(max) && max > 0 ? max : ATTACHMENT_STAGE_MAX_PX;
+  const edge = Number.isFinite(border) && border >= 0 ? border : 0;
+  const chrome = edge * 2;
+  const scale = Math.min(1, stage / w, stage / h);
+  let boxWidth = Math.min(w * scale + chrome, stage);
+  let boxHeight = Math.min(h * scale + chrome, stage);
+  const widthClamped = boxWidth < w * scale + chrome;
+  const heightClamped = boxHeight < h * scale + chrome;
+  if (widthClamped && !heightClamped) {
+    // Height follows the clamped content width so the aspect ratio survives.
+    boxHeight = Math.min((boxWidth - chrome) * (h / w) + chrome, stage);
+  } else if (heightClamped && !widthClamped) {
+    boxWidth = Math.min((boxHeight - chrome) * (w / h) + chrome, stage);
+  }
+  return {
+    width: Math.max(chrome + 1, boxWidth),
+    height: Math.max(chrome + 1, boxHeight),
+  };
+}export type AttachmentGridPlan = { columns: number; rows: number; cells: AttachmentGridCell[] };
 
 // 1 -> single; 2 -> two columns; 3 -> 2 + 1 (the third cell stays left, never
 // stretched); 4 -> 2x2. Three columns are deliberately not offered (§4.3).
@@ -542,10 +603,14 @@ export function triageAttachmentFailure(input: {
 
   if (input.timeout === true) {
     // §6 "不出现永久上传中": 30s without a new byte becomes the offline copy.
-    return failure('offline', true, received > 0, OFFLINE_TEXT, 'alert');
+    // §9.4 (L610): a retryable single-file failure is a polite status, not an
+    // assertive alert — the user did not do something that blocks sending.
+    return failure('offline', true, received > 0, OFFLINE_TEXT, 'status');
   }
 
   switch (code) {
+    // Batch-breaking rejections stay assertive: the send cannot proceed until
+    // the user changes something (spec §9.4, L614 "批量阻塞失败").
     case 'AR_ATTACHMENT_TOO_LARGE':
       return failure('tooLarge', false, false, tooLargeText(name, input.bytes), 'alert');
     case 'AR_ATTACHMENT_NOT_IMAGE': {
@@ -561,11 +626,15 @@ export function triageAttachmentFailure(input: {
       return failure('roomFull', false, false, ROOM_FULL_TEXT, 'alert');
     case 'AR_ATTACHMENT_TOO_MANY_PENDING':
       return failure('tooManyPending', false, false, TOO_MANY_PENDING_TEXT, 'alert');
+    // Retryable single-file interruptions are polite (§9.4 L610): the file can
+    // be resumed or retried, nothing is blocked.
     case 'AR_ATTACHMENT_OFFSET':
     case 'AR_ATTACHMENT_CONFLICT':
-      return failure('interrupted', true, true, interruptedText(name, received, total), 'alert');
+      return failure('interrupted', true, true, interruptedText(name, received, total), 'status');
     case 'AR_ATTACHMENT_CHECKSUM':
-      return failure('checksum', true, false, checksumText(name), 'alert');
+      return failure('checksum', true, false, checksumText(name), 'status');
+    // These cannot be retried without picking the file again, so they are the
+    // user-facing "this one did not make it" line: assertive.
     case 'AR_ATTACHMENT_EXPIRED':
     case 'AR_ATTACHMENT_NOT_FOUND':
     case 'AR_ATTACHMENT_ALREADY_SENT':
@@ -585,7 +654,8 @@ export function triageAttachmentFailure(input: {
   if (status >= 400 && status < 500) {
     return failure('unknown', false, false, fallbackText(name), 'alert');
   }
-  return failure('offline', true, received > 0, OFFLINE_TEXT, 'alert');
+  // A network drop is retryable, so it is a polite status (§9.4 L610).
+  return failure('offline', true, received > 0, OFFLINE_TEXT, 'status');
 }
 
 export function watchdogExpired(lastProgressAt: unknown, now: unknown, limit = ATTACHMENT_WATCHDOG_MS): boolean {
@@ -851,7 +921,8 @@ export function buildAttachmentStrip(input: {
     const img = doc.createElement('img');
     const width = Number(ref.width);
     const height = Number(ref.height);
-    if (Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0) {
+    const known = Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0;
+    if (known) {
       img.setAttribute('width', String(Math.round(width)));
       img.setAttribute('height', String(Math.round(height)));
     }
@@ -859,8 +930,25 @@ export function buildAttachmentStrip(input: {
     img.setAttribute('decoding', 'async');
     img.setAttribute('alt', attachmentAltText(ref));
     img.dataset.attachmentId = ref.id;
-    if (multi && Number.isFinite(width) && Number.isFinite(height) && width > 0 && height > 0) {
+    if (multi && known) {
       img.dataset.fit = attachmentCellFit(width, height, cellWidth).objectFit;
+    }
+    // D3 (CLS = 0): the box must be final before `src` arrives. The attributes
+    // alone CAN reserve a box, but the stylesheet's `width:auto;height:auto`
+    // overrides that hint, and only then does the width fall back to the alt text
+    // — the cause is the cancelled hint, not a browser behaviour. See
+    // `attachmentReserveBox` for the measurement and the three-stage sequence.
+    // Multi-image cells are deliberately NOT pinned: their width comes from the
+    // grid (`width:100%`) and their height from the attributes' ratio, so they
+    // are already stable — a pinned height there would fight the ratio on every
+    // window resize and distort the image (measured: a 298px cell with a 202px
+    // pinned image renders the image smaller than its cell and out of ratio).
+    if (known && !multi) {
+      const reserve = attachmentReserveBox(width, height);
+      if (reserve.width > 0 && reserve.height > 0) {
+        img.style.width = `${reserve.width}px`;
+        img.style.height = `${reserve.height}px`;
+      }
     }
     const url = input.resolveUrl(ref.id);
     // Only blob: URLs are ever set; the panel never renders http(s): or data:.
@@ -911,6 +999,37 @@ export function attachmentFullNotice(added?: unknown): AttachNotice {
     text: partial ? overLimitText(Math.trunc(taken)) : MESSAGE_FULL_TEXT,
     allowsPicker: false,
   };
+}
+
+// L1 (@product decision, UI gate rev3 §3.2): a polite failure message must
+// survive until the user does something about it. The concrete bug this
+// prevents: image A fails politely, then image B finishes and
+// `announceAttachProgress()` writes 「1 张图片已添加」 over A's failure — the
+// exact mirror of S2 (S2: the error never disappears; this: the error is eaten).
+//
+// `failure` establishes the pending text; `progress`/`notice` may NOT replace it;
+// `clear` means a user change (typing, adding, removing, retrying, new intake)
+// and consents to losing it.
+export type AttachStatusWriteKind = 'failure' | 'progress' | 'clear';
+
+export function planAttachStatusWrite(input: {
+  next: unknown;
+  kind: AttachStatusWriteKind;
+  pending: string | null;
+}): { text: string; pending: string | null } {
+  const next = String(input.next ?? '').trim();
+  const pending = typeof input.pending === 'string' && input.pending.trim() ? input.pending.trim() : null;
+  if (input.kind === 'failure') {
+    return { text: next, pending: next || null };
+  }
+  if (input.kind === 'clear') {
+    return { text: next, pending: null };
+  }
+  // progress / notice: an unhandled failure outranks an idle or done message.
+  if (pending !== null) {
+    return { text: pending, pending };
+  }
+  return { text: next, pending: null };
 }
 
 // Writing `#attach-status`. A live region ignores a repeated identical string,

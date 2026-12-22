@@ -467,6 +467,65 @@ await test('uploadOne works without onProgress', async () => {
 // makeBlobCache · invariant 1: a hit never creates twice
 // ---------------------------------------------------------------------------
 
+// ---------------------------------------------------------------------------
+// G4 · resume: continue from the bytes the service already holds
+// ---------------------------------------------------------------------------
+
+await test('uploadOne with a resume point skips create() and starts at that offset', async () => {
+  const bytes = bytesOf(100);
+  const fake = fakeTransport({ total: 100, chunkBytes: 32 });
+  const { deps: uploadDeps } = deps(fake.transport, { chunkBytes: 32 });
+  const result = await uploadOne('r_1', { name: 'big.png', bytes }, {
+    ...uploadDeps,
+    resume: { id: 'f_existing', offset: 64 },
+  });
+
+  // create() would reserve a second pending record for the same bytes.
+  assert.equal(fake.log.create.length, 0, 'a resume must not call create()');
+  assert.deepEqual(fake.log.chunk.map((call) => call.offset), [64, 96]);
+  assert.equal(result.id, 'f_existing', 'the resumed upload keeps the service id');
+  assert.deepEqual(
+    fake.log.chunk.map((call) => decodeBase64(call.data).length),
+    [32, 4],
+  );
+  // The resumed payloads are still the right slices.
+  for (const call of fake.log.chunk) {
+    const payload = decodeBase64(call.data);
+    assert.deepEqual([...payload], [...bytes.subarray(call.offset, call.offset + payload.length)]);
+  }
+});
+
+await test('uploadOne reports the resume offset as progress before any chunk', async () => {
+  const bytes = bytesOf(100);
+  const fake = fakeTransport({ total: 100, chunkBytes: 32 });
+  const seen = [];
+  const { deps: uploadDeps } = deps(fake.transport, {
+    chunkBytes: 32,
+    onProgress: (_id, sent, total) => seen.push([sent, total]),
+  });
+  await uploadOne('r_1', { name: 'a.png', bytes }, {
+    ...uploadDeps,
+    resume: { id: 'f_1', offset: 64 },
+  });
+  assert.deepEqual(seen, [[64, 100], [96, 100], [100, 100]]);
+});
+
+await test('uploadOne ignores a resume point that carries no offset', async () => {
+  const bytes = bytesOf(64);
+  const fake = fakeTransport({ total: 64, chunkBytes: 32 });
+  const { deps: uploadDeps } = deps(fake.transport, { chunkBytes: 32 });
+  await uploadOne('r_1', { name: 'a.png', bytes }, {
+    ...uploadDeps,
+    resume: { id: 'f_1', offset: 0 },
+  });
+  // offset 0 is not a resume: create() must still run, or the service has no
+  // record to append to.
+  assert.equal(fake.log.create.length, 1);
+  assert.deepEqual(fake.log.chunk.map((call) => call.offset), [0, 32]);
+});
+
+// ---------------------------------------------------------------------------
+
 await test('makeBlobCache reuses the URL for a repeated key', () => {
   const urls = fakeBlobUrls();
   const cache = makeBlobCache(urls.api, 4);

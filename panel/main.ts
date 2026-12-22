@@ -94,6 +94,7 @@ import {
   lightboxShowsNav,
   nextClientPostId,
   planAttachmentIntake,
+  planAttachStatusWrite,
   progressAnimation,
   renderAttachRow,
   shouldHandlePaste,
@@ -103,6 +104,7 @@ import {
   writeAttachStatus,
   type AttachChipModel,
   type AttachmentFailure,
+  type AttachStatusWriteKind,
   type ClipboardItemLike,
   type ClientPostIdState,
   type IntakeFile,
@@ -2510,10 +2512,24 @@ async function service<T>(
       questionId?: string;
       errors?: unknown;
       approval?: unknown;
+      details?: unknown;
     };
     error.status = answer.status;
     if (parsed && typeof parsed === 'object' && 'code' in parsed) {
       error.code = String((parsed as { code: unknown }).code);
+    }
+    // The service flattens HttpError.details into the body top level
+    // (`{ error, code, expected }`), so `AR_ATTACHMENT_OFFSET` carries
+    // `expected` as a sibling of `code`, not under a `details` key. The
+    // attachment retry path needs that offset to resume instead of re-sending
+    // the whole file, so collect the fields it uses onto the thrown error.
+    if (parsed && typeof parsed === 'object') {
+      const body = parsed as Record<string, unknown>;
+      const extra: Record<string, unknown> = {};
+      if ('expected' in body) extra.expected = body.expected;
+      if ('limitBytes' in body) extra.limitBytes = body.limitBytes;
+      if ('received' in body) extra.received = body.received;
+      if (Object.keys(extra).length > 0) error.details = extra;
     }
     if (parsed && typeof parsed === 'object' && 'questionId' in parsed && typeof (parsed as { questionId?: unknown }).questionId === 'string') {
       error.questionId = String((parsed as { questionId: unknown }).questionId);
@@ -3512,6 +3528,13 @@ type PendingAttachment = {
   lastProgressAt: number;
   sent: number;
   total: number;
+  // The service-side id and byte offset once a resumable interruption is known,
+  // so "继续" can continue from exactly what the service holds. Cleared on a
+  // fresh upload and after a successful one.
+  resumeFrom: { id: string; offset: number } | null;
+  // The service-side id learned from the first progress tick, so a failure
+  // before success still knows which pending record to resume.
+  uploadedId: string | null;
 };
 
 class AttachmentAborted extends Error {}
@@ -3520,6 +3543,8 @@ const pendingAttachments: PendingAttachment[] = [];
 let attachSeq = 0;
 let attachWatchdog: number | null = null;
 let attachStatusTimer: number | null = null;
+// L1: the polite failure message that outranks later progress/notice writes.
+let attachStatusPending: string | null = null;
 let lastPostId: ClientPostIdState | null = null;
 const reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
 
@@ -3558,10 +3583,10 @@ attachStatusEl.setAttribute('role', 'status');
 attachStatusEl.setAttribute('aria-live', 'polite');
 attachStatusEl.setAttribute('aria-atomic', 'true');
 attachStatusEl.dataset.empty = 'true';
-// The gate asks for 12px so this line reads like the B-layer error line. The
-// appended stylesheet sizes it at 0.6875rem, and styles.css is not in this
-// batch's whitelist, so the node overrides it here rather than editing CSS.
-attachStatusEl.style.fontSize = '0.75rem';
+// Size comes from styles.css (`#attach-status { font-size: 0.6875rem }`). The
+// polite line is deliberately smaller than the assertive B-layer line (12px):
+// §9.4 wants a hierarchy between "still going / did not make it" and "you must
+// change something to send". An inline override here made that CSS rule dead.
 const attachErrorRefs = createAttachError(document);
 inputEl.before(attachRowEl, attachStatusEl, attachErrorRefs.box);
 
@@ -3582,12 +3607,17 @@ attachErrorRefs.dismiss.addEventListener('click', () => {
 // `role="status"` is a live region: writing the same string twice is not
 // announced again, so an identical message is cleared first (§6 row 8 wants a
 // re-announcement when the full button is pressed again).
-function setAttachStatus(text: string): void {
+//
+// `kind` decides precedence (L1): a polite failure stays on screen until the user
+// changes something; a later progress/notice write must not talk over it.
+function setAttachStatus(text: string, kind: AttachStatusWriteKind = 'progress'): void {
   if (attachStatusTimer !== null) {
     window.clearTimeout(attachStatusTimer);
     attachStatusTimer = null;
   }
-  writeAttachStatus(attachStatusEl, text, (run) => {
+  const plan = planAttachStatusWrite({ next: text, kind, pending: attachStatusPending });
+  attachStatusPending = plan.pending;
+  writeAttachStatus(attachStatusEl, plan.text, (run) => {
     attachStatusTimer = window.setTimeout(() => {
       attachStatusTimer = null;
       run();
@@ -3601,10 +3631,14 @@ function isAttachFull(): boolean {
 
 // §6 row 8 goes to the polite status region, never to the assertive error line.
 // `added` is only passed when a batch was partially taken (over-limit copy).
-function showAttachNotice(added?: number): void {
+// `kind` is 'clear' when the notice answers an explicit user action (clicking the
+// full button, dropping/pasting onto a full composer): that counts as a user
+// change, so it may replace a pending failure line. A notice driven by progress
+// must not (L1).
+function showAttachNotice(added?: number, kind: AttachStatusWriteKind = 'progress'): void {
   const notice = attachmentFullNotice(added);
   if (notice.region === 'status') {
-    setAttachStatus(notice.text);
+    setAttachStatus(notice.text, kind);
     return;
   }
   showAttachError(attachErrorRefs, notice.text);
@@ -3661,6 +3695,8 @@ function createPendingAttachment(file: File): PendingAttachment {
     lastProgressAt: Date.now(),
     sent: 0,
     total: file.size,
+    resumeFrom: null,
+    uploadedId: null,
   };
 }
 
@@ -3669,10 +3705,13 @@ async function startUpload(pending: PendingAttachment): Promise<void> {
   if (!roomId) return;
   pending.token += 1;
   const token = pending.token;
+  // A resume keeps the offset the service already holds; a fresh upload starts
+  // from zero. `resumeFrom` is cleared as soon as the resumed upload succeeds.
+  const resume = pending.resumeFrom && pending.resumeFrom.offset > 0 ? pending.resumeFrom : null;
   pending.state = 'uploading';
   pending.failure = null;
   pending.retryMode = null;
-  pending.sent = 0;
+  pending.sent = resume ? resume.offset : 0;
   pending.lastProgressAt = Date.now();
   renderAttachChips();
   armAttachWatchdog();
@@ -3682,11 +3721,15 @@ async function startUpload(pending: PendingAttachment): Promise<void> {
     const uploaded = await uploadOne(roomId, { name: pending.name, bytes }, {
       transport: attachmentTransport,
       digest: sha256Hex,
-      onProgress: (_fileId, sent, total) => {
+      resume,
+      onProgress: (fileId, sent, total) => {
         // Throwing here is the only cancellation the data layer offers: the
         // chunk loop calls onProgress after each acknowledged chunk, so an
         // aborted upload stops before the next request.
         if (pending.token !== token) throw new AttachmentAborted();
+        // The id is needed to resume after a later failure: `pending.uploaded`
+        // only exists on success, so remember it from the first progress tick.
+        if (typeof fileId === 'string' && fileId) pending.uploadedId = fileId;
         pending.sent = sent;
         pending.total = total;
         pending.lastProgressAt = Date.now();
@@ -3695,20 +3738,68 @@ async function startUpload(pending: PendingAttachment): Promise<void> {
     if (pending.token !== token) return;
     pending.uploaded = uploaded;
     pending.state = 'ready';
+    pending.resumeFrom = null;
     pending.lastProgressAt = Date.now();
     renderAttachChips();
+    // S2: the file made it, so a red B-layer line about the earlier failure is
+    // now false. Clear it or the same screen says "已丢弃。请重试。" next to two
+    // ready chips.
+    hideAttachError(attachErrorRefs);
     announceAttachProgress();
   } catch (error) {
     if (error instanceof AttachmentAborted || pending.token !== token) return;
-    failPendingAttachment(pending, triageAttachmentFailure({
-      code: (error as { code?: unknown } | null)?.code,
+    const code = (error as { code?: unknown } | null)?.code;
+    // The service flattens its error details into the body top level, so
+    // `expected` (= file.received) arrives as a sibling of `code`. The service
+    // only accepts a chunk whose offset is exactly that value.
+    const details = (error as { details?: unknown } | null)?.details as { expected?: unknown } | undefined;
+    const expectedRaw = details && typeof details === 'object' ? Number(details.expected) : NaN;
+    const totalBytes = pending.total || pending.file.size;
+    const haveId = pending.uploadedId ?? (resume ? resume.id : null);
+    // An offset equal to the file size means every byte is already there and
+    // only the completion step failed; resuming there would be a no-op, so that
+    // stays a plain retry. The record we were resuming may also be gone (expired
+    // or deleted between sessions), in which case the next attempt must create a
+    // new one instead of pointing at the same dead id forever.
+    const recordGone = resume !== null && (
+      code === 'AR_ATTACHMENT_NOT_FOUND'
+      || code === 'AR_ATTACHMENT_EXPIRED'
+      || code === 'AR_ATTACHMENT_INVALID_ID'
+      || code === 'AR_ATTACHMENT_INCOMPLETE'
+    );
+    if (recordGone) {
+      pending.resumeFrom = null;
+      pending.uploadedId = null;
+    } else if (Number.isSafeInteger(expectedRaw) && expectedRaw > 0 && expectedRaw < totalBytes && haveId) {
+      pending.resumeFrom = { id: haveId, offset: expectedRaw };
+    }
+    const failure = triageAttachmentFailure({
+      code,
       status: (error as { status?: unknown } | null)?.status,
       name: pending.name,
       bytes: pending.file.size,
-      received: pending.sent,
-      total: pending.total || pending.file.size,
+      received: Number.isSafeInteger(expectedRaw) && expectedRaw > 0 ? expectedRaw : pending.sent,
+      total: totalBytes,
       mime: pending.file.type,
-    }));
+    });
+    if (!recordGone && pending.resumeFrom === null) {
+      // A network drop has no `expected` in the body, but `pending.sent` is the
+      // last acknowledged chunk boundary, and the service treats a chunk that is
+      // already inside its received range as an exact replay (it compares the
+      // bytes and answers 409 only on a mismatch). So that boundary is a safe
+      // resume point; without it every blip would restart the whole file.
+      const fallback = pending.sent;
+      if (failure.resume && Number.isSafeInteger(fallback) && fallback > 0 && fallback < totalBytes && haveId) {
+        pending.resumeFrom = { id: haveId, offset: fallback };
+      }
+    }
+    if (recordGone) {
+      // The bytes are still local and the user is looking at the same chip, so a
+      // fresh upload is the useful offer; the copy keeps its "重新选择" wording.
+      failure.retryable = true;
+      failure.resume = false;
+    }
+    failPendingAttachment(pending, failure);
   }
 }
 
@@ -3724,14 +3815,35 @@ function announceAttachProgress(): void {
 function failPendingAttachment(pending: PendingAttachment, failure: AttachmentFailure): void {
   pending.state = 'failed';
   pending.failure = failure;
-  // uploadOne always restarts at offset 0 and the service accepts an exact
-  // replay of bytes it already has, so every retry is a plain "重试"; the
-  // "继续" affordance needs a resume offset the data layer does not expose.
-  pending.retryMode = failure.retryable ? 'retry' : null;
+  // `uploadOne` restarts at offset 0 unless a resume point is known, and the
+  // service accepts an exact replay of the bytes it already holds. So "继续" is
+  // offered only when the failure itself says resume AND a usable resume point
+  // was recorded; otherwise it is a plain "重试".
+  const resumable = failure.resume
+    && pending.resumeFrom !== null
+    && pending.resumeFrom.offset > 0;
+  pending.retryMode = resumable
+    ? 'resume'
+    : (failure.retryable ? 'retry' : null);
   pending.lastProgressAt = 0;
   renderAttachChips();
-  if (failure.announce === 'alert') showAttachError(attachErrorRefs, failure.message);
-  else setAttachStatus(failure.message);
+  if (failure.announce === 'alert') {
+    // A batch-breaking rejection: assertive line, and the polite progress line
+    // must not keep saying "正在上传…" once this upload is over. Other files may
+    // already be ready, so fall back to their summary.
+    showAttachError(attachErrorRefs, failure.message);
+    const ready = pendingAttachments.filter((entry) => entry.state === 'ready').length;
+    // A progress write, not a clear: if a DIFFERENT chip has an unhandled polite
+    // failure, the alert from this chip must not silently erase it (L1). With no
+    // such pending message this still drops "正在上传…" to the ready summary.
+    setAttachStatus(ready > 0 ? attachmentProgressText('done', ready) : '', 'progress');
+  } else {
+    // A retryable single-file failure is polite (§9.4 L610): it goes to the
+    // status region with the §6 sentence, and the alert line stays clear. This
+    // is the `failure` kind, so it outranks a sibling chip finishing later (L1).
+    hideAttachError(attachErrorRefs);
+    setAttachStatus(failure.message, 'failure');
+  }
 }
 
 function removePendingAttachment(key: string): void {
@@ -3741,7 +3853,7 @@ function removePendingAttachment(key: string): void {
   removed.token += 1;
   URL.revokeObjectURL(removed.previewUrl);
   renderAttachChips();
-  if (!isAttachFull()) setAttachStatus('');
+  if (!isAttachFull()) setAttachStatus('', 'clear');
   const chips = attachRowEl.querySelectorAll<HTMLElement>('.attach-chip');
   const next = chips[Math.min(index, chips.length - 1)];
   const target = next?.querySelector<HTMLElement>('.attach-remove') ?? attachBtn;
@@ -3751,6 +3863,9 @@ function removePendingAttachment(key: string): void {
 function retryPendingAttachment(key: string): void {
   const pending = pendingAttachments.find((entry) => entry.key === key);
   if (!pending || pending.state === 'uploading') return;
+  // L1: pressing retry/continue is a user change, so the previous failure line
+  // must not outlive the action taken on it.
+  setAttachStatus('', 'clear');
   void startUpload(pending);
 }
 
@@ -3765,7 +3880,7 @@ function clearPendingAttachments(): void {
   }
   pendingAttachments.length = 0;
   renderAttachChips();
-  setAttachStatus('');
+  setAttachStatus('', 'clear');
   hideAttachError(attachErrorRefs);
   disarmAttachWatchdog();
 }
@@ -3823,13 +3938,20 @@ function openAttachPicker(): void {
 async function addAttachmentFiles(files: File[], roomId: string): Promise<void> {
   if (!roomId || !files.length) return;
   if (isAttachFull()) {
-    // §6 row 8: a reminder, not an error; role="status" keeps it polite.
-    showAttachNotice();
+    // §6 row 8: a reminder, not an error; role="status" keeps it polite. The
+    // user just picked files, so this may replace an earlier failure line (L1).
+    showAttachNotice(undefined, 'clear');
     return;
   }
   const plan = planAttachmentIntake(files as unknown as IntakeFile[], pendingAttachments.length);
   const rejection = plan.reject[0];
   if (rejection) showAttachError(attachErrorRefs, intakeRejectionText(rejection));
+  // §6 L398 "或用户改动后消失": picking new files is a user change, so a stale
+  // red line from the previous attempt must not sit above the new chips. A
+  // rejection from THIS batch re-shows its own line just below.
+  // L1: a new intake also consents to losing an earlier polite failure line.
+  if (!rejection) hideAttachError(attachErrorRefs);
+  setAttachStatus('', 'clear');
 
   const added: PendingAttachment[] = [];
   for (const file of plan.accept as unknown as File[]) {
@@ -7758,7 +7880,9 @@ async function send(): Promise<void> {
   // A failed chip blocks the send: the message would silently lose an image.
   const failed = pendingAttachments.find((pending) => pending.state !== 'ready');
   if (failed) {
-    setAttachStatus(failed.failure ? failed.failure.message : UPLOAD_BUSY_TEXT);
+    // Pressing send is an explicit user action, so re-announcing the failure is
+    // wanted: 'failure' keeps it pending (and a repeated string is re-announced).
+    setAttachStatus(failed.failure ? failed.failure.message : UPLOAD_BUSY_TEXT, failed.failure ? 'failure' : 'progress');
     return;
   }
   sending = true;
@@ -10394,7 +10518,16 @@ forYouEl.addEventListener('change', () => {
 });
 
 sendBtn.addEventListener('click', () => { void send(); });
-inputEl.addEventListener('input', autosize);
+inputEl.addEventListener('input', () => {
+  autosize();
+  // S2/§6 L398: a B-layer error also clears on "或用户改动后消失" — typing is a
+  // user change, so a stale red line must not survive it. The chip keeps its own
+  // short red line and retry button, so nothing about the failure is lost.
+  hideAttachError(attachErrorRefs);
+  // L1: typing also consents to losing the polite failure line; otherwise a
+  // retryable failure would sit there for the rest of the session.
+  setAttachStatus('', 'clear');
+});
 localMentionUi = setupMentionAutocomplete({
   key: 'local',
   textarea: inputEl,
@@ -10415,7 +10548,9 @@ inputEl.addEventListener('keydown', (event) => {
 // instead of relying on the native activation.
 attachBtn.addEventListener('click', () => {
   if (isAttachFull()) {
-    showAttachNotice();
+    // An explicit press re-announces the ceiling, and consents to dropping an
+    // earlier failure line (L1).
+    showAttachNotice(undefined, 'clear');
     return;
   }
   openAttachPicker();
@@ -10447,7 +10582,7 @@ document.addEventListener('drop', (event) => {
   updateComposerDrag(event, false);
   if (!inside) return;
   if (decision.overflow) {
-    showAttachNotice();
+    showAttachNotice(undefined, 'clear');
     return;
   }
   if (!decision.upload) return;
@@ -10477,7 +10612,7 @@ inputEl.addEventListener('paste', (event) => {
   if (!files.length) return;
   event.preventDefault();
   if (isAttachFull()) {
-    showAttachNotice();
+    showAttachNotice(undefined, 'clear');
     return;
   }
   void addAttachmentFiles(files, selectedId);

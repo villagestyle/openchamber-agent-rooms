@@ -37,6 +37,12 @@ export type UploadDeps = {
 
 export type UploadedRef = { id: string; name: string; bytes: number };
 
+// A resume point: the service already holds `offset` bytes of this attachment id.
+// `uploadOne` skips `create()` and continues from that offset. The service
+// requires `offset === file.received` exactly (AR_ATTACHMENT_OFFSET otherwise),
+// so callers must pass the offset the service reported, never a local guess.
+export type UploadResume = { id: string; offset: number };
+
 function positiveInt(value: unknown, fallback: number): number {
   return typeof value === 'number' && Number.isFinite(value) && value > 0
     ? Math.trunc(value)
@@ -99,7 +105,7 @@ export function encodeChunk(bytes: Uint8Array, offset: number, size: number): st
 export async function uploadOne(
   roomId: string,
   file: { name: string; bytes: Uint8Array },
-  deps: UploadDeps,
+  deps: UploadDeps & { resume?: UploadResume | null },
 ): Promise<UploadedRef> {
   const bytes = file ? file.bytes : null;
   const total = bytes ? bytes.length : 0;
@@ -110,20 +116,38 @@ export async function uploadOne(
   const chunkBytes = positiveInt(deps.chunkBytes, DEFAULT_CHUNK_BYTES);
   const retries = retryBudget(deps.retries);
 
-  // The checksum covers the local bytes and must exist before the service
-  // reserves the pending file: create() never accepts a replacement later.
-  const rawDigest = await deps.digest(bytes);
-  const sha256 = String(rawDigest === null || rawDigest === undefined ? '' : rawDigest)
-    .trim()
-    .toLowerCase();
-  if (!SHA256_HEX_RE.test(sha256)) throw new Error('The computed SHA-256 digest is not 64 hex characters.');
+  // Resume: the pending record already exists on the service, so create() must
+  // not run again (it would reserve a second record for the same bytes). The
+  // offset has to be exactly what the service holds; anything else is a 409.
+  const resume = deps.resume;
+  const resumeOffset = resume && Number.isSafeInteger(resume.offset) && resume.offset > 0
+    ? Math.min(resume.offset, total)
+    : 0;
+  const resumeId = resume && typeof resume.id === 'string' && resume.id ? resume.id : null;
+  const resuming = Boolean(resumeId) && resumeOffset > 0;
 
-  const created = await deps.transport.create(roomId, { name: file.name, bytes: total, sha256 });
-  const id = String(created && created.attachment ? created.attachment.id : '');
-  if (!id) throw new Error('The rooms service did not return an attachment id.');
+  let shown: { id: string; name: string; bytes: number };
+  if (resuming) {
+    shown = { id: resumeId as string, name: file.name, bytes: total };
+  } else {
+    // The checksum covers the local bytes and must exist before the service
+    // reserves the pending file: create() never accepts a replacement later.
+    const rawDigest = await deps.digest(bytes);
+    const sha256 = String(rawDigest === null || rawDigest === undefined ? '' : rawDigest)
+      .trim()
+      .toLowerCase();
+    if (!SHA256_HEX_RE.test(sha256)) throw new Error('The computed SHA-256 digest is not 64 hex characters.');
 
-  let offset = 0;
+    const created = await deps.transport.create(roomId, { name: file.name, bytes: total, sha256 });
+    const id = String(created && created.attachment ? created.attachment.id : '');
+    if (!id) throw new Error('The rooms service did not return an attachment id.');
+    shown = { id, name: file.name, bytes: total };
+  }
+
+  const id = shown.id;
+  let offset = resuming ? resumeOffset : 0;
   let complete = false;
+  if (deps.onProgress && offset > 0) deps.onProgress(id, offset, total);
   while (offset < total && !complete) {
     // The last chunk is whatever is left, so it may be shorter than chunkBytes.
     const size = Math.min(chunkBytes, total - offset);
@@ -146,12 +170,12 @@ export async function uploadOne(
     if (deps.onProgress) deps.onProgress(id, offset, total);
   }
 
-  const shown = created.attachment;
+  const returned = shown;
   return {
     id,
-    name: typeof shown.name === 'string' && shown.name ? shown.name : file.name,
-    bytes: typeof shown.bytes === 'number' && Number.isFinite(shown.bytes) && shown.bytes >= 0
-      ? shown.bytes
+    name: typeof returned.name === 'string' && returned.name ? returned.name : file.name,
+    bytes: typeof returned.bytes === 'number' && Number.isFinite(returned.bytes) && returned.bytes >= 0
+      ? returned.bytes
       : total,
   };
 }
