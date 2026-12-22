@@ -1698,13 +1698,29 @@ function formatTranscript(messages) {
         ? 'the user'
         : `@${message.author.handle}`;
     const time = new Date(message.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-    return `[${time}] ${who}: ${message.text}`;
+    const lines = [`[${time}] ${who}: ${message.text}`];
+    if (Array.isArray(message.attachments) && typeof message.roomId === 'string' && message.roomId) {
+      for (const a of message.attachments) {
+        if (!a || typeof a !== 'object') continue;
+        if (typeof a.id !== 'string' || !a.id) continue;
+        if (typeof a.ext !== 'string' || !a.ext) continue;
+        if (typeof a.mime !== 'string' || !a.mime) continue;
+        if (typeof a.width !== 'number' || !Number.isFinite(a.width)) continue;
+        if (typeof a.height !== 'number' || !Number.isFinite(a.height)) continue;
+        if (typeof a.bytes !== 'number' || !Number.isFinite(a.bytes)) continue;
+        const absPath = path.join(DATA_DIR, 'attachments', message.roomId, `${a.id}.${a.ext}`);
+        lines.push(`    [图片] ${absPath} (${a.mime}, ${String(a.width)}×${String(a.height)}, ${String(a.bytes)} B)`);
+      }
+    }
+    return lines.join('\n');
   }).join('\n');
 }
 
 function clipTranscript(text) {
   if (text.length <= MAX_TRANSCRIPT) return text;
-  return `${text.slice(0, MAX_TRANSCRIPT)}\n… transcript clipped at ${MAX_TRANSCRIPT} characters; read again with since set to the last shown message id.`;
+  const cut = text.lastIndexOf('\n', MAX_TRANSCRIPT);
+  const head = text.slice(0, cut > 0 ? cut : MAX_TRANSCRIPT);
+  return `${head}\n… transcript clipped at ${MAX_TRANSCRIPT} characters; read again with since set to the last shown message id.`;
 }
 
 // ---------------------------------------------------------------------------
@@ -2893,7 +2909,13 @@ const tools = [
       const note = skipped > 0 && next
         ? `\n(${skipped} newer message${skipped === 1 ? '' : 's'} not shown; read them with since:"${next.id}".)`
         : '';
-      const text = `${roomLine(result.room, result.member)}\n${clipTranscript(formatTranscript(result.shown))}${note}\n\nReply with room_post { "room": ${JSON.stringify(result.room.id)}, "text": "..." }. When you need the user's decision, mention @user so the panel highlights it for them. Long documents belong in room_doc_write; list them with room_docs.`;
+      // The path alone is not enough: the agent must open it with its file-read
+      // tool, otherwise an attachment is just an opaque string. Only worth one
+      // line when this read actually returned attachments.
+      const imageHint = result.shown.some((message) => Array.isArray(message.attachments) && message.attachments.length)
+        ? '\n含图片：用文件读取工具打开上面的 [图片] 路径后再作答。'
+        : '';
+      const text = `${roomLine(result.room, result.member)}\n${clipTranscript(formatTranscript(result.shown))}${note}${imageHint}\n\nReply with room_post { "room": ${JSON.stringify(result.room.id)}, "text": "..." }. When you need the user's decision, mention @user so the panel highlights it for them. Long documents belong in room_doc_write; list them with room_docs.`;
       return ok(await appendQuota(text, result.room));
     },
   },

@@ -5169,3 +5169,423 @@ textarea::placeholder,
   .room-drawer,
   .room-drawer-mask { transition: none !important; }
 }
+
+/* Image attachments v1 (G module) ------------------------------------------ */
+/* Appended block only: no rule above is modified. Kept in one section so the  */
+/* panel can be audited against the @ui gate sections in order.               */
+
+/* 1. Composer attach button (.send-row order: [hint][attach][send]) */
+.attach-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 44px;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  border: 1px solid color-mix(in oklab, var(--oc-muted, rgba(127, 127, 127, 0.95)) 80%, transparent);
+  border-radius: var(--oc-radius, 6px);
+  background: var(--oc-elevated, transparent);
+  color: var(--oc-fg, #1f2328);
+  cursor: pointer;
+}
+
+/* Hover uses --oc-subtle, not --oc-hover: dark-theme muted text stays above
+   4.5:1 on --oc-subtle and drops below it on --oc-hover. */
+.attach-btn:hover {
+  background: var(--oc-subtle, color-mix(in oklab, var(--oc-fg, #1f2328) 8%, transparent));
+}
+
+/* aria-disabled, never the native attribute: the button stays focusable so the
+   four-image reason can be announced. */
+.attach-btn[data-full="true"] {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.attach-btn[data-full="true"]:hover {
+  background: var(--oc-elevated, transparent);
+}
+
+.attach-btn svg {
+  display: block;
+  width: 20px;
+  height: 20px;
+  pointer-events: none;
+}
+
+/* 2. Composer attach row. Zero height is driven by data-count, never by
+   :empty: one whitespace text node would silently defeat :empty (T1 / K3). */
+.composer-attach-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  height: auto;
+  padding: 8px 8px 0 0;
+}
+
+.composer-attach-row[data-count="0"] {
+  display: none;
+}
+
+/* No overflow:hidden here: the 44x44 remove button is deliberately hung at
+   top:-8px/right:-8px and the row's 8px padding gives it room to show. */
+.attach-chip {
+  position: relative;
+  display: flex;
+  flex: 0 0 116px;
+  flex-direction: column;
+  width: 116px;
+  height: 80px;
+}
+
+.attach-chip-img {
+  flex: 0 0 64px;
+  width: 116px;
+  height: 64px;
+  overflow: hidden;
+  border: 1px solid color-mix(in oklab, var(--oc-muted, rgba(127, 127, 127, 0.95)) 80%, transparent);
+  border-radius: 8px;
+  background: var(--oc-elevated, transparent);
+}
+
+.attach-thumb {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.attach-chip[data-state="uploading"] .attach-chip-img {
+  opacity: 0.6;
+}
+
+.attach-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding-top: 2px;
+  overflow: hidden;
+  color: var(--oc-muted, rgba(127, 127, 127, 0.95));
+  font-size: 10.5px;
+  line-height: 1.35;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* A failed chip keeps its 116x80 box: the retry target sits on the thumbnail's
+   bottom-right corner so the red error line under it stays readable. */
+.attach-chip[data-state="failed"] .attach-name {
+  color: var(--oc-error-text, var(--oc-error, #d64545));
+}
+
+/* Indeterminate 2px bar: no percentage, no aria-valuenow. */
+.attach-progress {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  left: 0;
+  height: 2px;
+  overflow: hidden;
+  border-radius: 1px;
+  background: color-mix(in oklab, var(--oc-muted, rgba(127, 127, 127, 0.95)) 45%, transparent);
+}
+
+.attach-progress-bar {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 40%;
+  border-radius: 1px;
+  background: var(--oc-primary, #b54f14);
+}
+
+.attach-progress[data-motion="translate"] .attach-progress-bar {
+  animation: attach-progress-slide 1.4s ease-in-out infinite;
+}
+
+/* Reduced motion keeps a visible in-progress signal without moving it. */
+.attach-progress[data-motion="pulse"] .attach-progress-bar {
+  animation: attach-progress-pulse 1.4s ease-in-out infinite;
+}
+
+.attach-progress[data-motion="static"] .attach-progress-bar {
+  animation: none;
+  opacity: 1;
+}
+
+@keyframes attach-progress-slide {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(250%); }
+}
+
+@keyframes attach-progress-pulse {
+  0%, 100% { opacity: 0.4; }
+  50% { opacity: 1; }
+}
+
+/* Always visible remove/retry targets: solid --oc-bg so image content never
+   bleeds through the glyph. */
+.attach-remove,
+.attach-retry {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  border: 1px solid color-mix(in oklab, var(--oc-muted, rgba(127, 127, 127, 0.95)) 80%, transparent);
+  border-radius: 999px;
+  background: var(--oc-bg, #fff);
+  color: var(--oc-fg, #1f2328);
+  cursor: pointer;
+}
+
+.attach-remove {
+  position: absolute;
+  top: -8px;
+  right: -8px;
+  width: 44px;
+  height: 44px;
+  font-size: 14px;
+  line-height: 1;
+}
+
+/* The retry target sits on the thumbnail's lower-left corner: it clears the
+   remove button (top/right:-8px) horizontally and leaves the red name row below
+   it readable. */
+.attach-retry {
+  position: absolute;
+  bottom: 16px;
+  left: 0;
+  width: 44px;
+  height: 44px;
+  font-size: 10.5px;
+  font-weight: 600;
+}
+
+.attach-remove:hover,
+.attach-retry:hover {
+  background: var(--oc-subtle, color-mix(in oklab, var(--oc-fg, #1f2328) 8%, transparent));
+}
+
+/* New components override the global --oc-focus ring with opaque --oc-primary:
+   the inherited rgba value measures 1.42/1.55 against --oc-bg. */
+.attach-btn:focus-visible,
+.attach-remove:focus-visible,
+.attach-retry:focus-visible,
+.msg-image-btn:focus-visible,
+.lightbox-close:focus-visible,
+.lightbox-nav:focus-visible,
+.attach-error-dismiss:focus-visible {
+  outline: 2px solid var(--oc-primary, #b54f14);
+  outline-offset: 2px;
+}
+
+/* 3. Composer status regions */
+#attach-status {
+  flex: 0 0 auto;
+  min-width: 0;
+  color: var(--oc-muted, rgba(127, 127, 127, 0.95));
+  font-size: 0.6875rem;
+}
+
+#attach-status[data-empty="true"] {
+  display: none;
+}
+
+.composer-attach-error {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  color: var(--oc-error-text, var(--oc-error, #d64545));
+  font-size: 0.75rem;
+}
+
+.composer-attach-error[data-empty="true"] {
+  display: none;
+}
+
+.attach-error-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.attach-error-dismiss {
+  flex: 0 0 auto;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 10px;
+  border: 1px solid color-mix(in oklab, var(--oc-muted, rgba(127, 127, 127, 0.95)) 80%, transparent);
+  border-radius: var(--oc-radius, 6px);
+  background: var(--oc-bg, #fff);
+  color: var(--oc-fg, #1f2328);
+  font: inherit;
+  font-size: 0.75rem;
+  cursor: pointer;
+}
+
+.attach-error-dismiss:hover {
+  background: var(--oc-subtle, color-mix(in oklab, var(--oc-fg, #1f2328) 8%, transparent));
+}
+
+/* 4. Drop target state on .composer. Only the drag hover changes. */
+.composer[data-drag="over"] {
+  position: relative;
+  outline: 2px dashed var(--oc-primary, #b54f14);
+  outline-offset: -2px;
+  background: color-mix(in oklab, var(--oc-primary, #b54f14) 6%, transparent);
+}
+
+.composer-drag-hint {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  z-index: 1;
+  transform: translate(-50%, -50%);
+  color: var(--oc-fg, #1f2328);
+  font-size: 12px;
+  pointer-events: none;
+}
+
+/* 5. Message strip: .text stays first, the strip follows. No 26px left indent. */
+.msg-attachments {
+  display: grid;
+  gap: 4px;
+  justify-content: start;
+  max-width: 100%;
+  min-width: 0;
+}
+
+.msg-attachments[data-count="1"] {
+  grid-template-columns: minmax(0, auto);
+}
+
+.msg-attachments[data-count="2"],
+.msg-attachments[data-count="3"],
+.msg-attachments[data-count="4"] {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.msg-image-btn {
+  display: block;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  cursor: zoom-in;
+}
+
+.msg-image-btn img {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: 320px;
+  max-height: 320px;
+  border: 1px solid color-mix(in oklab, var(--oc-muted, rgba(127, 127, 127, 0.95)) 80%, transparent);
+  border-radius: 8px;
+  background: var(--oc-elevated, transparent);
+}
+
+/* Only a cell that had to be clamped crops; a wide image is never cropped. */
+.msg-attachments[data-count="2"] .msg-image-btn img,
+.msg-attachments[data-count="3"] .msg-image-btn img,
+.msg-attachments[data-count="4"] .msg-image-btn img {
+  width: 100%;
+  max-width: 100%;
+}
+
+.msg-image-btn img[data-fit="cover"] {
+  object-fit: cover;
+}
+
+.msg-image-btn img[data-fit="contain"] {
+  object-fit: contain;
+}
+
+/* 6. Lightbox. z-index 30 sits above .overlay (20) and below the drawer. */
+#image-lightbox {
+  position: absolute;
+  inset: 0;
+  z-index: 30;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 48px;
+  background: rgba(0, 0, 0, 0.84);
+}
+
+#image-lightbox img {
+  max-width: calc(100% - 96px);
+  max-height: calc(100% - 96px);
+  object-fit: contain;
+}
+
+.lightbox-close,
+.lightbox-nav {
+  position: absolute;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0;
+  border: 1px solid rgba(255, 255, 255, 0.28);
+  border-radius: 999px;
+  background: rgba(0, 0, 0, 0.55);
+  color: #fff;
+  cursor: pointer;
+}
+
+.lightbox-close {
+  top: 8px;
+  right: 8px;
+  font-size: 18px;
+  line-height: 1;
+}
+
+.lightbox-nav {
+  top: 50%;
+  margin-top: -22px;
+  font-size: 18px;
+  line-height: 1;
+}
+
+.lightbox-nav[data-step="prev"] {
+  left: 8px;
+}
+
+.lightbox-nav[data-step="next"] {
+  right: 8px;
+}
+
+.lightbox-close:hover,
+.lightbox-nav:hover {
+  background: rgba(0, 0, 0, 0.72);
+}
+
+.lightbox-counter {
+  position: absolute;
+  right: 12px;
+  bottom: 8px;
+  color: rgba(255, 255, 255, 0.9);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .attach-progress-bar {
+    animation: none;
+  }
+}
+
+@media (max-width: 700px) {
+  #image-lightbox {
+    padding: 40px 8px;
+  }
+}

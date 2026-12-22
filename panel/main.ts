@@ -67,16 +67,75 @@ import {
   type MentionCandidate,
   type MentionTrigger,
 } from './composer-mentions';
+import {
+  ATTACH_CLOSE_LABEL,
+  ATTACH_DIALOG_LABEL,
+  ATTACH_NEXT_LABEL,
+  ATTACH_PREV_LABEL,
+  UPLOAD_BUSY_TEXT,
+  attachmentButtonState,
+  attachmentCellFit,
+  attachmentCellWidth,
+  attachmentDisplayName,
+  attachmentFullNotice,
+  attachmentProgressText,
+  buildAttachmentStrip,
+  clipboardImageItems,
+  composerDragState,
+  composerSendSignature,
+  createAttachError,
+  createAttachRow,
+  dragTypesHaveFiles,
+  dropDecision,
+  hideAttachError,
+  intakeRejectionText,
+  lightboxCounterText,
+  lightboxNextIndex,
+  lightboxShowsNav,
+  nextClientPostId,
+  planAttachmentIntake,
+  progressAnimation,
+  renderAttachRow,
+  shouldHandlePaste,
+  showAttachError,
+  triageAttachmentFailure,
+  watchdogExpired,
+  writeAttachStatus,
+  type AttachChipModel,
+  type AttachmentFailure,
+  type ClipboardItemLike,
+  type ClientPostIdState,
+  type IntakeFile,
+} from './attachments-ui';
+import {
+  makeBlobCache,
+  uploadOne,
+  type AttachmentTransport,
+  type UploadedRef,
+} from './attachments-client';
 import './styles.css';
 
 type Author = { kind: 'agent' | 'user' | 'system'; sessionId?: string; handle: string };
 type DocRef = { id: string; title: string; rev: number; bytes: number };
+// Published image attachments (contract §1 AttachmentRef). Metadata only: the
+// bytes are fetched lazily through the raw endpoint and shown as blob: URLs.
+type AttachmentMime = 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif';
+type AttachmentRef = {
+  id: string;
+  name: string;
+  bytes: number;
+  mime: AttachmentMime;
+  width: number;
+  height: number;
+  ext: string;
+};
 type RoomMessage = {
   id: string;
   ts: number;
   author: Author;
   text: string;
   mentions: string[];
+  attachments?: AttachmentRef[];
   docRefs?: DocRef[];
   topic?: string;
   approvalId?: string;
@@ -418,6 +477,9 @@ const membersEl = $<HTMLDivElement>('#members');
 const messagesEl = $<HTMLDivElement>('#messages');
 const inputEl = $<HTMLTextAreaElement>('#input');
 const sendBtn = $<HTMLButtonElement>('#send');
+const attachBtn = $<HTMLButtonElement>('#attach-btn');
+const composerEl = $<HTMLDivElement>('.composer');
+const appEl = $<HTMLDivElement>('.app');
 const hintEl = $<HTMLSpanElement>('#hint');
 const forYouEl = $<HTMLInputElement>('#for-you');
 const forYouCountEl = $<HTMLSpanElement>('#for-you-count');
@@ -2467,6 +2529,19 @@ async function service<T>(
   return parsed as T;
 }
 
+// Binary variant of service<T>() for attachment downloads. The host moves the
+// bytes itself, so there is no body to parse and no per-call timeout wrapper;
+// the SDK applies GUEST_SERVICE_BYTES_TIMEOUT_MS to the request.
+async function serviceBytes(method: Method, path: string): Promise<{ status: number; bytes: Uint8Array }> {
+  const answer = await host.serviceRequest({ method, path, responseType: 'bytes' });
+  if (answer.status >= 400) {
+    const error = new Error(`The rooms service answered ${answer.status}.`) as Error & { status?: number };
+    error.status = answer.status;
+    throw error;
+  }
+  return { status: answer.status, bytes: answer.bytes };
+}
+
 function slug(value: string): string {
   return value
     .toLowerCase()
@@ -3412,6 +3487,650 @@ function setComposerEnabled(enabled: boolean): void {
   inputEl.disabled = !enabled;
   sendBtn.disabled = !enabled || sending;
 }
+
+// ---------------------------------------------------------------------------
+// Image attachments v1 (G module)
+//
+// Data layer: attachments-client.ts (uploadOne / makeBlobCache).
+// View rules: attachments-ui.ts (geometry, copy, triage, focus arithmetic).
+// This block only wires them to the panel: intake, chips, message strip,
+// lightbox, and the two composer status regions.
+// ---------------------------------------------------------------------------
+
+type PendingAttachment = {
+  key: string;
+  // Bumped whenever the in-flight upload must be ignored (removed, cleared,
+  // timed out). Every async continuation compares it before touching state.
+  token: number;
+  file: File;
+  name: string;
+  previewUrl: string;
+  state: 'uploading' | 'ready' | 'failed';
+  uploaded: UploadedRef | null;
+  failure: AttachmentFailure | null;
+  retryMode: 'retry' | 'resume' | null;
+  lastProgressAt: number;
+  sent: number;
+  total: number;
+};
+
+class AttachmentAborted extends Error {}
+
+const pendingAttachments: PendingAttachment[] = [];
+let attachSeq = 0;
+let attachWatchdog: number | null = null;
+let attachStatusTimer: number | null = null;
+let lastPostId: ClientPostIdState | null = null;
+const reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
+
+// The panel passes its own transport; `service()` already attaches the
+// service error `code` (main.ts:2504) so the UI can triage it directly.
+const attachmentTransport: AttachmentTransport = {
+  create: (roomId, input) => service<{
+    attachment: { id: string; name: string; bytes: number };
+    received: number;
+    chunkBytes: number;
+  }>('POST', `/rooms/${encodeURIComponent(roomId)}/attachments`, input),
+  chunk: (roomId, id, offset, data) => service<{ received: number; complete: boolean }>(
+    'PATCH',
+    `/rooms/${encodeURIComponent(roomId)}/attachments/${encodeURIComponent(id)}`,
+    { offset, data },
+  ),
+};
+
+// Lowercase 64-hex SHA-256, as the service requires.
+async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  const buffer = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+    ? bytes.buffer
+    : bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+  const digest = await crypto.subtle.digest('SHA-256', buffer as ArrayBuffer);
+  let hex = '';
+  for (const byte of new Uint8Array(digest)) hex += byte.toString(16).padStart(2, '0');
+  return hex;
+}
+
+// --- composer nodes (created here, never in index.html) --------------------
+
+const attachRowEl = createAttachRow(document);
+const attachStatusEl = document.createElement('div');
+attachStatusEl.id = 'attach-status';
+attachStatusEl.setAttribute('role', 'status');
+attachStatusEl.setAttribute('aria-live', 'polite');
+attachStatusEl.setAttribute('aria-atomic', 'true');
+attachStatusEl.dataset.empty = 'true';
+// The gate asks for 12px so this line reads like the B-layer error line. The
+// appended stylesheet sizes it at 0.6875rem, and styles.css is not in this
+// batch's whitelist, so the node overrides it here rather than editing CSS.
+attachStatusEl.style.fontSize = '0.75rem';
+const attachErrorRefs = createAttachError(document);
+inputEl.before(attachRowEl, attachStatusEl, attachErrorRefs.box);
+
+const dragHintEl = document.createElement('div');
+dragHintEl.className = 'composer-drag-hint';
+dragHintEl.textContent = '松开即可添加图片';
+dragHintEl.setAttribute('aria-hidden', 'true');
+dragHintEl.hidden = true;
+composerEl.append(dragHintEl);
+
+attachErrorRefs.dismiss.addEventListener('click', () => {
+  hideAttachError(attachErrorRefs);
+  attachBtn.focus({ preventScroll: true });
+});
+
+// --- composer status regions ----------------------------------------------
+
+// `role="status"` is a live region: writing the same string twice is not
+// announced again, so an identical message is cleared first (§6 row 8 wants a
+// re-announcement when the full button is pressed again).
+function setAttachStatus(text: string): void {
+  if (attachStatusTimer !== null) {
+    window.clearTimeout(attachStatusTimer);
+    attachStatusTimer = null;
+  }
+  writeAttachStatus(attachStatusEl, text, (run) => {
+    attachStatusTimer = window.setTimeout(() => {
+      attachStatusTimer = null;
+      run();
+    }, 30);
+  });
+}
+
+function isAttachFull(): boolean {
+  return attachmentButtonState(pendingAttachments.length).full;
+}
+
+// §6 row 8 goes to the polite status region, never to the assertive error line.
+// `added` is only passed when a batch was partially taken (over-limit copy).
+function showAttachNotice(added?: number): void {
+  const notice = attachmentFullNotice(added);
+  if (notice.region === 'status') {
+    setAttachStatus(notice.text);
+    return;
+  }
+  showAttachError(attachErrorRefs, notice.text);
+}
+
+function syncAttachButton(): void {
+  const state = attachmentButtonState(pendingAttachments.length);
+  attachBtn.setAttribute('aria-disabled', String(state.ariaDisabled));
+  attachBtn.dataset.full = state.dataFull ? 'true' : 'false';
+  attachBtn.title = state.title;
+}
+
+function attachChipModel(pending: PendingAttachment): AttachChipModel {
+  return {
+    key: pending.key,
+    name: pending.name,
+    alt: pending.name,
+    previewUrl: pending.previewUrl,
+    state: pending.state,
+    retryMode: pending.retryMode,
+    shortText: pending.failure ? pending.failure.chipText : null,
+  };
+}
+
+// Writes `data-count` and the chips in the same call (T1 / K3).
+function renderAttachChips(): void {
+  renderAttachRow({
+    doc: document,
+    row: attachRowEl,
+    chips: pendingAttachments.map(attachChipModel),
+    motion: progressAnimation({ reducedMotion: reducedMotionQuery.matches }),
+    onRemove: removePendingAttachment,
+    onRetry: retryPendingAttachment,
+  });
+  syncAttachButton();
+}
+
+// --- upload lifecycle ------------------------------------------------------
+
+function createPendingAttachment(file: File): PendingAttachment {
+  attachSeq += 1;
+  return {
+    key: `p_${attachSeq}`,
+    token: 0,
+    file,
+    // The chip shows the user's original name (§4.4); only a blank one falls
+    // back, and the extension then comes from the real file name.
+    name: attachmentDisplayName({ name: file.name, ext: file.name }),
+    previewUrl: URL.createObjectURL(file),
+    state: 'uploading',
+    uploaded: null,
+    failure: null,
+    retryMode: null,
+    lastProgressAt: Date.now(),
+    sent: 0,
+    total: file.size,
+  };
+}
+
+async function startUpload(pending: PendingAttachment): Promise<void> {
+  const roomId = selectedId;
+  if (!roomId) return;
+  pending.token += 1;
+  const token = pending.token;
+  pending.state = 'uploading';
+  pending.failure = null;
+  pending.retryMode = null;
+  pending.sent = 0;
+  pending.lastProgressAt = Date.now();
+  renderAttachChips();
+  armAttachWatchdog();
+  try {
+    const bytes = new Uint8Array(await pending.file.arrayBuffer());
+    if (pending.token !== token) return;
+    const uploaded = await uploadOne(roomId, { name: pending.name, bytes }, {
+      transport: attachmentTransport,
+      digest: sha256Hex,
+      onProgress: (_fileId, sent, total) => {
+        // Throwing here is the only cancellation the data layer offers: the
+        // chunk loop calls onProgress after each acknowledged chunk, so an
+        // aborted upload stops before the next request.
+        if (pending.token !== token) throw new AttachmentAborted();
+        pending.sent = sent;
+        pending.total = total;
+        pending.lastProgressAt = Date.now();
+      },
+    });
+    if (pending.token !== token) return;
+    pending.uploaded = uploaded;
+    pending.state = 'ready';
+    pending.lastProgressAt = Date.now();
+    renderAttachChips();
+    announceAttachProgress();
+  } catch (error) {
+    if (error instanceof AttachmentAborted || pending.token !== token) return;
+    failPendingAttachment(pending, triageAttachmentFailure({
+      code: (error as { code?: unknown } | null)?.code,
+      status: (error as { status?: unknown } | null)?.status,
+      name: pending.name,
+      bytes: pending.file.size,
+      received: pending.sent,
+      total: pending.total || pending.file.size,
+      mime: pending.file.type,
+    }));
+  }
+}
+
+function announceAttachProgress(): void {
+  if (isAttachFull()) {
+    showAttachNotice();
+    return;
+  }
+  const ready = pendingAttachments.filter((pending) => pending.state === 'ready').length;
+  setAttachStatus(ready > 0 ? attachmentProgressText('done', ready) : '');
+}
+
+function failPendingAttachment(pending: PendingAttachment, failure: AttachmentFailure): void {
+  pending.state = 'failed';
+  pending.failure = failure;
+  // uploadOne always restarts at offset 0 and the service accepts an exact
+  // replay of bytes it already has, so every retry is a plain "重试"; the
+  // "继续" affordance needs a resume offset the data layer does not expose.
+  pending.retryMode = failure.retryable ? 'retry' : null;
+  pending.lastProgressAt = 0;
+  renderAttachChips();
+  if (failure.announce === 'alert') showAttachError(attachErrorRefs, failure.message);
+  else setAttachStatus(failure.message);
+}
+
+function removePendingAttachment(key: string): void {
+  const index = pendingAttachments.findIndex((pending) => pending.key === key);
+  if (index < 0) return;
+  const [removed] = pendingAttachments.splice(index, 1);
+  removed.token += 1;
+  URL.revokeObjectURL(removed.previewUrl);
+  renderAttachChips();
+  if (!isAttachFull()) setAttachStatus('');
+  const chips = attachRowEl.querySelectorAll<HTMLElement>('.attach-chip');
+  const next = chips[Math.min(index, chips.length - 1)];
+  const target = next?.querySelector<HTMLElement>('.attach-remove') ?? attachBtn;
+  target.focus({ preventScroll: true });
+}
+
+function retryPendingAttachment(key: string): void {
+  const pending = pendingAttachments.find((entry) => entry.key === key);
+  if (!pending || pending.state === 'uploading') return;
+  void startUpload(pending);
+}
+
+function clearPendingAttachments(): void {
+  if (!pendingAttachments.length) {
+    renderAttachChips();
+    return;
+  }
+  for (const pending of pendingAttachments) {
+    pending.token += 1;
+    URL.revokeObjectURL(pending.previewUrl);
+  }
+  pendingAttachments.length = 0;
+  renderAttachChips();
+  setAttachStatus('');
+  hideAttachError(attachErrorRefs);
+  disarmAttachWatchdog();
+}
+
+// §6 "不出现永久上传中": 30s without a new acknowledged chunk converges to the
+// offline copy instead of spinning forever.
+function armAttachWatchdog(): void {
+  if (attachWatchdog !== null) return;
+  attachWatchdog = window.setInterval(() => {
+    const now = Date.now();
+    let uploading = false;
+    for (const pending of pendingAttachments) {
+      if (pending.state !== 'uploading') continue;
+      uploading = true;
+      if (!watchdogExpired(pending.lastProgressAt, now)) continue;
+      pending.token += 1;
+      failPendingAttachment(pending, triageAttachmentFailure({
+        name: pending.name,
+        received: pending.sent,
+        total: pending.total || pending.file.size,
+        timeout: true,
+      }));
+    }
+    if (!uploading || !pendingAttachments.some((pending) => pending.state === 'uploading')) {
+      disarmAttachWatchdog();
+    }
+  }, 1000);
+}
+
+function disarmAttachWatchdog(): void {
+  if (attachWatchdog === null) return;
+  window.clearInterval(attachWatchdog);
+  attachWatchdog = null;
+}
+
+// --- intake (picker / drag / paste share these rules) ---------------------
+
+function openAttachPicker(): void {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = 'image/png,image/jpeg,image/webp,image/gif';
+  input.multiple = true;
+  input.hidden = true;
+  const drop = (): void => input.remove();
+  input.addEventListener('change', () => {
+    const files = Array.from(input.files ?? []);
+    drop();
+    if (files.length) void addAttachmentFiles(files, selectedId);
+  });
+  input.addEventListener('cancel', drop);
+  composerEl.append(input);
+  input.click();
+}
+
+async function addAttachmentFiles(files: File[], roomId: string): Promise<void> {
+  if (!roomId || !files.length) return;
+  if (isAttachFull()) {
+    // §6 row 8: a reminder, not an error; role="status" keeps it polite.
+    showAttachNotice();
+    return;
+  }
+  const plan = planAttachmentIntake(files as unknown as IntakeFile[], pendingAttachments.length);
+  const rejection = plan.reject[0];
+  if (rejection) showAttachError(attachErrorRefs, intakeRejectionText(rejection));
+
+  const added: PendingAttachment[] = [];
+  for (const file of plan.accept as unknown as File[]) {
+    const pending = createPendingAttachment(file);
+    pendingAttachments.push(pending);
+    added.push(pending);
+  }
+  if (!added.length) {
+    if (plan.overflow > 0) showAttachNotice();
+    return;
+  }
+  renderAttachChips();
+  // A partially taken batch reports how many were kept (§2.1); a batch that
+  // exactly fills the last slots reports the plain ceiling reminder.
+  if (plan.overflow > 0) showAttachNotice(added.length);
+  else if (isAttachFull()) showAttachNotice();
+  else setAttachStatus(attachmentProgressText('start', added.length));
+  for (const pending of added) void startUpload(pending);
+}
+
+// --- drag and drop (T2: the document always prevents default) --------------
+
+function updateComposerDrag(event: DragEvent, over: boolean): void {
+  const types = event.dataTransfer ? (event.dataTransfer.types as unknown as ArrayLike<string>) : null;
+  const state = over
+    ? composerDragState({
+      inside: true,
+      hasFiles: dragTypesHaveFiles(types),
+      hasImage: null,
+      full: isAttachFull(),
+    })
+    : 'idle';
+  composerEl.dataset.drag = state;
+  dragHintEl.hidden = state !== 'over';
+}
+
+function dragFiles(event: DragEvent): File[] {
+  const list = event.dataTransfer?.files;
+  return list ? Array.from(list) : [];
+}
+
+// --- paste (D5: silent unless an image item exists) -----------------------
+
+function pasteFiles(event: ClipboardEvent): File[] {
+  const items = event.clipboardData?.items ?? null;
+  if (!shouldHandlePaste(items as unknown as ArrayLike<ClipboardItemLike> | null)) return [];
+  const picked = clipboardImageItems(items as unknown as ArrayLike<ClipboardItemLike>);
+  const files: File[] = [];
+  for (const item of picked) {
+    const file = item.getAsFile ? item.getAsFile() : null;
+    if (file) files.push(file as File);
+  }
+  return files;
+}
+
+// --- message strip --------------------------------------------------------
+
+const attachmentBlobUrls = makeBlobCache({
+  create: (bytes, mime) => URL.createObjectURL(new Blob([bytes], { type: mime })),
+  revoke: (url) => URL.revokeObjectURL(url),
+}, 32);
+const attachmentFetching = new Set<string>();
+const attachmentFailed = new Set<string>();
+const attachmentWaiters = new Map<string, Set<(url: string) => void>>();
+// Ids the current DOM holds a URL for. Every re-render releases the previous
+// set before acquiring the new one, so the cache's reference count cannot grow
+// without bound and LRU eviction cannot drop a URL that is still on screen.
+let attachmentHeld = new Set<string>();
+
+function releaseAttachmentUrls(): void {
+  if (!attachmentHeld.size) return;
+  for (const id of attachmentHeld) attachmentBlobUrls.release(id);
+  attachmentHeld = new Set<string>();
+}
+
+// Returns a blob: URL when the bytes are already cached; otherwise null and the
+// caller re-renders the node once the bytes arrive. Nothing but blob: URLs is
+// ever put on an <img> src.
+//
+// `hold` decides who owns the reference. The message strip hands its ids to the
+// render-scoped set so every re-render can release the previous one; the
+// lightbox keeps its own single held id so a re-render cannot revoke the image
+// the user is currently looking at.
+function attachmentUrlFor(
+  roomId: string,
+  ref: { id: string; mime?: unknown },
+  onReady: (url: string) => void,
+  hold: (id: string) => void = (id) => { attachmentHeld.add(id); },
+): string | null {
+  const ready = attachmentBlobUrls.acquire(ref.id);
+  if (ready) {
+    hold(ref.id);
+    return ready;
+  }
+  if (attachmentFailed.has(ref.id)) return null;
+  const waiters = attachmentWaiters.get(ref.id) ?? new Set<(url: string) => void>();
+  // The holder runs when the bytes finally arrive, so the reference the panel
+  // takes here is released by the same render-scoped sweep as the cached path.
+  waiters.add((url) => {
+    hold(ref.id);
+    onReady(url);
+  });
+  attachmentWaiters.set(ref.id, waiters);
+  if (attachmentFetching.has(ref.id) || !roomId) return null;
+  attachmentFetching.add(ref.id);
+  void serviceBytes('GET', `/rooms/${encodeURIComponent(roomId)}/attachments/${encodeURIComponent(ref.id)}/raw`)
+    .then((answer) => {
+      const mime = typeof ref.mime === 'string' && ref.mime ? ref.mime : 'application/octet-stream';
+      const url = attachmentBlobUrls.acquire(ref.id, { data: answer.bytes, mime });
+      if (!url) return;
+      for (const notify of attachmentWaiters.get(ref.id) ?? []) notify(url);
+    })
+    .catch(() => {
+      attachmentFailed.add(ref.id);
+    })
+    .finally(() => {
+      attachmentFetching.delete(ref.id);
+      attachmentWaiters.delete(ref.id);
+    });
+  return null;
+}
+
+function attachmentStripNode(message: RoomMessage): HTMLElement | null {
+  const refs = Array.isArray(message.attachments) ? message.attachments : [];
+  if (!refs.length) return null;
+  const roomId = loadedRoomId ?? selectedId;
+  return buildAttachmentStrip({
+    doc: document,
+    refs: refs.map((ref) => ({
+      id: ref.id,
+      name: ref.name,
+      ext: ref.ext,
+      mime: ref.mime,
+      width: ref.width,
+      height: ref.height,
+    })),
+    // Only used for the initial object-fit guess; applyAttachmentLayout()
+    // replaces it with the measured strip width once the node is in the DOM.
+    containerWidth: messagesEl.clientWidth || 506,
+    resolveUrl: (id) => {
+      const ref = refs.find((entry) => entry.id === id);
+      return attachmentUrlFor(roomId, ref ?? { id }, (url) => {
+        for (const img of messagesEl.querySelectorAll<HTMLImageElement>(`img[data-attachment-id="${id}"]`)) {
+          img.src = url;
+        }
+      });
+    },
+    onOpen: (id) => openLightbox(refs, id, roomId),
+  });
+}
+
+// Multi-image cells are sized from the measured strip width: height =
+// min(cellWidth * h / w, 320), and only a clamped cell crops.
+function applyAttachmentLayout(): void {
+  for (const strip of messagesEl.querySelectorAll<HTMLElement>('.msg-attachments')) {
+    if (Number(strip.dataset.count) < 2) continue;
+    const width = strip.getBoundingClientRect().width;
+    if (!width) continue;
+    const cell = attachmentCellWidth(width);
+    for (const img of strip.querySelectorAll<HTMLImageElement>('img')) {
+      const natural = { w: Number(img.getAttribute('width')), h: Number(img.getAttribute('height')) };
+      const fit = attachmentCellFit(natural.w, natural.h, cell);
+      if (fit.objectFit === 'cover') img.dataset.fit = 'cover';
+      else delete img.dataset.fit;
+      if (fit.height > 0) img.style.height = `${fit.height}px`;
+    }
+  }
+}
+
+// --- lightbox -------------------------------------------------------------
+
+const lightboxEl = document.createElement('div');
+lightboxEl.id = 'image-lightbox';
+lightboxEl.className = 'hidden';
+lightboxEl.setAttribute('role', 'dialog');
+lightboxEl.setAttribute('aria-modal', 'true');
+lightboxEl.setAttribute('aria-label', ATTACH_DIALOG_LABEL);
+const lightboxImg = document.createElement('img');
+lightboxImg.alt = '';
+
+function lightboxButton(glyph: string, label: string, className: string): HTMLButtonElement {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = className;
+  button.textContent = glyph;
+  button.setAttribute('aria-label', label);
+  return button;
+}
+
+const lightboxClose = lightboxButton('×', ATTACH_CLOSE_LABEL, 'lightbox-close');
+const lightboxPrev = lightboxButton('‹', ATTACH_PREV_LABEL, 'lightbox-nav');
+lightboxPrev.dataset.step = 'prev';
+const lightboxNext = lightboxButton('›', ATTACH_NEXT_LABEL, 'lightbox-nav');
+lightboxNext.dataset.step = 'next';
+const lightboxCounter = document.createElement('div');
+lightboxCounter.className = 'lightbox-counter';
+lightboxCounter.setAttribute('aria-hidden', 'true');
+lightboxEl.append(lightboxImg, lightboxClose, lightboxPrev, lightboxNext, lightboxCounter);
+appEl.append(lightboxEl);
+
+type LightboxState = { refs: AttachmentRef[]; index: number; roomId: string } | null;
+let lightboxState: LightboxState = null;
+let lightboxReturnFocus: HTMLElement | null = null;
+
+// The lightbox owns exactly one reference at a time, released when it moves to
+// another image or closes, so a message re-render cannot revoke the image the
+// user is looking at.
+let lightboxHeldId: string | null = null;
+
+function releaseLightboxUrl(): void {
+  if (!lightboxHeldId) return;
+  attachmentBlobUrls.release(lightboxHeldId);
+  lightboxHeldId = null;
+}
+
+function renderLightbox(): void {
+  const current = lightboxState;
+  if (!current) return;
+  const ref = current.refs[current.index];
+  if (!ref) return;
+  if (lightboxHeldId && lightboxHeldId !== ref.id) releaseLightboxUrl();
+  lightboxImg.alt = attachmentDisplayName(ref);
+  lightboxImg.removeAttribute('src');
+  const url = attachmentUrlFor(current.roomId, ref, (ready) => {
+    if (lightboxState && lightboxState.refs[lightboxState.index]?.id === ref.id) lightboxImg.src = ready;
+  }, (id) => { lightboxHeldId = id; });
+  if (url) lightboxImg.src = url;
+  const nav = lightboxShowsNav(current.refs.length);
+  lightboxPrev.classList.toggle('hidden', !nav);
+  lightboxNext.classList.toggle('hidden', !nav);
+  lightboxCounter.textContent = nav ? lightboxCounterText(current.index, current.refs.length) : '';
+}
+
+function stepLightbox(step: number): void {
+  if (!lightboxState) return;
+  lightboxState.index = lightboxNextIndex(lightboxState.index, lightboxState.refs.length, step);
+  renderLightbox();
+}
+
+function openLightbox(refs: AttachmentRef[], id: string, roomId: string): void {
+  const index = refs.findIndex((ref) => ref.id === id);
+  lightboxState = { refs, index: index < 0 ? 0 : index, roomId };
+  // Return focus lands on the thumbnail that opened the overlay (§5.1).
+  lightboxReturnFocus = Array.from(messagesEl.querySelectorAll<HTMLElement>('.msg-image-btn'))
+    .find((button) => button.dataset.attachmentId === id) ?? attachBtn;
+  renderLightbox();
+  lightboxEl.classList.remove('hidden');
+  lightboxClose.focus({ preventScroll: true });
+}
+
+function closeLightbox(restoreFocus = true): void {
+  if (lightboxEl.classList.contains('hidden')) return;
+  lightboxState = null;
+  releaseLightboxUrl();
+  lightboxImg.removeAttribute('src');
+  lightboxEl.classList.add('hidden');
+  const target = lightboxReturnFocus;
+  lightboxReturnFocus = null;
+  if (!restoreFocus) return;
+  const next = target && target.isConnected ? target : attachBtn;
+  next.focus({ preventScroll: true });
+}
+
+lightboxClose.addEventListener('click', () => closeLightbox(true));
+lightboxPrev.addEventListener('click', () => stepLightbox(-1));
+lightboxNext.addEventListener('click', () => stepLightbox(1));
+lightboxEl.addEventListener('click', (event) => {
+  if (event.target === lightboxEl) closeLightbox(true);
+});
+// Tab trap: the same algorithm as the room drawer (main.ts:3730-3752).
+lightboxEl.addEventListener('keydown', (event) => {
+  if (!lightboxState) return;
+  if (event.key === 'ArrowRight') {
+    event.preventDefault();
+    stepLightbox(1);
+    return;
+  }
+  if (event.key === 'ArrowLeft') {
+    event.preventDefault();
+    stepLightbox(-1);
+    return;
+  }
+  if (event.key !== 'Tab') return;
+  const focusables = Array.from(lightboxEl.querySelectorAll<HTMLElement>(
+    'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+  )).filter((node) => node.getClientRects().length > 0);
+  if (!focusables.length) {
+    event.preventDefault();
+    return;
+  }
+  const first = focusables[0]!;
+  const last = focusables[focusables.length - 1]!;
+  const active = document.activeElement;
+  if (event.shiftKey && (active === first || !lightboxEl.contains(active))) {
+    event.preventDefault();
+    last.focus();
+  } else if (!event.shiftKey && (active === last || !lightboxEl.contains(active))) {
+    event.preventDefault();
+    first.focus();
+  }
+});
 
 // ---------------------------------------------------------------------------
 // #63 Panel room list: per-room derived signals, cache and grouped rendering.
@@ -5165,6 +5884,9 @@ function messageNode(message: RoomMessage, grouped: boolean): HTMLElement {
   text.className = 'text';
   renderRichText(text, message.text);
   node.append(text);
+  // The strip follows the text so the reading order matches the visual order.
+  const strip = attachmentStripNode(message);
+  if (strip) node.append(strip);
   appendDocRefs(node, message);
   return node;
 }
@@ -5174,6 +5896,8 @@ const MESSAGE_GROUP_MS = 5 * 60_000;
 function renderMessages(stickToBottom: boolean): void {
   const previousScroll = messagesEl.scrollTop;
   const nearBottom = messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 90;
+  // Drop the URLs the previous DOM held before the new DOM acquires its own.
+  releaseAttachmentUrls();
   messagesEl.replaceChildren();
   const shown = forYouOnly ? mentionMessages : messages;
   const mentionCount = forYouOnly
@@ -5216,6 +5940,7 @@ function renderMessages(stickToBottom: boolean): void {
     }
   }
   applyEventNoteCollapse(messagesEl);
+  applyAttachmentLayout();
   if (stickToBottom || nearBottom) messagesEl.scrollTop = messagesEl.scrollHeight;
   else messagesEl.scrollTop = previousScroll;
 }
@@ -5312,6 +6037,14 @@ async function loadMessages(roomId: string): Promise<void> {
   messages = [];
   lastId = '';
   loadedRoomId = roomId;
+  // Attachment URLs belong to the room that was just left: close any open
+  // lightbox, drop every cached blob and the failure memory, and clear the
+  // composer chips before the first render.
+  closeLightbox(false);
+  releaseAttachmentUrls();
+  attachmentBlobUrls.clear();
+  attachmentFailed.clear();
+  clearPendingAttachments();
   renderMessages(true);
   refreshStatusUi();
   try {
@@ -7016,17 +7749,40 @@ function autosize(): void {
 async function send(): Promise<void> {
   localMentionUi?.close();
   const text = inputEl.value.trim();
-  if (!text || !selectedId || sending) return;
+  if ((!text && !pendingAttachments.length) || !selectedId || sending) return;
+  if (pendingAttachments.some((pending) => pending.state === 'uploading')) {
+    // §6 row 8's sibling: nothing can be sent until each chip converges.
+    setAttachStatus(UPLOAD_BUSY_TEXT);
+    return;
+  }
+  // A failed chip blocks the send: the message would silently lose an image.
+  const failed = pendingAttachments.find((pending) => pending.state !== 'ready');
+  if (failed) {
+    setAttachStatus(failed.failure ? failed.failure.message : UPLOAD_BUSY_TEXT);
+    return;
+  }
   sending = true;
   sendBtn.disabled = true;
+  const ids = pendingAttachments.map((pending) => pending.uploaded?.id ?? '');
   try {
     const answer = await service<{ message: RoomMessage }>(
       'POST',
       `/rooms/${encodeURIComponent(selectedId)}/post`,
-      { text },
+      {
+        text,
+        ...(ids.length ? { attachments: ids } : {}),
+        // Retrying the same content reuses the id so the service replays the
+        // original message instead of posting a duplicate.
+        clientPostId: (lastPostId = nextClientPostId(
+          lastPostId,
+          composerSendSignature(text, ids),
+          () => `p_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`,
+        )).id,
+      },
     );
     inputEl.value = '';
     autosize();
+    clearPendingAttachments();
     if (!messages.some((message) => message.id === answer.message.id)) {
       messages.push(answer.message);
       lastId = answer.message.id;
@@ -7034,6 +7790,8 @@ async function send(): Promise<void> {
     }
     await refreshState();
     markSeen(selectedId);
+    // The content changed, so the next send needs a fresh idempotency key.
+    lastPostId = null;
   } catch (error) {
     toastError(error);
   } finally {
@@ -9651,6 +10409,86 @@ inputEl.addEventListener('keydown', (event) => {
   }
 });
 
+// --- attachment entry points (picker / drag / paste) ----------------------
+
+// `aria-disabled` keeps the button focusable, so Enter/Space are handled here
+// instead of relying on the native activation.
+attachBtn.addEventListener('click', () => {
+  if (isAttachFull()) {
+    showAttachNotice();
+    return;
+  }
+  openAttachPicker();
+});
+
+function isAttachActivation(event: KeyboardEvent): boolean {
+  return event.key === 'Enter' || event.key === ' ' || event.key === 'Spacebar';
+}
+
+attachBtn.addEventListener('keydown', (event) => {
+  if (!isAttachActivation(event)) return;
+  event.preventDefault();
+  attachBtn.click();
+});
+
+// T2: an unhandled drop inside the panel iframe navigates the whole frame to
+// the dropped file, so the document always prevents the default; only a drop
+// inside `.composer` uploads.
+document.addEventListener('dragover', (event) => {
+  event.preventDefault();
+  if (event.dataTransfer) event.dataTransfer.dropEffect = composerEl.contains(event.target as Node) ? 'copy' : 'none';
+});
+
+document.addEventListener('drop', (event) => {
+  event.preventDefault();
+  const inside = composerEl.contains(event.target as Node);
+  const files = inside ? dragFiles(event) : [];
+  const decision = dropDecision({ insideComposer: inside, fileCount: files.length, count: pendingAttachments.length });
+  updateComposerDrag(event, false);
+  if (!inside) return;
+  if (decision.overflow) {
+    showAttachNotice();
+    return;
+  }
+  if (!decision.upload) return;
+  void addAttachmentFiles(files, selectedId);
+});
+
+composerEl.addEventListener('dragenter', (event) => {
+  event.preventDefault();
+  updateComposerDrag(event, true);
+});
+
+composerEl.addEventListener('dragover', (event) => {
+  event.preventDefault();
+  updateComposerDrag(event, true);
+});
+
+composerEl.addEventListener('dragleave', (event) => {
+  const next = event.relatedTarget as Node | null;
+  if (next && composerEl.contains(next)) return;
+  updateComposerDrag(event, false);
+});
+
+// Paste on the textarea: the default is only suppressed when an image item is
+// actually present, so text and rich-text pastes keep their normal behaviour.
+inputEl.addEventListener('paste', (event) => {
+  const files = pasteFiles(event);
+  if (!files.length) return;
+  event.preventDefault();
+  if (isAttachFull()) {
+    showAttachNotice();
+    return;
+  }
+  void addAttachmentFiles(files, selectedId);
+});
+
+// Chips and the strip are re-measured when the panel width changes.
+window.addEventListener('resize', () => {
+  applyAttachmentLayout();
+  if (lightboxState) renderLightbox();
+});
+
 tabChatBtn.addEventListener('click', () => setView('chat'));
 tabTicketsBtn.addEventListener('click', () => setView('tickets'));
 tabDocsBtn.addEventListener('click', () => setView('docs'));
@@ -9991,6 +10829,13 @@ document.addEventListener('keydown', (event) => {
   }
   if (!docEditorEl.classList.contains('hidden')) {
     closeEditor();
+    return;
+  }
+  // The image lightbox sits above every other overlay (z 30), so it closes
+  // before the doc overlay and before the add-agent overlay.
+  if (!lightboxEl.classList.contains('hidden')) {
+    event.preventDefault();
+    closeLightbox(true);
     return;
   }
   if (!docOverlayEl.classList.contains('hidden')) {

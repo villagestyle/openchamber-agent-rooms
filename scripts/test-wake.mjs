@@ -3603,7 +3603,11 @@ const main = async () => {
       const prompt = String(send.input?.prompt);
       const index = prompt.lastIndexOf('\n\n唤醒额度：');
       assert.ok(index >= 0, `missing quota tail: ${prompt}`);
-      assert.equal(index, 6_000, 'the body must keep all 6000 characters before the quota tail is appended');
+      assert.equal(prompt.length, 8_000, 'a truncated prompt fills the 8000 character budget exactly');
+      assert.ok(
+        index > 0 && index < 8_000,
+        `the body must be cut so the protected tail fits inside 8000 characters (index=${index})`,
+      );
       const tail = prompt.slice(index + 2).split('\n');
       assert.equal(tail.length, 2);
       assert.match(

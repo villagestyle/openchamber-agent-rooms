@@ -57,7 +57,11 @@
     "test:upgrade": "node scripts/test-upgrade.mjs",
     "test:compat-matrix": "node scripts/test-compat-matrix.mjs",
     "test:inquiry-group-ux": "node scripts/test-inquiry-group-ux.mjs",
-    "test:h1h2": "node scripts/test-h1h2.mjs"
+    "test:h1h2": "node scripts/test-h1h2.mjs",
+    "test:attachments-client": "node scripts/test-attachments-client.mjs",
+    "test:attachments-ui": "node scripts/test-attachments-ui.mjs",
+    "test:attachments": "node scripts/test-attachments.mjs",
+    "test:attachment-store": "node scripts/test-attachment-store.mjs"
   },
   "dependencies": {
     "@openchamber/sdk": "2.9.1"

@@ -57,6 +57,7 @@ import {
   type InquiryQuestionKind,
 } from '../shared/approval-protocol.ts';
 import { startRemote } from './remote.ts';
+import { attachmentStore, AttachmentError, type AttachmentRef } from './attachments.ts';
 import { assertHubSupportsInquiryGroup, HubCapabilityError } from './hub-capabilities.ts';
 import { findLatestStatusLine } from '../panel/status.ts';
 import { sanitizeLeaderStatusLabel, sanitizeLeaderStatusText } from '../shared/leader-status.ts';
@@ -92,6 +93,9 @@ const WORKSPACE_DIR = path.join(DATA_DIR, 'workspace');
 const WAKE_FILE = path.join(DATA_DIR, 'wake-state.json');
 const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
 const LOCK_DIR = path.join(DATA_DIR, 'rooms.lock');
+// Attachment bytes and their index live under <dataDir>/attachments/<roomId>.
+// Every call is disk IO, so it stays outside withStore (see postAsUser).
+const files = attachmentStore(DATA_DIR);
 
 // 0.4.2 H1/H2 (#56/#57). The service runs from <extension root>/service/main.js
 // and the installed package.json sits one level up. It reads the install
@@ -370,7 +374,7 @@ const WAKE_RECEIPT_TIMEOUT_MS = (() => {
 })();
 const WAKE_RECEIPT_POLL_MS = 400;
 const MAX_WAKE_TARGETS = 12;
-const MAX_PROMPT_CHARS = 6_000;
+const MAX_PROMPT_CHARS = 8_000;
 const MAX_TEXT = 6_000;
 const MAX_CHAT_TEXT = 2_000;
 const MAX_DOC_BYTES = 256 * 1024;
@@ -544,6 +548,11 @@ type Message = {
   // and is skipped by the ordinary mention scan, so one event cannot be woken
   // twice (the direct path and a later scan) or fall back to the agent pool.
   systemWake?: SystemWakeEvent;
+  // Image attachments published to this room. Each ref carries metadata only;
+  // the local path is derived from DATA_DIR when a wake prompt needs it.
+  attachments?: AttachmentRef[];
+  // Client-supplied idempotency key for POST /rooms/:id/post.
+  clientPostId?: string;
 };
 
 type SystemWakeEvent = {
@@ -785,6 +794,8 @@ const defaultWakeState = (): WakeState => ({
 
 async function ensureDirs(): Promise<void> {
   await fs.mkdir(MESSAGES_DIR, { recursive: true });
+  // Only the shared root; the attachment store creates each room directory.
+  await fs.mkdir(path.join(DATA_DIR, 'attachments'), { recursive: true, mode: 0o700 });
 }
 
 // 0.4.2 integration (#62 + A1): sweep stale orphaned temp files in the data
@@ -3521,11 +3532,57 @@ function scheduleWake(room: Room, message: Message): void {
   }
 }
 
+// Attachment lines are a protected block: the message body is cut around them,
+// never through them. Each line is capped so a long data directory cannot
+// crowd out the conversation.
+const ATTACHMENT_PROMPT_HEADER = '图片附件（用文件读取工具打开下列本机绝对路径后再作答）:';
+const MAX_PROMPT_ATTACHMENTS = 8;
+const MAX_ATTACHMENT_LINE_CHARS = 180;
+
+function attachmentPromptLine(ref: AttachmentRef, roomId: string): string {
+  const absolutePath = path.join(DATA_DIR, 'attachments', roomId, `${ref.id}.${ref.ext}`);
+  const full = `[图片] ${absolutePath} (${ref.mime}, ${ref.width}×${ref.height}, ${ref.bytes} B)`;
+  if (full.length <= MAX_ATTACHMENT_LINE_CHARS) return full;
+  const short = `[图片] ${absolutePath}`;
+  if (short.length <= MAX_ATTACHMENT_LINE_CHARS) return short;
+  console.warn(`Agent Rooms: an attachment path for ${ref.id} is longer than ${MAX_ATTACHMENT_LINE_CHARS} characters; truncating it in the wake prompt.`);
+  return short.slice(0, MAX_ATTACHMENT_LINE_CHARS);
+}
+
+function attachmentPromptBlock(groups: { room: Room; messages: Message[] }[]): string {
+  // Newest first across the groups (after each group's slice(-5)), at most 8
+  // lines, then restored to chronological order for display.
+  const picked: { roomId: string; refs: AttachmentRef[] }[] = [];
+  let count = 0;
+  for (const group of groups) {
+    if (count >= MAX_PROMPT_ATTACHMENTS) break;
+    for (const message of group.messages.slice(-5).slice().reverse()) {
+      if (count >= MAX_PROMPT_ATTACHMENTS) break;
+      const refs = message.attachments ?? [];
+      if (!refs.length) continue;
+      const take: AttachmentRef[] = [];
+      for (const ref of refs) {
+        if (count >= MAX_PROMPT_ATTACHMENTS) break;
+        take.push(ref);
+        count += 1;
+      }
+      if (take.length) picked.push({ roomId: group.room.id, refs: take });
+    }
+  }
+  if (!picked.length) return '';
+  const lines = picked.reverse().flatMap((entry) => entry.refs.map((ref) => attachmentPromptLine(ref, entry.roomId)));
+  return [ATTACHMENT_PROMPT_HEADER, ...lines].join('\n');
+}
+
 function composeWake(
   groups: { room: Room; member: Member; messages: Message[] }[],
   sessionId?: string,
 ): string {
   const lines = ['[Agent Rooms] You have new messages in a shared room.'];
+  // Fixed instructions live in the protected tail. The body is the only part
+  // that truncates, so the "read the room" hint, the off-mode guidance and the
+  // final "Answer in the room" line can never be cut away.
+  const tail: string[] = [];
   for (const group of groups) {
     lines.push('');
     lines.push(`Room "${group.room.name}" (${group.room.id}) — you are @${group.member.handle}. Members: ${group.room.members.map((member) => `@${member.handle}`).join(', ')}.`);
@@ -3539,16 +3596,14 @@ function composeWake(
       const time = new Date(message.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
       lines.push(`[${time}] ${who}: ${text}`);
     }
-    lines.push(`Read the room with room_read { "room": ${JSON.stringify(group.room.id)} } and reply with room_post. Check assigned tickets with room_ticket_list; put long reports, specs and notes in room_doc_write, not in chat.`);
-    if (WAKE_AGENT_MODE === 'off') {
-      lines.push('Host wake quota is reserved for the user; agent collaboration should use session.send only when action is needed. Keep discussion and decisions in the room, and never copy session ids into room messages, tickets, docs, Panel or Hub.');
-    }
+    tail.push(`Read the room with room_read { "room": ${JSON.stringify(group.room.id)} } and reply with room_post. Check assigned tickets with room_ticket_list; put long reports, specs and notes in room_doc_write, not in chat.`);
   }
-  lines.push('');
-  lines.push('Answer in the room, not in this chat; this is only the notification.');
-  // M3: truncate the body by the existing limit first, then append the quota
-  // tail (at most two lines) without shrinking that body.
-  const body = lines.join('\n').slice(0, MAX_PROMPT_CHARS);
+  if (WAKE_AGENT_MODE === 'off') {
+    tail.push('Host wake quota is reserved for the user; agent collaboration should use session.send only when action is needed. Keep discussion and decisions in the room, and never copy session ids into room messages, tickets, docs, Panel or Hub.');
+  }
+  tail.push('Answer in the room, not in this chat; this is only the notification.');
+  // M3: the quota tail (at most two lines) is appended after a blank line and
+  // never shrinks the body; the body is cut around the block and the tail.
   const excludePending = sessionId
     ? {
       sessionId,
@@ -3556,8 +3611,16 @@ function composeWake(
     }
     : undefined;
   const snapshot = quotaSnapshotFor({ ...(excludePending ? { excludePending } : {}) });
-  const tail = quotaPromptTail(snapshot, groups[0]?.room.id);
-  return `${body}\n\n${tail.join('\n')}`;
+  const quotaTail = quotaPromptTail(snapshot, groups[0]?.room.id);
+  tail.push('', ...quotaTail);
+  const block = attachmentPromptBlock(groups);
+  const tailText = tail.join('\n');
+  // Neither `block` nor `tailText` truncates; only the message body is sliced.
+  // The reserve counts the "\n\n" separators actually used, so a truncated
+  // prompt with attachments fills the budget exactly.
+  const reserved = (block ? block.length + 2 : 0) + tailText.length + 2;
+  const body = lines.join('\n').slice(0, Math.max(0, MAX_PROMPT_CHARS - reserved));
+  return [body, block, tailText].filter(Boolean).join('\n\n');
 }
 
 // The guest host answers a send before the target has necessarily taken the
@@ -4528,19 +4591,37 @@ const json = (res: http.ServerResponse, status: number, body: JsonValue, localAd
 const MAX_BODY_CHARS = 1_000_000;
 
 const readBody = (req: http.IncomingMessage): Promise<string> => new Promise((resolve, reject) => {
-  let body = '';
+  // Accumulate raw bytes: `body += chunk` corrupts a multi-byte UTF-8
+  // character that straddles a TCP chunk boundary (Chinese attachment names).
+  const chunks: Buffer[] = [];
+  let bytes = 0;
   let tooLarge = false;
-  req.on('data', (chunk) => {
+  // One UTF-8 character encodes to at most 4 bytes, so a body over
+  // MAX_BODY_CHARS * 4 bytes can never decode to MAX_BODY_CHARS characters.
+  // Rejecting there avoids buffering a 20 MiB base64 upload only to refuse it.
+  const maxBytes = MAX_BODY_CHARS * 4;
+  req.on('data', (chunk: Buffer | string) => {
     if (tooLarge) return;
-    body += chunk;
-    if (body.length > MAX_BODY_CHARS) {
+    const buffer = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : chunk;
+    bytes += buffer.length;
+    if (bytes > maxBytes) {
       tooLarge = true;
-      body = '';
+      chunks.length = 0;
+      return;
     }
+    chunks.push(buffer);
   });
   req.on('end', () => {
-    if (tooLarge) reject(new HttpError(413, 'Request body is too large.'));
-    else resolve(body);
+    if (tooLarge) {
+      reject(new HttpError(413, 'Request body is too large.'));
+      return;
+    }
+    const body = Buffer.concat(chunks).toString('utf8');
+    if (body.length > MAX_BODY_CHARS) {
+      reject(new HttpError(413, 'Request body is too large.'));
+      return;
+    }
+    resolve(body);
   });
   req.on('error', reject);
 });
@@ -6514,11 +6595,44 @@ async function removeMember(roomId: string, input: { sessionId?: unknown }) {
   });
 }
 
-async function postAsUser(roomId: string, input: { text?: unknown; mentions?: unknown; docs?: unknown }, remote?: { id: string; expiresAt: number }) {
+// Client-supplied idempotency key for POST /rooms/:id/post.
+const CLIENT_POST_ID_RE = /^[A-Za-z0-9_-]{1,200}$/;
+
+async function postAsUser(
+  roomId: string,
+  input: { text?: unknown; mentions?: unknown; docs?: unknown; attachments?: unknown; clientPostId?: unknown },
+  remote?: { id: string; expiresAt: number },
+) {
   const text = String(input.text ?? '').trim();
   assertNoSessionIdText(text, 'Message text');
-  if (!text) throw new HttpError(400, 'Message text is empty.');
+  // The remote Hub may not attach images. Checked before anything else in this
+  // path (attachment resolution and the idempotency lookup) so a replayed
+  // remote command cannot smuggle one in either.
+  if (remote && input.attachments !== undefined) {
+    throw new HttpError(400, 'Attachments cannot be sent from the remote Hub.');
+  }
+  const attachmentIds = Array.isArray(input.attachments) ? input.attachments : [];
+  if (!text && !attachmentIds.length) throw new HttpError(400, 'Message text is empty.');
   if (text.length > MAX_TEXT) throw new HttpError(400, `Message text is longer than ${MAX_TEXT} characters.`);
+  let clientPostId: string | undefined;
+  if (input.clientPostId !== undefined) {
+    if (typeof input.clientPostId !== 'string' || !CLIENT_POST_ID_RE.test(input.clientPostId)) {
+      throw new HttpError(400, 'clientPostId must be 1-200 characters of letters, digits, "_" or "-".');
+    }
+    clientPostId = input.clientPostId;
+  }
+  // Room lookup and attachment resolution happen before taking the store lock:
+  // the attachment store does disk IO and must not hold the room lock. The
+  // clientPostId replay is answered here too, because the original message has
+  // already published its files (resolving them again would be a 409).
+  const before = await readStore();
+  const beforeRoom = findRoom(before, roomId);
+  if (!beforeRoom) throw new HttpError(404, 'Room not found.');
+  if (clientPostId) {
+    const replay = await clientPostIdReplay(beforeRoom.id, clientPostId, text, attachmentIds);
+    if (replay) return replay;
+  }
+  const refs = await attachmentRoute(files.resolve(beforeRoom.id, input.attachments));
   const result = await withStore(async (store) => {
     const room = findRoom(store, roomId);
     if (!room) throw new HttpError(404, 'Room not found.');
@@ -6527,6 +6641,10 @@ async function postAsUser(roomId: string, input: { text?: unknown; mentions?: un
       const previous = (await readMessages(room.id)).find((entry) => entry.remoteCommandId === remote.id);
       if (previous) return { message: previous, humanMentioned: false, targets: [], docRefs: previous.docRefs ?? [], unresolvedDocs: [] };
       if (remote.expiresAt <= Date.now()) throw new HttpError(409, 'The remote command expired.');
+    }
+    if (clientPostId) {
+      const replay = await clientPostIdReplay(room.id, clientPostId, text, attachmentIds);
+      if (replay) return replay;
     }
     const docIndex = await readDocIndex(room.id);
     const cited = resolveDocRefs(docIndex, text, input.docs);
@@ -6543,7 +6661,11 @@ async function postAsUser(roomId: string, input: { text?: unknown; mentions?: un
     const message = messageFor(room, { kind: 'user', handle: remote ? 'remote-admin' : 'you' }, text, mentions);
     if (remote) message.remoteCommandId = remote.id;
     if (cited.refs.length) message.docRefs = cited.refs;
+    if (refs.length) message.attachments = refs;
+    if (clientPostId) message.clientPostId = clientPostId;
+    for (const ref of refs) assertNoSessionIdText(ref.name, 'Attachment name');
     await appendMessage(room.id, message);
+    await attachmentRoute(files.publish(room.id, refs, message.id));
     return {
       message,
       humanMentioned: Boolean(humanHandle) && mentions.includes(humanHandle),
@@ -6558,6 +6680,25 @@ async function postAsUser(roomId: string, input: { text?: unknown; mentions?: un
   void emit('message', { roomId, message: result.message });
   void emit('rooms-changed', { at: Date.now() });
   return result;
+}
+
+// A clientPostId replay returns the original message when text and attachment
+// ids are identical and is a 409 when either changed.
+async function clientPostIdReplay(
+  roomId: string,
+  clientPostId: string,
+  text: string,
+  attachmentIds: string[],
+): Promise<{ message: Message; humanMentioned: boolean; targets: string[]; docRefs: DocRef[]; unresolvedDocs: string[] } | null> {
+  const previous = (await readMessages(roomId)).find((entry) => entry.clientPostId === clientPostId);
+  if (!previous) return null;
+  const previousIds = (previous.attachments ?? []).map((entry) => entry.id);
+  const sameIds = previousIds.length === attachmentIds.length
+    && previousIds.every((id, index) => id === attachmentIds[index]);
+  if (previous.text !== text || !sameIds) {
+    throw new HttpError(409, 'clientPostId was reused with different content.');
+  }
+  return { message: previous, humanMentioned: false, targets: [], docRefs: previous.docRefs ?? [], unresolvedDocs: [] };
 }
 
 // ---------------------------------------------------------------------------
@@ -6583,8 +6724,17 @@ async function syncRoomMessages(roomId: string, url: URL) {
   }
   const limit = Math.min(MAX_SYNC_PAGE, Math.max(1, Number(url.searchParams.get('limit')) || 200));
   const sliced = selected.slice(0, limit);
+  // The Hub only needs a label and a size. Ids, MIME types and every path stay
+  // on this machine, and a message without attachments keeps no key at all.
+  const hubSafe = (message: Message) => {
+    if (!message.attachments?.length) return message;
+    return {
+      ...message,
+      attachments: message.attachments.map((attachment) => ({ name: attachment.name, bytes: attachment.bytes })),
+    };
+  };
   return {
-    messages: sliced,
+    messages: sliced.map(hubSafe),
     lastId: sliced[sliced.length - 1]?.id ?? after,
     remaining: Math.max(0, selected.length - sliced.length),
   };
@@ -6799,6 +6949,19 @@ async function hubRoute<T>(task: Promise<T>): Promise<T> {
   }
 }
 
+// Attachment failures carry a stable code and optional details (limitBytes,
+// expected offset) that the panel and the tests branch on.
+async function attachmentRoute<T>(task: Promise<T>): Promise<T> {
+  try {
+    return await task;
+  } catch (error) {
+    if (error instanceof AttachmentError) {
+      throw new HttpError(error.status, error.message, { code: error.code, ...(error.details ?? {}) });
+    }
+    throw error;
+  }
+}
+
 function hubPathPart(value: string, label: string): string {
   let text: string;
   try {
@@ -6964,7 +7127,7 @@ async function route(method: string, url: URL, body: string): Promise<JsonValue>
 
   const remoteMessage = pathname.match(/^\/sync\/rooms\/([^/]+)\/message$/);
   if (remoteMessage && method === 'POST') {
-    const input = parseJson<{ commandId?: unknown; expiresAt?: unknown; text?: unknown; mentions?: unknown; docs?: unknown }>(body);
+    const input = parseJson<{ commandId?: unknown; expiresAt?: unknown; text?: unknown; mentions?: unknown; docs?: unknown; attachments?: unknown }>(body);
     if (typeof input.commandId !== 'string' || !/^cmd_[a-z0-9_]+$/.test(input.commandId)
       || typeof input.expiresAt !== 'number' || !Number.isFinite(input.expiresAt)) {
       throw new HttpError(400, 'A valid remote command identity and expiry are required.');
@@ -7151,6 +7314,46 @@ async function route(method: string, url: URL, body: string): Promise<JsonValue>
     return result;
   }
 
+  // Attachments. The room is resolved first so the attachment store can never
+  // be used to probe whether a room exists.
+  const attachmentsMatch = pathname.match(/^\/rooms\/([^/]+)\/attachments(?:\/([^/]+))?$/);
+  if (attachmentsMatch) {
+    let roomId: string;
+    let fileId: string | null = null;
+    try {
+      roomId = decodeURIComponent(attachmentsMatch[1]!);
+      if (attachmentsMatch[2]) fileId = decodeURIComponent(attachmentsMatch[2]);
+    } catch {
+      throw new HttpError(400, 'The room or attachment id is not valid URL encoding.');
+    }
+    const store = await readStore();
+    const room = findRoom(store, roomId);
+    if (!room) throw new HttpError(404, 'Room not found.');
+    if (!fileId && method === 'POST') {
+      const input = parseJson<{ name?: unknown; bytes?: unknown; sha256?: unknown }>(body);
+      return attachmentRoute(files.create(room.id, input));
+    }
+    if (fileId && method === 'PATCH') {
+      const input = parseJson<{ offset?: unknown; data?: unknown }>(body);
+      return attachmentRoute(files.upload(room.id, fileId, input));
+    }
+    if (fileId && method === 'GET') {
+      const offset = Number(url.searchParams.get('offset') ?? 0);
+      try {
+        return await attachmentRoute(files.downloadChunk(room.id, fileId, offset));
+      } catch (error) {
+        // Same crash window as the raw reader: the message log decides.
+        if (!(error instanceof HttpError) || error.status !== 404) throw error;
+        await recoverAttachmentOnDemand(room.id);
+        return await attachmentRoute(files.downloadChunk(room.id, fileId, offset));
+      }
+    }
+    if (fileId && method === 'DELETE') {
+      return attachmentRoute(files.remove(room.id, fileId));
+    }
+    throw new HttpError(404, 'Not found.');
+  }
+
   const match = pathname.match(/^\/rooms\/([^/]+)(?:\/(join|leave|post|messages))?$/);
   if (!match) throw new HttpError(404, 'Not found.');
   let roomId: string;
@@ -7189,7 +7392,7 @@ async function route(method: string, url: URL, body: string): Promise<JsonValue>
   }
 
   if (action === 'post' && method === 'POST') {
-    const input = parseJson<{ text?: unknown; mentions?: unknown }>(body);
+    const input = parseJson<{ text?: unknown; mentions?: unknown; docs?: unknown; attachments?: unknown; clientPostId?: unknown }>(body);
     return postAsUser(roomId, input);
   }
 
@@ -7219,6 +7422,53 @@ async function route(method: string, url: URL, body: string): Promise<JsonValue>
   throw new HttpError(404, 'Not found.');
 }
 
+// Raw image bytes skip route() and json(): the response is the image itself
+// with the sniffed MIME type, served only once the attachment has been sent.
+async function serveAttachmentRaw(res: http.ServerResponse, match: RegExpMatchArray): Promise<void> {
+  try {
+    let roomId: string;
+    let fileId: string;
+    try {
+      roomId = decodeURIComponent(match[1]!);
+      fileId = decodeURIComponent(match[2]!);
+    } catch {
+      throw new HttpError(400, 'The room or attachment id is not valid URL encoding.');
+    }
+    const store = await readStore();
+    const room = findRoom(store, roomId);
+    if (!room) throw new HttpError(404, 'Room not found.', { code: 'AR_ATTACHMENT_NOT_FOUND' });
+    let file: Awaited<ReturnType<typeof files.rawFile>>;
+    try {
+      file = await attachmentRoute(files.rawFile(room.id, fileId));
+    } catch (error) {
+      // "Not sent" is also what a crash between appendMessage and publish looks
+      // like. Consult the message log once before answering 404: if the message
+      // already announced this image, it becomes readable without a restart.
+      if (!(error instanceof HttpError) || error.status !== 404) throw error;
+      await recoverAttachmentOnDemand(room.id);
+      file = await attachmentRoute(files.rawFile(room.id, fileId));
+    }
+    // At most 20 MiB: one read is simpler than a stream and cannot outlive the
+    // response lifecycle.
+    const data = await fs.readFile(file.path);
+    res.writeHead(200, {
+      'Content-Type': file.mime,
+      'Content-Length': String(data.length),
+      'X-Content-Type-Options': 'nosniff',
+      'Cache-Control': 'private, max-age=31536000, immutable',
+    });
+    res.end(data);
+  } catch (error) {
+    const status = error instanceof HttpError ? error.status : 500;
+    const message = error instanceof Error ? error.message : String(error);
+    if (status >= 500) console.warn('Agent Rooms: attachment download failed:', error);
+    json(res, status, {
+      error: message,
+      ...(error instanceof HttpError && error.details ? error.details : {}),
+    });
+  }
+}
+
 const server = http.createServer((req, res) => {
   if (!authorized(req.headers.authorization)) {
     json(res, 401, { error: 'unauthorized' });
@@ -7231,6 +7481,13 @@ const server = http.createServer((req, res) => {
     json(res, 200, { ok: true, version: VERSION, serviceVersion: SERVICE_VERSION });
     return;
   }
+  // Raw attachment bytes: answered before readBody and outside route()/json().
+  // Both the /raw suffix and ?raw=1 are accepted.
+  const rawMatch = url.pathname.match(/^\/rooms\/([^/]+)\/attachments\/([^/]+)(?:\/raw)?$/);
+  if (rawMatch && req.method === 'GET' && (url.pathname.endsWith('/raw') || url.searchParams.get('raw') === '1')) {
+    void serveAttachmentRaw(res, rawMatch);
+    return;
+  }
   readBody(req)
     .then((body) => route(req.method ?? 'GET', url, body))
     .then((answer) => {
@@ -7239,7 +7496,9 @@ const server = http.createServer((req, res) => {
         || (method === 'POST' && url.pathname === '/rooms')
         || (method === 'PATCH' && /^\/rooms\/[^/]+$/.test(url.pathname))
         || (method === 'POST' && /^\/rooms\/[^/]+\/(join|leave|wake)$/.test(url.pathname));
-      json(res, 200, answer, localAddressing);
+      // Creating a draft attachment is the only 201: the file id is new.
+      const status = method === 'POST' && /^\/rooms\/[^/]+\/attachments$/.test(url.pathname) ? 201 : 200;
+      json(res, status, answer, localAddressing);
     })
     .catch((error) => {
       const status = error instanceof HttpError ? error.status : 500;
@@ -7263,11 +7522,39 @@ async function emit(topic: string, data: JsonValue): Promise<void> {
   }
 }
 
+// The message log is authoritative for which attachments were sent. A crash
+// between appendMessage and files.publish leaves an entry without messageId,
+// which the store treats as a draft and expires after 24 hours — the sent
+// message's image would then 404 forever.
+//
+// Two repair paths cover that window, and they are deliberately different:
+//   * startup, once per room: heals everything before the first request;
+//   * per request, only when a download hits "not sent": a long-running
+//     service must not need a restart to serve an image it already announced.
+async function recoverAttachmentIndexes(): Promise<void> {
+  const store = await readStore();
+  for (const room of store.rooms) {
+    try {
+      await files.recover(room.id, await readMessages(room.id));
+    } catch (error) {
+      // A broken room must not stop the service; the repair repeats next start.
+      console.warn(`Agent Rooms: could not reconcile attachments for ${room.id}:`, error);
+    }
+  }
+}
+
+// Called only after a read failed with "not sent". The message log decides
+// whether the attachment was published; if it was not, the caller still 404s.
+async function recoverAttachmentOnDemand(roomId: string): Promise<void> {
+  await files.recover(roomId, await readMessages(roomId));
+}
+
 async function main(): Promise<void> {
   // Start the plugin import self-check first: it is asynchronous, never blocks
   // listen, and /state reports loadCheck.status='pending' until it settles.
   void runPluginLoadCheck();
   await ensureDirs();
+  await recoverAttachmentIndexes();
   await sweepOrphanedTemps();
   // Plan A1: publish this process's running version into the plugin's runtime
   // file once at startup (merged with any valid plugin fields). Best-effort.

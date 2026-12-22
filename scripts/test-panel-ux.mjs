@@ -632,7 +632,17 @@ test('#51 member chip CSS: 120-220 main, title/fallback/role badge, focus-within
   assert.match(handleMeta, /color:\s*var\(--oc-fg/);
 
   // #51 adds no --oc-* token declarations (host tokens stay untouched).
-  assert.equal(/--oc-[a-z0-9-]+\s*:/.test(css), false);
+  // Checked at declaration position only: a full-text match would also hit
+  // English prose in a comment ("uses --oc-subtle, not --oc-hover: ...") and
+  // var(--oc-x, fallback) references, neither of which declares a token.
+  const declaresHostToken = (text) => {
+    const withoutComments = text.replace(/\/\*[\s\S]*?\*\//g, '');
+    for (const block of withoutComments.matchAll(/([^{}]*)\{([^{}]*)\}/g)) {
+      if (/(?:^|;)\s*--oc-[a-z0-9-]+\s*:/.test(block[2])) return true;
+    }
+    return false;
+  };
+  assert.equal(declaresHostToken(css), false, '#51 must not declare host tokens');
 });
 
 test('#63 room-list CSS: desktop sidebar, mobile dialog geometry, hit areas and chrome tokens', () => {
@@ -707,7 +717,18 @@ test('#63 room-list CSS: desktop sidebar, mobile dialog geometry, hit areas and 
   assert.match(css, /\.room-drawer-mask\s*\{[\s\S]*?top:\s*61px/);
   // Minor: an empty drawer footer takes no space.
   assert.match(css, /\.room-list-footer:empty\s*\{\s*display:\s*none/);
-  assert.equal(/--oc-[a-z0-9-]+\s*:/.test(css), false, 'room list must not declare host tokens');
+  // Declaration position only, for the same reason as #51: comment prose and
+  // var(--oc-x, fallback) references are not token declarations.
+  assert.equal(
+    (() => {
+      for (const block of clean.matchAll(/([^{}]*)\{([^{}]*)\}/g)) {
+        if (/(?:^|;)\s*--oc-[a-z0-9-]+\s*:/.test(block[2])) return true;
+      }
+      return false;
+    })(),
+    false,
+    'room list must not declare host tokens',
+  );
 });
 
 test('#63 main.ts wiring: existing read-only endpoints, explicit you assignment, drawer dialog and room row ARIA', () => {
@@ -811,6 +832,124 @@ test('#51 main.ts wiring: shared memberRole, title/role chip refs, dialog title/
   assert.equal(memberRole({ owner: 'owner-two', leadSessionId: 'fixture-a', members }, { handle: 'member-three' }), 'member');
   assert.equal(memberRole({ owner: 'user', leadSessionId: null, members }, { handle: 'lead-one' }), 'member');
   assert.equal(memberRoleLabel(memberRole({ leadSessionId: 'fixture-a', members }, { handle: 'lead-one' })), '负责人');
+});
+
+test('#16 main.ts wiring: attachment intake, send payload, message strip and lightbox are connected', () => {
+  const source = readFileSync(path.join(ROOT, 'panel', 'main.ts'), 'utf8');
+
+  // Every structural assertion below runs on comment-stripped code. Without
+  // this a mutation that comments a line out still matches the text, which is
+  // exactly how "wired" can look present and do nothing. (Verified: mutating
+  // `attachBtn.addEventListener('click'` into a comment slipped through the
+  // first version of this test.)
+  const main = source
+    .replace(/\/\*[\s\S]*?\*\//g, '')
+    .split('\n')
+    .map((line) => {
+      // Strip a trailing `//` comment, but never one inside a string literal:
+      // URLs such as 'http://127.0.0.1' must survive.
+      let quote = null;
+      for (let i = 0; i < line.length; i += 1) {
+        const ch = line[i];
+        if (quote) {
+          if (ch === '\\') i += 1;
+          else if (ch === quote) quote = null;
+        } else if (ch === "'" || ch === '"' || ch === '`') {
+          quote = ch;
+        } else if (ch === '/' && line[i + 1] === '/') {
+          return line.slice(0, i);
+        }
+      }
+      return line;
+    })
+    .join('\n');
+
+  // 1) Imported symbols must actually be used. This is the only judgement that
+  //    catches "imported but never wired": on 2026-12-22 the panel imported 38
+  //    attachment symbols, used none, and all 27 suites stayed green because
+  //    test:attachments-ui exercises the pure module and never main.ts.
+  //    The import statement itself is one occurrence, so < 2 means unused.
+  const moduleBody = (modulePath) => {
+    const escape = modulePath.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const re = new RegExp(`import \\{([^}]*)\\} from '${escape}';`, 'g');
+    const names = [];
+    for (const match of main.matchAll(re)) {
+      for (const raw of match[1].split(',')) {
+        const name = raw.trim().replace(/^type\s+/, '');
+        if (name) names.push(name);
+      }
+    }
+    return names;
+  };
+
+  const names = [...moduleBody('./attachments-ui'), ...moduleBody('./attachments-client')];
+  assert.ok(names.length >= 40, `expected the attachment imports to exist, found ${names.length}`);
+  for (const name of names) {
+    const used = (main.match(new RegExp(`\\b${name}\\b`, 'g')) ?? []).length;
+    assert.ok(used >= 2, `${name} is imported but never used in main.ts (occurrences=${used})`);
+  }
+
+  // 2) Button -> hidden <input type=file> -> upload. The picker is created in
+  //    code, never in index.html (index.html is in the G whitelist and must
+  //    stay at +1 line for #attach-btn alone).
+  assert.match(main, /attachBtn\.addEventListener\('click'/);
+  assert.match(main, /createElement\('input'\)/);
+  assert.match(main, /input\.accept = 'image\/png,image\/jpeg,image\/webp,image\/gif';/);
+  assert.match(main, /void addAttachmentFiles\(/);
+
+  // 3) Paste is bound to the textarea and only swallows the event when an image
+  //    item is actually present (D5: text and rich text keep their behaviour).
+  assert.match(main, /inputEl\.addEventListener\('paste'/);
+  assert.match(main, /const files = pasteFiles\(event\);\s*\n\s*if \(!files\.length\) return;\s*\n\s*event\.preventDefault\(\);/);
+
+  // 4) T2: the document handlers always preventDefault so a stray drop cannot
+  //    navigate the panel iframe; only a composer drop reaches the uploader.
+  assert.match(main, /document\.addEventListener\('dragover', \(event\) => \{\s*\n\s*event\.preventDefault\(\);/);
+  assert.match(main, /document\.addEventListener\('drop', \(event\) => \{\s*\n\s*event\.preventDefault\(\);/);
+  assert.match(main, /const decision = dropDecision\(\{/);
+  assert.match(main, /composerEl\.addEventListener\('dragover'/);
+
+  // 5) The send payload carries the uploaded ids, and text is optional when a
+  //    chip is attached.
+  assert.match(main, /if \(\(!text && !pendingAttachments\.length\) \|\| !selectedId \|\| sending\) return;/);
+  assert.match(main, /\.\.\.\(ids\.length \? \{ attachments: ids \} : \{\}\)/);
+  assert.match(main, /composerSendSignature\(text, ids\)/);
+
+  // 6) A posted message renders its strip through buildAttachmentStrip, and a
+  //    thumbnail opens the lightbox.
+  assert.match(main, /buildAttachmentStrip\(\{/);
+  assert.match(main, /onOpen: \(id\) => openLightbox\(refs, id, roomId\)/);
+
+  // 7) Order is the semantics: the lightbox Esc branch must sit before the doc
+  //    overlay branch, because both overlays bind to the same Escape chain and
+  //    the lightbox is painted above the doc overlay (z 30).
+  const lightboxCloseAt = main.indexOf("if (!lightboxEl.classList.contains('hidden')) {");
+  const docOverlayAt = main.indexOf("if (!docOverlayEl.classList.contains('hidden')) {");
+  assert.ok(lightboxCloseAt > 0, 'no lightbox branch in the Escape chain');
+  assert.ok(docOverlayAt > 0, 'no doc overlay branch in the Escape chain');
+  assert.ok(
+    lightboxCloseAt < docOverlayAt,
+    'the lightbox Escape branch must come before the doc overlay branch',
+  );
+
+  // 8) Closing the lightbox returns focus to the thumbnail that opened it.
+  assert.match(main, /lightboxReturnFocus = Array\.from\(messagesEl\.querySelectorAll<HTMLElement>\('\.msg-image-btn'\)\)/);
+  assert.match(main, /const next = target && target\.isConnected \? target : attachBtn;/);
+
+  // 9) §6 row 8 lives in a polite status region, never in the alert line.
+  assert.match(main, /attachStatusEl\.id = 'attach-status'/);
+  assert.match(main, /attachStatusEl\.setAttribute\('role', 'status'\)/);
+  assert.match(main, /attachStatusEl\.setAttribute\('aria-live', 'polite'\)/);
+  assert.match(main, /attachStatusEl\.setAttribute\('aria-atomic', 'true'\)/);
+  assert.match(main, /const notice = attachmentFullNotice\(added\);/);
+  assert.match(main, /if \(notice\.region === 'status'\) \{/);
+
+  // 10) The composer nodes are created in code; index.html only gained the
+  //     button. This is what keeps `data-count="0"` from being welded in.
+  const html = readFileSync(path.join(ROOT, 'panel', 'index.html'), 'utf8');
+  assert.equal(html.includes('composer-attach-row'), false, 'the attach row must not be in index.html');
+  assert.equal(html.includes('attach-status'), false, 'the status line must not be in index.html');
+  assert.equal(html.split('id="attach-btn"').length - 1, 1, 'index.html carries exactly one attach button');
 });
 
 console.log(`\n${passed} passed, ${failed} failed.`);
