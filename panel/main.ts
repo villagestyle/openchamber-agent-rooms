@@ -4,15 +4,20 @@ import {
   HOST_LIMIT_SETTLE_NEXT,
   QUOTA_GUIDANCE_TEXT,
   aggregateWakeEntries,
+  countTicketsAssignedToUser,
+  deriveMentionWindow,
+  deriveRoomTone,
   earliestQuotaRetryAt,
   exhaustedWakePoolSummary,
   findLatestStatusLine,
   formatClock,
+  groupAndSortRooms,
   hostLimitBannerText,
   hostLimitReasonText,
   hostLimitSettleText,
   memberRole,
   memberRoleLabel,
+  mentionFromStateOnly,
   normalizeHostLimit,
   quotaAriaLabel,
   quotaDetailModel,
@@ -20,6 +25,8 @@ import {
   quotaQueueReasonLabel,
   quotaWarnPercent,
   resolveMemberStatus,
+  roomListAriaLabel,
+  roomListChips,
   safePanelText,
   shouldShowTruncatedHint,
   wakeBannerText,
@@ -34,6 +41,8 @@ import {
   type QuotaDetailModel,
   type QuotaLevel,
   type QuotaViewInput,
+  type RoomListSignal,
+  type RoomMentionView,
   type SessionLoadState,
   type SessionStatusInput,
   type WakePendingLike,
@@ -84,6 +93,7 @@ type Room = {
   messageCount: number;
   docCount?: number;
   ticketCount?: number;
+  ticketTotal?: number;
   ticketUpdatedAt?: number;
   approvalCount?: number;
   pendingApprovals?: number;
@@ -2618,6 +2628,9 @@ function markSeen(roomId: string): void {
     seenSaveTimer = null;
     void host.storage.set(SEEN_KEY, seenMap).catch(() => undefined);
   }, 300);
+  // #63: markSeen only clears the unread cursor. Re-derive the @我 signal from
+  // the fresh cursor so a mention-only 待我处理 can move to 进行中/已完成.
+  invalidateMentionAfterSeen(roomId);
   renderRoomSelect();
 }
 
@@ -3050,6 +3063,8 @@ function focusTopbarHome(): void {
   if (topbar) {
     candidates.push(...Array.from(topbar.querySelectorAll<HTMLElement>('button, select, input, textarea, a[href], [tabindex]')));
   }
+  const roomName = document.querySelector<HTMLElement>('#topbar-room-name');
+  if (roomName) candidates.push(roomName);
   for (const el of candidates) {
     if (!el.isConnected) continue;
     if (el.classList.contains('hidden')) continue;
@@ -3395,7 +3410,535 @@ function setComposerEnabled(enabled: boolean): void {
   sendBtn.disabled = !enabled || sending;
 }
 
+// ---------------------------------------------------------------------------
+// #63 Panel room list: per-room derived signals, cache and grouped rendering.
+//
+// All signals come from the existing read-only APIs: /state plus, per room,
+// GET /rooms/{id}/tickets and GET /rooms/{id}/messages?mention=user&limit=200.
+// No service/plugin/hub changes, no new endpoints, no wake semantics touched.
+// Remote list rendering (remoteRoomListEl) is deliberately left untouched.
+// ---------------------------------------------------------------------------
+
+type RoomDetailState = 'unknown' | 'ok' | 'failed';
+type RoomDetail = {
+  signature: string;
+  tickets: TicketSummary[];
+  ticketsState: RoomDetailState;
+  ticketsLoading: boolean;
+  ticketsRequest: number;
+  mention: RoomMentionView;
+  mentionState: RoomDetailState;
+  mentionLoading: boolean;
+  mentionRequest: number;
+};
+
+const roomDetailCache = new Map<string, RoomDetail>();
+
+function roomSignalSignature(room: Room): string {
+  return [
+    room.messageCount,
+    room.lastMentionAt ?? 0,
+    room.lastMessage?.ts ?? 0,
+    room.ticketCount ?? 0,
+    room.ticketTotal ?? 0,
+    room.ticketUpdatedAt ?? 0,
+    room.pendingApprovals ?? 0,
+    room.approvalUpdatedAt ?? 0,
+  ].join('|');
+}
+
+const emptyMention = (): RoomMentionView => ({ hasUnread: false, count: 0, earliestAt: null });
+
+function freshRoomDetail(room: Room): RoomDetail {
+  return {
+    signature: roomSignalSignature(room),
+    tickets: [],
+    ticketsState: 'unknown',
+    ticketsLoading: false,
+    ticketsRequest: 0,
+    mention: emptyMention(),
+    mentionState: 'unknown',
+    mentionLoading: false,
+    mentionRequest: 0,
+  };
+}
+
+type MentionAnswer = { messages: Array<{ ts: number }>; truncated: boolean };
+
+// Refresh a room's tickets + mention cache only when its /state signals change
+// or when it is (re)entered. Failures remain unknown for their signal and are
+// retried only on a later /state change or room entry (not an immediate loop).
+function ensureRoomDetail(room: Room, force = false): void {
+  const signature = roomSignalSignature(room);
+  const cached = roomDetailCache.get(room.id);
+  const detail = cached && cached.signature === signature ? cached : freshRoomDetail(room);
+  roomDetailCache.set(room.id, detail);
+
+  if (force) {
+    detail.ticketsRequest += 1;
+    detail.ticketsLoading = false;
+    detail.ticketsState = 'unknown';
+    detail.mentionRequest += 1;
+    detail.mentionLoading = false;
+    detail.mentionState = 'unknown';
+  }
+  if (detail.ticketsState === 'unknown' && !detail.ticketsLoading) {
+    detail.ticketsLoading = true;
+    const request = ++detail.ticketsRequest;
+    void service<{ tickets: TicketSummary[] }>('GET', `/rooms/${encodeURIComponent(room.id)}/tickets`)
+      .then((answer) => {
+        if (roomDetailCache.get(room.id) !== detail || request !== detail.ticketsRequest) return;
+        detail.tickets = Array.isArray(answer?.tickets) ? answer.tickets : [];
+        detail.ticketsState = 'ok';
+      })
+      .catch(() => {
+        if (roomDetailCache.get(room.id) === detail && request === detail.ticketsRequest) detail.ticketsState = 'failed';
+      })
+      .finally(() => {
+        if (request === detail.ticketsRequest) detail.ticketsLoading = false;
+        if (roomDetailCache.get(room.id) === detail) renderRoomList();
+      });
+  }
+  if (detail.mentionState === 'unknown' && !detail.mentionLoading) {
+    detail.mentionLoading = true;
+    const request = ++detail.mentionRequest;
+    void service<MentionAnswer>('GET', `/rooms/${encodeURIComponent(room.id)}/messages?mention=user&limit=200`)
+      .then((answer) => {
+        if (roomDetailCache.get(room.id) !== detail || request !== detail.mentionRequest) return;
+        const messages = Array.isArray(answer?.messages) ? answer.messages : [];
+        detail.mention = deriveMentionWindow({
+          truncated: answer?.truncated === true,
+          messages,
+          seenAt: seenAt(room.id),
+          lastMentionAt: room.lastMentionAt ?? 0,
+        });
+        detail.mentionState = 'ok';
+      })
+      .catch(() => {
+        if (roomDetailCache.get(room.id) !== detail || request !== detail.mentionRequest) return;
+        detail.mention = mentionFromStateOnly(room.lastMentionAt ?? 0, seenAt(room.id));
+        detail.mentionState = 'failed';
+      })
+      .finally(() => {
+        if (request === detail.mentionRequest) detail.mentionLoading = false;
+        if (roomDetailCache.get(room.id) === detail) renderRoomList();
+      });
+  }
+}
+
+// Invalidate only the mention cache after markSeen clears the unread cursor,
+// so a mention-only 待我处理 recalculates to 进行中/已完成 without waiting for
+// a /state signal change.
+function invalidateMentionAfterSeen(roomId: string): void {
+  const detail = roomDetailCache.get(roomId);
+  if (detail) detail.mentionState = 'unknown';
+  const room = state?.rooms.find((entry) => entry.id === roomId);
+  if (room) ensureRoomDetail(room);
+}
+
+function roomSignal(room: Room): RoomListSignal {
+  const detail = roomDetailCache.get(room.id);
+  const assignedToYou = detail?.ticketsState === 'ok'
+    ? countTicketsAssignedToUser(detail.tickets)
+    : 0;
+  // Before the per-room request completes, use the /state boolean for @我 with
+  // no count and no earliest time (never a guessed number).
+  const mention = detail?.mentionState === 'ok'
+    ? detail.mention
+    : mentionFromStateOnly(room.lastMentionAt ?? 0, seenAt(room.id));
+  const hasPlainUnread = !mention.hasUnread && (room.lastMessage?.ts ?? 0) > seenAt(room.id);
+  return {
+    id: room.id,
+    name: room.name,
+    pendingApprovals: room.pendingApprovals ?? 0,
+    assignedToYou,
+    ticketCount: room.ticketCount ?? 0,
+    ticketTotal: room.ticketTotal ?? 0,
+    mention,
+    plainUnread: hasPlainUnread ? 1 : 0,
+    lastActivityAt: Math.max(
+      room.lastMessage?.ts ?? 0,
+      room.ticketUpdatedAt ?? 0,
+      room.approvalUpdatedAt ?? 0,
+      room.createdAt,
+    ),
+    lastMessageAt: room.lastMessage?.ts ?? null,
+  };
+}
+
+type RoomFilter = 'all' | RoomTone;
+let roomFilter: RoomFilter = 'all';
+const doneCollapsed = new Set<string>(['all']); // only the all-rooms view starts collapsed
+
+const roomSidebarEl = document.createElement('aside');
+roomSidebarEl.className = 'room-sidebar';
+roomSidebarEl.setAttribute('aria-label', '房间列表');
+const drawerToggleEl = document.createElement('button');
+drawerToggleEl.type = 'button';
+drawerToggleEl.className = 'room-drawer-toggle';
+drawerToggleEl.setAttribute('aria-haspopup', 'dialog');
+drawerToggleEl.setAttribute('aria-expanded', 'false');
+drawerToggleEl.setAttribute('aria-controls', 'room-drawer');
+drawerToggleEl.setAttribute('aria-label', '打开房间列表');
+const drawerToggleGlyphEl = document.createElement('span');
+drawerToggleGlyphEl.className = 'room-drawer-toggle-glyph';
+drawerToggleGlyphEl.setAttribute('aria-hidden', 'true');
+drawerToggleGlyphEl.textContent = '☰';
+const drawerMentionBadgeEl = document.createElement('span');
+drawerMentionBadgeEl.className = 'room-drawer-toggle-badge hidden';
+drawerMentionBadgeEl.setAttribute('aria-hidden', 'true');
+drawerToggleEl.append(drawerToggleGlyphEl, drawerMentionBadgeEl);
+const topbarCurrentEl = document.createElement('span');
+topbarCurrentEl.className = 'topbar-room-current';
+const topbarRoomNameEl = document.createElement('span');
+topbarRoomNameEl.id = 'topbar-room-name';
+topbarRoomNameEl.className = 'topbar-room-name';
+topbarRoomNameEl.tabIndex = -1;
+const topbarRoomBadgeEl = document.createElement('span');
+topbarRoomBadgeEl.className = 'topbar-room-badge';
+topbarCurrentEl.append(topbarRoomNameEl, topbarRoomBadgeEl);
+const drawerMaskEl = document.createElement('div');
+drawerMaskEl.className = 'room-drawer-mask hidden';
+const drawerEl = document.createElement('div');
+drawerEl.id = 'room-drawer';
+drawerEl.className = 'room-drawer hidden';
+drawerEl.setAttribute('role', 'dialog');
+drawerEl.setAttribute('aria-modal', 'true');
+drawerEl.setAttribute('aria-label', '房间');
+const drawerHeadEl = document.createElement('div');
+drawerHeadEl.className = 'room-drawer-head';
+const drawerTitleEl = document.createElement('span');
+drawerTitleEl.className = 'room-drawer-title';
+drawerTitleEl.textContent = '房间';
+const drawerCloseEl = document.createElement('button');
+drawerCloseEl.type = 'button';
+drawerCloseEl.className = 'room-drawer-close';
+drawerCloseEl.setAttribute('aria-label', '关闭房间列表');
+drawerCloseEl.textContent = '×';
+drawerHeadEl.append(drawerTitleEl, drawerCloseEl);
+const drawerBodyEl = document.createElement('div');
+drawerBodyEl.className = 'room-drawer-body';
+drawerEl.append(drawerHeadEl, drawerBodyEl);
+
+let drawerReturnFocus: HTMLElement | null = null;
+let roomListChromeInstalled = false;
+
+function installRoomListChrome(): void {
+  if (roomListChromeInstalled) return;
+  const app = document.querySelector<HTMLElement>('.app');
+  if (!app) return;
+  roomListChromeInstalled = true;
+  const topbar = app.querySelector<HTMLElement>('.topbar');
+  if (topbar) topbar.append(topbarCurrentEl, drawerToggleEl);
+  // The new controls are appended after the existing topbar children, keeping
+  // room-select -> sys-badge -> Aa adjacent for compatibility. The remote list
+  // node and its rendering are not moved or changed.
+  app.append(drawerMaskEl, drawerEl, roomSidebarEl);
+  drawerToggleEl.addEventListener('click', () => openRoomDrawer());
+  drawerCloseEl.addEventListener('click', () => closeRoomDrawer(true));
+  drawerMaskEl.addEventListener('click', () => closeRoomDrawer(true));
+  drawerEl.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      event.stopPropagation();
+      closeRoomDrawer(true);
+      return;
+    }
+    if (event.key !== 'Tab') return;
+    const focusables = Array.from(drawerEl.querySelectorAll<HTMLElement>(
+      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+    )).filter((node) => node.getClientRects().length > 0);
+    if (!focusables.length) return;
+    const first = focusables[0]!;
+    const last = focusables[focusables.length - 1]!;
+    const active = document.activeElement;
+    if (event.shiftKey && (active === first || !drawerEl.contains(active))) {
+      event.preventDefault();
+      last.focus();
+    } else if (!event.shiftKey && (active === last || !drawerEl.contains(active))) {
+      event.preventDefault();
+      first.focus();
+    }
+  });
+  document.addEventListener('keydown', (event) => {
+    if (event.key === 'Escape' && !drawerEl.classList.contains('hidden')) closeRoomDrawer(true);
+  });
+}
+
+function openRoomDrawer(): void {
+  drawerReturnFocus = drawerToggleEl;
+  drawerEl.classList.remove('hidden');
+  drawerMaskEl.classList.remove('hidden');
+  drawerToggleEl.setAttribute('aria-expanded', 'true');
+  const firstFocus = drawerEl.querySelector<HTMLElement>('.room-drawer-close');
+  firstFocus?.focus({ preventScroll: true });
+}
+
+function closeRoomDrawer(restoreFocus: boolean): void {
+  if (drawerEl.classList.contains('hidden')) return;
+  drawerEl.classList.add('hidden');
+  drawerMaskEl.classList.add('hidden');
+  drawerToggleEl.setAttribute('aria-expanded', 'false');
+  const target = drawerReturnFocus;
+  drawerReturnFocus = null;
+  if (restoreFocus && target) target.focus({ preventScroll: true });
+}
+
+type ListNode = {
+  head: HTMLElement;
+  title: HTMLElement;
+  modeRow: HTMLElement;
+  filterRow: HTMLElement;
+  groups: HTMLElement;
+  footer: HTMLElement;
+};
+
+function buildListNode(container: HTMLElement, inDrawer: boolean): ListNode {
+  // Mode switch (local/remote) moved out of the topbar into the sidebar/drawer.
+  const head = document.createElement('div');
+  head.className = 'room-list-head';
+  const title = document.createElement('span');
+  title.className = 'room-list-title';
+  title.textContent = '房间 0';
+  const newBtn = document.createElement('button');
+  newBtn.type = 'button';
+  newBtn.className = 'room-list-new';
+  newBtn.setAttribute('aria-label', '新建房间');
+  newBtn.textContent = '+';
+  newBtn.addEventListener('click', () => {
+    newRoomForm.classList.remove('hidden');
+    newRoomName.focus();
+    if (inDrawer) closeRoomDrawer(false);
+  });
+  head.append(title, newBtn);
+
+  const modeRow = document.createElement('div');
+  modeRow.className = 'room-mode-row';
+  modeRow.setAttribute('role', 'group');
+  modeRow.setAttribute('aria-label', '连接模式');
+  const local = document.createElement('button');
+  local.type = 'button';
+  local.className = 'mode-btn room-mode-btn';
+  local.textContent = '本地';
+  local.addEventListener('click', () => {
+    setMode('local');
+    if (inDrawer) closeRoomDrawer(false);
+  });
+  const remote = document.createElement('button');
+  remote.type = 'button';
+  remote.className = 'mode-btn room-mode-btn';
+  remote.textContent = '远程';
+  remote.addEventListener('click', () => {
+    setMode('remote');
+    if (inDrawer) closeRoomDrawer(false);
+  });
+  modeRow.append(local, remote);
+
+  const filterRow = document.createElement('div');
+  filterRow.className = 'room-filter-row';
+  filterRow.setAttribute('role', 'group');
+  filterRow.setAttribute('aria-label', '房间筛选');
+
+  const groups = document.createElement('div');
+  groups.className = 'room-groups';
+
+  const footer = document.createElement('div');
+  footer.className = 'room-list-footer';
+  if (!inDrawer) {
+    const footerNew = document.createElement('button');
+    footerNew.type = 'button';
+    footerNew.className = 'room-footer-new';
+    footerNew.textContent = '+ 新建房间';
+    footerNew.addEventListener('click', () => {
+      newRoomForm.classList.remove('hidden');
+      newRoomName.focus();
+    });
+    footer.append(footerNew);
+  }
+
+  container.replaceChildren(modeRow, filterRow, groups, footer);
+  if (inDrawer) {
+    drawerHeadEl.replaceChildren();
+    drawerHeadEl.append(head);
+    drawerCloseEl.addEventListener('click', () => closeRoomDrawer(true));
+    drawerHeadEl.append(drawerCloseEl);
+  } else {
+    container.prepend(head);
+  }
+  return { head, title, modeRow, filterRow, groups, footer };
+}
+
+const sidebarList = buildListNode(roomSidebarEl, false);
+const drawerList = buildListNode(drawerBodyEl, true);
+
+function filterCounts(groups: ReturnType<typeof groupAndSortRooms>): Record<RoomFilter, number> {
+  return {
+    all: groups.needsYou.length + groups.active.length + groups.done.length,
+    'needs-you': groups.needsYou.length,
+    active: groups.active.length,
+    done: groups.done.length,
+  };
+}
+
+function renderListInto(list: ListNode, groups: ReturnType<typeof groupAndSortRooms>, counts: Record<RoomFilter, number>): void {
+  list.title.textContent = `房间 ${counts.all}`;
+  // Mode buttons mirror the current mode.
+  const modeButtons = Array.from(list.modeRow.querySelectorAll<HTMLButtonElement>('.room-mode-btn'));
+  modeButtons.forEach((button, index) => {
+    const isActive = (index === 0) === (mode === 'local');
+    button.classList.toggle('active', isActive);
+    button.setAttribute('aria-pressed', String(isActive));
+  });
+
+  // Filter chips: 全部 / 待我处理 / 进行中 / 已完成, each >=44 high, auto-wrap.
+  const filters: Array<{ id: RoomFilter; label: string }> = [
+    { id: 'all', label: '全部' },
+    { id: 'needs-you', label: '待我处理' },
+    { id: 'active', label: '进行中' },
+    { id: 'done', label: '已完成' },
+  ];
+  const filterNodes = filters.map(({ id, label }) => {
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = 'room-filter-chip';
+    chip.textContent = `${label} ${counts[id]}`;
+    chip.setAttribute('aria-pressed', String(roomFilter === id));
+    chip.addEventListener('click', () => {
+      // Choosing the done filter is an explicit request to see that group.
+      if (id === 'done') doneCollapsed.delete('done');
+      roomFilter = id;
+      renderRoomList();
+    });
+    return chip;
+  });
+  list.filterRow.replaceChildren(...filterNodes);
+
+  const sections: Array<{ tone: RoomTone; label: string; entries: typeof groups.needsYou }> = [
+    { tone: 'needs-you', label: '待我处理', entries: groups.needsYou },
+    { tone: 'active', label: '进行中', entries: groups.active },
+    { tone: 'done', label: '已完成', entries: groups.done },
+  ];
+  const sectionNodes: HTMLElement[] = [];
+  for (const section of sections) {
+    if (roomFilter !== 'all' && roomFilter !== section.tone) continue;
+    const groupEl = document.createElement('section');
+    groupEl.className = 'room-group';
+    groupEl.dataset.tone = section.tone;
+    const collapsed = section.tone === 'done' && doneCollapsed.has(roomFilter);
+
+    let headerEl: HTMLElement;
+    if (section.tone === 'done') {
+      const toggle = document.createElement('button');
+      toggle.type = 'button';
+      toggle.className = 'room-group-head room-group-toggle';
+      toggle.setAttribute('aria-expanded', String(!collapsed));
+      toggle.setAttribute('aria-label', `${section.label}（${section.entries.length}）${collapsed ? '，展开' : '，折叠'}`);
+      const caret = document.createElement('span');
+      caret.className = 'room-group-caret';
+      caret.setAttribute('aria-hidden', 'true');
+      caret.textContent = collapsed ? '▸' : '▾';
+      const label = document.createElement('span');
+      label.textContent = `${section.label}（${section.entries.length}）`;
+      toggle.append(label, caret);
+      toggle.addEventListener('click', () => {
+        if (doneCollapsed.has(roomFilter)) doneCollapsed.delete(roomFilter);
+        else doneCollapsed.add(roomFilter);
+        renderRoomList();
+      });
+      // A native button already supports Enter and Space activation; adding a
+      // second key handler here would make keyboard activation toggle twice.
+      headerEl = toggle;
+    } else {
+      const head = document.createElement('div');
+      head.className = 'room-group-head';
+      head.textContent = `${section.label}（${section.entries.length}）`;
+      headerEl = head;
+    }
+    groupEl.append(headerEl);
+
+    if (!collapsed) {
+      const rows = section.entries.map((entry) => {
+        const row = document.createElement('button');
+        row.type = 'button';
+        row.className = 'room-row';
+        row.dataset.roomId = entry.signal.id;
+        row.dataset.tone = section.tone;
+        if (entry.signal.id === selectedId) row.classList.add('selected');
+        const chips = roomListChips(entry.signal);
+        // Badge pill.
+        const badge = document.createElement('span');
+        badge.className = 'room-badge';
+        badge.dataset.tone = chips.badge.tone;
+        badge.textContent = chips.badge.text;
+        // Detail chips (at most 2).
+        const chipWrap = document.createElement('span');
+        chipWrap.className = 'room-chips';
+        chipWrap.append(badge);
+        for (const chip of chips.details) {
+          const el = document.createElement('span');
+          el.className = 'room-chip';
+          el.dataset.kind = chip.kind;
+          el.dataset.tone = chip.tone;
+          el.textContent = chip.text;
+          chipWrap.append(el);
+        }
+        // Plain unread dot / small text (never a chip slot).
+        if (chips.plainUnreadDot) {
+          const dot = document.createElement('span');
+          dot.className = 'room-plain-unread';
+          dot.setAttribute('aria-hidden', 'true');
+          chipWrap.append(dot);
+        }
+        const name = document.createElement('span');
+        name.className = 'room-row-name';
+        name.textContent = `#${entry.signal.name}`;
+        const lastClock = entry.signal.lastMessageAt !== null ? formatClock(entry.signal.lastMessageAt) : '';
+        row.setAttribute('aria-label', roomListAriaLabel(entry.signal, lastClock));
+        row.append(name, chipWrap);
+        row.addEventListener('click', () => {
+          openRoom(entry.signal.id);
+          if (list === drawerList) closeRoomDrawer(false);
+        });
+        return row;
+      });
+      groupEl.append(...rows);
+    }
+    sectionNodes.push(groupEl);
+  }
+  list.groups.replaceChildren(...sectionNodes);
+}
+
+// Render the grouped room list into both the sidebar and the drawer. The <select>
+// is kept and updated for the existing keyboard/focus/E2E contract; the visible
+// list is the accessible grouped UI that replaces its flat option display.
+function renderRoomList(): void {
+  const rooms = state?.rooms ?? [];
+  const signals = rooms.map(roomSignal);
+  const groups = groupAndSortRooms(signals);
+  const counts = filterCounts(groups);
+  renderListInto(sidebarList, groups, counts);
+  renderListInto(drawerList, groups, counts);
+
+  const currentRoom = rooms.find((room) => room.id === selectedId);
+  const remoteRoom = mode === 'remote' ? remoteDetail?.room : null;
+  topbarRoomNameEl.textContent = remoteRoom ? `#${remoteRoom.name}` : currentRoom ? `#${currentRoom.name}` : '房间';
+  const currentSignal = currentRoom ? signals.find((signal) => signal.id === currentRoom.id) ?? null : null;
+  const currentChips = currentSignal ? roomListChips(currentSignal) : null;
+  topbarRoomBadgeEl.textContent = mode === 'remote' ? '远程' : currentChips?.badge.text ?? '';
+  topbarRoomBadgeEl.dataset.tone = mode === 'remote' ? 'neutral' : currentChips?.badge.tone ?? 'neutral';
+  drawerTitleEl.textContent = `房间 ${rooms.length}`;
+  const unreadMentionRooms = signals.filter((signal) => signal.mention.hasUnread).length;
+  drawerMentionBadgeEl.textContent = unreadMentionRooms > 0 ? String(unreadMentionRooms) : '';
+  drawerMentionBadgeEl.classList.toggle('hidden', unreadMentionRooms === 0);
+  drawerToggleEl.setAttribute(
+    'aria-label',
+    unreadMentionRooms > 0 ? `打开房间列表，${unreadMentionRooms} 个房间有未读提及` : '打开房间列表',
+  );
+  drawerToggleEl.setAttribute('aria-expanded', String(!drawerEl.classList.contains('hidden')));
+}
+
 function renderRoomSelect(): void {
+  for (const room of state?.rooms ?? []) ensureRoomDetail(room);
   const rooms = state?.rooms ?? [];
   const pendingByRoom = new Map<string, number>();
   for (const entry of state?.wake?.pending ?? []) {
@@ -3419,11 +3962,13 @@ function renderRoomSelect(): void {
     option.selected = true;
     roomSelect.replaceChildren(option);
     roomSelect.disabled = true;
+    renderRoomList();
     return;
   }
   roomSelect.replaceChildren(...options);
   roomSelect.disabled = false;
   if (rooms.some((room) => room.id === selectedId)) roomSelect.value = selectedId;
+  renderRoomList();
 }
 
 function renderHeader(): void {
@@ -5901,6 +6446,8 @@ function openRoom(roomId: string): void {
   if (statusDetail) closeStatusDetail({ restoreFocus: false });
   localMentionUi?.close();
   rememberSelected(roomId);
+  const room = state?.rooms.find((entry) => entry.id === roomId);
+  if (room) ensureRoomDetail(room, true);
   renderRoomSelect();
   renderHeader();
   forYouOnly = false;
@@ -7523,6 +8070,7 @@ function setMode(next: 'local' | 'remote'): void {
   remoteMentionUi?.close();
   mode = next;
   applyModeChrome();
+  renderRoomList();
   if (next === 'remote') {
     void openRemote();
     return;
@@ -7824,6 +8372,7 @@ async function enterRemoteRoom(room: RemoteRoom): Promise<void> {
   remoteRoomPaneEl.classList.remove('hidden');
   remoteRoomNameEl.textContent = `#${room.name}`;
   remoteRoomMetaEl.textContent = remotePlaceLabel(room);
+  renderRoomList();
   setRemoteTab('chat');
   await loadRemoteRoom().catch((error) => showRemoteNotice(remoteErrorMessage(error), 'error'));
   await loadRemoteRoomApprovals().catch(() => undefined);
@@ -8794,6 +9343,7 @@ function scheduleSync(): void {
 
 async function boot(): Promise<void> {
   const hadState = state !== null;
+  installRoomListChrome();
   if (!hadState) showLoading();
   startStatusTicker();
   startSystemStatusPolling();

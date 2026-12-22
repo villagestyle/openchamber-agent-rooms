@@ -2928,7 +2928,7 @@ async function runUiTests() {
         await uiClick(cdp, '#sys-notice-retry');
         await uiOpenHarnessWait(cdp);
         const recovered = await uiWaitPanel(cdp, (x) => !x.stripVisible && !x.badgeVisible, 'H1 tools recovered');
-        assert.ok(['room-select', 'mode-local', 'mode-remote', 'reading-size-open', 'new-room'].includes(recovered.activeId), `focus after recovery went to ${recovered.activeId}`);
+        assert.ok(['room-select', 'mode-local', 'mode-remote', 'reading-size-open', 'new-room', 'topbar-room-name'].includes(recovered.activeId), `focus after recovery went to ${recovered.activeId}`);
         assert.equal(recovered.popoverOpen, false);
 
         // Banner independence: H2 strip visible; a duplicate room name raises #banner; a successful

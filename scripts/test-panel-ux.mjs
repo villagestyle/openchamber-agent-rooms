@@ -635,6 +635,69 @@ test('#51 member chip CSS: 120-220 main, title/fallback/role badge, focus-within
   assert.equal(/--oc-[a-z0-9-]+\s*:/.test(css), false);
 });
 
+test('#63 room-list CSS: desktop sidebar, mobile dialog geometry, hit areas and chrome tokens', () => {
+  const css = readFileSync(path.join(ROOT, 'panel', 'styles.css'), 'utf8');
+  const rule = (selector) => {
+    const blocks = css.matchAll(/([^{}]+)\{([^{}]*)\}/g);
+    const matched = [];
+    for (const block of blocks) {
+      if (block[1].split(',').some((part) => part.trim() === selector)) matched.push(block[0]);
+    }
+    assert.ok(matched.length, `missing CSS rule ${selector}`);
+    return matched.join('\n');
+  };
+  assert.match(rule('.room-sidebar'), /width:\s*240px/);
+  assert.match(rule('.room-sidebar'), /top:\s*61px/);
+  assert.match(rule('.room-groups'), /overscroll-behavior:\s*contain/);
+  assert.match(rule('.room-list-new'), /width:\s*44px/);
+  assert.match(rule('.room-filter-chip'), /min-height:\s*44px/);
+  assert.match(rule('#remote-settings-open'), /width:\s*44px/);
+  assert.match(rule('.room-group-toggle'), /min-height:\s*44px/);
+  assert.match(rule('.room-list-new'), /height:\s*44px/);
+  assert.match(rule('.room-row[data-tone="needs-you"]'), /box-shadow:\s*inset\s+3px\s+0\s+0\s+var\(--oc-warning/);
+  assert.match(rule('.room-row[data-tone="done"] .room-row-name'), /color:\s*var\(--oc-muted/);
+  assert.match(rule('.room-row[data-tone="done"] .room-row-name'), /font-weight:\s*500/);
+  assert.match(rule('.room-badge'), /font-size:\s*11px/);
+  assert.match(rule('.room-badge'), /padding:\s*1px\s+8px/);
+  assert.match(rule('.room-chip'), /height:\s*20px/);
+  assert.match(rule('.room-badge[data-tone="warning"]'), /font-weight:\s*700/);
+  assert.match(rule('.room-badge[data-tone="warning"]'), /var\(--oc-warning[^)]*\)\s+45%,\s*transparent/);
+  assert.match(rule('.room-badge[data-tone="warning"]'), /var\(--oc-warning[^)]*\)\s+16%,\s*transparent/);
+  assert.match(rule('.room-badge[data-tone="active"]::before'), /width:\s*7px/);
+  assert.match(rule('.room-badge[data-tone="active"]::before'), /background:\s*var\(--oc-primary/);
+  assert.match(rule('.room-chip[data-tone="primary"]'), /var\(--oc-primary[^)]*\)\s+55%,\s*transparent/);
+  assert.match(rule('.room-chip[data-tone="primary"]'), /var\(--oc-primary[^)]*\)\s+16%,\s*transparent/);
+  assert.match(rule('.room-chip[data-tone="primary"]'), /font-weight:\s*700/);
+  assert.match(rule('.room-chip[data-tone="primary"]'), /height:\s*20px/);
+  assert.match(rule('.room-chip[data-tone="primary"]'), /padding:\s*1px\s+8px/);
+  assert.match(rule('.room-drawer-toggle-badge'), /position:\s*absolute/);
+  assert.match(rule('.room-drawer-toggle'), /z-index:\s*42/);
+  assert.match(rule('.room-drawer-mask'), /z-index:\s*40/);
+  assert.match(css, /\.room-drawer-head\s*>\s*\.room-list-head\s*\{[\s\S]*?flex:\s*1\s+1\s+auto/);
+  assert.match(css, /\.room-drawer\s*\{[\s\S]*?width:\s*min\(320px,\s*86vw\)/);
+  assert.match(css, /\.room-drawer-mask\s*\{[\s\S]*?top:\s*61px/);
+  assert.equal(/--oc-[a-z0-9-]+\s*:/.test(css), false, 'room list must not declare host tokens');
+});
+
+test('#63 main.ts wiring: existing read-only endpoints, explicit you assignment, drawer dialog and room row ARIA', () => {
+  const main = readFileSync(path.join(ROOT, 'panel', 'main.ts'), 'utf8');
+  assert.match(main, /countTicketsAssignedToUser/);
+  assert.match(main, /messages\?mention=user&limit=200/);
+  assert.match(main, /rooms\/\$\{encodeURIComponent\(room\.id\)\}\/tickets/);
+  assert.match(main, /role', 'dialog'/);
+  assert.match(main, /setAttribute\('aria-modal', 'true'\)/);
+  assert.match(main, /Escape/);
+  assert.match(main, /roomListAriaLabel\(entry\.signal, lastClock\)/);
+  assert.match(main, /topbarCurrentEl/);
+  assert.match(main, /doneCollapsed = new Set<string>\(\['all'\]\)/);
+  assert.match(main, /if \(id === 'done'\) doneCollapsed\.delete\('done'\)/);
+  assert.match(main, /const unreadMentionRooms = signals\.filter\(\(signal\) => signal\.mention\.hasUnread\)\.length/);
+  assert.match(main, /个房间有未读提及/);
+  assert.match(main, /drawerMentionBadgeEl\.classList\.toggle\('hidden', unreadMentionRooms === 0\)/);
+  assert.match(main, /toggle\.append\(label, caret\)/);
+  assert.match(main, /remoteRoomListEl\.replaceChildren/);
+});
+
 test('#51 main.ts wiring: shared memberRole, title/role chip refs, dialog title/meta and @ insertion', () => {
   const main = readFileSync(path.join(ROOT, 'panel', 'main.ts'), 'utf8');
   assert.match(main, /import \{[\s\S]*?memberRole,[\s\S]*?memberRoleLabel,[\s\S]*?\} from '\.\/status';/);

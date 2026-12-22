@@ -1063,3 +1063,228 @@ export function resolveMemberStatus(input: MemberStatusInput): MemberStatus {
     tooltipTitle,
   };
 }
+
+// ---------------------------------------------------------------------------
+// #63 Panel room list: three-state badge, detail chips and group ordering.
+//
+// Pure functions over a room view model. No DOM and no browser APIs live here,
+// so the §1.3 A–K truth table, the 200-message mention-window rules and the
+// explicit `assignee.handle === 'you'` rule can be unit-tested with Node. The
+// panel derives every field of RoomListSignal from the existing read-only APIs
+// (/state, GET /rooms/{id}/tickets, GET /rooms/{id}/messages?mention=user).
+// ---------------------------------------------------------------------------
+
+export type RoomTone = 'needs-you' | 'active' | 'done';
+
+export type RoomMentionView = {
+  hasUnread: boolean;
+  // null = no trustworthy count (unknown, request failed, or truncated window).
+  count: number | null;
+  // null = unknown earliest unread mention time (never faked from lastMentionAt).
+  earliestAt: number | null;
+};
+
+export type RoomListSignal = {
+  id: string;
+  name: string;
+  pendingApprovals: number;
+  // Active tickets assigned to the human (handle 'you'). 0 when the per-room
+  // tickets request failed — a failure must never raise a 待我处理 badge.
+  assignedToYou: number;
+  ticketCount: number; // active total from /state
+  ticketTotal: number; // total from /state
+  mention: RoomMentionView;
+  plainUnread: number; // non-mention unread messages
+  lastActivityAt: number;
+  lastMessageAt: number | null;
+};
+
+export type RoomListChipTone = 'warning' | 'success' | 'neutral' | 'primary' | 'active';
+export type RoomListChip = {
+  kind: 'badge' | 'approvals' | 'mention';
+  text: string;
+  tone: RoomListChipTone;
+  ariaText: string;
+};
+
+export type RoomListChips = {
+  badge: RoomListChip;
+  // At most two detail chips, in the fixed order [approvals, mention].
+  details: RoomListChip[];
+  plainUnreadDot: boolean;
+};
+
+// Three mutually exclusive states, priority top to bottom. Done requires at
+// least one ticket (a room with no tickets is always 进行中), no active tickets,
+// no pending approvals, no unread @me and no plain unread.
+export function deriveRoomTone(signal: RoomListSignal): RoomTone {
+  if (signal.pendingApprovals > 0 || signal.assignedToYou > 0 || signal.mention.hasUnread) {
+    return 'needs-you';
+  }
+  if (
+    signal.ticketTotal >= 1
+    && signal.ticketCount === 0
+    && signal.pendingApprovals === 0
+    && !signal.mention.hasUnread
+    && signal.plainUnread === 0
+  ) {
+    return 'done';
+  }
+  return 'active';
+}
+
+// Chip row: fixed order [状态徽标][待批 N][@我 N]. Zero-valued detail chips do
+// not occupy a slot. A no-count @我 still shows as 强调 pill with adaptive
+// width, and reads "未读提及" (never the @ symbol, never a guessed number).
+export function roomListChips(signal: RoomListSignal): RoomListChips {
+  const tone = deriveRoomTone(signal);
+  const badge: RoomListChip = tone === 'needs-you'
+    ? { kind: 'badge', text: '待我处理', tone: 'warning', ariaText: '待我处理' }
+    : tone === 'done'
+      ? { kind: 'badge', text: '✓ 已完成', tone: 'neutral', ariaText: '已完成' }
+      : { kind: 'badge', text: '进行中', tone: 'active', ariaText: '进行中' };
+  const details: RoomListChip[] = [];
+  if (signal.pendingApprovals > 0) {
+    details.push({
+      kind: 'approvals',
+      text: `待批 ${signal.pendingApprovals}`,
+      tone: 'warning',
+      ariaText: `待批 ${signal.pendingApprovals}`,
+    });
+  }
+  if (signal.mention.hasUnread) {
+    if (typeof signal.mention.count === 'number' && signal.mention.count > 0) {
+      details.push({
+        kind: 'mention',
+        text: `@我 ${signal.mention.count}`,
+        tone: 'primary',
+        ariaText: `未读提及 ${signal.mention.count}`,
+      });
+    } else {
+      details.push({ kind: 'mention', text: '@我', tone: 'primary', ariaText: '未读提及' });
+    }
+  }
+  // Plain unread never takes a chip slot, and is suppressed whenever @我 shows.
+  const plainUnreadDot = !signal.mention.hasUnread && signal.plainUnread > 0;
+  return { badge, details, plainUnreadDot };
+}
+
+// Screen-reader label for a room row: room name, tone, chip text and the last
+// message time. A no-count @我 reads "未读提及" with no number and no @ symbol.
+export function roomListAriaLabel(signal: RoomListSignal, lastMessageClock: string): string {
+  const { badge, details } = roomListChips(signal);
+  const parts = [`#${signal.name}`, badge.ariaText];
+  for (const chip of details) parts.push(chip.ariaText);
+  if (signal.plainUnread > 0 && !signal.mention.hasUnread) parts.push('未读消息');
+  if (lastMessageClock) parts.push(`最后消息 ${lastMessageClock}`);
+  return parts.join('，');
+}
+
+export type RoomSortKey = { segment: number; primary: number; secondary: number };
+
+// Sort key: smaller sorts first. Within 待我处理, three continuous segments
+// (no extra sub-headers): 0 = unread @me with unknown earliest time (frontmost),
+// 1 = unread @me with a known earliest time (ascending), 2 = approvals/assigned
+// only. Ties break on last activity descending. Other groups sort by last
+// activity descending.
+export function roomSortKey(signal: RoomListSignal): RoomSortKey {
+  const tone = deriveRoomTone(signal);
+  const secondary = -signal.lastActivityAt;
+  if (tone === 'needs-you') {
+    if (signal.mention.hasUnread && signal.mention.earliestAt === null) {
+      return { segment: 0, primary: 0, secondary };
+    }
+    if (signal.mention.hasUnread && signal.mention.earliestAt !== null) {
+      return { segment: 1, primary: signal.mention.earliestAt, secondary };
+    }
+    return { segment: 2, primary: 0, secondary };
+  }
+  return { segment: 0, primary: 0, secondary };
+}
+
+export type RoomListEntry = { signal: RoomListSignal; tone: RoomTone; sortKey: RoomSortKey };
+export type RoomGroups = {
+  needsYou: RoomListEntry[];
+  active: RoomListEntry[];
+  done: RoomListEntry[];
+};
+
+function compareEntries(a: RoomListEntry, b: RoomListEntry): number {
+  if (a.sortKey.segment !== b.sortKey.segment) return a.sortKey.segment - b.sortKey.segment;
+  if (a.sortKey.primary !== b.sortKey.primary) return a.sortKey.primary - b.sortKey.primary;
+  if (a.sortKey.secondary !== b.sortKey.secondary) return a.sortKey.secondary - b.sortKey.secondary;
+  return 0;
+}
+
+export function groupAndSortRooms(signals: RoomListSignal[]): RoomGroups {
+  const groups: RoomGroups = { needsYou: [], active: [], done: [] };
+  for (const signal of signals) {
+    const tone = deriveRoomTone(signal);
+    const entry: RoomListEntry = { signal, tone, sortKey: roomSortKey(signal) };
+    if (tone === 'needs-you') groups.needsYou.push(entry);
+    else if (tone === 'active') groups.active.push(entry);
+    else groups.done.push(entry);
+  }
+  groups.needsYou.sort(compareEntries);
+  groups.active.sort(compareEntries);
+  groups.done.sort(compareEntries);
+  return groups;
+}
+
+// 200-message window rules (product decision B). `messages` are the mention
+// messages returned by `?mention=user&limit=200`, expected in ts-ascending
+// append order. A non-ascending window is a data-contract violation: throw
+// instead of silently assuming an order.
+export type MentionWindowInput = {
+  truncated: boolean;
+  messages: ReadonlyArray<{ ts: number }>;
+  seenAt: number;
+  lastMentionAt: number;
+};
+
+export function deriveMentionWindow(input: MentionWindowInput): RoomMentionView {
+  const msgs = input.messages;
+  for (let index = 1; index < msgs.length; index += 1) {
+    if (msgs[index]!.ts < msgs[index - 1]!.ts) {
+      throw new Error('mention messages are not sorted by ts ascending');
+    }
+  }
+  const seen = Number.isFinite(input.seenAt) ? input.seenAt : 0;
+  const t0 = msgs.length ? msgs[0]!.ts : null;
+  // Rule 3: truncated window whose earliest loaded mention is newer than the
+  // seen cursor, or whose empty window has no boundary — earlier mentions are
+  // unknown. Keep only the /state boolean; never fabricate count or time.
+  if (input.truncated && (t0 === null || seen < t0)) {
+    return { hasUnread: (Number(input.lastMentionAt) || 0) > seen, count: null, earliestAt: null };
+  }
+  // Rule 1 (not truncated) and rule 2 (truncated but seenAt >= T0): count and
+  // earliest are exact from the window.
+  const unread = msgs.filter((message) => message.ts > seen);
+  if (!unread.length) return { hasUnread: false, count: 0, earliestAt: null };
+  let earliest = unread[0]!.ts;
+  for (const message of unread) if (message.ts < earliest) earliest = message.ts;
+  return { hasUnread: true, count: unread.length, earliestAt: earliest };
+}
+
+// Mention request failed: no count and no earliest time; only the /state
+// boolean (lastMentionAt > seenAt) decides whether to show a no-count @我.
+export function mentionFromStateOnly(lastMentionAt: number, seenAt: number): RoomMentionView {
+  const seen = Number.isFinite(seenAt) ? seenAt : 0;
+  return { hasUnread: (Number(lastMentionAt) || 0) > seen, count: null, earliestAt: null };
+}
+
+// Item 1: active tickets assigned to the human. The ticket summary only
+// exposes assignee.handle (no sessionId), so the only correct match is an
+// explicit handle 'you'. This never reuses assigneeIsUser(): that helper's
+// `!assignee.sessionId` guard is always true for a summary and would count any
+// agent-assigned ticket as mine.
+export function countTicketsAssignedToUser(
+  tickets: ReadonlyArray<{ status: string; assignee: { handle: string } | null }>,
+): number {
+  let count = 0;
+  for (const ticket of tickets) {
+    if (ticket.status === 'done' || ticket.status === 'cancelled') continue;
+    if (ticket.assignee?.handle === 'you') count += 1;
+  }
+  return count;
+}

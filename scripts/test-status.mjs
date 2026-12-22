@@ -1284,5 +1284,269 @@ test('#51 existing 0.4.0 status fields stay unchanged for member and lead roles'
   assert.equal(idle.unknownNote, '');
 });
 
+// ---------------------------------------------------------------------------
+// #63 Room list: three-state badge, chips, grouping/sort and mention window
+// ---------------------------------------------------------------------------
+
+import {
+  countTicketsAssignedToUser,
+  deriveMentionWindow,
+  deriveRoomTone,
+  groupAndSortRooms,
+  mentionFromStateOnly,
+  roomListAriaLabel,
+  roomListChips,
+  roomSortKey,
+} from '../panel/status.ts';
+
+const mentionNone = () => ({ hasUnread: false, count: 0, earliestAt: null });
+const mentionCount = (count, earliestAt) => ({ hasUnread: true, count, earliestAt });
+
+function signal(overrides = {}) {
+  return {
+    id: 'r',
+    name: 'agent-rooms',
+    pendingApprovals: 0,
+    assignedToYou: 0,
+    ticketCount: 0,
+    ticketTotal: 0,
+    mention: mentionNone(),
+    plainUnread: 0,
+    lastActivityAt: 1000,
+    lastMessageAt: 1000,
+    ...overrides,
+  };
+}
+
+test('#63 §1.3 A–K truth table: A no-ticket room is 进行中 (never 已完成)', () => {
+  const s = signal({ ticketCount: 0, ticketTotal: 0 });
+  assert.equal(deriveRoomTone(s), 'active');
+  assert.equal(roomListChips(s).badge.text, '进行中');
+  assert.equal(roomListChips(s).badge.tone, 'active');
+});
+
+test('#63 §1.3 B: pending approval raises 待我处理 with warning Q1 badge', () => {
+  const s = signal({ pendingApprovals: 1, ticketCount: 0, ticketTotal: 0 });
+  assert.equal(deriveRoomTone(s), 'needs-you');
+  const chips = roomListChips(s);
+  assert.equal(chips.badge.text, '待我处理');
+  assert.equal(chips.badge.tone, 'warning');
+  assert.deepEqual(chips.details.map((c) => c.text), ['待批 1']);
+});
+
+test('#63 §1.3 C: an active ticket assigned to you raises 待我处理', () => {
+  assert.equal(deriveRoomTone(signal({ assignedToYou: 1, ticketCount: 2, ticketTotal: 3 })), 'needs-you');
+});
+
+test('#63 §1.3 D: unread @mention raises 待我处理 with an @我 chip', () => {
+  const s = signal({ mention: mentionCount(2, 900) });
+  assert.equal(deriveRoomTone(s), 'needs-you');
+  const chips = roomListChips(s);
+  assert.equal(chips.details.some((c) => c.kind === 'mention' && c.text === '@我 2'), true);
+  assert.equal(chips.plainUnreadDot, false); // @我 suppresses plain-unread dot
+});
+
+test('#63 §1.3 E: done requires ticketTotal>=1, ticketCount=0, no pending, no mention, no plain unread', () => {
+  const done = signal({ ticketTotal: 2, ticketCount: 0 });
+  assert.equal(deriveRoomTone(done), 'done');
+  assert.equal(roomListChips(done).badge.text, '✓ 已完成');
+  assert.equal(roomListChips(done).badge.tone, 'neutral');
+  // Guard variants: each single signal breaks 已完成.
+  assert.equal(deriveRoomTone(signal({ ticketTotal: 0, ticketCount: 0 })), 'active');
+  assert.equal(deriveRoomTone(signal({ ticketTotal: 2, ticketCount: 1 })), 'active');
+  assert.equal(deriveRoomTone(signal({ ticketTotal: 2, ticketCount: 0, pendingApprovals: 1 })), 'needs-you');
+  assert.equal(deriveRoomTone(signal({ ticketTotal: 2, ticketCount: 0, mention: mentionCount(1, 1) })), 'needs-you');
+  assert.equal(deriveRoomTone(signal({ ticketTotal: 2, ticketCount: 0, plainUnread: 1 })), 'active');
+});
+
+test('#63 §1.3 F revival: a finished room with new plain unread revives to 进行中', () => {
+  const revived = signal({ ticketTotal: 2, ticketCount: 0, plainUnread: 1 });
+  assert.equal(deriveRoomTone(revived), 'active');
+  assert.equal(roomListChips(revived).plainUnreadDot, true);
+});
+
+test('#63 §1.3 G revival: a finished room with a new active ticket revives to 待我处理', () => {
+  const revived = signal({ ticketTotal: 3, ticketCount: 1, assignedToYou: 1 });
+  assert.equal(deriveRoomTone(revived), 'needs-you');
+  // An active ticket not assigned to me stays 进行中, never 已完成.
+  assert.equal(deriveRoomTone(signal({ ticketTotal: 3, ticketCount: 1 })), 'active');
+});
+
+test('#63 §1.3 H click semantics: clearing only the seen cursor moves a mention-only 待我处理 to 进行中/已完成', () => {
+  const before = signal({ mention: mentionCount(1, 900), ticketTotal: 2, ticketCount: 0 });
+  assert.equal(deriveRoomTone(before), 'needs-you');
+  // markSeen clears only the unread cursor: mention unread becomes zero.
+  const after = signal({ ticketTotal: 2, ticketCount: 0 });
+  assert.equal(deriveRoomTone(after), 'done');
+  // Without any tickets the same cleared room is 进行中.
+  assert.equal(deriveRoomTone(signal({})), 'active');
+});
+
+test('#63 §1.3 I click semantics: ticket/approval-derived 待我处理 does not disappear on open', () => {
+  const approvalRoom = signal({ pendingApprovals: 1, ticketTotal: 2, ticketCount: 0, lastActivityAt: 100 });
+  const assignedRoom = signal({ assignedToYou: 1, ticketCount: 2, ticketTotal: 3, lastActivityAt: 200 });
+  // Opening a room clears only the unread cursor, not approvals/assignments.
+  assert.equal(deriveRoomTone(approvalRoom), 'needs-you');
+  assert.equal(deriveRoomTone(assignedRoom), 'needs-you');
+  assert.equal(deriveRoomTone(signal({ ...approvalRoom, mention: mentionNone() })), 'needs-you');
+});
+
+test('#63 §1.3 J revival: a finished room with a new pending approval revives to 待我处理', () => {
+  assert.equal(deriveRoomTone(signal({ ticketTotal: 2, ticketCount: 0, pendingApprovals: 2 })), 'needs-you');
+});
+
+test('#63 §1.3 K: a plain-unread revived room returns to 已完成 once read', () => {
+  const revived = signal({ ticketTotal: 2, ticketCount: 0, plainUnread: 3 });
+  assert.equal(deriveRoomTone(revived), 'active');
+  const read = signal({ ticketTotal: 2, ticketCount: 0, plainUnread: 0 });
+  assert.equal(deriveRoomTone(read), 'done');
+  // A finished group can never contain unread/mention/pending/active tickets.
+  const doneRoom = signal({ ticketTotal: 2, ticketCount: 0 });
+  assert.equal(deriveRoomTone(doneRoom), 'done');
+  assert.equal(doneRoom.pendingApprovals, 0);
+  assert.equal(doneRoom.assignedToYou, 0);
+  assert.equal(doneRoom.mention.hasUnread, false);
+  assert.equal(doneRoom.plainUnread, 0);
+});
+
+test('#63 detail chips: at most 2, fixed order [badge][待批 N][@我 N], zeros do not reserve a slot', () => {
+  const both = signal({ pendingApprovals: 2, mention: mentionCount(3, 900) });
+  const chips = roomListChips(both);
+  assert.equal(chips.details.length, 2);
+  assert.deepEqual(chips.details.map((c) => c.kind), ['approvals', 'mention']);
+  assert.deepEqual(chips.details.map((c) => c.text), ['待批 2', '@我 3']);
+  // Zero pending: mention takes the first (and only) detail slot.
+  const onlyMention = roomListChips(signal({ mention: mentionCount(1, 1) }));
+  assert.equal(onlyMention.details.length, 1);
+  assert.equal(onlyMention.details[0].kind, 'mention');
+  // No-count @我: same primary chip, adaptive width, reads 未读提及 without a digit.
+  const noCount = roomListChips(signal({ mention: { hasUnread: true, count: null, earliestAt: null } }));
+  assert.equal(noCount.details[0].text, '@我');
+  assert.equal(noCount.details[0].ariaText, '未读提及');
+  assert.equal(/[0-9]/.test(noCount.details[0].ariaText), false);
+});
+
+test('#63 product decision B: truncated=false counts unread exactly and picks the earliest', () => {
+  const window = deriveMentionWindow({
+    truncated: false,
+    messages: [{ ts: 100 }, { ts: 200 }, { ts: 300 }],
+    seenAt: 150,
+    lastMentionAt: 300,
+  });
+  assert.deepEqual(window, { hasUnread: true, count: 2, earliestAt: 200 });
+  const allRead = deriveMentionWindow({
+    truncated: false,
+    messages: [{ ts: 100 }, { ts: 200 }],
+    seenAt: 200,
+    lastMentionAt: 200,
+  });
+  assert.deepEqual(allRead, { hasUnread: false, count: 0, earliestAt: null });
+});
+
+test('#63 product decision B: truncated=true with seenAt>=T0 still counts exactly', () => {
+  const window = deriveMentionWindow({
+    truncated: true,
+    messages: [{ ts: 100 }, { ts: 200 }, { ts: 300 }],
+    seenAt: 100,
+    lastMentionAt: 300,
+  });
+  assert.deepEqual(window, { hasUnread: true, count: 2, earliestAt: 200 });
+});
+
+test('#63 product decision B: truncated=true with seenAt<T0 degrades to no-count @我 + unknown sort time', () => {
+  const window = deriveMentionWindow({
+    truncated: true,
+    messages: [{ ts: 500 }, { ts: 600 }],
+    seenAt: 100,
+    lastMentionAt: 600,
+  });
+  assert.equal(window.hasUnread, true);
+  assert.equal(window.count, null); // never a guessed number / 200+
+  assert.equal(window.earliestAt, null); // never lastMentionAt or window min faked
+  const chips = roomListChips(signal({ mention: window }));
+  assert.equal(chips.details[0].text, '@我');
+  assert.equal(chips.details[0].ariaText, '未读提及');
+  // Unknown-time unread lands in the frontmost 待我处理 segment.
+  assert.deepEqual(roomSortKey(signal({ mention: window })), { segment: 0, primary: 0, secondary: -1000 });
+  assert.throws(() => deriveMentionWindow({
+    truncated: false,
+    messages: [{ ts: 300 }, { ts: 100 }],
+    seenAt: 0,
+    lastMentionAt: 300,
+  }), /not sorted/);
+});
+
+test('#63 truncated empty mention window is unknown when the seen cursor predates its unavailable boundary', () => {
+  const window = deriveMentionWindow({
+    truncated: true,
+    messages: [],
+    seenAt: 100,
+    lastMentionAt: 600,
+  });
+  assert.deepEqual(window, { hasUnread: true, count: null, earliestAt: null });
+});
+
+test('#63 mention request failure: only the /state boolean drives a no-count @我, never a number', () => {
+  const stateOnly = mentionFromStateOnly(600, 100);
+  assert.equal(stateOnly.hasUnread, true);
+  assert.equal(stateOnly.count, null);
+  assert.equal(stateOnly.earliestAt, null);
+  const read = mentionFromStateOnly(100, 200);
+  assert.equal(read.hasUnread, false);
+  assert.equal(roomListChips(signal({ mention: stateOnly })).details[0].text, '@我');
+});
+
+test('#63 item 1: only assignee.handle===\'you\' in open/doing/blocked counts; never @dev / done / cancelled / null', () => {
+  const tickets = [
+    { status: 'open', assignee: { handle: 'you' } },
+    { status: 'doing', assignee: { handle: 'you' } },
+    { status: 'blocked', assignee: { handle: 'you' } },
+    { status: 'open', assignee: { handle: '@dev' } }, // agent-assigned: must NOT count
+    { status: 'done', assignee: { handle: 'you' } },
+    { status: 'cancelled', assignee: { handle: 'you' } },
+    { status: 'open', assignee: null },
+  ];
+  assert.equal(countTicketsAssignedToUser(tickets), 3);
+  // Explicit proof this does not rely on assigneeIsUser(): a summary has no
+  // sessionId, so that helper's `!assignee.sessionId` would count @dev here.
+  assert.equal(countTicketsAssignedToUser([{ status: 'open', assignee: { handle: '@dev' } }]), 0);
+  assert.equal(countTicketsAssignedToUser([{ status: 'open', assignee: { handle: 'you' } }]), 1);
+});
+
+test('#63 grouping/sort: three segments in 待我处理, others by last activity descending', () => {
+  const groups = groupAndSortRooms([
+    signal({ id: 'approval', pendingApprovals: 1, lastActivityAt: 500 }),
+    signal({ id: 'known', mention: mentionCount(1, 300), lastActivityAt: 100 }),
+    signal({ id: 'unknown', mention: { hasUnread: true, count: null, earliestAt: null }, lastActivityAt: 50 }),
+    signal({ id: 'assigned', assignedToYou: 1, lastActivityAt: 900 }),
+  ]);
+  // Segment 0 (unknown) first, then segment 1 (known), then segment 2 (approval/assigned,
+  // ordered by last activity descending: assigned 900 before approval 500).
+  assert.deepEqual(groups.needsYou.map((e) => e.signal.id), ['unknown', 'known', 'assigned', 'approval']);
+  const activeGroups = groupAndSortRooms([
+    signal({ id: 'a', lastActivityAt: 100 }),
+    signal({ id: 'b', lastActivityAt: 300 }),
+    signal({ id: 'c', ticketTotal: 2, ticketCount: 0 }),
+  ]);
+  assert.deepEqual(activeGroups.active.map((e) => e.signal.id), ['b', 'a']);
+  assert.deepEqual(activeGroups.done.map((e) => e.signal.id), ['c']);
+  // Activity can be ticket/approval updates even when the last message is older;
+  // main.ts folds those /state timestamps into lastActivityAt before grouping.
+  const ticketUpdated = signal({ id: 'ticket-updated', lastActivityAt: 700 });
+  assert.deepEqual(groupAndSortRooms([signal({ id: 'message-newer', lastActivityAt: 600 }), ticketUpdated]).active.map((e) => e.signal.id), ['ticket-updated', 'message-newer']);
+});
+
+test('#63 row aria label: name, tone, chips, last message time; no-count @我 reads 未读提及 without a number', () => {
+  const s = signal({ pendingApprovals: 2, mention: mentionCount(1, 900) });
+  assert.equal(
+    roomListAriaLabel(s, '12:48'),
+    '#agent-rooms，待我处理，待批 2，未读提及 1，最后消息 12:48',
+  );
+  const noCount = signal({ mention: { hasUnread: true, count: null, earliestAt: null } });
+  const label = roomListAriaLabel(noCount, '12:48');
+  assert.equal(label, '#agent-rooms，待我处理，未读提及，最后消息 12:48');
+  assert.equal(/@我|200\+|\?/.test(label), false);
+});
+
 console.log(`\n${passed} passed, ${failed} failed`);
 if (failed) process.exit(1);
