@@ -8,7 +8,7 @@
 // spec's own arithmetic - the browser-side numbers stay @ui's job).
 
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -1136,6 +1136,89 @@ test('composer error line is assertive, dismissible and hides itself again', () 
 // Stylesheet contract: appended block only, spec values, no token drift
 // ---------------------------------------------------------------------------
 
+// WCAG relative luminance and contrast, so the §7.4 border floor can be checked
+// from the declared tokens instead of trusted. Only used by the failed-chip
+// rules below; the browser-side numbers stay @ui's job.
+const srgbToLinear = (channel) => {
+  const value = channel / 255;
+  return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+};
+
+const parseHex = (hex) => hex.replace('#', '').match(/../g).map((pair) => parseInt(pair, 16));
+
+const relativeLuminance = ([r, g, b]) =>
+  0.2126 * srgbToLinear(r) + 0.7152 * srgbToLinear(g) + 0.0722 * srgbToLinear(b);
+
+// Straight sRGB alpha compositing. This is what `color-mix(... 80%, transparent)`
+// painted on an opaque fill does, and what `opacity` does to an already-painted
+// element (both the fill and its border move toward the backdrop by that weight).
+const composite = (top, bottom, alpha) =>
+  top.map((value, index) => value * alpha + bottom[index] * (1 - alpha));
+
+const contrastRatio = (a, b) => {
+  const [hi, lo] = [relativeLuminance(a), relativeLuminance(b)].sort((x, y) => y - x);
+  return (hi + 0.05) / (lo + 0.05);
+};
+
+// Token literals are not hand-copied: they come from
+// ar-044-upload-spec/contrast-record-all.json -> tokens.<theme>.{bg,elevated,muted}
+// (the 0.4.4 live capture). They are pinned because §7.4 freezes the ratios that
+// follow from them - the same capture's "new border muted@80 on elevated" rows
+// read 3.33 light / 3.55 dark - so a drift has to fail here before it reaches a
+// theme. A test below re-checks these six literals against that file when it is
+// present. `bg` is the backdrop the frame's opacity would composite against:
+// `.composer` has no background of its own, `.app` paints --oc-bg.
+const CONTRAST_THEMES = {
+  light: { elevated: '#f5f3ea', muted: '#6a6962', bg: '#fffdf4' },
+  dark: { elevated: '#201e1e', muted: '#8b8a83', bg: '#171515' },
+};
+// §7.4 frozen border contrast per theme, with a 3:1 floor.
+const FROZEN_BORDER_CONTRAST = { light: 3.33, dark: 3.55 };
+
+// `opacity` on the frame composites both the border and the elevated fill
+// against the page background, which is exactly the regression the rules are
+// written to avoid; `opacity: 1` is the shipped, untreated arm.
+const borderContrast = (theme, frameOpacity) => {
+  const of = CONTRAST_THEMES[theme];
+  const elevated = parseHex(of.elevated);
+  const bg = parseHex(of.bg);
+  const border = composite(parseHex(of.muted), elevated, 0.8);
+  return contrastRatio(
+    composite(border, bg, frameOpacity),
+    composite(elevated, bg, frameOpacity),
+  );
+};
+
+const SHIPPED_BORDER_CONTRAST = Object.fromEntries(
+  Object.keys(CONTRAST_THEMES).map((theme) => [theme, borderContrast(theme, 1)]),
+);
+const FRAME_OPACITY_CONTRAST = Object.fromEntries(
+  Object.keys(CONTRAST_THEMES).map((theme) => [theme, borderContrast(theme, 0.6)]),
+);
+
+test('pinned contrast token literals still match the 0.4.4 live capture when it is on this machine', () => {
+  // The capture lives in a sibling worktree, outside this repo. A machine without
+  // it skips (one line, no failure); when it is there all six literals must agree,
+  // so a mis-transcribed token cannot pass silently again (dark bg was one).
+  const capturePath = path.resolve(ROOT, '..', 'ar-044-upload-spec', 'contrast-record-all.json');
+  if (!existsSync(capturePath)) {
+    console.log(`# skip: ${capturePath} is not present; CONTRAST_THEMES literals were not cross-checked against the capture`);
+    return;
+  }
+  const capture = JSON.parse(readFileSync(capturePath, 'utf8'));
+  for (const theme of Object.keys(CONTRAST_THEMES)) {
+    for (const role of ['bg', 'elevated', 'muted']) {
+      const captured = String(capture?.tokens?.[theme]?.[role] ?? '').toLowerCase();
+      const pinned = CONTRAST_THEMES[theme][role].toLowerCase();
+      assert.equal(
+        pinned,
+        captured,
+        `${theme}.${role}: CONTRAST_THEMES pins ${CONTRAST_THEMES[theme][role]} but ${capturePath} tokens.${theme}.${role} is ${capture?.tokens?.[theme]?.[role]}`,
+      );
+    }
+  }
+});
+
 test('stylesheet keeps the existing global focus rule and every --oc-* token intact', () => {
   // The global rule is untouched: new components override it, it is never edited.
   assert.match(css, /button:focus-visible,\s*input:focus-visible \{\s*outline: 2px solid var\(--oc-focus, var\(--oc-primary, #4c8eff\)\);\s*outline-offset: 1px;\s*\}/s);
@@ -1184,6 +1267,51 @@ test('stylesheet uses the frozen geometry, tokens and copy for chips and the lig
   assert.match(frame, /border-radius:\s*8px/);
   assert.match(frame, MUTED_80);
   assert.match(rule('.attach-thumb'), /object-fit:\s*cover/);
+
+  // L375: a failed chip greys the preview out. The `filter` belongs to the frame
+  // so the whole preview greys, but `opacity` must NOT be declared here: the frame
+  // owns the 1px border §7.4 freezes at 3.33:1 light / 3.55:1 dark (floor 3:1),
+  // and opacity on the frame composites that border against the fill beneath it
+  // too, landing at 1.91:1 / 2.08:1 (measured from Chrome pixels with 0.4.4 live
+  // tokens) - a new contrast regression, not a greyscale.
+  const failedFrame = rule('.attach-chip[data-state="failed"] .attach-chip-img');
+  const failedThumb = rule('.attach-chip[data-state="failed"] .attach-thumb');
+  assert.match(failedFrame, /filter:\s*grayscale\(1\)/);
+  assert.equal(
+    /(^|[^-\w])opacity\s*:/.test(failedFrame),
+    false,
+    'opacity on .attach-chip-img composites the §7.4 border against the fill beneath it: it drops the frozen 3.33:1/3.55:1 border to 1.91:1/2.08:1. Put it on .attach-thumb.',
+  );
+  assert.match(failedThumb, /opacity:\s*(?:0\.6|\.6)(?!\d)/);
+
+  // The frame keeps its identity in every state: the failed rules recolour only.
+  assert.match(frame, /background:\s*var\(--oc-elevated/);
+  for (const [selector, body] of [['failed .attach-chip-img', failedFrame], ['failed .attach-thumb', failedThumb]]) {
+    for (const property of ['background', 'border', 'border-color']) {
+      assert.equal(
+        new RegExp(`(^|[^-\\w])${property}\\s*:`).test(body),
+        false,
+        `${selector} must not redeclare ${property} (the frame's --oc-elevated fill and muted@80% border are frozen)`,
+      );
+    }
+  }
+
+  // The guard above is load-bearing only because the shipped arm clears 3:1 and
+  // the frame-opacity arm does not. Recomputing it here keeps both true.
+  for (const theme of Object.keys(CONTRAST_THEMES)) {
+    const shipped = SHIPPED_BORDER_CONTRAST[theme];
+    const frozen = FROZEN_BORDER_CONTRAST[theme];
+    const composited = FRAME_OPACITY_CONTRAST[theme];
+    assert.ok(shipped >= 3, `${theme}: border contrast ${shipped.toFixed(2)}:1 is under the 3:1 floor`);
+    assert.ok(
+      Math.abs(shipped - frozen) <= 0.25,
+      `${theme}: computed border contrast ${shipped.toFixed(2)}:1 must reproduce the §7.4 frozen ${frozen.toFixed(2)}:1 (tolerance 0.25)`,
+    );
+    assert.ok(
+      composited < 3,
+      `${theme}: opacity .6 on the frame computes to ${composited.toFixed(2)}:1, which must be under 3:1 for the regression guard to matter`,
+    );
+  }
   const nameRule = rule('.attach-name');
   assert.match(nameRule, /font-size:\s*10\.5px/);
   assert.match(nameRule, /line-height:\s*1\.35/);

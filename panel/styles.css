@@ -5274,6 +5274,22 @@ textarea::placeholder,
   text-overflow: ellipsis;
 }
 
+/* L375: on failure the thumbnail greys out and the name line turns red.
+   `filter` stays on the frame so the whole preview greys, but `opacity` must
+   NOT go on the frame: the frame owns the 1px border that §7.4 freezes at
+   3.33:1 light / 3.55:1 dark (floor 3:1), and opacity on the frame composites
+   that border against the fill beneath it too, landing at 1.91:1 light /
+   2.08:1 dark (measured from Chrome pixels). It goes on the image instead.
+   The opacity is the visible payload, not decoration: grayscale(1) on an
+   already-grey screenshot is an identity transform. */
+.attach-chip[data-state="failed"] .attach-chip-img {
+  filter: grayscale(1);
+}
+
+.attach-chip[data-state="failed"] .attach-thumb {
+  opacity: 0.6;
+}
+
 /* A failed chip keeps its 116x80 box: the retry target sits on the thumbnail's
    bottom-right corner so the red error line under it stays readable. */
 .attach-chip[data-state="failed"] .attach-name {
