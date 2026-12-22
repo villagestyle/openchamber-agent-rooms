@@ -1292,10 +1292,13 @@ import {
   countTicketsAssignedToUser,
   deriveMentionWindow,
   deriveRoomTone,
+  formatRoomListTime,
   groupAndSortRooms,
   mentionFromStateOnly,
   roomListAriaLabel,
   roomListChips,
+  roomListPreview,
+  roomRowNavIndex,
   roomSortKey,
 } from '../panel/status.ts';
 
@@ -1546,6 +1549,51 @@ test('#63 row aria label: name, tone, chips, last message time; no-count @我 re
   const label = roomListAriaLabel(noCount, '12:48');
   assert.equal(label, '#agent-rooms，待我处理，未读提及，最后消息 12:48');
   assert.equal(/@我|200\+|\?/.test(label), false);
+});
+
+// B1: row-1 time formatting (today / yesterday / older / none) and the row-3
+// preview derived purely from /state room.lastMessage.
+test('#63 B1 row time: today HH:MM, yesterday 昨天 HH:MM, older MM-DD, no message —', () => {
+  const now = new Date(2026, 5, 15, 14, 30, 0).getTime(); // 2026-06-15 14:30 local
+  const todayNoon = new Date(2026, 5, 15, 9, 5, 0).getTime();
+  const yesterday = new Date(2026, 5, 14, 23, 59, 0).getTime();
+  const older = new Date(2026, 4, 3, 8, 0, 0).getTime();
+  assert.equal(formatRoomListTime(todayNoon, now), '09:05');
+  assert.equal(formatRoomListTime(yesterday, now), '昨天 23:59');
+  assert.equal(formatRoomListTime(older, now), '05-03');
+  // No message / invalid timestamps always render an em dash, never a fake time.
+  assert.equal(formatRoomListTime(null, now), '—');
+  assert.equal(formatRoomListTime(0, now), '—');
+  assert.equal(formatRoomListTime(undefined, now), '—');
+  assert.equal(formatRoomListTime(Number.NaN, now), '—');
+});
+
+test('#63 B1 row preview: 作者handle: 文本, truncated, whitespace collapsed, no message fallback', () => {
+  assert.equal(roomListPreview(null), '还没有消息');
+  assert.equal(roomListPreview({ author: { handle: 'dev' }, text: 'hello' }), 'dev: hello');
+  // Newlines and runs of whitespace collapse to a single line.
+  assert.equal(roomListPreview({ author: { handle: 'qa' }, text: 'a\n\n  b\tc' }), 'qa: a b c');
+  const long = roomListPreview({ author: { handle: 'dev' }, text: 'x'.repeat(200) });
+  assert.ok(long.startsWith('dev: '));
+  assert.ok(long.length <= 72 + 1, `preview length ${long.length}`);
+  assert.ok(long.endsWith('…'));
+  // Explicit budget is honoured for the whole line.
+  assert.ok(roomListPreview({ author: { handle: 'dev' }, text: 'y'.repeat(50) }, 16).length <= 16);
+});
+
+test('#63 M6 room-row navigation: arrows move within bounds, Home/End jump, other keys return -1', () => {
+  assert.equal(roomRowNavIndex('ArrowDown', 0, 3), 1);
+  assert.equal(roomRowNavIndex('ArrowDown', 2, 3), 2); // clamp at the end
+  assert.equal(roomRowNavIndex('ArrowUp', 2, 3), 1);
+  assert.equal(roomRowNavIndex('ArrowUp', 0, 3), 0); // clamp at the start
+  assert.equal(roomRowNavIndex('Home', 2, 3), 0);
+  assert.equal(roomRowNavIndex('End', 0, 3), 2);
+  // Enter/Space are native <button> activation, never a row move.
+  assert.equal(roomRowNavIndex('Enter', 1, 3), -1);
+  assert.equal(roomRowNavIndex(' ', 1, 3), -1);
+  assert.equal(roomRowNavIndex('Tab', 1, 3), -1);
+  assert.equal(roomRowNavIndex('ArrowDown', 0, 0), -1); // no rows
+  assert.equal(roomRowNavIndex('ArrowDown', 5, 3), -1); // stale index
 });
 
 console.log(`\n${passed} passed, ${failed} failed`);

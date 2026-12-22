@@ -1074,6 +1074,53 @@ export function resolveMemberStatus(input: MemberStatusInput): MemberStatus {
 // (/state, GET /rooms/{id}/tickets, GET /rooms/{id}/messages?mention=user).
 // ---------------------------------------------------------------------------
 
+export type RoomLastMessageLike = {
+  author: { handle: string };
+  text: string;
+};
+
+// Row-1 right-hand timestamp: today HH:MM, yesterday 昨天 HH:MM, older MM-DD.
+// A room without a last message shows an em dash (never a fabricated time).
+export function formatRoomListTime(
+  ts: number | null | undefined,
+  now: number = Date.now(),
+): string {
+  if (typeof ts !== 'number' || !Number.isFinite(ts) || ts <= 0) return '—';
+  const date = new Date(ts);
+  const nowDate = new Date(now);
+  if (sameDate(date, nowDate)) return formatClock(ts);
+  const yesterday = new Date(nowDate);
+  yesterday.setDate(nowDate.getDate() - 1);
+  if (sameDate(date, yesterday)) return `昨天 ${formatClock(ts)}`;
+  return `${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+}
+
+// Row-3 single-line preview derived purely from /state room.lastMessage.
+export function roomListPreview(
+  message: RoomLastMessageLike | null | undefined,
+  maxChars: number = 72,
+): string {
+  if (!message) return '还没有消息';
+  const handle = String(message.author?.handle ?? '').trim();
+  const text = String(message.text ?? '').replace(/\s+/g, ' ').trim();
+  if (!handle && !text) return '还没有消息';
+  const prefix = handle ? `${handle}: ` : '';
+  const budget = Math.max(1, Math.floor(maxChars) - prefix.length);
+  const body = text.length > budget ? `${text.slice(0, Math.max(0, budget - 1))}…` : text;
+  return `${prefix}${body}`;
+}
+
+// M6: visible-room roving movement. Native <button> handles Enter/Space
+// itself; this helper only decides focus movement for navigation keys.
+export function roomRowNavIndex(key: string, index: number, count: number): number {
+  if (count <= 0 || index < 0 || index >= count) return -1;
+  if (key === 'ArrowDown') return Math.min(count - 1, index + 1);
+  if (key === 'ArrowUp') return Math.max(0, index - 1);
+  if (key === 'Home') return 0;
+  if (key === 'End') return count - 1;
+  return -1;
+}
+
 export type RoomTone = 'needs-you' | 'active' | 'done';
 
 export type RoomMentionView = {

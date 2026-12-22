@@ -637,8 +637,11 @@ test('#51 member chip CSS: 120-220 main, title/fallback/role badge, focus-within
 
 test('#63 room-list CSS: desktop sidebar, mobile dialog geometry, hit areas and chrome tokens', () => {
   const css = readFileSync(path.join(ROOT, 'panel', 'styles.css'), 'utf8');
+  // Strip block comments first: a comment directly above a rule otherwise
+  // merges into the captured selector text.
+  const clean = css.replace(/\/\*[\s\S]*?\*\//g, '');
   const rule = (selector) => {
-    const blocks = css.matchAll(/([^{}]+)\{([^{}]*)\}/g);
+    const blocks = clean.matchAll(/([^{}]+)\{([^{}]*)\}/g);
     const matched = [];
     for (const block of blocks) {
       if (block[1].split(',').some((part) => part.trim() === selector)) matched.push(block[0]);
@@ -650,6 +653,29 @@ test('#63 room-list CSS: desktop sidebar, mobile dialog geometry, hit areas and 
   assert.match(rule('.room-sidebar'), /top:\s*61px/);
   assert.match(rule('.room-groups'), /overscroll-behavior:\s*contain/);
   assert.match(rule('.room-list-new'), /width:\s*44px/);
+  // B1 row sizing: 76px min height, 10px 12px padding, 2px gap, 13.5px/600 name.
+  assert.match(rule('.room-row'), /min-height:\s*76px/);
+  assert.match(rule('.room-row'), /padding:\s*10px\s+12px/);
+  assert.match(rule('.room-row'), /gap:\s*2px/);
+  assert.match(rule('.room-row-name'), /font-size:\s*13\.5px/);
+  assert.match(rule('.room-row-name'), /font-weight:\s*600/);
+  assert.match(rule('.room-row-name'), /line-height:\s*1\.35/);
+  // B1 row-1 time + row-3 preview.
+  assert.match(rule('.room-row-time'), /font-size:\s*11px/);
+  assert.match(rule('.room-row-time'), /font-variant-numeric:\s*tabular-nums/);
+  assert.match(rule('.room-row-preview-text'), /font-size:\s*12px/);
+  assert.match(rule('.room-row-preview-text'), /line-height:\s*1\.45/);
+  assert.match(rule('.room-row-preview-text'), /text-overflow:\s*ellipsis/);
+  assert.match(rule('.room-row-preview-text'), /white-space:\s*nowrap/);
+  assert.match(rule('.room-row-preview-text'), /overflow:\s*hidden/);
+  // B2 selected: elevated background + border + primary 3px bar.
+  assert.match(rule('.room-row.selected'), /background:\s*var\(--oc-elevated/);
+  assert.match(rule('.room-row.selected'), /border-color:\s*var\(--oc-border/);
+  assert.match(rule('.room-row.selected'), /box-shadow:\s*inset\s+3px\s+0\s+0\s+var\(--oc-primary/);
+  // M3: the 240px sidebar filters form a 2-column grid (two rows of chips).
+  assert.match(rule('.room-filter-row'), /display:\s*grid/);
+  assert.match(rule('.room-filter-row'), /grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
+  assert.match(css, /\.room-drawer-body\s*>\s*\.room-filter-row\s*\{[^}]*grid-template-columns:\s*repeat\(4/s);
   assert.match(rule('.room-filter-chip'), /min-height:\s*44px/);
   assert.match(rule('#remote-settings-open'), /width:\s*44px/);
   assert.match(rule('.room-group-toggle'), /min-height:\s*44px/);
@@ -663,11 +689,14 @@ test('#63 room-list CSS: desktop sidebar, mobile dialog geometry, hit areas and 
   assert.match(rule('.room-badge[data-tone="warning"]'), /font-weight:\s*700/);
   assert.match(rule('.room-badge[data-tone="warning"]'), /var\(--oc-warning[^)]*\)\s+45%,\s*transparent/);
   assert.match(rule('.room-badge[data-tone="warning"]'), /var\(--oc-warning[^)]*\)\s+16%,\s*transparent/);
+  // M4: warning badge/chip text uses the text-safe token, never raw --oc-warning.
+  assert.match(rule('.room-badge[data-tone="warning"]'), /color:\s*var\(--oc-warning-text,\s*var\(--oc-warning\)\)/);
   assert.match(rule('.room-badge[data-tone="active"]::before'), /width:\s*7px/);
   assert.match(rule('.room-badge[data-tone="active"]::before'), /background:\s*var\(--oc-primary/);
   assert.match(rule('.room-chip[data-tone="primary"]'), /var\(--oc-primary[^)]*\)\s+55%,\s*transparent/);
   assert.match(rule('.room-chip[data-tone="primary"]'), /var\(--oc-primary[^)]*\)\s+16%,\s*transparent/);
   assert.match(rule('.room-chip[data-tone="primary"]'), /font-weight:\s*700/);
+  assert.match(rule('.room-chip[data-tone="primary"]'), /color:\s*var\(--oc-primary-text/);
   assert.match(rule('.room-chip[data-tone="primary"]'), /height:\s*20px/);
   assert.match(rule('.room-chip[data-tone="primary"]'), /padding:\s*1px\s+8px/);
   assert.match(rule('.room-drawer-toggle-badge'), /position:\s*absolute/);
@@ -676,6 +705,8 @@ test('#63 room-list CSS: desktop sidebar, mobile dialog geometry, hit areas and 
   assert.match(css, /\.room-drawer-head\s*>\s*\.room-list-head\s*\{[\s\S]*?flex:\s*1\s+1\s+auto/);
   assert.match(css, /\.room-drawer\s*\{[\s\S]*?width:\s*min\(320px,\s*86vw\)/);
   assert.match(css, /\.room-drawer-mask\s*\{[\s\S]*?top:\s*61px/);
+  // Minor: an empty drawer footer takes no space.
+  assert.match(css, /\.room-list-footer:empty\s*\{\s*display:\s*none/);
   assert.equal(/--oc-[a-z0-9-]+\s*:/.test(css), false, 'room list must not declare host tokens');
 });
 
@@ -696,6 +727,57 @@ test('#63 main.ts wiring: existing read-only endpoints, explicit you assignment,
   assert.match(main, /drawerMentionBadgeEl\.classList\.toggle\('hidden', unreadMentionRooms === 0\)/);
   assert.match(main, /toggle\.append\(label, caret\)/);
   assert.match(main, /remoteRoomListEl\.replaceChildren/);
+  // B1: the row now renders the time + preview derived from /state lastMessage.
+  assert.match(main, /formatRoomListTime\(room\.lastMessage\?\.ts \?\? null\)/);
+  assert.match(main, /roomListPreview\(room\.lastMessage \?\? null\)/);
+  assert.match(main, /name\.className = 'room-row-name'/);
+  assert.match(main, /time\.className = 'room-row-time'/);
+  assert.match(main, /previewText\.className = 'room-row-preview-text'/);
+  assert.match(main, /row\.append\(line1, chipWrap, preview\)/);
+  // B2: every row declares aria-current; the selected row alone is true.
+  assert.match(main, /row\.setAttribute\('aria-current', String\(selected\)\)/);
+  assert.match(main, /if \(selected\) row\.classList\.add\('selected'\)/);
+  // M1: the room name span is prepended so it leads the wide-screen topbar.
+  assert.match(main, /topbar\.prepend\(topbarCurrentEl\)/);
+  // M2: the narrow toggle merges room name + badge + @我 N + caret.
+  assert.match(main, /drawerToggleCurrentEl\.append\(drawerToggleNameEl, drawerToggleBadgeEl, drawerToggleMentionEl, drawerToggleCaretEl\)/);
+  assert.match(main, /drawerToggleMentionEl\.textContent = unreadMentionRooms > 0 \? `@我 \$\{unreadMentionRooms\}` : ''/);
+  // M5: rebuild restores focus by room id / filter id / group tone.
+  assert.match(main, /\.room-row\[data-room-id="\$\{focus\.roomId\}"\]/);
+  assert.match(main, /\[data-filter="\$\{focus\.filter\}"\]/);
+  assert.match(main, /\.room-group-toggle\[data-group-tone="\$\{focus\.groupTone\}"\]/);
+  // M6: arrow/Home/End move focus; Enter/Space stay native button activation.
+  assert.match(main, /roomRowNavIndex\(key, index, rows\.length\)/);
+});
+
+test('#63 M1/M2 topbar CSS: room name leads on desktop, merged toggle on ≤700', () => {
+  const css = readFileSync(path.join(ROOT, 'panel', 'styles.css'), 'utf8');
+  const rule = (selector) => {
+    const blocks = css.matchAll(/([^{}]+)\{([^{}]*)\}/g);
+    const matched = [];
+    for (const block of blocks) {
+      if (block[1].split(',').some((part) => part.trim() === selector)) matched.push(block[0]);
+    }
+    assert.ok(matched.length, `missing CSS rule ${selector}`);
+    return matched.join('\n');
+  };
+  // Desktop room name/badge keep flex grow so they occupy the left side.
+  assert.match(css, /\.topbar-room-current\s*\{[^}]*flex:\s*1 1 auto[^}]*\}/s);
+  assert.match(css, /\.topbar-room-name\s*\{[^}]*text-overflow:\s*ellipsis/s);
+  const media = css.slice(css.indexOf('@media (max-width: 700px)'));
+  // ≤700 hides the non-interactive span and makes the toggle the flex:1 switch.
+  assert.match(media, /\.topbar-room-current\s*\{\s*display:\s*none/);
+  assert.match(media, /\.room-drawer-toggle\s*\{[^}]*order:\s*1/s);
+  assert.match(media, /\.room-drawer-toggle\s*\{[^}]*flex:\s*1 1 auto/s);
+  assert.match(media, /\.room-drawer-toggle\s*\{[^}]*z-index:\s*42/s);
+  assert.match(media, /\.room-drawer-toggle-glyph,[\s\S]*?\.room-drawer-toggle-badge\s*\{\s*display:\s*none/);
+  assert.match(rule('.room-drawer-toggle-mention'), /font-weight:\s*700/);
+  // M5: hover/selected background transition, disabled under reduced motion.
+  assert.match(rule('.room-row'), /transition:\s*background-color 120ms/);
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\)[\s\S]*?\.room-row,[\s\S]*?transition:\s*none !important/);
+  // Minor: group headings are 11.5px/600 muted.
+  assert.match(rule('.room-group-head'), /font-size:\s*11\.5px/);
+  assert.match(rule('.room-group-head'), /font-weight:\s*600/);
 });
 
 test('#51 main.ts wiring: shared memberRole, title/role chip refs, dialog title/meta and @ insertion', () => {

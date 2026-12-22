@@ -4694,6 +4694,7 @@ textarea::placeholder,
    moving the notice strip away from its tested topbar-adjacent DOM position. */
 .app > .new-room-form,
 .app > .banner,
+.app > .sys-notice,
 .app > .empty,
 .app > .chat,
 .app > .remote-view {
@@ -4758,10 +4759,13 @@ textarea::placeholder,
   background: color-mix(in oklab, var(--oc-primary, #b54f14) 10%, var(--oc-bg, #fcfaf1));
 }
 
+/* M3: 240px sidebar forces 全部+待我处理 / 进行中+已完成 onto two rows so all
+   four counts stay visible without horizontal scrolling. The 320px drawer
+   keeps its single row of four chips. */
 .room-filter-row {
-  display: flex;
+  display: grid;
   flex: 0 0 auto;
-  flex-wrap: wrap;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 5px;
   padding: 7px 9px;
   border-bottom: 1px solid var(--oc-border, rgba(127, 127, 127, 0.2));
@@ -4773,7 +4777,7 @@ textarea::placeholder,
   justify-content: center;
   min-width: 44px;
   min-height: 44px;
-  padding: 0 9px;
+  padding: 0 6px;
   border: 1px solid var(--oc-border, rgba(127, 127, 127, 0.28));
   border-radius: 999px;
   background: transparent;
@@ -4781,6 +4785,7 @@ textarea::placeholder,
   font-size: 11px;
   cursor: pointer;
   touch-action: manipulation;
+  transition: background-color 120ms ease, border-color 120ms ease, color 120ms ease;
 }
 
 .room-filter-chip[aria-pressed="true"] {
@@ -4806,8 +4811,8 @@ textarea::placeholder,
   min-height: 40px;
   padding: 6px 8px;
   color: var(--oc-muted, #77756d);
-  font-size: 11px;
-  font-weight: 700;
+  font-size: 11.5px;
+  font-weight: 600;
   letter-spacing: 0.02em;
 }
 
@@ -4831,11 +4836,11 @@ textarea::placeholder,
   display: flex;
   flex-direction: column;
   align-items: stretch;
-  gap: 5px;
+  gap: 2px;
   width: 100%;
   min-width: 0;
-  min-height: 58px;
-  padding: 8px 9px;
+  min-height: 76px;
+  padding: 10px 12px;
   border: 1px solid transparent;
   border-radius: 8px;
   background: transparent;
@@ -4843,6 +4848,7 @@ textarea::placeholder,
   text-align: left;
   cursor: pointer;
   touch-action: manipulation;
+  transition: background-color 120ms ease;
 }
 
 .room-row[data-tone="needs-you"] {
@@ -4850,15 +4856,57 @@ textarea::placeholder,
 }
 
 .room-row.selected {
-  border-color: color-mix(in oklab, var(--oc-primary, #b54f14) 40%, transparent);
-  background: color-mix(in oklab, var(--oc-primary, #b54f14) 9%, var(--oc-bg, #fcfaf1));
+  border-color: var(--oc-border, rgba(127, 127, 127, 0.35));
+  background: var(--oc-elevated, var(--oc-bg, #fcfaf1));
+  /* B2: selected + 待我处理 uses the primary bar, overriding warning. */
+  box-shadow: inset 3px 0 0 var(--oc-primary, #b54f14);
+}
+
+.room-row-line1 {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  width: 100%;
+  min-width: 0;
 }
 
 .room-row-name {
+  flex: 1 1 auto;
+  min-width: 0;
   overflow: hidden;
   color: var(--oc-fg, #32302a);
-  font-size: 12px;
+  font-size: 13.5px;
   font-weight: 600;
+  line-height: 1.35;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.room-row-time {
+  flex: 0 0 auto;
+  color: var(--oc-muted, #77756d);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.35;
+  white-space: nowrap;
+}
+
+.room-row-preview {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  width: 100%;
+  min-width: 0;
+}
+
+.room-row-preview-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--oc-muted, #77756d);
+  font-size: 12px;
+  line-height: 1.45;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
@@ -4891,7 +4939,7 @@ textarea::placeholder,
 .room-chip[data-tone="warning"] {
   border-color: color-mix(in oklab, var(--oc-warning, #b54f14) 45%, transparent);
   background: color-mix(in oklab, var(--oc-warning, #b54f14) 16%, transparent);
-  color: var(--oc-warning, #b54f14);
+  color: var(--oc-warning-text, var(--oc-warning));
 }
 
 .room-badge[data-tone="warning"] { font-weight: 700; }
@@ -4931,7 +4979,8 @@ textarea::placeholder,
 .room-plain-unread {
   width: 8px;
   height: 8px;
-  margin: 0 5px;
+  flex: 0 0 8px;
+  margin: 0;
   border-radius: 50%;
   background: var(--oc-primary, #b54f14);
   box-shadow: 0 0 0 3px color-mix(in oklab, var(--oc-primary, #b54f14) 12%, transparent);
@@ -4954,6 +5003,8 @@ textarea::placeholder,
 .topbar > #new-room,
 .topbar > #remote-top-label { display: none !important; }
 #remote-settings-open { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
+/* M1: on wide screens the room name + badge lead the topbar (prepended in the
+   DOM) and Aa / the system badge sit to the right. */
 .topbar-room-current { display: flex; flex: 1 1 auto; align-items: center; min-width: 0; gap: 8px; }
 .topbar-room-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 650; }
 .topbar-room-badge { flex: 0 0 auto; color: var(--oc-primary-text, #b54f14); font-weight: 650; }
@@ -4978,6 +5029,8 @@ textarea::placeholder,
 .room-drawer-toggle,
 .room-drawer-mask,
 .room-drawer { display: none; }
+/* Minor: an empty footer (the drawer has no footer buttons) takes no space. */
+.room-list-footer:empty { display: none; }
 
 @media (max-width: 700px) {
   .room-sidebar { display: none; }
@@ -4985,6 +5038,7 @@ textarea::placeholder,
   #reading-size-open { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
   .app > .new-room-form,
   .app > .banner,
+  .app > .sys-notice,
   .app > .empty,
   .app > .chat,
   .app > .remote-view { margin-left: 0; }
@@ -4999,18 +5053,65 @@ textarea::placeholder,
   .topbar > #new-room,
   .topbar > #remote-top-label { display: none !important; }
   #remote-settings-open { width: 44px; height: 44px; min-width: 44px; min-height: 44px; }
-  .topbar-room-current { display: flex; min-width: 0; gap: 8px; }
-  #sys-badge { order: 1; }
-  #reading-size-open { order: 2; }
-  #remote-settings-open { order: 3; }
+  /* M2: ≤700 replaces the non-interactive name span with one flex:1 switch
+     button holding [room name][status badge][@我 N][▾]. */
+  .topbar-room-current { display: none; }
+  #sys-badge { order: 2; }
+  #reading-size-open { order: 3; }
+  #remote-settings-open { order: 4; }
   .room-drawer-toggle {
     display: inline-flex;
-    order: 4;
-    flex: 0 0 44px;
+    order: 1;
+    flex: 1 1 auto;
+    width: auto;
+    min-width: 0;
+    height: 44px;
+    min-height: 44px;
     position: relative;
     z-index: 42;
-    font-size: 18px;
+    justify-content: flex-start;
+    gap: 8px;
+    padding: 0 10px;
+    font-size: 12px;
   }
+  /* The merged button shows text, not the ☰ glyph or a bare count badge. */
+  .room-drawer-toggle-glyph,
+  .room-drawer-toggle-badge { display: none; }
+  .room-drawer-toggle-current {
+    display: flex;
+    flex: 1 1 auto;
+    align-items: center;
+    gap: 6px;
+    min-width: 0;
+  }
+  .room-drawer-toggle-name {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 13px;
+    font-weight: 650;
+  }
+  .room-drawer-toggle-room-badge {
+    flex: 0 0 auto;
+    color: var(--oc-primary-text, #b54f14);
+    font-size: 11px;
+    font-weight: 650;
+  }
+  .room-drawer-toggle-mention {
+    flex: 0 0 auto;
+    color: var(--oc-primary-text, #b54f14);
+    font-size: 11px;
+    font-weight: 700;
+  }
+  .room-drawer-toggle-caret {
+    flex: 0 0 auto;
+    color: var(--oc-muted, #77756d);
+    font-size: 11px;
+  }
+  /* The 320px drawer keeps one row of four filter chips (M3). */
+  .room-drawer-body > .room-filter-row { grid-template-columns: repeat(4, minmax(0, 1fr)); }
 
   .room-drawer-mask {
     display: block;

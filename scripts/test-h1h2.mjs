@@ -2299,7 +2299,7 @@ function uiConfig(over = {}) {
 }
 
 async function startUiHarness(servicePort, config) {
-  const control = { stateFault: null };
+  const control = { stateFault: null, ticketsDelayMs: 0 };
   const panelDir = path.join(ROOT, 'panel');
   const server = http.createServer(async (req, res) => {
     try {
@@ -2348,6 +2348,11 @@ async function startUiHarness(servicePort, config) {
       }
       if (pathname.startsWith('/svc/')) {
         const target = pathname.slice('/svc'.length) + url.search;
+        // M5: optionally delay a per-room /tickets answer so a later回填 is
+        // guaranteed to land after the user has focused a row.
+        if (control.ticketsDelayMs > 0 && /^\/svc\/rooms\/[^/]+\/tickets$/.test(url.pathname)) {
+          await new Promise((resolve) => setTimeout(resolve, control.ticketsDelayMs));
+        }
         if (url.pathname === '/svc/state' && control.stateFault === '503') {
           res.writeHead(503, { 'content-type': UI_MIME['.json'], 'cache-control': 'no-store' });
           res.end(JSON.stringify({ error: '本地服务暂时不可用（隔离 harness 注入）' }));
@@ -2510,6 +2515,7 @@ const UI_PANEL_SNAPSHOT = `(() => {
   const emptyCode = doc.querySelector('#empty-code');
   const emptyRetry = doc.querySelector('#empty-retry');
   const topbar = doc.querySelector('.topbar');
+  const sidebar = doc.querySelector('.room-sidebar');
   const roomSelect = doc.querySelector('#room-select');
   const reading = doc.querySelector('#reading-size-open');
   const banner = doc.querySelector('#banner');
@@ -2547,7 +2553,61 @@ const UI_PANEL_SNAPSHOT = `(() => {
     emptyCodeVisible: vis(emptyCode), emptyRetryVisible: vis(emptyRetry), emptyRetryRect: box(emptyRetry), emptyRetryText: emptyRetry.textContent,
     emptyLang: empty.getAttribute('lang'),
     roomSelectDisabled: roomSelect.disabled, roomSelectRect: box(roomSelect), readingRect: box(reading), topbarRect: box(topbar),
+    sidebarRect: box(sidebar),
     activeId: active ? active.id : null,
+    // B1/B2/M2/M5/M6 room-list facts, all read from the live DOM.
+    roomRows: Array.from(doc.querySelectorAll('.room-sidebar .room-row')).map((node) => ({
+      id: node.dataset.roomId,
+      ariaCurrent: node.getAttribute('aria-current'),
+      selected: node.classList.contains('selected'),
+      time: (node.querySelector('.room-row-time') || {}).textContent || null,
+      preview: (node.querySelector('.room-row-preview-text') || {}).textContent || null,
+      targetRect: box(node.querySelector('.room-row-line1')),
+      rect: box(node),
+    })),
+    activeTag: active ? active.tagName : null,
+    activeClass: active ? String(active.className || '') : null,
+    activeIsBody: active === doc.body,
+    roomActiveRowId: active && active.classList.contains('room-row') ? active.dataset.roomId ?? null : null,
+    roomActiveFilter: active && active.classList.contains('room-filter-chip') ? active.dataset.filter ?? null : null,
+    roomActiveGroupTone: active && active.dataset ? active.dataset.groupTone ?? null : null,
+    roomGroupToggles: Array.from(doc.querySelectorAll('.room-sidebar .room-group-toggle')).map((node) => ({
+      tone: node.dataset.groupTone ?? null,
+      expanded: node.getAttribute('aria-expanded'),
+    })),
+    roomFilterChips: Array.from(doc.querySelectorAll('.room-sidebar .room-filter-chip')).map((node) => ({
+      filter: node.dataset.filter,
+      text: node.textContent,
+      pressed: node.getAttribute('aria-pressed'),
+      top: Math.round(node.getBoundingClientRect().top),
+    })),
+    topbarRoomFirstNameOrder: (() => {
+      const current = doc.querySelector('.topbar > .topbar-room-current');
+      if (!current) return null;
+      const first = topbar.firstElementChild;
+      return { first: first ? first.className : null, currentIsFirst: current === first };
+    })(),
+    topbarCurrentVisible: vis(doc.querySelector('.topbar > .topbar-room-current')),
+    drawerToggleVisible: vis(doc.querySelector('.topbar > .room-drawer-toggle')),
+    drawerToggleText: (doc.querySelector('.room-drawer-toggle-current') || {}).textContent || null,
+    drawerToggleMention: (doc.querySelector('.room-drawer-toggle-mention') || {}).textContent || null,
+    drawerToggleMentionHidden: (doc.querySelector('.room-drawer-toggle-mention') || { classList: { contains: () => true } }).classList.contains('hidden'),
+    drawerToggleLabel: (doc.querySelector('.room-drawer-toggle') || { getAttribute: () => null }).getAttribute('aria-label'),
+    drawerToggleRect: box(doc.querySelector('.topbar > .room-drawer-toggle')),
+    roomDrawerVisible: vis(doc.querySelector('#room-drawer')),
+    roomDrawerRows: Array.from(doc.querySelectorAll('#room-drawer .room-row')).map((node) => node.dataset.roomId ?? null),
+    roomDrawerRect: box(doc.querySelector('#room-drawer')),
+    roomDrawerFilterTops: Array.from(doc.querySelectorAll('#room-drawer .room-filter-chip'))
+      .map((node) => Math.round(node.getBoundingClientRect().top)),
+    drawerToggleBadgeText: (doc.querySelector('.room-drawer-toggle-room-badge') || {}).textContent || null,
+    warningBadgeColor: (() => {
+      const node = doc.querySelector('.room-sidebar .room-badge[data-tone="warning"]');
+      return node ? win.getComputedStyle(node).color : null;
+    })(),
+    warningChipColor: (() => {
+      const node = doc.querySelector('.room-sidebar .room-chip[data-tone="warning"]');
+      return node ? win.getComputedStyle(node).color : null;
+    })(),
     docScrollWidth: doc.documentElement.scrollWidth, docClientWidth: doc.documentElement.clientWidth,
     innerWidth: win.innerWidth, innerHeight: win.innerHeight,
     titleFontSize: cs('#sys-notice-title', 'fontSize'), detailFontSize: cs('#sys-notice-detail', 'fontSize'), codeFontSize: cs('#sys-notice-code', 'fontSize'),
@@ -2618,6 +2678,58 @@ async function uiStartService(name, options = {}) {
   return { service, dataDir, extRoot };
 }
 
+// Shared room-list fixture for the #63 UI checks: one 待我处理 room (a pending
+// approval + an agent @user message), one 进行中 room with a user message and
+// one 已完成 room whose only ticket is closed.
+//
+// The returned `storage.seen` marks the closed-ticket room as read; without it
+// its own ticket signal message would count as plain unread and the room would
+// fall back to 进行中.
+async function seedRoomListFixture(service, dataDir) {
+  const create = async (name) => {
+    const answer = await service.api('POST', '/rooms', { body: { name } });
+    assert.equal(answer.status, 200, answer.text);
+    return answer.json.room.id;
+  };
+  const needsId = await create('needs-room');
+  const activeId = await create('active-room');
+  const doneId = await create('done-room');
+  const approval = await service.api('POST', `/rooms/${encodeURIComponent(needsId)}/approvals`, {
+    body: { kind: 'approval', title: '发布前确认', body: '确认可以发布。' },
+  });
+  assert.equal(approval.status, 200, approval.text);
+  // Appended directly (there is no agent-post route): an agent @user message
+  // makes needs-room 待我处理 and gives it a `dev: …` preview.
+  await fs.appendFile(
+    path.join(dataDir, 'messages', `${needsId}.jsonl`),
+    `${JSON.stringify({
+      v: 1,
+      id: 'm_fixtureneeds',
+      roomId: needsId,
+      ts: Date.now(),
+      author: { kind: 'agent', handle: 'dev' },
+      text: '@user 请看一下这条',
+      mentions: ['user'],
+    })}\n`,
+    'utf8',
+  );
+  const posted = await service.api('POST', `/rooms/${encodeURIComponent(activeId)}/post`, {
+    body: { text: 'active room last message' },
+  });
+  assert.equal(posted.status, 200, posted.text);
+  const created = await service.api('POST', `/rooms/${encodeURIComponent(doneId)}/tickets`, {
+    body: { title: 'closed ticket' },
+  });
+  assert.equal(created.status, 200, created.text);
+  const closed = await service.api(
+    'PATCH',
+    `/rooms/${encodeURIComponent(doneId)}/tickets/${encodeURIComponent(created.json.ticket.id)}`,
+    { body: { status: 'done' } },
+  );
+  assert.equal(closed.status, 200, closed.text);
+  const seen = { [doneId]: Number.MAX_SAFE_INTEGER - 1 };
+  return { needsId, activeId, doneId, storage: { seen } };
+}
 function uiBoxAtLeast(rect, width, height, label) {
   assert.ok(rect, `${label}: missing rect`);
   assert.ok(rect.width + 0.6 >= width, `${label}: width ${rect.width} < ${width}`);
@@ -3139,6 +3251,323 @@ async function runUiTests() {
       }
     });
 
+    // ---- F2. B1/B2/M1/M3/M4 room rows, aria-current, topbar order, filter grid ----
+    await check('ui: room rows show 76px height + time + preview, aria-current on the current room only, a name-first topbar and a 2x2 filter grid', async () => {
+      const { service, dataDir } = await uiStartService('roomlist', { callbackUrl });
+      const fixture = await seedRoomListFixture(service, dataDir);
+      const { needsId, activeId, doneId } = fixture;
+      const harness = await startUiHarness(service.port, uiConfig({ roomId: activeId, storage: fixture.storage }));
+      try {
+        await uiViewport(cdp, 1280, 900);
+        await uiOpenHarness(cdp, harness);
+        // 已完成 starts collapsed, so only the 待我处理 and 进行中 rows render.
+        const collapsed = await uiWaitPanel(
+          cdp,
+          (x) => x.roomRows.length === 2 && x.roomRows.every((row) => row.time && row.preview),
+          'two room rows with time and preview',
+        );
+        assert.deepEqual(
+          collapsed.roomRows.map((row) => row.id).sort(),
+          [needsId, activeId].sort(),
+          'the collapsed view must show 待我处理 + 进行中 only',
+        );
+        assert.equal(collapsed.roomGroupToggles.length, 1, 'only 已完成 is collapsible');
+        assert.equal(collapsed.roomGroupToggles[0].tone, 'done');
+        assert.equal(collapsed.roomGroupToggles[0].expanded, 'false');
+        // Expand 已完成 so the third group renders. The sidebar copy is queried
+        // explicitly: the drawer copy sits earlier in the DOM and is hidden.
+        await uiPanelEval(cdp, `(() => {
+          const toggle = doc.querySelector('.room-sidebar .room-group-toggle');
+          toggle.focus({ preventScroll: true });
+          toggle.click();
+          return true;
+        })()`);
+        const s = await uiWaitPanel(cdp, (x) => x.roomRows.length === 3, 'three room rows');
+        const rowOf = (id) => s.roomRows.find((row) => row.id === id);
+        const activeRow = rowOf(activeId);
+        const needsRow = rowOf(needsId);
+        const doneRow = rowOf(doneId);
+        assert.ok(activeRow && needsRow && doneRow, 'a fixture room row is missing');
+        // B1: 76px rows, a right-hand time and a single preview line each.
+        for (const row of s.roomRows) {
+          assert.ok(row.rect.height + 0.6 >= 76, `row ${row.id} height ${row.rect.height} < 76`);
+          assert.ok(row.rect.width > 0, `row ${row.id} has no width`);
+          assert.ok(row.time && row.time.length > 0, `row ${row.id} missing time`);
+          assert.ok(row.preview && row.preview.length > 0, `row ${row.id} missing preview`);
+        }
+        // Row 3 preview is `作者handle: 文本`, derived from /state room.lastMessage.
+        assert.equal(activeRow.preview, 'you: active room last message');
+        assert.equal(needsRow.preview, 'dev: @user 请看一下这条');
+        assert.match(doneRow.preview, /^rooms: .*closed ticket/, `done preview ${doneRow.preview}`);
+        // Row 1 time: today HH:MM for these fresh messages.
+        for (const row of [activeRow, needsRow, doneRow]) {
+          assert.match(row.time, /^\d{2}:\d{2}$/, `row ${row.id} time ${row.time}`);
+        }
+        // B2: aria-current exists on every row and is true only for the open room.
+        for (const row of s.roomRows) {
+          assert.ok(row.ariaCurrent === 'true' || row.ariaCurrent === 'false', `row ${row.id} aria-current ${row.ariaCurrent}`);
+          assert.equal(row.selected, row.id === activeId, `row ${row.id} selected class`);
+          assert.equal(row.ariaCurrent === 'true', row.id === activeId, `row ${row.id} aria-current must follow the open room`);
+        }
+        // B2 visuals: the selected row gets the elevated background, a visible
+        // border and the primary bar; the 待我处理 row keeps a transparent
+        // background plus the warning bar (Minor 6: no tint on @我 rows).
+        const bars = await uiPanelEval(cdp, `(() => {
+          const rows = Array.from(doc.querySelectorAll('.room-sidebar .room-row'));
+          const styleOf = (id) => {
+            const node = rows.find((row) => row.dataset.roomId === id);
+            if (!node) return null;
+            const st = win.getComputedStyle(node);
+            return { boxShadow: st.boxShadow, background: st.backgroundColor, border: st.borderTopColor };
+          };
+          return { selected: styleOf(${JSON.stringify(activeId)}), needs: styleOf(${JSON.stringify(needsId)}) };
+        })()`);
+        assert.ok(bars.selected && bars.needs, 'missing row styles');
+        assert.match(bars.selected.boxShadow, /inset/);
+        assert.match(bars.needs.boxShadow, /inset/);
+        assert.notEqual(bars.selected.boxShadow, bars.needs.boxShadow, 'the selected row must override the warning bar');
+        assert.notEqual(bars.selected.background, 'rgba(0, 0, 0, 0)', 'the selected row needs the elevated background');
+        assert.equal(bars.needs.background, 'rgba(0, 0, 0, 0)', 'no tint behind 待我处理 rows');
+        assert.notEqual(bars.selected.border, 'rgba(0, 0, 0, 0)', 'the selected row needs a visible border');
+        // M1: on wide screens the room name + badge lead the topbar.
+        assert.equal(s.topbarCurrentVisible, true);
+        assert.equal(s.topbarRoomFirstNameOrder.currentIsFirst, true);
+        assert.equal(s.drawerToggleVisible, false);
+        // M1 (the 902px gate case): the room name must own the far left of the
+        // topbar, ahead of Aa and the system badge, not be pushed to the right.
+        await uiViewport(cdp, 902, 900);
+        const mid = await uiWaitPanel(cdp, (x) => Math.abs(x.innerWidth - 902) < 1, 'topbar at 902');
+        const midOrder = await uiPanelEval(cdp, `(() => {
+          const bar = doc.querySelector('.topbar');
+          const current = bar.querySelector('.topbar-room-current');
+          const reading = bar.querySelector('#reading-size-open');
+          const badge = bar.querySelector('#sys-badge');
+          const roomName = bar.querySelector('.topbar-room-name');
+          const r = (n) => (n ? n.getBoundingClientRect() : null);
+          const cur = r(current);
+          const rd = r(reading);
+          const bd = r(badge);
+          const nm = r(roomName);
+          return cur && rd && bd && nm
+            ? { currentLeft: cur.left, readingLeft: rd.left, badgeLeft: bd.left, nameLeft: nm.left, currentRight: cur.right, readingRight: rd.right }
+            : null;
+        })()`);
+        assert.ok(midOrder, 'missing topbar nodes at 902');
+        assert.ok(
+          midOrder.currentLeft <= midOrder.nameLeft + 0.5,
+          `the room name must be at the left edge of its container (${midOrder.nameLeft} vs ${midOrder.currentLeft})`,
+        );
+        assert.ok(midOrder.currentLeft < midOrder.readingLeft || midOrder.currentLeft < midOrder.badgeLeft,
+          `the room name container must lead on the left (current ${midOrder.currentLeft}, Aa ${midOrder.readingLeft}, badge ${midOrder.badgeLeft})`);
+        uiAssertNoHorizontalOverflow(mid, 'room list 902');
+        await uiViewport(cdp, 1280, 900);
+        await uiWaitPanel(cdp, (x) => Math.abs(x.innerWidth - 1280) < 1, 'topbar back at 1280');
+        // M3: the 240px sidebar lays the four filters out as a 2x2 grid.
+        assert.equal(s.roomFilterChips.length, 4);
+        assert.deepEqual(s.roomFilterChips.map((chip) => chip.filter), ['all', 'needs-you', 'active', 'done']);
+        assert.deepEqual(s.roomFilterChips.map((chip) => chip.pressed), ['true', 'false', 'false', 'false']);
+        const chipTops = [...new Set(s.roomFilterChips.map((chip) => chip.top))];
+        assert.equal(chipTops.length, 2, `filters must occupy two rows, got tops ${chipTops.join(',')}`);
+        // M4: the 待我处理 badge and the 待批 N chip must read the text-safe
+        // --oc-warning-text token. Overriding it with a distinct value proves
+        // which token the computed colour follows (the harness theme sets both
+        // warning tokens to the same colour, so a colour compare cannot).
+        const warning = await uiPanelEval(cdp, `(() => {
+          const read = () => {
+            const badge = doc.querySelector('.room-sidebar .room-badge[data-tone="warning"]');
+            const chip = doc.querySelector('.room-sidebar .room-chip[data-tone="warning"]');
+            return {
+              badge: badge ? win.getComputedStyle(badge).color : null,
+              chip: chip ? win.getComputedStyle(chip).color : null,
+            };
+          };
+          const root = doc.documentElement;
+          const saved = root.style.getPropertyValue('--oc-warning-text');
+          const before = read();
+          root.style.setProperty('--oc-warning-text', 'rgb(1, 2, 3)');
+          const withToken = read();
+          if (saved) root.style.setProperty('--oc-warning-text', saved);
+          else root.style.removeProperty('--oc-warning-text');
+          return { before, withToken };
+        })()`);
+        assert.ok(warning.before.badge, 'missing the 待我处理 badge');
+        assert.ok(warning.before.chip, 'missing the 待批 N chip');
+        assert.equal(warning.before.badge, warning.before.chip, 'badge and chip must share one text colour');
+        assert.equal(warning.withToken.badge, 'rgb(1, 2, 3)', 'the 待我处理 badge must follow --oc-warning-text');
+        assert.equal(warning.withToken.chip, 'rgb(1, 2, 3)', 'the 待批 N chip must follow --oc-warning-text');
+        uiAssertNoHorizontalOverflow(s, 'room list 1280');
+      } finally {
+        await closeUiHarness(harness);
+        await stopServiceProcess(service);
+      }
+    });
+
+    // ---- F3. M5 focus keys, M6 roving navigation and the M2 narrow switch ----
+    await check('ui: focus survives a delayed /tickets rebuild (row, group toggle, filter chip), arrows move between rows and the narrow switch holds room + @我', async () => {
+      const { service, dataDir } = await uiStartService('roomlist-focus', { callbackUrl });
+      const fixture = await seedRoomListFixture(service, dataDir);
+      const { needsId, activeId } = fixture;
+      const harness = await startUiHarness(service.port, uiConfig({ roomId: activeId, storage: fixture.storage }));
+      try {
+        await uiViewport(cdp, 1280, 900);
+        // Delay every per-room /tickets answer so its rebuild is guaranteed to
+        // land after the user has focused something.
+        harness.control.ticketsDelayMs = 700;
+        await uiOpenHarness(cdp, harness);
+        await uiWaitPanel(cdp, (x) => x.roomRows.length === 2, 'rows for the focus test');
+
+        // M5 (row key): focus the open room's row, change /state, then let the
+        // delayed /tickets answer rebuild the list; focus stays on that row and
+        // activeElement never falls back to <body>.
+        const rowFocused = await uiPanelEval(cdp, `(() => {
+          const row = doc.querySelector('.room-sidebar .room-row[data-room-id=' + JSON.stringify(${JSON.stringify(activeId)}) + ']');
+          if (!row) return false;
+          row.focus({ preventScroll: true });
+          return doc.activeElement === row;
+        })()`);
+        assert.equal(rowFocused, true, 'the room row could not be focused');
+        const focused = await uiSnapshot(cdp);
+        assert.equal(focused.activeIsBody, false);
+        assert.equal(focused.roomActiveRowId, activeId);
+        const pushed = await service.api('POST', `/rooms/${encodeURIComponent(needsId)}/post`, { body: { text: '重建期间的新消息' } });
+        assert.equal(pushed.status, 200, pushed.text);
+        await uiVisibilityRefresh(cdp);
+        await uiWaitPanel(
+          cdp,
+          (x) => x.roomRows.some((row) => row.id === needsId && row.preview === 'you: 重建期间的新消息'),
+          'list rebuilt from /state',
+        );
+        // Wait past the delayed /tickets answer so its own rebuild happens too.
+        await sleep(1_200);
+        const afterBackfill = await uiSnapshot(cdp);
+        assert.equal(afterBackfill.activeIsBody, false, 'activeElement fell back to <body> after the delayed /tickets rebuild');
+        assert.equal(afterBackfill.activeTag, 'BUTTON');
+        assert.equal(
+          afterBackfill.roomActiveRowId,
+          activeId,
+          `focus moved off the row (activeClass=${afterBackfill.activeClass})`,
+        );
+
+        // M5 (group key): expand 已完成 by activating its toggle; the rebuilt
+        // toggle must keep focus and the rows must grow to three.
+        const expanded = await uiPanelEval(cdp, `(() => {
+          const toggle = doc.querySelector('.room-sidebar .room-group-toggle');
+          if (!toggle) return false;
+          toggle.focus({ preventScroll: true });
+          toggle.click();
+          return true;
+        })()`);
+        assert.equal(expanded, true, 'the 已完成 toggle is missing');
+        const afterToggle = await uiWaitPanel(cdp, (x) => x.roomRows.length === 3, '已完成 expanded');
+        assert.equal(afterToggle.activeIsBody, false, 'expanding 已完成 dropped focus to <body>');
+        assert.equal(
+          afterToggle.roomActiveGroupTone,
+          'done',
+          `the group toggle lost focus (activeClass=${afterToggle.activeClass})`,
+        );
+        assert.equal(afterToggle.roomGroupToggles[0].expanded, 'true');
+
+        // M5 (filter key): focus 待我处理, activate it, and the rebuilt chip keeps
+        // focus while the list narrows to that single room. Selectors are scoped
+        // to the sidebar: the drawer holds an identical, hidden chip list.
+        await uiPanelEval(cdp, `(() => {
+          const chip = doc.querySelector('.room-sidebar .room-filter-chip[data-filter="needs-you"]');
+          if (!chip) return false;
+          chip.focus({ preventScroll: true });
+          chip.click();
+          return true;
+        })()`);
+        const filtered = await uiSnapshot(cdp);
+        assert.equal(filtered.activeIsBody, false, 'filtering dropped focus to <body>');
+        assert.equal(filtered.roomActiveFilter, 'needs-you', 'the filter chip lost focus');
+        assert.equal(filtered.roomRows.length, 1, 'the 待我处理 filter must show exactly one room');
+        await uiClick(cdp, '.room-sidebar .room-filter-chip[data-filter="all"]');
+        await uiWaitPanel(cdp, (x) => x.roomRows.length === 3, 'all rooms after the filter reset');
+
+        // M6: ArrowDown/ArrowUp move and clamp, Home/End jump. Enter and Space
+        // stay native <button> activation and must not move focus.
+        const nav = await uiPanelEval(cdp, `(() => {
+          const rows = Array.from(doc.querySelectorAll('.room-sidebar .room-row'));
+          const idOf = () => (doc.activeElement && doc.activeElement.dataset ? doc.activeElement.dataset.roomId ?? null : null);
+          const press = (key) => doc.activeElement.dispatchEvent(new win.KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }));
+          rows[0].focus({ preventScroll: true });
+          const seen = [idOf()];
+          press('ArrowDown'); seen.push(idOf());
+          press('ArrowDown'); seen.push(idOf());
+          press('ArrowDown'); seen.push(idOf());
+          press('End'); seen.push(idOf());
+          press('Home'); seen.push(idOf());
+          press('ArrowUp'); seen.push(idOf());
+          press('Enter'); seen.push(idOf());
+          press(' '); seen.push(idOf());
+          return { order: rows.map((row) => row.dataset.roomId), seen };
+        })()`);
+        assert.equal(nav.order.length, 3);
+        assert.equal(nav.seen[0], nav.order[0], 'initial focus');
+        assert.equal(nav.seen[1], nav.order[1], 'ArrowDown must move to the next row');
+        assert.equal(nav.seen[2], nav.order[2], 'ArrowDown must reach the last row');
+        assert.equal(nav.seen[3], nav.order[2], 'ArrowDown must clamp at the last row');
+        assert.equal(nav.seen[4], nav.order[2], 'End must clamp at the last row');
+        assert.equal(nav.seen[5], nav.order[0], 'Home must jump to the first row');
+        assert.equal(nav.seen[6], nav.order[0], 'ArrowUp must clamp at the first row');
+        assert.equal(nav.seen[7], nav.order[0], 'Enter must not move focus');
+        assert.equal(nav.seen[8], nav.order[0], 'Space must not move focus');
+
+        // M2 + M5(dialog): at 480 one flex:1 switch carries the room name, the
+        // status badge, @我 N and ▾; picking a drawer row lands focus on it.
+        harness.control.ticketsDelayMs = 0;
+        await uiViewport(cdp, 480, 900);
+        const narrow = await uiWaitPanel(
+          cdp,
+          (x) => Math.abs(x.innerWidth - 480) < 1 && x.drawerToggleVisible,
+          'narrow room switch',
+        );
+        assert.equal(narrow.topbarCurrentVisible, false, 'the plain name span must be hidden at 480');
+        uiBoxAtLeast(narrow.drawerToggleRect, 44, 44, 'narrow room switch');
+        assert.match(narrow.drawerToggleText || '', /#active-room/);
+        assert.equal(narrow.drawerToggleBadgeText, '进行中', 'the switch must show the current status badge');
+        assert.match(narrow.drawerToggleText || '', /▾/);
+        assert.equal(narrow.drawerToggleMentionHidden, false);
+        assert.match(narrow.drawerToggleMention || '', /^@我 1$/);
+        assert.match(narrow.drawerToggleLabel || '', /打开房间列表，1 个房间有未读提及/);
+        await uiClick(cdp, '.room-drawer-toggle');
+        await uiWaitPanel(cdp, (x) => x.roomDrawerVisible, 'room drawer opened');
+        const landed = await uiPanelEval(cdp, `(() => {
+          const row = doc.querySelector('.room-drawer .room-row[data-room-id=' + JSON.stringify(${JSON.stringify(needsId)}) + ']');
+          if (!row) return 'missing-row';
+          row.focus({ preventScroll: true });
+          row.click();
+          const active = doc.activeElement;
+          if (!active) return 'none';
+          if (active === doc.body) return 'body';
+          if (active.classList && active.classList.contains('room-drawer-toggle')) return 'toggle';
+          if (active.id === 'topbar-room-name') return 'room-name';
+          return active.tagName;
+        })()`);
+        assert.equal(landed, 'toggle', `drawer selection landed on ${landed}`);
+        const closed = await uiWaitPanel(
+          cdp,
+          (x) => !x.roomDrawerVisible && x.drawerToggleLabel === '打开房间列表',
+          'drawer closed with focus back on the switch',
+        );
+        assert.equal(closed.activeIsBody, false, 'closing the drawer dropped focus to <body>');
+        assert.match(closed.drawerToggleText || '', /#needs-room/);
+        // M3 (drawer half): the 320px drawer keeps one row of four chips.
+        await uiClick(cdp, '.room-drawer-toggle');
+        const opened = await uiWaitPanel(cdp, (x) => x.roomDrawerVisible, 'drawer reopened for the chip row');
+        assert.ok(opened.roomDrawerRect.width <= 320.5, `drawer width ${opened.roomDrawerRect.width} > 320`);
+        assert.equal(opened.roomDrawerFilterTops.length, 4);
+        assert.equal(
+          new Set(opened.roomDrawerFilterTops).size,
+          1,
+          `the drawer must keep one row of four chips, got tops ${opened.roomDrawerFilterTops.join(',')}`,
+        );
+      } finally {
+        await closeUiHarness(harness);
+        await stopServiceProcess(service);
+      }
+    });
+
     // ---- G. 480 / 1280 geometry and reading sizes ----
     await check('ui: 480/1280 geometry, touch targets, fixed chrome fonts across reading sizes', async () => {
       const { service, dataDir } = await uiStartService('geometry', { callbackUrl });
@@ -3153,7 +3582,17 @@ async function runUiTests() {
           await uiViewport(cdp, width, height);
           const s = await uiWaitPanel(cdp, (x) => x.stripVisible && Math.abs(x.innerWidth - width) < 1, `H1 tools at ${width}`);
           uiAssertNoHorizontalOverflow(s, `H1 tools ${width}`);
-          assert.ok(Math.abs(s.stripRect.width - width) <= 1, `strip width ${s.stripRect.width} != viewport ${width}`);
+          if (width > 700) {
+            // Desktop sidebar reserves 240px; the strip must start beside it.
+            assert.ok(s.sidebarRect && Math.abs(s.sidebarRect.right - 240) <= 0.5, `sidebar right ${s.sidebarRect && s.sidebarRect.right} (expected ~240)`);
+            assert.ok(s.stripRect.left >= 239.5, `strip left ${s.stripRect.left} overlaps the 240px sidebar`);
+            assert.ok(s.stripRect.left >= s.sidebarRect.right - 0.5, `strip left ${s.stripRect.left} < sidebar right ${s.sidebarRect.right}`);
+            assert.ok(Math.abs(s.stripRect.width - (width - 240)) <= 1, `strip width ${s.stripRect.width} != viewport - 240 (${width - 240})`);
+          } else {
+            // Narrow viewport has no sidebar: strip stays full width under the topbar.
+            assert.ok(s.stripRect.left <= 0.5, `strip left ${s.stripRect.left} != 0`);
+            assert.ok(Math.abs(s.stripRect.width - width) <= 1, `strip width ${s.stripRect.width} != viewport ${width}`);
+          }
           assert.ok(s.topbarRect.height >= 60 && s.topbarRect.height <= 62, `topbar height ${s.topbarRect.height} (expected ~61)`);
           uiBoxAtLeast(s.badgeRect, 44, 44, `badge ${width}`);
           uiBoxAtLeast(s.dismissRect, 44, 44, `dismiss ${width}`);

@@ -27,6 +27,9 @@ import {
   resolveMemberStatus,
   roomListAriaLabel,
   roomListChips,
+  roomListPreview,
+  roomRowNavIndex,
+  formatRoomListTime,
   safePanelText,
   shouldShowTruncatedHint,
   wakeBannerText,
@@ -3580,6 +3583,24 @@ drawerToggleEl.setAttribute('aria-haspopup', 'dialog');
 drawerToggleEl.setAttribute('aria-expanded', 'false');
 drawerToggleEl.setAttribute('aria-controls', 'room-drawer');
 drawerToggleEl.setAttribute('aria-label', '打开房间列表');
+// M2: on narrow viewports this single flex:1 button carries the current room
+// name, status badge, @我 reminder and the ▾ affordance. Desktop keeps a
+// non-interactive name span (M1) and a separate 44px toggle in the topbar.
+const drawerToggleCurrentEl = document.createElement('span');
+drawerToggleCurrentEl.className = 'room-drawer-toggle-current';
+const drawerToggleNameEl = document.createElement('span');
+drawerToggleNameEl.id = 'drawer-toggle-room-name';
+drawerToggleNameEl.className = 'room-drawer-toggle-name';
+const drawerToggleBadgeEl = document.createElement('span');
+drawerToggleBadgeEl.className = 'room-drawer-toggle-room-badge';
+const drawerToggleMentionEl = document.createElement('span');
+drawerToggleMentionEl.className = 'room-drawer-toggle-mention hidden';
+drawerToggleMentionEl.setAttribute('aria-hidden', 'true');
+const drawerToggleCaretEl = document.createElement('span');
+drawerToggleCaretEl.className = 'room-drawer-toggle-caret';
+drawerToggleCaretEl.setAttribute('aria-hidden', 'true');
+drawerToggleCaretEl.textContent = '▾';
+drawerToggleCurrentEl.append(drawerToggleNameEl, drawerToggleBadgeEl, drawerToggleMentionEl, drawerToggleCaretEl);
 const drawerToggleGlyphEl = document.createElement('span');
 drawerToggleGlyphEl.className = 'room-drawer-toggle-glyph';
 drawerToggleGlyphEl.setAttribute('aria-hidden', 'true');
@@ -3587,7 +3608,7 @@ drawerToggleGlyphEl.textContent = '☰';
 const drawerMentionBadgeEl = document.createElement('span');
 drawerMentionBadgeEl.className = 'room-drawer-toggle-badge hidden';
 drawerMentionBadgeEl.setAttribute('aria-hidden', 'true');
-drawerToggleEl.append(drawerToggleGlyphEl, drawerMentionBadgeEl);
+drawerToggleEl.append(drawerToggleCurrentEl, drawerToggleGlyphEl, drawerMentionBadgeEl);
 const topbarCurrentEl = document.createElement('span');
 topbarCurrentEl.className = 'topbar-room-current';
 const topbarRoomNameEl = document.createElement('span');
@@ -3629,10 +3650,15 @@ function installRoomListChrome(): void {
   if (!app) return;
   roomListChromeInstalled = true;
   const topbar = app.querySelector<HTMLElement>('.topbar');
-  if (topbar) topbar.append(topbarCurrentEl, drawerToggleEl);
-  // The new controls are appended after the existing topbar children, keeping
-  // room-select -> sys-badge -> Aa adjacent for compatibility. The remote list
-  // node and its rendering are not moved or changed.
+  if (topbar) {
+    // M1: room name + badge lead the topbar; Aa / sys-badge stay to the right.
+    // Prepending keeps the existing room-select -> sys-badge -> Aa DOM adjacency
+    // that H1/H2 geometry checks rely on.
+    topbar.prepend(topbarCurrentEl);
+    topbar.append(drawerToggleEl);
+  }
+  // The drawer and sidebar mount on .app; the remote list node and its
+  // rendering are not moved or changed.
   app.append(drawerMaskEl, drawerEl, roomSidebarEl);
   drawerToggleEl.addEventListener('click', () => openRoomDrawer());
   drawerCloseEl.addEventListener('click', () => closeRoomDrawer(true));
@@ -3780,7 +3806,26 @@ function filterCounts(groups: ReturnType<typeof groupAndSortRooms>): Record<Room
   };
 }
 
-function renderListInto(list: ListNode, groups: ReturnType<typeof groupAndSortRooms>, counts: Record<RoomFilter, number>): void {
+function renderListInto(
+  list: ListNode,
+  groups: ReturnType<typeof groupAndSortRooms>,
+  counts: Record<RoomFilter, number>,
+  previews: Map<string, { time: string; preview: string; hasPlainUnread: boolean }>,
+): void {
+  // M5: capture the focus key before any replaceChildren so a rebuild caused
+  // by filtering/collapse/selection or a delayed /tickets|mention回填 restores
+  // focus to the equivalent node instead of dropping it on <body>.
+  const active = document.activeElement as HTMLElement | null;
+  const inThisList = Boolean(active && (list.groups.contains(active) || list.filterRow.contains(active)));
+  const focus = inThisList && active
+    ? {
+      filter: active.dataset.filter ?? null,
+      groupTone: active.dataset.groupTone ?? null,
+      roomId: active.dataset.roomId ?? null,
+      inThisList: true,
+    }
+    : { filter: null, groupTone: null, roomId: null, inThisList: false };
+
   list.title.textContent = `房间 ${counts.all}`;
   // Mode buttons mirror the current mode.
   const modeButtons = Array.from(list.modeRow.querySelectorAll<HTMLButtonElement>('.room-mode-btn'));
@@ -3801,6 +3846,7 @@ function renderListInto(list: ListNode, groups: ReturnType<typeof groupAndSortRo
     const chip = document.createElement('button');
     chip.type = 'button';
     chip.className = 'room-filter-chip';
+    chip.dataset.filter = id;
     chip.textContent = `${label} ${counts[id]}`;
     chip.setAttribute('aria-pressed', String(roomFilter === id));
     chip.addEventListener('click', () => {
@@ -3812,6 +3858,10 @@ function renderListInto(list: ListNode, groups: ReturnType<typeof groupAndSortRo
     return chip;
   });
   list.filterRow.replaceChildren(...filterNodes);
+  if (focus.inThisList && focus.filter) {
+    const chip = list.filterRow.querySelector<HTMLElement>(`[data-filter="${focus.filter}"]`);
+    chip?.focus({ preventScroll: true });
+  }
 
   const sections: Array<{ tone: RoomTone; label: string; entries: typeof groups.needsYou }> = [
     { tone: 'needs-you', label: '待我处理', entries: groups.needsYou },
@@ -3821,6 +3871,8 @@ function renderListInto(list: ListNode, groups: ReturnType<typeof groupAndSortRo
   const sectionNodes: HTMLElement[] = [];
   for (const section of sections) {
     if (roomFilter !== 'all' && roomFilter !== section.tone) continue;
+    // Minor: a zero-room group is never rendered as an empty shell.
+    if (section.entries.length === 0) continue;
     const groupEl = document.createElement('section');
     groupEl.className = 'room-group';
     groupEl.dataset.tone = section.tone;
@@ -3831,6 +3883,7 @@ function renderListInto(list: ListNode, groups: ReturnType<typeof groupAndSortRo
       const toggle = document.createElement('button');
       toggle.type = 'button';
       toggle.className = 'room-group-head room-group-toggle';
+      toggle.dataset.groupTone = section.tone;
       toggle.setAttribute('aria-expanded', String(!collapsed));
       toggle.setAttribute('aria-label', `${section.label}（${section.entries.length}）${collapsed ? '，展开' : '，折叠'}`);
       const caret = document.createElement('span');
@@ -3863,7 +3916,10 @@ function renderListInto(list: ListNode, groups: ReturnType<typeof groupAndSortRo
         row.className = 'room-row';
         row.dataset.roomId = entry.signal.id;
         row.dataset.tone = section.tone;
-        if (entry.signal.id === selectedId) row.classList.add('selected');
+        const selected = entry.signal.id === selectedId;
+        if (selected) row.classList.add('selected');
+        // B2: every row carries aria-current; only the current room is true.
+        row.setAttribute('aria-current', String(selected));
         const chips = roomListChips(entry.signal);
         // Badge pill.
         const badge = document.createElement('span');
@@ -3882,22 +3938,59 @@ function renderListInto(list: ListNode, groups: ReturnType<typeof groupAndSortRo
           el.textContent = chip.text;
           chipWrap.append(el);
         }
-        // Plain unread dot / small text (never a chip slot).
-        if (chips.plainUnreadDot) {
-          const dot = document.createElement('span');
-          dot.className = 'room-plain-unread';
-          dot.setAttribute('aria-hidden', 'true');
-          chipWrap.append(dot);
-        }
+        const meta = previews.get(entry.signal.id) ?? { time: '—', preview: '还没有消息', hasPlainUnread: false };
+        // Row 1: room name left, muted tabular time right (B1).
+        const line1 = document.createElement('span');
+        line1.className = 'room-row-line1';
         const name = document.createElement('span');
         name.className = 'room-row-name';
         name.textContent = `#${entry.signal.name}`;
-        const lastClock = entry.signal.lastMessageAt !== null ? formatClock(entry.signal.lastMessageAt) : '';
+        const time = document.createElement('span');
+        time.className = 'room-row-time';
+        time.textContent = meta.time;
+        line1.append(name, time);
+        // Row 3: one-line preview; plain-unread dot sits here (Minor 1), not
+        // in the chip row, and never takes a chip slot.
+        const preview = document.createElement('span');
+        preview.className = 'room-row-preview';
+        if (chips.plainUnreadDot && meta.hasPlainUnread) {
+          const dot = document.createElement('span');
+          dot.className = 'room-plain-unread';
+          dot.setAttribute('aria-hidden', 'true');
+          preview.append(dot);
+        }
+        const previewText = document.createElement('span');
+        previewText.className = 'room-row-preview-text';
+        previewText.textContent = meta.preview;
+        preview.append(previewText);
+        const lastClock = meta.time === '—' ? '' : meta.time.replace('昨天 ', '');
         row.setAttribute('aria-label', roomListAriaLabel(entry.signal, lastClock));
-        row.append(name, chipWrap);
+        row.append(line1, chipWrap, preview);
         row.addEventListener('click', () => {
+          const fromDrawer = list === drawerList;
           openRoom(entry.signal.id);
-          if (list === drawerList) closeRoomDrawer(false);
+          if (fromDrawer) {
+            // M5: drawer rows disappear when the dialog closes; land focus on
+            // the reopen control (or the desktop room name) instead of <body>.
+            closeRoomDrawer(false);
+            const landing = drawerToggleEl.getClientRects().length > 0
+              ? drawerToggleEl
+              : topbarRoomNameEl;
+            landing.focus({ preventScroll: true });
+          }
+        });
+        // M6: arrow/Home/End move focus across visible rows in one list;
+        // Enter/Space stay native <button> activation (no duplicate handler).
+        row.addEventListener('keydown', (event) => {
+          const key = (event as KeyboardEvent).key;
+          if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(key)) return;
+          const rows = Array.from(list.groups.querySelectorAll<HTMLElement>('.room-row'));
+          const index = rows.indexOf(row);
+          const next = roomRowNavIndex(key, index, rows.length);
+          if (next < 0 || next === index) return;
+          event.preventDefault();
+          rows[next]?.focus({ preventScroll: true });
+          rows[next]?.scrollIntoView?.({ block: 'nearest' });
         });
         return row;
       });
@@ -3906,6 +3999,14 @@ function renderListInto(list: ListNode, groups: ReturnType<typeof groupAndSortRo
     sectionNodes.push(groupEl);
   }
   list.groups.replaceChildren(...sectionNodes);
+
+  if (focus.inThisList) {
+    if (focus.roomId) {
+      list.groups.querySelector<HTMLElement>(`.room-row[data-room-id="${focus.roomId}"]`)?.focus({ preventScroll: true });
+    } else if (focus.groupTone) {
+      list.groups.querySelector<HTMLElement>(`.room-group-toggle[data-group-tone="${focus.groupTone}"]`)?.focus({ preventScroll: true });
+    }
+  }
 }
 
 // Render the grouped room list into both the sidebar and the drawer. The <select>
@@ -3916,20 +4017,38 @@ function renderRoomList(): void {
   const signals = rooms.map(roomSignal);
   const groups = groupAndSortRooms(signals);
   const counts = filterCounts(groups);
-  renderListInto(sidebarList, groups, counts);
-  renderListInto(drawerList, groups, counts);
+  const previews = new Map<string, { time: string; preview: string; hasPlainUnread: boolean }>();
+  for (const room of rooms) {
+    previews.set(room.id, {
+      time: formatRoomListTime(room.lastMessage?.ts ?? null),
+      preview: roomListPreview(room.lastMessage ?? null),
+      hasPlainUnread: Boolean(room.lastMessage?.ts && room.lastMessage.ts > seenAt(room.id)),
+    });
+  }
+  renderListInto(sidebarList, groups, counts, previews);
+  renderListInto(drawerList, groups, counts, previews);
 
   const currentRoom = rooms.find((room) => room.id === selectedId);
   const remoteRoom = mode === 'remote' ? remoteDetail?.room : null;
-  topbarRoomNameEl.textContent = remoteRoom ? `#${remoteRoom.name}` : currentRoom ? `#${currentRoom.name}` : '房间';
+  const roomText = remoteRoom ? `#${remoteRoom.name}` : currentRoom ? `#${currentRoom.name}` : '房间';
+  topbarRoomNameEl.textContent = roomText;
   const currentSignal = currentRoom ? signals.find((signal) => signal.id === currentRoom.id) ?? null : null;
   const currentChips = currentSignal ? roomListChips(currentSignal) : null;
-  topbarRoomBadgeEl.textContent = mode === 'remote' ? '远程' : currentChips?.badge.text ?? '';
-  topbarRoomBadgeEl.dataset.tone = mode === 'remote' ? 'neutral' : currentChips?.badge.tone ?? 'neutral';
+  const badgeText = mode === 'remote' ? '远程' : currentChips?.badge.text ?? '';
+  const badgeTone = mode === 'remote' ? 'neutral' : currentChips?.badge.tone ?? 'neutral';
+  topbarRoomBadgeEl.textContent = badgeText;
+  topbarRoomBadgeEl.dataset.tone = badgeTone;
+  // M2: the single narrow toggle carries the same room name, badge and ▾.
+  drawerToggleNameEl.textContent = roomText;
+  drawerToggleBadgeEl.textContent = badgeText;
+  drawerToggleBadgeEl.dataset.tone = badgeTone;
   drawerTitleEl.textContent = `房间 ${rooms.length}`;
   const unreadMentionRooms = signals.filter((signal) => signal.mention.hasUnread).length;
   drawerMentionBadgeEl.textContent = unreadMentionRooms > 0 ? String(unreadMentionRooms) : '';
   drawerMentionBadgeEl.classList.toggle('hidden', unreadMentionRooms === 0);
+  // M2: visible @我 N text inside the toggle (not just a bare number badge).
+  drawerToggleMentionEl.textContent = unreadMentionRooms > 0 ? `@我 ${unreadMentionRooms}` : '';
+  drawerToggleMentionEl.classList.toggle('hidden', unreadMentionRooms === 0);
   drawerToggleEl.setAttribute(
     'aria-label',
     unreadMentionRooms > 0 ? `打开房间列表，${unreadMentionRooms} 个房间有未读提及` : '打开房间列表',
