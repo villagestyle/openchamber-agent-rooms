@@ -532,7 +532,7 @@ export type AttachmentFailure = {
   retryable: boolean;
   /** Resume from the bytes the service already has instead of restarting. */
   resume: boolean;
-  /** Short red line inside the 116px chip. */
+  /** Frozen short label from the §6 table; no longer rendered in v1 (rev4 P1). */
   chipText: string;
   /** Full §6 sentence for the composer alert line or the polite status region. */
   message: string;
@@ -743,7 +743,6 @@ export type AttachChipModel = {
   previewUrl: string | null;
   state: 'uploading' | 'ready' | 'failed';
   retryMode: 'retry' | 'resume' | null;
-  shortText: string | null;
 };
 
 export function createAttachRow(doc: UiDoc): any {
@@ -751,6 +750,111 @@ export function createAttachRow(doc: UiDoc): any {
   row.className = 'composer-attach-row';
   row.dataset.count = '0';
   return row;
+}
+
+// ---------------------------------------------------------------------------
+// Name line: middle ellipsis (§3.2 rev5 / rev4 §1-§2)
+//
+// CSS text-overflow only cuts the tail, which collapses same-family names
+// (Screenshot ... 123456.png .. 123459.png all render the same). The visible
+// string is fitted here instead: ~half of the kept characters at the head
+// (head share 0.5), the extension kept at the tail, an ellipsis in between.
+// Width is measured by the real layout engine - each candidate is written
+// into the live .attach-name node and measured with a Range. Never canvas
+// measureText: it disagrees with layout and silently overflows (the browser
+// then clips the line, making different names look identical).
+// ---------------------------------------------------------------------------
+
+export const ATTACH_NAME_ELLIPSIS = '…';
+
+function attachNameExtension(name: string): string {
+  const dot = name.lastIndexOf('.');
+  if (dot <= 0 || dot === name.length - 1) return '';
+  const ext = name.slice(dot + 1);
+  if (!/^[A-Za-z0-9]{1,8}$/.test(ext)) return '';
+  return name.slice(dot);
+}
+
+// Pure middle-ellipsis: returns `name` untouched when it already fits,
+// otherwise the longest head…tail that fits, head = floor(kept / 2), and the
+// tail always ends with the extension.
+export function middleEllipsisName(
+  name: string,
+  measure: (text: string) => number,
+  maxWidth: number,
+): string {
+  if (!name) return name;
+  if (measure(name) <= maxWidth) return name;
+  const ext = attachNameExtension(name);
+  const minTail = ext.length;
+  const candidate = (visible: number): string | null => {
+    const head = Math.floor(visible / 2);
+    let tail = visible - head;
+    if (tail < minTail) tail = minTail;
+    if (tail <= 0) return null;
+    if (head + tail > name.length - 1) return null;
+    return name.slice(0, head) + ATTACH_NAME_ELLIPSIS + name.slice(name.length - tail);
+  };
+  let lo = 1;
+  let hi = name.length - 1;
+  let best = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const text = candidate(mid);
+    if (text !== null && measure(text) <= maxWidth) {
+      best = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (best >= 1) {
+    const text = candidate(best);
+    if (text !== null) return text;
+  }
+  // Pathological width: keep the extension tail, or the bare ellipsis.
+  const tailOnly = minTail > 0 && minTail < name.length
+    ? ATTACH_NAME_ELLIPSIS + name.slice(name.length - minTail)
+    : '';
+  if (tailOnly && measure(tailOnly) <= maxWidth) return tailOnly;
+  return ATTACH_NAME_ELLIPSIS;
+}
+
+// Fits one live .attach-name node. Without layout (fake DOM in Node, or a
+// display:none row) clientWidth is 0/undefined and the full name is kept.
+export function fitAttachName(doc: any, nameEl: any, fullName: string): void {
+  const maxWidth = Number(nameEl?.clientWidth);
+  if (!Number.isFinite(maxWidth) || maxWidth <= 0) return;
+  const range = typeof doc?.createRange === 'function' ? doc.createRange() : null;
+  const measure = (text: string): number => {
+    nameEl.textContent = text;
+    let width = 0;
+    if (range) {
+      range.selectNodeContents(nameEl);
+      const rect = range.getBoundingClientRect();
+      width = rect ? rect.width : 0;
+    }
+    if (!(width > 0)) width = Number(nameEl.scrollWidth) || 0;
+    return width;
+  };
+  nameEl.textContent = middleEllipsisName(fullName, measure, maxWidth);
+}
+
+function findAttachName(node: any): any {
+  const children = node?.children ?? [];
+  for (const child of children) {
+    if (String(child?.className ?? '').split(/\s+/).includes('attach-name')) return child;
+  }
+  return null;
+}
+
+function fitAttachNames(doc: any, nodes: any[], chips: AttachChipModel[]): void {
+  for (let i = 0; i < nodes.length; i += 1) {
+    // The uploading chip shows the fixed upload label, not the file name.
+    if (chips[i]?.state === 'uploading') continue;
+    const nameEl = findAttachName(nodes[i]);
+    if (nameEl) fitAttachName(doc, nameEl, chips[i].name);
+  }
 }
 
 function buildAttachChip(
@@ -795,11 +899,9 @@ function buildAttachChip(
 
   const name = doc.createElement('div');
   name.className = 'attach-name';
-  name.textContent = chip.state === 'uploading'
-    ? '正在上传…'
-    : chip.state === 'failed'
-      ? (chip.shortText ?? CHIP_SHORT_TEXT.unknown!)
-      : chip.name;
+  // rev4 P1: ready and failed share the same name line (the file name); a
+  // failed chip only recolours it red. No prefix and no short cause sentence.
+  name.textContent = chip.state === 'uploading' ? '正在上传…' : chip.name;
   name.title = chip.name;
   root.append(name);
 
@@ -843,6 +945,8 @@ export function renderAttachRow(input: {
   const nodes = chips.map((chip) => buildAttachChip(input.doc, chip, input));
   input.row.replaceChildren(...nodes);
   input.row.dataset.count = attachRowDataCount(chips);
+  // After data-count: the row is display:none at count 0 and cannot measure.
+  fitAttachNames(input.doc, nodes, chips);
 }
 
 export function setAttachRowCount(row: any, count: unknown): void {

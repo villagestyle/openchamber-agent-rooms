@@ -17,6 +17,7 @@ import {
   ATTACH_CLOSE_LABEL,
   ATTACH_DIALOG_LABEL,
   ATTACH_DISMISS_LABEL,
+  ATTACH_NAME_ELLIPSIS,
   ATTACH_NEXT_LABEL,
   ATTACH_PREV_LABEL,
   ATTACHMENT_IMG_BORDER_PX,
@@ -58,6 +59,7 @@ import {
   lightboxCounterText,
   lightboxNextIndex,
   lightboxShowsNav,
+  middleEllipsisName,
   nextClientPostId,
   notImageText,
   overLimitText,
@@ -639,8 +641,8 @@ test('attach row keeps data-count in sync with its chips and never relies on :em
   assert.equal(row.dataset.count, '0');
 
   const chips = [
-    { key: 'a', name: 'a.png', alt: 'a.png', previewUrl: 'blob:a', state: 'ready', retryMode: null, shortText: null },
-    { key: 'b', name: 'b.png', alt: 'b.png', previewUrl: 'blob:b', state: 'uploading', retryMode: null, shortText: null },
+    { key: 'a', name: 'a.png', alt: 'a.png', previewUrl: 'blob:a', state: 'ready', retryMode: null },
+    { key: 'b', name: 'b.png', alt: 'b.png', previewUrl: 'blob:b', state: 'uploading', retryMode: null },
   ];
   renderAttachRow({ doc: fakeDoc, row, chips, motion: 'translate', onRemove: () => {}, onRetry: () => {} });
   assert.equal(row.dataset.count, '2');
@@ -679,7 +681,7 @@ test('K3: zero attachments means data-count="0", computed display none and a 0px
   renderAttachRow({
     doc: fakeDoc,
     row,
-    chips: [{ key: 'a', name: 'a.png', alt: 'a.png', previewUrl: 'blob:a', state: 'ready', retryMode: null, shortText: null }],
+    chips: [{ key: 'a', name: 'a.png', alt: 'a.png', previewUrl: 'blob:a', state: 'ready', retryMode: null }],
     motion: 'translate',
     onRemove: () => {},
     onRetry: () => {},
@@ -885,7 +887,7 @@ test('progress motion picks translate / pulse / static by reduced-motion prefere
   renderAttachRow({
     doc: fakeDoc,
     row,
-    chips: [{ key: 'a', name: 'a.png', alt: 'a.png', previewUrl: null, state: 'uploading', retryMode: null, shortText: null }],
+    chips: [{ key: 'a', name: 'a.png', alt: 'a.png', previewUrl: null, state: 'uploading', retryMode: null }],
     motion: progressAnimation({ reducedMotion: true }),
     onRemove: () => {},
     onRetry: () => {},
@@ -1059,7 +1061,6 @@ test('chips are 116x80 nodes with the full name on title/alt and an always-visib
       previewUrl: 'blob:a',
       state: 'ready',
       retryMode: null,
-      shortText: null,
     }],
     motion: 'translate',
     onRemove: (key) => removed.push(key),
@@ -1082,23 +1083,36 @@ test('chips are 116x80 nodes with the full name on title/alt and an always-visib
   assert.deepEqual(removed, ['a']);
 });
 
-test('failed chips show the short red line plus a retry or resume button', () => {
+test('failed chips show the file name (same as ready) plus a retry or resume button', () => {
   const retried = [];
   const row = createAttachRow(fakeDoc);
   renderAttachRow({
     doc: fakeDoc,
     row,
     chips: [
-      { key: 'a', name: 'a.png', alt: 'a.png', previewUrl: 'blob:a', state: 'failed', retryMode: 'retry', shortText: '校验没通过' },
-      { key: 'b', name: 'b.png', alt: 'b.png', previewUrl: 'blob:b', state: 'failed', retryMode: 'resume', shortText: '传输中断' },
+      { key: 'r', name: 'a.png', alt: 'a.png', previewUrl: 'blob:r', state: 'ready', retryMode: null },
+      { key: 'a', name: 'a.png', alt: 'a.png', previewUrl: 'blob:a', state: 'failed', retryMode: 'retry' },
+      { key: 'b', name: 'b.png', alt: 'b.png', previewUrl: 'blob:b', state: 'failed', retryMode: 'resume' },
     ],
     motion: 'translate',
     onRemove: () => {},
     onRetry: (key) => retried.push(key),
   });
-  const [first, second] = row.children;
+  const [ready, first, second] = row.children;
+  // rev4 P1: the failed name line is the file name, the same as ready - no
+  // short cause sentence and no '失败 · ' prefix. The reason stays in the red
+  // colour, the retry button and #attach-status; the full name stays on title.
+  assert.equal(byClass(ready, 'attach-name')[0].textContent, 'a.png');
   assert.equal(first.dataset.state, 'failed');
-  assert.equal(byClass(first, 'attach-name')[0].textContent, '校验没通过');
+  assert.equal(byClass(first, 'attach-name')[0].textContent, 'a.png');
+  assert.equal(byClass(second, 'attach-name')[0].textContent, 'b.png');
+  assert.equal(byClass(first, 'attach-name')[0].title, 'a.png');
+  assert.equal(byClass(second, 'attach-name')[0].title, 'b.png');
+  assert.equal(byClass(first, 'attach-thumb')[0].getAttribute('alt'), 'a.png');
+  const uiSource = readFileSync(path.join(ROOT, 'panel', 'attachments-ui.ts'), 'utf8');
+  const mainSource = readFileSync(path.join(ROOT, 'panel', 'main.ts'), 'utf8');
+  assert.equal(/shortText/.test(uiSource), false, 'the chip model must not carry a short cause sentence');
+  assert.equal(/shortText/.test(mainSource), false, 'main.ts must not feed a short cause sentence to chips');
   const retry = byClass(first, 'attach-retry')[0];
   assert.equal(retry.textContent, '重试');
   assert.equal(retry.getAttribute('aria-label'), '重试 a.png');
@@ -1109,6 +1123,70 @@ test('failed chips show the short red line plus a retry or resume button', () =>
   assert.equal(resume.getAttribute('aria-label'), '继续 b.png');
   resume.dispatch('click');
   assert.deepEqual(retried, ['a', 'b']);
+});
+// Deterministic width model for the pure middle-ellipsis math. The real
+// layout numbers are measured in Chrome (scrollWidth <= clientWidth + 1);
+// this model only exercises the string algorithm and the 116px chip budget.
+const modelTextWidth = (text) => {
+  let width = 0;
+  for (const ch of text) {
+    if (ch === ATTACH_NAME_ELLIPSIS) width += 9;
+    else if (ch === ' ') width += 2.9;
+    else if (ch === '.' || ch === 'i' || ch === 'l') width += 2.8;
+    else if (ch === '_' || ch === '-') width += 5;
+    else if (/[0-9]/.test(ch)) width += 5.6;
+    else if (/[A-Z]/.test(ch)) width += 6.4;
+    else width += 5.2;
+  }
+  return width * 1.15; // calibrated so the 10.5px chip font cost ~179px for the 32-char family
+};
+const NAME_CHIP_MAX_PX = 116;
+
+test('middle ellipsis keeps head at 0.5 and the extension and fits the chip', () => {
+  const full = 'Screenshot 2026-12-23 123456.png';
+  const out = middleEllipsisName(full, modelTextWidth, NAME_CHIP_MAX_PX);
+  assert.notEqual(out, full);
+  assert.ok(out.includes(ATTACH_NAME_ELLIPSIS), out);
+  assert.ok(out.endsWith('.png'), out);
+  assert.ok(modelTextWidth(out) <= NAME_CHIP_MAX_PX, `${out} = ${modelTextWidth(out)}px`);
+  const [head, tail] = out.split(ATTACH_NAME_ELLIPSIS);
+  assert.ok(head.length > 0 && tail.length > 0, out);
+  assert.ok(Math.abs(head.length - tail.length) <= 1, `head ${head.length} / tail ${tail.length}`);
+  assert.ok(out.length < full.length);
+
+  // A name that already fits is returned verbatim.
+  assert.equal(middleEllipsisName('a.png', modelTextWidth, NAME_CHIP_MAX_PX), 'a.png');
+
+  // No extension: still truncates in the middle and fits.
+  const bare = middleEllipsisName('abcdefghij'.repeat(6), modelTextWidth, NAME_CHIP_MAX_PX);
+  assert.ok(bare.includes(ATTACH_NAME_ELLIPSIS));
+  assert.ok(modelTextWidth(bare) <= NAME_CHIP_MAX_PX, `${bare} = ${modelTextWidth(bare)}px`);
+});
+
+test('four tail-differing and four middle-differing names stay distinct and fit under middle ellipsis', () => {
+  const families = [
+    [
+      'Screenshot 2026-12-23 123456.png',
+      'Screenshot 2026-12-23 123457.png',
+      'Screenshot 2026-12-23 123458.png',
+      'Screenshot 2026-12-23 123459.png',
+    ],
+    [
+      'IMG_0001_alpha_x12.png',
+      'IMG_0001_bravo_x12.png',
+      'IMG_0001_click_x12.png',
+      'IMG_0001_pixel_x12.png',
+    ],
+  ];
+  for (const family of families) {
+    const out = family.map((name) => middleEllipsisName(name, modelTextWidth, NAME_CHIP_MAX_PX));
+    for (const text of out) {
+      assert.ok(modelTextWidth(text) <= NAME_CHIP_MAX_PX, `overflows: ${text} (${modelTextWidth(text)}px)`);
+      assert.ok(text.endsWith('.png'), text);
+      assert.ok(text.includes(ATTACH_NAME_ELLIPSIS), `expected truncation: ${text}`);
+    }
+    assert.equal(new Set(out).size, family.length, out.join(' | '));
+  }
 });
 
 test('composer error line is assertive, dismissible and hides itself again', () => {

@@ -3659,7 +3659,6 @@ function attachChipModel(pending: PendingAttachment): AttachChipModel {
     previewUrl: pending.previewUrl,
     state: pending.state,
     retryMode: pending.retryMode,
-    shortText: pending.failure ? pending.failure.chipText : null,
   };
 }
 
