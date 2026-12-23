@@ -5230,8 +5230,9 @@ textarea::placeholder,
   display: none;
 }
 
-/* No overflow:hidden here: the 44x44 remove button is deliberately hung at
-   top:-8px/right:-8px and the row's 8px padding gives it room to show. */
+/* No overflow:hidden here: the 44x44 remove hotspot is deliberately hung at
+   top:-8px/right:-8px (its visible 22px disk sits at top/right:-6px relative
+   to the 116x64 thumbnail) and the row's 8px padding gives it room to show. */
 .attach-chip {
   position: relative;
   display: flex;
@@ -5346,19 +5347,25 @@ textarea::placeholder,
   50% { opacity: 1; }
 }
 
-/* Always visible remove/retry targets: solid --oc-bg so image content never
-   bleeds through the glyph. */
+/* Always visible remove/retry targets. The remove button is a transparent
+   44x44 hotspot; its visible 22px disk is drawn on ::before (top/right 2px
+   inside the button = top/right -6px relative to the 116x64 thumbnail). The
+   retry target keeps its solid --oc-bg fill so image content never bleeds
+   through the glyph. */
 .attach-remove,
 .attach-retry {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   padding: 0;
+  color: var(--oc-fg, #1f2328);
+  cursor: pointer;
+}
+
+.attach-retry {
   border: 1px solid color-mix(in oklab, var(--oc-muted, rgba(127, 127, 127, 0.95)) 80%, transparent);
   border-radius: 999px;
   background: var(--oc-bg, #fff);
-  color: var(--oc-fg, #1f2328);
-  cursor: pointer;
 }
 
 .attach-remove {
@@ -5367,8 +5374,32 @@ textarea::placeholder,
   right: -8px;
   width: 44px;
   height: 44px;
-  font-size: 14px;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font-size: 0; /* Hide the DOM text visually (textContent stays "×"); ::before draws the visible glyph. */
+  line-height: 0;
+}
+
+.attach-remove::before {
+  content: "×";
+  position: absolute;
+  top: 2px; /* button top -8 + 2 => -6px relative to the thumbnail */
+  right: 2px; /* button right -8 + 2 => -6px relative to the thumbnail */
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  box-sizing: border-box; /* 22px includes the 1px border; the global * does not match pseudo-elements. */
+  border: 1px solid color-mix(in oklab, var(--oc-muted, rgba(127, 127, 127, 0.95)) 80%, transparent);
+  border-radius: 999px;
+  background: var(--oc-bg, #fff);
+  color: var(--oc-fg, #1f2328);
+  font-size: 12px;
   line-height: 1;
+  pointer-events: none;
 }
 
 /* The retry target sits on the thumbnail's lower-left corner: it clears the
@@ -5384,7 +5415,7 @@ textarea::placeholder,
   font-weight: 600;
 }
 
-.attach-remove:hover,
+.attach-remove:hover::before,
 .attach-retry:hover {
   background: var(--oc-subtle, color-mix(in oklab, var(--oc-fg, #1f2328) 8%, transparent));
 }
@@ -5392,7 +5423,6 @@ textarea::placeholder,
 /* New components override the global --oc-focus ring with opaque --oc-primary:
    the inherited rgba value measures 1.42/1.55 against --oc-bg. */
 .attach-btn:focus-visible,
-.attach-remove:focus-visible,
 .attach-retry:focus-visible,
 .msg-image-btn:focus-visible,
 .lightbox-close:focus-visible,
@@ -5400,6 +5430,18 @@ textarea::placeholder,
 .attach-error-dismiss:focus-visible {
   outline: 2px solid var(--oc-primary, #b54f14);
   outline-offset: 2px;
+}
+
+/* rev7: the remove button's focus ring surrounds the 22px visible disk on
+   ::before (outer diameter 26px, aligned with the 44x44 hotspot edge); the
+   button itself suppresses its own 44x44 outline. */
+.attach-remove:focus-visible {
+  outline: none;
+}
+
+.attach-remove:focus-visible::before {
+  outline: 2px solid var(--oc-primary, #b54f14);
+  outline-offset: 0;
 }
 
 /* 3. Composer status regions */

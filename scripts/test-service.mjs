@@ -14,7 +14,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-// 0.5.0: current build version comes from package.json so test assertions
+// 0.5.1: current build version comes from package.json so test assertions
 // follow a version bump without a second edit.
 const REPO_VERSION = JSON.parse(await fs.readFile(path.join(ROOT, 'package.json'), 'utf8')).version;
 const TOKEN = 'test-token';

@@ -1304,12 +1304,18 @@ test('stylesheet keeps the existing global focus rule and every --oc-* token int
   const block = css.slice(css.indexOf('/* Image attachments v1 (G module)'));
   assert.equal(/^\s*--oc-[a-z-]+\s*:/m.test(block), false);
   // New components must not inherit the low-contrast --oc-focus ring.
-  for (const selector of ['.attach-btn:focus-visible', '.attach-remove:focus-visible', '.msg-image-btn:focus-visible']) {
+  // rev7: .attach-remove moves its ring to the ::before disk; the button itself
+  // only suppresses the 44x44 outline (visible focus stays on the disk).
+  for (const selector of ['.attach-btn:focus-visible', '.attach-remove:focus-visible::before', '.attach-retry:focus-visible', '.msg-image-btn:focus-visible']) {
     const rule = cssClean.match(new RegExp(`([^{}]*${selector.replace(/[.\\]/g, '\\$&')}[^{}]*)\\{([^{}]*)\\}`));
     assert.ok(rule, `missing focus rule for ${selector}`);
     assert.match(rule[2], /outline:\s*2px solid var\(--oc-primary/);
     assert.equal(/--oc-focus/.test(rule[2]), false);
   }
+  const removeFocusRule = cssClean.match(/(?:^|[},])\s*\.attach-remove:focus-visible\s*\{([^{}]*)\}/);
+  assert.ok(removeFocusRule, 'missing .attach-remove:focus-visible { outline: none } rule');
+  assert.match(removeFocusRule[1], /outline:\s*none\b/);
+  assert.equal(/--oc-focus/.test(removeFocusRule[1]), false);
 });
 
 test('stylesheet uses the frozen geometry, tokens and copy for chips and the lightbox', () => {
@@ -1424,22 +1430,59 @@ test('stylesheet uses the frozen geometry, tokens and copy for chips and the lig
   assert.match(nameRule, /text-overflow:\s*ellipsis/);
   assert.match(nameRule, /white-space:\s*nowrap/);
 
-  // Remove button: 44x44, hung outside the chip, solid --oc-bg, pill
-  // (the solid background and pill radius are declared on the shared
-  // .attach-remove/.attach-retry rule just above it).
-  const sharedTargets = rule('.attach-retry');
-  assert.match(sharedTargets, /background:\s*var\(--oc-bg/);
-  assert.match(sharedTargets, /border-radius:\s*999px/);
+  // rev7: the retry target keeps its 44x44 visible pill (solid --oc-bg,
+  // muted@80% border, 999 radius, 10.5px/600, bottom:16 left:0). The remove
+  // button is a transparent 44x44 hotspot at top/right:-8; its 22px visible
+  // disk (with the shared fill/border/radius) is drawn on ::before.
+  const retry = rule('.attach-retry');
+  assert.match(retry, /background:\s*var\(--oc-bg/);
+  assert.match(retry, /border-radius:\s*999px/);
+  assert.match(retry, MUTED_80);
+  assert.match(retry, /width:\s*44px/);
+  assert.match(retry, /height:\s*44px/);
+  assert.match(retry, /bottom:\s*16px/);
+  assert.match(retry, /left:\s*0/);
+  assert.match(retry, /font-size:\s*10\.5px/);
+  assert.match(retry, /font-weight:\s*600/);
+
   const remove = rule('.attach-remove');
   assert.match(remove, /width:\s*44px/);
   assert.match(remove, /height:\s*44px/);
   assert.match(remove, /top:\s*-8px/);
   assert.match(remove, /right:\s*-8px/);
+  assert.match(remove, /background:\s*transparent/);
+  assert.match(remove, /border:\s*0\s*;/);
+  assert.match(remove, /border-radius:\s*0\s*;/);
+  assert.match(remove, /font-size:\s*0\s*;/);
+  assert.match(remove, /line-height:\s*0\s*;/);
+  assert.equal(/var\(--oc-bg/.test(remove), false, 'the 44px remove button body must not paint a --oc-bg fill');
+  assert.equal(/--oc-subtle/.test(remove), false, 'the 44px remove button body must not paint --oc-subtle');
+
+  const removeDisk = rule('.attach-remove::before');
+  assert.match(removeDisk, /content:\s*"×"/);
+  assert.match(removeDisk, /position:\s*absolute/);
+  assert.match(removeDisk, /top:\s*2px/);
+  assert.match(removeDisk, /right:\s*2px/);
+  assert.match(removeDisk, /width:\s*22px/);
+  assert.match(removeDisk, /height:\s*22px/);
+  assert.match(removeDisk, /box-sizing:\s*border-box/);
+  assert.match(removeDisk, MUTED_80);
+  assert.match(removeDisk, /border-radius:\s*999px/);
+  assert.match(removeDisk, /background:\s*var\(--oc-bg/);
+  assert.match(removeDisk, /color:\s*var\(--oc-fg/);
+  assert.match(removeDisk, /font-size:\s*12px/);
+  assert.match(removeDisk, /line-height:\s*1\s*;/);
+  assert.match(removeDisk, /display:\s*flex/);
+  assert.match(removeDisk, /align-items:\s*center/);
+  assert.match(removeDisk, /justify-content:\s*center/);
+  assert.match(removeDisk, /pointer-events:\s*none/);
 
   // Hover must use --oc-subtle, never --oc-hover (the comment above the rule
-  // names the avoided token, so only real usages are checked).
+  // names the avoided token, so only real usages are checked). Hover changes
+  // only the 22px disk; the 44x44 remove button body stays transparent.
   assert.match(block, /\.attach-btn:hover\s*\{[^}]*background:\s*var\(--oc-subtle/s);
-  assert.match(block, /\.attach-remove:hover,\s*\.attach-retry:hover\s*\{[^}]*var\(--oc-subtle/s);
+  assert.match(rule('.attach-remove:hover::before'), /background:\s*var\(--oc-subtle/);
+  assert.match(rule('.attach-retry:hover'), /background:\s*var\(--oc-subtle/);
   assert.equal(/var\(--oc-hover/.test(block), false);
 
   // Indeterminate bar: 2px, 40% segment, 1.4s, primary on a muted slot
@@ -1501,6 +1544,138 @@ test('stylesheet uses the frozen geometry, tokens and copy for chips and the lig
   assert.equal(/\n\.composer\s*\{/.test(block), false);
   assert.equal(/\n\.send-row\s*\{/.test(block), false);
   assert.equal(/\ntextarea\s*\{/.test(block), false);
+});
+
+test('F8 (rev7): remove hotspot stays 44x44, 22px visible disk on ::before, retry unchanged', () => {
+  const block = css.slice(css.indexOf('/* Image attachments v1 (G module)'));
+  const blockClean = block.replace(/\/\*[\s\S]*?\*\//g, '');
+  const rule = (selector) => {
+    const found = [...blockClean.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter((entry) =>
+      entry[1].split(',').some((part) => part.trim() === selector));
+    assert.ok(found.length, `missing rule ${selector}`);
+    return found.map((entry) => entry[2]).join('\n');
+  };
+  const MUTED_80 = /color-mix\(in oklab, var\(--oc-muted[^;]*?80%, transparent\)/;
+  const num = (body, property) => {
+    const match = new RegExp(`${property}:\\s*(-?[\\d.]+)(?:px)?`).exec(body);
+    assert.ok(match, `missing ${property} value in ${body}`);
+    return Number(match[1]);
+  };
+
+  // F8-a hotspot/DOM: 44x44 at top/right:-8, transparent body, border 0,
+  // radius 0 and font-size 0 so the DOM × stays in textContent but is drawn
+  // only by ::before. (The DOM text/aria-label/click assertions stay in the
+  // existing renderAttachRow tests.)
+  const remove = rule('.attach-remove');
+  assert.equal(num(remove, 'width'), 44);
+  assert.equal(num(remove, 'height'), 44);
+  assert.equal(num(remove, 'top'), -8);
+  assert.equal(num(remove, 'right'), -8);
+  assert.match(remove, /background:\s*transparent/);
+  assert.match(remove, /border:\s*0\s*;/);
+  assert.match(remove, /border-radius:\s*0\s*;/);
+  assert.match(remove, /font-size:\s*0\s*;/);
+  assert.equal(/background:\s*var\(--oc-bg/.test(remove), false);
+
+  // F8-b disk size/position/tokens on ::before: 22x22 border-box, top/right
+  // 2px inside the button (= -6px relative to the thumbnail), content "×",
+  // 12px/1, radius 999, muted@80% border, --oc-bg fill, --oc-fg glyph, flex
+  // centred and click-through.
+  const disk = rule('.attach-remove::before');
+  assert.equal(num(disk, 'width'), 22);
+  assert.equal(num(disk, 'height'), 22);
+  assert.equal(num(disk, 'top'), 2);
+  assert.equal(num(disk, 'right'), 2);
+  assert.match(disk, /box-sizing:\s*border-box/);
+  assert.match(disk, /content:\s*"×"/);
+  assert.match(disk, /font-size:\s*12px/);
+  assert.match(disk, /line-height:\s*1\s*;/);
+  assert.match(disk, /border-radius:\s*999px/);
+  assert.match(disk, MUTED_80);
+  assert.match(disk, /background:\s*var\(--oc-bg/);
+  assert.match(disk, /color:\s*var\(--oc-fg/);
+  assert.match(disk, /display:\s*flex/);
+  assert.match(disk, /align-items:\s*center/);
+  assert.match(disk, /justify-content:\s*center/);
+  assert.match(disk, /pointer-events:\s*none/);
+
+  // F8-c proportions/no overlap: relative to the 116x64 thumbnail the disk
+  // sits at top/right:-6px. It enters 16x16px of the thumbnail = 25.0% of its
+  // height (<= 1/4); bounding overlap 256/7424 = 3.45%, circular overlap
+  // 226.1/7424 = 3.05%; the name row (y>=64) is untouched; the 44px hotspot
+  // right edge is 124 = 116 + 8 gap, so adjacent chips do not overlap.
+  const chipW = 116;
+  const chipH = 80;
+  const thumbW = 116;
+  const thumbH = 64;
+  const hotTop = num(remove, 'top');
+  const hotRight = num(remove, 'right');
+  const diskTop = hotTop + num(disk, 'top');
+  const diskRight = hotRight + num(disk, 'right');
+  const diskW = num(disk, 'width');
+  assert.equal(diskTop, -6);
+  assert.equal(diskRight, -6);
+  const diskLeft = chipW - diskRight - diskW; // 116 - (-6) - 22 = 100
+  const enterH = Math.min(diskTop + diskW, thumbH) - Math.max(diskTop, 0);
+  const enterW = Math.min(diskLeft + diskW, thumbW) - Math.max(diskLeft, 0);
+  assert.equal(enterW, 16);
+  assert.equal(enterH, 16);
+  assert.ok(enterH / thumbH <= 0.25, `disk enters ${enterH / thumbH} of thumbnail height (must be <= 1/4)`);
+  assert.ok(diskTop + diskW <= thumbH, 'the disk must not reach the name row (y>=64)');
+  assert.equal(chipW - hotRight, chipW + 8, 'the hotspot right edge sits at the 8px gap before the next chip');
+  assert.equal(hotTop, -8, 'the hotspot top sits at the 8px top row padding');
+  // Circular overlap of the 22px disk with the thumbnail rectangle (r=11,
+  // centre at (111, 5); thumbnail edges x=116 and y=0 are 5px from centre).
+  const radius = diskW / 2;
+  const d = 5;
+  const cap = radius * radius * Math.acos(d / radius) - d * Math.sqrt(radius * radius - d * d);
+  const integral = (x) => 0.5 * (x * Math.sqrt(radius * radius - x * x) + radius * radius * Math.asin(x / radius)) - d * x;
+  const corner = integral(Math.sqrt(radius * radius - d * d)) - integral(d);
+  const circleOverlap = Math.PI * radius * radius - 2 * cap + corner;
+  assert.ok(Math.abs(circleOverlap - 226.1) < 0.1, `circular overlap ${circleOverlap.toFixed(1)} px² should be 226.1 px²`);
+  assert.ok(Math.abs(circleOverlap / (thumbW * thumbH) * 100 - 3.05) < 0.01);
+
+  // F8-d state/focus: hover only changes the disk via :hover::before (the
+  // button body has no :hover rule); focus-visible suppresses the button
+  // outline and draws a 2px solid opaque --oc-primary ring around the disk
+  // with offset 0 (outer diameter 26px, aligned with the hotspot edge). No
+  // --oc-focus (translucent) is used.
+  assert.equal(/\.attach-remove:hover\s*\{/.test(blockClean), false, 'hover must target ::before only, not the 44px button');
+  assert.match(rule('.attach-remove:hover::before'), /background:\s*var\(--oc-subtle/);
+  assert.match(rule('.attach-retry:hover'), /background:\s*var\(--oc-subtle/);
+  assert.match(rule('.attach-remove:focus-visible'), /outline:\s*none\s*;/);
+  const focusDisk = rule('.attach-remove:focus-visible::before');
+  assert.match(focusDisk, /outline:\s*2px solid var\(--oc-primary/);
+  assert.match(focusDisk, /outline-offset:\s*0\s*;/);
+  assert.equal(/--oc-focus/.test(focusDisk), false);
+  const ringOuter = diskW + 2 + 2;
+  assert.equal(ringOuter, 26);
+  assert.equal(diskLeft - 2 + ringOuter, chipW + 8, 'the ring right edge aligns with the 44px hotspot right edge');
+  assert.equal(diskTop - 2, hotTop, 'the ring top aligns with the 44px hotspot top edge');
+
+  // F8-e retry/state regression: retry stays the 44x44 visible pill and keeps
+  // the original 2px primary offset-2 focus ring; the remove disk is not
+  // state-scoped (ready/uploading/failed share the same 22px disk); the retry
+  // box [0,44]x[20,64] and disk box [100,122]x[-6,16] do not intersect.
+  const retry = rule('.attach-retry');
+  assert.equal(num(retry, 'width'), 44);
+  assert.equal(num(retry, 'height'), 44);
+  assert.equal(num(retry, 'bottom'), 16);
+  assert.equal(num(retry, 'left'), 0);
+  assert.match(retry, /font-size:\s*10\.5px/);
+  assert.match(retry, /font-weight:\s*600/);
+  assert.match(retry, /background:\s*var\(--oc-bg/);
+  assert.match(retry, /border-radius:\s*999px/);
+  assert.match(retry, MUTED_80);
+  const retryFocusRule = cssClean.match(/([^{}]*\.attach-retry:focus-visible[^{}]*)\{([^{}]*)\}/);
+  assert.ok(retryFocusRule, 'missing .attach-retry:focus-visible focus rule');
+  assert.match(retryFocusRule[2], /outline:\s*2px solid var\(--oc-primary/);
+  assert.match(retryFocusRule[2], /outline-offset:\s*2px/);
+  assert.equal(/\.attach-chip\[data-state[^\]]*\]\s+\.attach-remove/.test(blockClean), false, 'the 22px disk must be identical in ready/uploading/failed states');
+  const retryRight = 0 + 44;
+  const retryTop = chipH - 16 - 44;
+  assert.ok(retryTop >= diskTop + diskW, 'the retry pill sits below the remove disk (boxes do not intersect)');
+  assert.ok(retryRight <= diskLeft);
 });
 
 test('stylesheet status regions are placed and announced correctly', () => {
