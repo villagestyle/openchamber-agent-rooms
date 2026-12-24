@@ -1923,7 +1923,8 @@ function roomDetail(nodeId, roomId, url) {
     messages: messages.map(publicMessage),
     docs,
     docCounts: { active: docCounts.active, archived: docCounts.archived, total: docCounts.total },
-    tickets
+    tickets,
+    ticketWrites
   };
 }
 function docDetail(nodeId, roomId, docId) {

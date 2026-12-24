@@ -52,13 +52,15 @@ export function remoteDueGate(input: {
   if (!version || !semverAtLeast(version, TICKET_DUE_MIN_NODE_VERSION)) {
     return { supported: false, reason: 'node', message: OLD_NODE_DUE_MESSAGE };
   }
-  if (input.lastSeenAt != null && !nodeIsOnline(input.lastSeenAt, input.now ?? Date.now())) {
+  if (!nodeIsOnline(input.lastSeenAt ?? undefined, input.now ?? Date.now())) {
     return { supported: false, reason: 'offline', message: '' };
   }
-  if (input.syncEnabled === false) {
+  if (input.syncEnabled !== true) {
     return { supported: false, reason: 'readonly', message: '' };
   }
-  if (input.ticketWrites === false) {
+  // The remote due editor is safe only when the Hub explicitly advertises
+  // write permission. Missing/unknown is not permission and must fail closed.
+  if (input.ticketWrites !== true) {
     return { supported: false, reason: 'writes', message: '' };
   }
   return { supported: true, reason: '', message: '' };

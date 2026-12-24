@@ -1147,6 +1147,7 @@ const main = async () => {
       assert.equal(detail.data.tickets[0].dueAt, null);
       assert.deepEqual(detail.data.docCounts, { active: 1, archived: 0, total: 1 });
       assert.equal(detail.data.room.docCount, 1);
+      assert.equal(detail.data.ticketWrites, false, 'room detail exposes the configured remote write gate');
       const limited = await admin('GET', `/v1/admin/rooms/${nodeId}/r_test?limit=1`);
       assert.equal(limited.status, 200);
       assert.equal(limited.data.messages.length, 1);
@@ -1623,6 +1624,7 @@ const main = async () => {
 
       const detail = await dueAdmin('GET', `/v1/admin/rooms/${dueNodeId}/r_due`);
       assert.equal(detail.status, 200, detail.text);
+      assert.equal(detail.data.ticketWrites, true, 'enabled Hub ticket writes reach room detail');
       assert.deepEqual(detail.data.docCounts, { active: 3, archived: 3, total: 6 });
       assert.equal(detail.data.room.docCount, 6);
       assert.equal(detail.data.room.ticketCount, 4);

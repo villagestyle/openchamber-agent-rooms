@@ -1330,6 +1330,7 @@ function roomDetail(nodeId: string, roomId: string, url: URL) {
     docs,
     docCounts: { active: docCounts.active, archived: docCounts.archived, total: docCounts.total },
     tickets,
+    ticketWrites,
   };
 }
 

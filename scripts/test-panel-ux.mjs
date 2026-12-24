@@ -1473,10 +1473,21 @@ test('v0.5.2 remote-support: semver, capability, online threshold and four-condi
     now: 5000,
   };
   assert.deepEqual(remoteDueGate(base), { supported: true, reason: '', message: '' });
-  assert.equal(remoteDueGate({ ...base, ticketWrites: null }).supported, true);
-  assert.equal(remoteDueGate({ ...base, ticketWrites: undefined }).supported, true);
-  assert.equal(remoteDueGate({ ...base, lastSeenAt: null }).supported, true);
-  assert.equal(remoteDueGate({ ...base, syncEnabled: undefined }).supported, true);
+  assert.deepEqual(remoteDueGate({ ...base, ticketWrites: null }), {
+    supported: false, reason: 'writes', message: '',
+  });
+  assert.deepEqual(remoteDueGate({ ...base, ticketWrites: undefined }), {
+    supported: false, reason: 'writes', message: '',
+  });
+  assert.deepEqual(remoteDueGate({ ...base, lastSeenAt: null }), {
+    supported: false, reason: 'offline', message: '',
+  });
+  assert.deepEqual(remoteDueGate({ ...base, lastSeenAt: undefined }), {
+    supported: false, reason: 'offline', message: '',
+  });
+  assert.deepEqual(remoteDueGate({ ...base, syncEnabled: undefined }), {
+    supported: false, reason: 'readonly', message: '',
+  });
 
   assert.deepEqual(remoteDueGate({ ...base, capabilities: [] }), {
     supported: false, reason: 'hub', message: OLD_HUB_DUE_MESSAGE,

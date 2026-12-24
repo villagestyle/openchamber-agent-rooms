@@ -213,7 +213,7 @@ const startMockHub = () => {
       return;
     }
     if (url.pathname === `/v1/admin/rooms/${NODE_ID}/${ROOM_ID}` && req.method === 'GET') {
-      send(200, { room, messages, docs, tickets });
+      send(200, { room, messages, docs, tickets, ticketWrites: true });
       return;
     }
     if (url.pathname === `/v1/admin/rooms/${NODE_ID}/${ROOM_ID}/docs/d_remote1` && req.method === 'GET') {
@@ -506,6 +506,7 @@ const main = async () => {
       assert.equal(detail.data.room.leaderStatus.next, '等待验收');
       assert.equal(detail.data.docs[0].title, 'Remote notes');
       assert.equal(detail.data.tickets[0].title, 'Remote ticket');
+      assert.equal(detail.data.ticketWrites, true, 'service preserves the Hub remote ticket-write gate');
       const doc = await api('GET', `/hub/admin/rooms/${NODE_ID}/${ROOM_ID}/docs/d_remote1`);
       assert.equal(doc.status, 200, doc.text);
       assert.match(doc.data.content, /proxied content/);
