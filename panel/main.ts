@@ -9991,9 +9991,12 @@ function handleTicketDueChange(): void {
       const text = dueErrorText(result.kind);
       ticketDueError = text;
       ticketDueErrorFor = currentTicket.id;
+      // Keep the invalid input visible with its error; cancel any pending or
+      // stale valid draft so blur/Enter cannot submit the last valid hour.
+      ticketDueDraft = ticketDueServer;
       showTicketDueError(text);
       clearTicketDueTimer();
-      syncTicketDueControls();
+      updateTicketDueControlStates();
       ticketDueDateEl.focus();
       return;
     }

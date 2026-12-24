@@ -1215,6 +1215,16 @@ test('#16 main.ts wiring: attachment intake, send payload, message strip and lig
 // v0.5.2 helpers: due-time, doc-controls, remote-support
 // ---------------------------------------------------------------------------
 
+const runDueProbe = (tz, body) => {
+  const dueUrl = pathToFileURL(path.join(ROOT, 'panel', 'due-time.ts')).href;
+  const stdout = execFileSync(process.execPath, [
+    '--input-type=module',
+    '-e',
+    `import * as due from ${JSON.stringify(dueUrl)};\n${body}`,
+  ], { env: { ...process.env, TZ: tz }, cwd: ROOT, encoding: 'utf8' });
+  return JSON.parse(stdout.trim().split('\n').filter(Boolean).pop());
+};
+
 test('v0.5.2 due-time: buildLocalDue round-trip, validation and exact error copy', () => {
   const normal = buildLocalDue(2026, 12, 27, 18);
   assert.equal(normal.ok, true);
@@ -1277,10 +1287,71 @@ console.log(JSON.stringify(cases.map(([y, m, d, h]) => due.buildLocalDue(y, m, d
   assert.deepEqual(ny[1], { ok: false, kind: 'ambiguous' });
   assert.equal(ny[2].ok, true);
 
-  const lordHowe = probe('Australia/Lord_Howe', [[2026, 10, 4, 2], [2026, 4, 5, 2], [2026, 3, 8, 3]]);
+  const lordHowe = probe('Australia/Lord_Howe', [
+    [2026, 10, 4, 2],
+    [2026, 4, 5, 1],
+    [2026, 4, 5, 2],
+    [2026, 3, 8, 3],
+  ]);
   assert.deepEqual(lordHowe[0], { ok: false, kind: 'missing' });
-  assert.equal(lordHowe[1].ok, true);
-  assert.equal(lordHowe[2].ok, true);
+  assert.deepEqual(lordHowe[1], { ok: false, kind: 'ambiguous' }, 'Lord Howe repeated 01:30 hour must reject the whole 01 hour');
+  assert.deepEqual(lordHowe[2], { ok: true, dueAt: Date.UTC(2026, 3, 4, 15, 30, 0, 0) });
+  assert.equal(lordHowe[3].ok, true);
+  assert.equal(dueErrorText('missing'), '该本地时间在夏令时切换时不存在，请选择其他小时。');
+  assert.equal(dueErrorText('ambiguous'), '该本地时间在夏令时切换时重复，请选择其他小时。');
+});
+
+test('v0.5.2 due-time: I2 local 2000/2099 boundaries in UTC+8, UTC-5 and UTC+05:30', () => {
+  const rangeError = '截止时间无效，请选择 2000–2100 年之间的日期与小时。';
+  const boundaryScript = `
+    const lower = due.buildLocalDue(2000, 1, 1, 0);
+    const upper = due.buildLocalDue(2099, 12, 31, 23);
+    console.log(JSON.stringify({
+      lower,
+      upper,
+      lowerError: lower.ok ? '' : due.dueErrorText(lower.kind),
+      upperError: upper.ok ? '' : due.dueErrorText(upper.kind),
+    }));`;
+
+  const shanghai = runDueProbe('Asia/Shanghai', boundaryScript);
+  assert.deepEqual(shanghai.lower, { ok: false, kind: 'invalid' });
+  assert.equal(shanghai.lowerError, rangeError);
+  assert.deepEqual(shanghai.upper, { ok: true, dueAt: Date.UTC(2099, 11, 31, 15, 0) });
+
+  const newYork = runDueProbe('America/New_York', boundaryScript);
+  assert.deepEqual(newYork.lower, { ok: true, dueAt: Date.UTC(2000, 0, 1, 5, 0) });
+  assert.deepEqual(newYork.upper, { ok: false, kind: 'invalid' });
+  assert.equal(newYork.upperError, rangeError);
+
+  const kolkata = runDueProbe('Asia/Kolkata', boundaryScript);
+  assert.deepEqual(kolkata.lower, { ok: false, kind: 'invalid' });
+  assert.equal(kolkata.lowerError, rangeError);
+  assert.deepEqual(kolkata.upper, { ok: true, dueAt: Date.UTC(2099, 11, 31, 17, 30) });
+});
+
+test('v0.5.2 due-time: I3 Kolkata formatting uses due-instant local fields and hint', () => {
+  const result = runDueProbe('Asia/Kolkata', `
+    const ts = Date.UTC(2026, 11, 27, 12, 30, 0);
+    const upper = Date.UTC(2099, 11, 31, 17, 30, 0);
+    const odd = Date.UTC(2026, 11, 27, 12, 45, 15);
+    console.log(JSON.stringify({
+      fmt: due.formatDueAt(ts),
+      fmtShort: due.formatDueAt(ts, false),
+      input: due.dueInputValue(ts),
+      hint: due.dueNonZeroHint(ts),
+      upperFmt: due.formatDueAt(upper),
+      upperInput: due.dueInputValue(upper),
+      oddFmt: due.formatDueAt(odd),
+      oddHint: due.dueNonZeroHint(odd),
+    }));`);
+  assert.equal(result.fmt, '2026-12-27 18:00');
+  assert.equal(result.fmtShort, '12-27 18:00');
+  assert.deepEqual(result.input, { date: '2026-12-27', hour: '18' });
+  assert.equal(result.hint, '当前截止时间为 2026-12-27 18:00；修改日期或小时后按整点保存。');
+  assert.equal(result.upperFmt, '2099-12-31 23:00');
+  assert.deepEqual(result.upperInput, { date: '2099-12-31', hour: '23' });
+  assert.equal(result.oddFmt, '2026-12-27 18:15');
+  assert.equal(result.oddHint, '当前截止时间为 2026-12-27 18:15；修改日期或小时后按整点保存。');
 });
 
 test('v0.5.2 due-time: deriveDueState boundaries, formatDueAt/dueInputValue and non-zero hint', () => {
@@ -1871,6 +1942,44 @@ test('v0.5.2 main.ts wiring: helper imports used, local due, docs scope/bulk del
   has('保存截止时间失败：${errorMessage(error)}');
   has('dueNonZeroHint(ticketDueServer)');
   has('ticketDueDraft = null;');
+  const handleDue = main.slice(
+    main.indexOf('function handleTicketDueChange(): void {'),
+    main.indexOf('function clearTicketDue(): void {'),
+  );
+  assert.ok(handleDue.length > 0, 'handleTicketDueChange source must be present');
+  assert.match(
+    handleDue,
+    /if \(!result\.ok\) \{\s*const text = dueErrorText\(result\.kind\);[\s\S]*?ticketDueDraft = ticketDueServer;[\s\S]*?showTicketDueError\(text\);[\s\S]*?clearTicketDueTimer\(\);[\s\S]*?updateTicketDueControlStates\(\);[\s\S]*?ticketDueDateEl\.focus\(\);\s*return;\s*\}/,
+  );
+  assert.equal(handleDue.includes('service('), false, 'invalid local due must not submit a request');
+  assert.equal(handleDue.includes('flushTicketDue()'), false, 'invalid local due must return before flush scheduling');
+  assert.match(handleDue, /else scheduleTicketDueFlush\(\);/);
+  assert.ok(handleDue.indexOf('if (!result.ok)') < handleDue.indexOf('else scheduleTicketDueFlush();'));
+  has('if (ticketDueDraft === ticketDueServer) return;');
+  const editorCreate = main.slice(
+    main.indexOf('async function createTicketFromEditor(): Promise<void> {'),
+    main.indexOf('// Remote Hub (P2)'),
+  );
+  assert.match(
+    editorCreate,
+    /if \(!result\.ok\) \{\s*showTicketEditorDueError\(dueErrorText\(result\.kind\)\);\s*ticketEditorDueDateEl\.focus\(\);\s*return;\s*\}/,
+  );
+  assert.ok(
+    editorCreate.indexOf('if (!result.ok)') < editorCreate.indexOf("'POST'"),
+    'invalid editor due must return before the create ticket POST',
+  );
+  const remoteCreate = main.slice(
+    main.indexOf('async function createRemoteTicket(): Promise<void> {'),
+    main.indexOf('// --- Remote approvals'),
+  );
+  assert.match(
+    remoteCreate,
+    /if \(!result\.ok\) \{\s*remoteCreateDueError = dueErrorText\(result\.kind\);\s*syncRemoteCreateDueUi\(\);\s*remoteTicketDueDateEl\.focus\(\);\s*return;\s*\}/,
+  );
+  assert.ok(
+    remoteCreate.indexOf('if (!result.ok)') < remoteCreate.indexOf("service<RemoteCommand>('POST'"),
+    'invalid remote create due must return before the command POST',
+  );
   assert.match(main, /function showTicketDueError\(message: string\): void \{\s*ticketDueErrorEl\.textContent = message;\s*ticketDueErrorEl\.classList\.remove\('hidden'\);/);
   assert.match(main, /function showTicketEditorDueError\(message: string\): void \{\s*ticketEditorDueErrorEl\.textContent = message;\s*ticketEditorDueErrorEl\.classList\.remove\('hidden'\);/);
   assert.match(main, /ticketDueDateEl\.disabled = locked;[\s\S]*?ticketDueHourEl\.disabled = locked \|\| ticketDueDateEl\.value === '';[\s\S]*?ticketDueClearBtn\.disabled = locked \|\| \(ticketDueServer == null && ticketDueDraft == null\);[\s\S]*?ticketDueGroupEl\.setAttribute\('aria-busy', String\(ticketDueInFlight\)\);/);

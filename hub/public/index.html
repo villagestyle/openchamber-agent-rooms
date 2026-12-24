@@ -2595,17 +2595,19 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
       return { ok: false, error: DUE_BUILD_ERRORS.missing };
     }
     const epoch = local.getTime();
-    const targetUtc = Date.UTC(year, month - 1, day, hour, 0, 0, 0);
-    const matches = [];
-    for (let offset = -840; offset <= 840; offset += 15) {
-      const candidate = targetUtc + offset * 60_000;
-      const test = new Date(candidate);
-      if (test.getFullYear() === year && test.getMonth() === month - 1 && test.getDate() === day
-        && test.getHours() === hour && test.getMinutes() === 0 && test.getTimezoneOffset() === offset) {
-        matches.push(candidate);
+    const baseOffset = local.getTimezoneOffset();
+    const sameHour = (value) => value.getFullYear() === year && value.getMonth() === month - 1
+      && value.getDate() === day && value.getHours() === hour;
+    // A whole-hour deadline is ambiguous when the local hour bucket spans more
+    // than one UTC offset (including 30-minute DST zones such as Lord Howe).
+    for (const delta of [60_000, 1_800_000, 3_600_000, 7_200_000]) {
+      for (const direction of [-1, 1]) {
+        const probe = new Date(epoch + direction * delta);
+        if (probe.getTime() !== epoch && sameHour(probe) && probe.getTimezoneOffset() !== baseOffset) {
+          return { ok: false, error: DUE_BUILD_ERRORS.repeated };
+        }
       }
     }
-    if (matches.length > 1) return { ok: false, error: DUE_BUILD_ERRORS.repeated };
     if (!Number.isSafeInteger(epoch) || epoch < DUE_MIN_AT || epoch > DUE_MAX_AT) {
       return { ok: false, error: DUE_BUILD_ERRORS.range };
     }

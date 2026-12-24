@@ -11,9 +11,10 @@ import http from 'node:http';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const FAULT_PRELOAD_URL = pathToFileURL(path.join(ROOT, 'scripts', 'test-fault-injection-preload.mjs')).href;
 // 0.5.1: current build version comes from package.json so test assertions
 // follow a version bump without a second edit.
 const REPO_VERSION = JSON.parse(await fs.readFile(path.join(ROOT, 'package.json'), 'utf8')).version;
@@ -107,8 +108,8 @@ const createClient = (baseUrl) => async (method, pathname, options = {}) => {
   return { method, path: pathname, status: response.status, text, json };
 };
 
-const startService = ({ port, callbackUrl, dataDir }) => {
-  const child = spawn(process.execPath, ['service/main.js'], {
+const startService = ({ port, callbackUrl, dataDir, extraArgs = [], extraEnv = {} }) => {
+  const child = spawn(process.execPath, [...extraArgs, 'service/main.js'], {
     cwd: ROOT,
     env: {
       ...process.env,
@@ -120,6 +121,7 @@ const startService = ({ port, callbackUrl, dataDir }) => {
       // These service API cases preserve the pre-0.4.0 quota contract. The
       // default-off migration and wake behavior is covered in test:wake.
       OPENCHAMBER_AGENT_ROOMS_WAKE_AGENT_MODE: 'legacy',
+      ...extraEnv,
     },
     stdio: ['ignore', 'pipe', 'pipe'],
     windowsHide: true,
@@ -185,6 +187,45 @@ const assertStatus = (response, expected) => {
     expected,
     `${response.method} ${response.path} expected HTTP ${expected}, got ${response.status}; body=${response.text}`,
   );
+};
+
+// I1 tests run the real built service in a throwaway store with the test-only
+// fault preload. The preload patches fs.promises in the child before service
+// modules load and only injects once the gate file exists.
+const withFaultService = async (rules, run) => {
+  const faultDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agent-rooms-fault-'));
+  const faultHost = startDummyHost();
+  let started = null;
+  try {
+    const hostPort = await listen(faultHost.server);
+    const port = await freePort();
+    const gateFile = path.join(faultDir, 'fault-gate');
+    const logFile = path.join(faultDir, 'fault-log.jsonl');
+    started = startService({
+      port,
+      callbackUrl: `http://127.0.0.1:${hostPort}`,
+      dataDir: faultDir,
+      extraArgs: ['--import', FAULT_PRELOAD_URL],
+      extraEnv: {
+        OPENCHAMBER_TEST_FAULTS: JSON.stringify({ gateFile, logFile, rules }),
+      },
+    });
+    const client = createClient(`http://127.0.0.1:${port}`);
+    await waitForHealth(client, started);
+    const arm = () => fs.writeFile(gateFile, 'armed', 'utf8');
+    const readLog = async () => {
+      if (!(await pathExists(logFile))) return [];
+      return (await fs.readFile(logFile, 'utf8'))
+        .split('\n')
+        .filter((line) => line.trim())
+        .map((line) => JSON.parse(line));
+    };
+    return await run({ api: client, dataDir: faultDir, arm, readLog, service: started });
+  } finally {
+    await stopChild(started?.child);
+    await closeServer(faultHost.server).catch(() => undefined);
+    await fs.rm(faultDir, { recursive: true, force: true }).catch(() => undefined);
+  }
 };
 
 const checks = [];
@@ -2059,6 +2100,413 @@ const main = async () => {
     const stagingDirs = (await fs.readdir(path.join(dataDir, 'workspace', created.v052RoomId)))
       .filter((name) => name.startsWith('.bulk-delete-'));
     assert.deepEqual(stagingDirs, [], 'successful bulk delete cleans its staging directory');
+  });
+
+  const createFaultRoom = async (client, name) => {
+    const response = await client('POST', '/rooms', { body: { name } });
+    assertStatus(response, 200);
+    return response.json.room.id;
+  };
+  const createFaultArchivedDoc = async (client, roomId, title, content) => {
+    const createdDoc = await client('POST', `/rooms/${roomId}/docs`, { body: { title, content } });
+    assertStatus(createdDoc, 200);
+    const archived = await client('PATCH', `/rooms/${roomId}/docs/${createdDoc.json.doc.id}`, {
+      body: { archived: true },
+    });
+    assertStatus(archived, 200);
+    assert.ok(Number.isFinite(archived.json.doc.archivedAt), 'fixture doc must be archived');
+    return archived.json.doc;
+  };
+
+  await check('0.5.2 I1: second staging rename failure rolls back staged files without writing the index', async () => {
+    await withFaultService([
+      {
+        id: 'staging-rename-2',
+        op: 'rename',
+        toIncludes: '.bulk-delete-',
+        skip: 1,
+        times: 1,
+        code: 'EIO',
+      },
+    ], async ({ api: client, dataDir: faultDir, arm, readLog }) => {
+      const room = await createFaultRoom(client, 'v052-fault-staging');
+      const docs = [
+        await createFaultArchivedDoc(client, room, 'Fault staging one', 'staging-body-one'),
+        await createFaultArchivedDoc(client, room, 'Fault staging two', 'staging-body-two'),
+      ];
+      const ws = path.join(faultDir, 'workspace', room);
+      const indexFile = path.join(ws, 'index.json');
+      const beforeRaw = await fs.readFile(indexFile);
+      const beforeIndex = JSON.parse(beforeRaw.toString('utf8'));
+      const beforeUpdatedAt = Object.fromEntries(beforeIndex.docs.map((doc) => [doc.id, doc.updatedAt]));
+      const beforeContent = new Map();
+      for (const [index, doc] of docs.entries()) {
+        beforeContent.set(doc.id, await fs.readFile(path.join(ws, `${doc.id}.md`)));
+        assert.equal(beforeContent.get(doc.id).toString('utf8'), ['staging-body-one', 'staging-body-two'][index]);
+      }
+      const beforeList = await client('GET', `/rooms/${room}/docs`);
+      assertStatus(beforeList, 200);
+      assert.deepEqual(await readLog(), [], 'fault rules must not fire before the gate is armed');
+
+      await arm();
+      const deleted = await client('POST', `/rooms/${room}/docs/bulk-delete`, {
+        body: { ids: docs.map((doc) => doc.id) },
+      });
+      assertStatus(deleted, 500);
+      assert.deepEqual(deleted.json, {
+        error: 'Could not delete archived documents. No documents were deleted.',
+      });
+
+      const afterRaw = await fs.readFile(indexFile);
+      assert.equal(afterRaw.equals(beforeRaw), true, 'second staging rename failure must keep index raw bytes identical');
+      const afterIndex = JSON.parse(afterRaw.toString('utf8'));
+      assert.deepEqual(
+        afterIndex.docs.map((doc) => [doc.id, doc.updatedAt, doc.archivedAt]),
+        beforeIndex.docs.map((doc) => [doc.id, doc.updatedAt, doc.archivedAt]),
+        'documents and updatedAt must be unchanged',
+      );
+      const afterList = await client('GET', `/rooms/${room}/docs`);
+      assertStatus(afterList, 200);
+      assert.deepEqual(afterList.json, beforeList.json, 'list and counts must match the pre-request state');
+      for (const doc of docs) {
+        const detail = await client('GET', `/rooms/${room}/docs/${doc.id}`);
+        assertStatus(detail, 200);
+        assert.equal(detail.json.doc.updatedAt, beforeUpdatedAt[doc.id], `${doc.id} updatedAt must not change`);
+        assert.equal(detail.json.doc.archivedAt, doc.archivedAt, `${doc.id} archivedAt must not change`);
+        assert.equal(detail.json.content, beforeContent.get(doc.id).toString('utf8'), `${doc.id} must stay readable`);
+        const contentRaw = await fs.readFile(path.join(ws, `${doc.id}.md`));
+        assert.equal(contentRaw.equals(beforeContent.get(doc.id)), true, `${doc.id} file bytes must be restored`);
+      }
+      const entries = await fs.readdir(ws);
+      assert.deepEqual(
+        entries.filter((name) => name.startsWith('.bulk-delete-') || name.startsWith('index.json.')),
+        [],
+        'rollback must remove staging and temp files',
+      );
+      const log = await readLog();
+      const ruleLog = log.filter((entry) => entry.rule === 'staging-rename-2');
+      assert.deepEqual(ruleLog.map((entry) => entry.action), ['skipped', 'applied']);
+      assert.equal(ruleLog[1].op, 'rename');
+      assert.ok(String(ruleLog[1].to).includes('.bulk-delete-'), 'applied fault must target the staging rename');
+    });
+  });
+
+  await check('0.5.2 I1: index atomic-write failure rolls back all staged renames and leaves index unchanged', async () => {
+    await withFaultService([
+      {
+        id: 'index-write-fail',
+        op: 'rename',
+        toRegex: 'index\\.json$',
+        times: 1,
+        code: 'EIO',
+      },
+    ], async ({ api: client, dataDir: faultDir, arm, readLog }) => {
+      const room = await createFaultRoom(client, 'v052-fault-index');
+      const docs = [
+        await createFaultArchivedDoc(client, room, 'Fault index one', 'index-body-one'),
+        await createFaultArchivedDoc(client, room, 'Fault index two', 'index-body-two'),
+      ];
+      const ws = path.join(faultDir, 'workspace', room);
+      const indexFile = path.join(ws, 'index.json');
+      const beforeRaw = await fs.readFile(indexFile);
+      const beforeIndex = JSON.parse(beforeRaw.toString('utf8'));
+      const beforeUpdatedAt = Object.fromEntries(beforeIndex.docs.map((doc) => [doc.id, doc.updatedAt]));
+      const beforeContent = new Map();
+      for (const [index, doc] of docs.entries()) {
+        beforeContent.set(doc.id, await fs.readFile(path.join(ws, `${doc.id}.md`)));
+        assert.equal(beforeContent.get(doc.id).toString('utf8'), ['index-body-one', 'index-body-two'][index]);
+      }
+      const beforeList = await client('GET', `/rooms/${room}/docs`);
+      assertStatus(beforeList, 200);
+      assert.deepEqual(await readLog(), [], 'fault rules must not fire before the gate is armed');
+
+      await arm();
+      const deleted = await client('POST', `/rooms/${room}/docs/bulk-delete`, {
+        body: { ids: docs.map((doc) => doc.id) },
+      });
+      assertStatus(deleted, 500);
+      assert.deepEqual(deleted.json, {
+        error: 'Could not delete archived documents. No documents were deleted.',
+      });
+
+      const afterRaw = await fs.readFile(indexFile);
+      assert.equal(afterRaw.equals(beforeRaw), true, 'index write failure must keep index raw bytes identical');
+      const afterIndex = JSON.parse(afterRaw.toString('utf8'));
+      assert.deepEqual(
+        afterIndex.docs.map((doc) => [doc.id, doc.updatedAt]),
+        beforeIndex.docs.map((doc) => [doc.id, doc.updatedAt]),
+        'index entries and updatedAt must be unchanged',
+      );
+      const afterList = await client('GET', `/rooms/${room}/docs`);
+      assertStatus(afterList, 200);
+      assert.deepEqual(afterList.json, beforeList.json, 'list and counts must match the pre-request state');
+      for (const doc of docs) {
+        const detail = await client('GET', `/rooms/${room}/docs/${doc.id}`);
+        assertStatus(detail, 200);
+        assert.equal(detail.json.doc.updatedAt, beforeUpdatedAt[doc.id]);
+        assert.equal(detail.json.doc.archivedAt, doc.archivedAt);
+        assert.equal(detail.json.content, beforeContent.get(doc.id).toString('utf8'), `${doc.id} must stay readable`);
+        const contentRaw = await fs.readFile(path.join(ws, `${doc.id}.md`));
+        assert.equal(contentRaw.equals(beforeContent.get(doc.id)), true, `${doc.id} staged rename must be rolled back`);
+      }
+      const entries = await fs.readdir(ws);
+      assert.deepEqual(
+        entries.filter((name) => name.startsWith('.bulk-delete-') || name.startsWith('index.json.')),
+        [],
+        'rollback must remove staging and temp files',
+      );
+      const log = await readLog();
+      assert.deepEqual(log.map((entry) => [entry.rule, entry.action]), [['index-write-fail', 'applied']]);
+      assert.equal(log[0].op, 'rename');
+      assert.match(String(log[0].to), /index\.json$/);
+      assert.match(String(log[0].from), /index\.json\..+\.tmp$/);
+    });
+  });
+
+  await check('0.5.2 I1: post-commit unlink failure still returns 200 and residue is cleaned on next bulk delete', async () => {
+    await withFaultService([
+      { id: 'post-commit-unlink', op: 'unlink', pathIncludes: '.bulk-delete-', times: 1, code: 'EIO' },
+      { id: 'post-commit-rm', op: 'rm', pathIncludes: '.bulk-delete-', times: 1, code: 'EIO' },
+    ], async ({ api: client, dataDir: faultDir, arm, readLog, service: faultService }) => {
+      const room = await createFaultRoom(client, 'v052-fault-unlink');
+      const docs = [
+        await createFaultArchivedDoc(client, room, 'Fault unlink one', 'unlink-body-one'),
+        await createFaultArchivedDoc(client, room, 'Fault unlink two', 'unlink-body-two'),
+        await createFaultArchivedDoc(client, room, 'Fault unlink keep', 'unlink-body-keep'),
+        await createFaultArchivedDoc(client, room, 'Fault unlink next', 'unlink-body-next'),
+      ];
+      const ws = path.join(faultDir, 'workspace', room);
+      const indexFile = path.join(ws, 'index.json');
+      assert.deepEqual(await readLog(), [], 'fault rules must not fire before the gate is armed');
+
+      await arm();
+      const deleted = await client('POST', `/rooms/${room}/docs/bulk-delete`, {
+        body: { ids: [docs[0].id, docs[1].id] },
+      });
+      assertStatus(deleted, 200);
+      assert.deepEqual(deleted.json, { deleted: [docs[0].id, docs[1].id] });
+
+      const committedRaw = await fs.readFile(indexFile, 'utf8');
+      const committedIndex = JSON.parse(committedRaw);
+      assert.deepEqual(committedIndex.docs.map((doc) => doc.id).sort(), [docs[2].id, docs[3].id].sort());
+      assert.equal(committedRaw.includes(docs[0].id), false, 'committed index must not reference the first deleted id');
+      assert.equal(committedRaw.includes(docs[1].id), false, 'committed index must not reference the second deleted id');
+      for (const removed of [docs[0], docs[1]]) {
+        assertStatus(await client('GET', `/rooms/${room}/docs/${removed.id}`), 404);
+        assert.equal(await pathExists(path.join(ws, `${removed.id}.md`)), false, 'deleted doc must not be at its original path');
+      }
+      const listAfter = await client('GET', `/rooms/${room}/docs`);
+      assertStatus(listAfter, 200);
+      assert.deepEqual(listAfter.json.counts, { active: 0, archived: 2, total: 2 });
+      assert.deepEqual(listAfter.json.docs.map((doc) => doc.id).sort(), [docs[2].id, docs[3].id].sort());
+      const keptDetail = await client('GET', `/rooms/${room}/docs/${docs[2].id}`);
+      assertStatus(keptDetail, 200);
+      assert.equal(keptDetail.json.content, 'unlink-body-keep');
+
+      const log = await readLog();
+      const applied = log.filter((entry) => entry.action === 'applied');
+      assert.deepEqual(applied.map((entry) => entry.rule), ['post-commit-unlink', 'post-commit-rm']);
+      assert.equal(applied[0].op, 'unlink');
+      assert.ok(String(applied[0].path).includes('.bulk-delete-'));
+      assert.equal(applied[1].op, 'rm');
+      assert.ok(String(applied[1].path).includes('.bulk-delete-'));
+      const entriesAfter = await fs.readdir(ws);
+      const staging = entriesAfter.filter((name) => name.startsWith('.bulk-delete-'));
+      assert.equal(staging.length, 1, 'post-commit cleanup failure leaves one staging directory for best-effort cleanup');
+      const stagedFiles = await fs.readdir(path.join(ws, staging[0]));
+      assert.deepEqual(stagedFiles, [`${docs[0].id}.md`], 'first staged file survives failed unlink; second unlink succeeded');
+      assert.deepEqual(entriesAfter.filter((name) => name.startsWith('index.json.')), [], 'no index temp file may remain');
+      const waitForLog = async (needle) => {
+        const deadline = Date.now() + 1_500;
+        while (Date.now() < deadline) {
+          if (`${faultService.logs.stderr}\n${faultService.logs.stdout}`.includes(needle)) return true;
+          await sleep(25);
+        }
+        return false;
+      };
+      assert.equal(await waitForLog('could not remove a staged archived document file'), true, 'failed unlink must be logged');
+      assert.equal(await waitForLog('could not remove the bulk-delete staging directory'), true, 'failed staging cleanup must be logged');
+
+      const next = await client('POST', `/rooms/${room}/docs/bulk-delete`, { body: { ids: [docs[3].id] } });
+      assertStatus(next, 200);
+      assert.deepEqual(next.json, { deleted: [docs[3].id] });
+      const finalEntries = await fs.readdir(ws);
+      assert.deepEqual(
+        finalEntries.filter((name) => name.startsWith('.bulk-delete-') || name.startsWith('index.json.')),
+        [],
+        'next bulk delete must sweep the leftover staging directory and clean its own staging',
+      );
+      assert.deepEqual(finalEntries.sort(), ['index.json', `${docs[2].id}.md`].sort());
+      const finalRaw = await fs.readFile(indexFile, 'utf8');
+      const finalIndex = JSON.parse(finalRaw);
+      assert.deepEqual(finalIndex.docs.map((doc) => doc.id), [docs[2].id]);
+      for (const removed of [docs[0], docs[1], docs[3]]) {
+        assert.equal(finalRaw.includes(removed.id), false, `final index must not reference ${removed.id}`);
+        assertStatus(await client('GET', `/rooms/${room}/docs/${removed.id}`), 404);
+      }
+      assertStatus(await client('GET', `/rooms/${room}/docs/${docs[2].id}`), 200);
+      const finalLog = await readLog();
+      assert.deepEqual(
+        finalLog.filter((entry) => entry.action === 'applied').map((entry) => entry.rule),
+        ['post-commit-unlink', 'post-commit-rm'],
+        'exhausted fault rules must not fire again during cleanup',
+      );
+    });
+  });
+
+  await check('0.5.2 I6: HTTP blank ticketId is rejected without changing doc bytes, index or updatedAt', async () => {
+    const room = created.v052RoomId;
+    const manualId = created.v052ManualDocId;
+    const boundId = created.v052DocA;
+    assert.ok(manualId && boundId, 'fixture doc ids missing');
+    const ws = path.join(dataDir, 'workspace', room);
+    const indexFile = path.join(ws, 'index.json');
+    const entriesBefore = (await fs.readdir(ws)).sort();
+    const rawBefore = new Map();
+    for (const name of entriesBefore) {
+      const full = path.join(ws, name);
+      const stat = await fs.stat(full);
+      if (stat.isFile()) rawBefore.set(name, await fs.readFile(full));
+    }
+    const messagesBefore = await messageCount();
+    const manualBefore = await api('GET', `/rooms/${room}/docs/${manualId}`);
+    assertStatus(manualBefore, 200);
+    const boundBefore = await api('GET', `/rooms/${room}/docs/${boundId}`);
+    assertStatus(boundBefore, 200);
+    const blankError = 'ticketId must be a non-empty ticket reference or null.';
+
+    for (const blank of ['', '   ']) {
+      const patch = await api('PATCH', `/rooms/${room}/docs/${manualId}`, { body: { ticketId: blank } });
+      assertStatus(patch, 400);
+      assert.equal(patch.json.error, blankError);
+      const patchWithContent = await api('PATCH', `/rooms/${room}/docs/${manualId}`, {
+        body: { ticketId: blank, content: 'must not be written' },
+      });
+      assertStatus(patchWithContent, 400);
+      assert.equal(patchWithContent.json.error, blankError);
+      const post = await api('POST', `/rooms/${room}/docs`, {
+        body: { title: `Blank ticket ${JSON.stringify(blank)}`, content: 'must not be created', ticketId: blank },
+      });
+      assertStatus(post, 400);
+      assert.equal(post.json.error, blankError);
+      const patchBound = await api('PATCH', `/rooms/${room}/docs/${boundId}`, { body: { ticketId: blank } });
+      assertStatus(patchBound, 400);
+      assert.equal(patchBound.json.error, blankError);
+    }
+    assert.equal(await messageCount(), messagesBefore, 'rejected blank ticketId calls must not append messages');
+    const entriesAfter = (await fs.readdir(ws)).sort();
+    assert.deepEqual(entriesAfter, entriesBefore, 'rejected blank ticketId calls must not create files');
+    assert.equal(await fs.readFile(indexFile, 'utf8'), rawBefore.get('index.json').toString('utf8'));
+    for (const name of entriesBefore) {
+      const full = path.join(ws, name);
+      if (!rawBefore.has(name)) continue;
+      const afterRaw = await fs.readFile(full);
+      assert.equal(afterRaw.equals(rawBefore.get(name)), true, `${name} bytes must be unchanged`);
+    }
+    const manualAfter = await api('GET', `/rooms/${room}/docs/${manualId}`);
+    assertStatus(manualAfter, 200);
+    assert.deepEqual(manualAfter.json, manualBefore.json, 'unbound doc detail, ticketId and updatedAt must be unchanged');
+    const boundAfter = await api('GET', `/rooms/${room}/docs/${boundId}`);
+    assertStatus(boundAfter, 200);
+    assert.deepEqual(boundAfter.json, boundBefore.json, 'bound doc detail, ticketId and updatedAt must be unchanged');
+  });
+
+  await check('0.5.2 I3: service due history uses the due instant local offset (Asia/Kolkata UTC+05:30) and persists static text', async () => {
+    const kolkataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agent-rooms-kolkata-'));
+    const kolkataHost = startDummyHost();
+    let kolkataChild = null;
+    try {
+      const hostPort = await listen(kolkataHost.server);
+      const callbackUrl = `http://127.0.0.1:${hostPort}`;
+      const startKolkata = async (tz) => {
+        const port = await freePort();
+        const started = startService({
+          port,
+          callbackUrl,
+          dataDir: kolkataDir,
+          extraEnv: { TZ: tz },
+        });
+        const client = createClient(`http://127.0.0.1:${port}`);
+        await waitForHealth(client, started);
+        return { started, client };
+      };
+
+      let current = await startKolkata('Asia/Kolkata');
+      kolkataChild = current.started.child;
+      let kapi = current.client;
+      const roomResponse = await kapi('POST', '/rooms', { body: { name: 'v052-kolkata-timezone' } });
+      assertStatus(roomResponse, 200);
+      const kolkataRoom = roomResponse.json.room.id;
+      const createdTicket = await kapi('POST', `/rooms/${kolkataRoom}/tickets`, {
+        body: { title: 'Kolkata history' },
+      });
+      assertStatus(createdTicket, 200);
+      const ticketId = createdTicket.json.ticket.id;
+      const due1 = Date.UTC(2026, 11, 27, 12, 30, 0);
+      const due2 = Date.UTC(2026, 11, 28, 12, 45, 30);
+      const set = await kapi('PATCH', `/rooms/${kolkataRoom}/tickets/${ticketId}`, { body: { dueAt: due1 } });
+      assertStatus(set, 200);
+      assert.deepEqual(set.json.systemWakes, []);
+      assert.equal(set.json.ticket.dueAt, due1);
+      assert.equal(set.json.ticket.events.at(-1).kind, 'due');
+      assert.equal(set.json.ticket.events.at(-1).text, 'Due set to 2026-12-27 18:00 (UTC+05:30).');
+      const changed = await kapi('PATCH', `/rooms/${kolkataRoom}/tickets/${ticketId}`, { body: { dueAt: due2 } });
+      assertStatus(changed, 200);
+      assert.deepEqual(changed.json.systemWakes, []);
+      assert.equal(
+        changed.json.ticket.events.at(-1).text,
+        'Due changed from 2026-12-27 18:00 (UTC+05:30) to 2026-12-28 18:15 (UTC+05:30).',
+      );
+      const cleared = await kapi('PATCH', `/rooms/${kolkataRoom}/tickets/${ticketId}`, { body: { dueAt: null } });
+      assertStatus(cleared, 200);
+      assert.deepEqual(cleared.json.systemWakes, []);
+      assert.equal(cleared.json.ticket.events.at(-1).text, 'Due cleared.');
+      assert.equal(cleared.json.ticket.dueAt, null);
+      const expectedEvents = [
+        'Due set to 2026-12-27 18:00 (UTC+05:30).',
+        'Due changed from 2026-12-27 18:00 (UTC+05:30) to 2026-12-28 18:15 (UTC+05:30).',
+        'Due cleared.',
+      ];
+      const ticketFile = path.join(kolkataDir, 'tickets', `${kolkataRoom}.json`);
+      const rawTickets = await fs.readFile(ticketFile, 'utf8');
+      const stored = JSON.parse(rawTickets);
+      assert.deepEqual(
+        stored.tickets.find((entry) => entry.id === ticketId).events.slice(-3).map((event) => event.text),
+        expectedEvents,
+      );
+      assert.ok(rawTickets.includes('2026-12-27 18:00 (UTC+05:30)'));
+      assert.ok(rawTickets.includes('2026-12-28 18:15 (UTC+05:30)'));
+
+      await stopChild(kolkataChild);
+      kolkataChild = null;
+      current = await startKolkata('UTC');
+      kolkataChild = current.started.child;
+      kapi = current.client;
+      const history = await kapi('GET', `/rooms/${kolkataRoom}/tickets/${ticketId}`);
+      assertStatus(history, 200);
+      assert.deepEqual(
+        history.json.ticket.events.slice(-3).map((event) => event.text),
+        expectedEvents,
+        'persisted due history text must stay static across a restart in another host timezone',
+      );
+      const rawBeforeInvalid = await fs.readFile(ticketFile);
+      const invalidRange = await kapi('PATCH', `/rooms/${kolkataRoom}/tickets/${ticketId}`, {
+        body: { dueAt: 946684799999 },
+      });
+      assertStatus(invalidRange, 400);
+      assert.equal(invalidRange.json.error, 'due must be a safe integer timestamp between 2000-01-01 and 2100-01-01.');
+      const invalidType = await kapi('PATCH', `/rooms/${kolkataRoom}/tickets/${ticketId}`, {
+        body: { dueAt: '2026-12-27 18:00' },
+      });
+      assertStatus(invalidType, 400);
+      assert.equal(invalidType.json.error, 'due must be a safe integer timestamp between 2000-01-01 and 2100-01-01.');
+      const rawAfterInvalid = await fs.readFile(ticketFile);
+      assert.equal(rawAfterInvalid.equals(rawBeforeInvalid), true, 'rejected due writes must leave the ticket file unchanged');
+    } finally {
+      await stopChild(kolkataChild);
+      await closeServer(kolkataHost.server).catch(() => undefined);
+      await fs.rm(kolkataDir, { recursive: true, force: true }).catch(() => undefined);
+    }
   });
 
   await check('on-disk rooms.json, messages/*.jsonl and wake-state.json parse', async () => {

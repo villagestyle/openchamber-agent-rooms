@@ -610,11 +610,13 @@ const main = async () => {
       assert.match(dueDraft, /setTicketFormError\(''\);/);
       assert.match(dueDraft, /const built = buildLocalDue\(dateInput\.value, hourInput\?\.value\);/);
       assert.match(dueDraft, /setTicketDueError\(built\.ok \? '' : built\.error, !built\.ok\);/);
+      assert.equal(dueDraft.includes('runCommand('), false, 'due draft validation must not submit');
 
       const createSlice = slice('const createTicket = async () => {', 'const setCommandStatus = ');
       assert.match(createSlice, /if \(nodeSupportsDue\(\) && !nodeOffline\(\)\) \{/);
       assert.match(createSlice, /const built = buildLocalDue\(dateInput\.value, hourInput\?\.value\);/);
       assert.match(createSlice, /setTicketDueError\(built\.error, true\);\s+return;/);
+      assert.match(createSlice, /if \(!built\.ok\) \{\s*setTicketDueError\(built\.error, true\);\s*return;\s*\}[\s\S]*?runCommand\('ticket\.create', payload\)/);
       assert.match(createSlice, /payload\.dueAt = built\.dueAt;/);
       assert.match(createSlice, /setTicketFormError\('Ticket title is required\.'\);/);
       assert.match(createSlice, /setTicketFormError\(state\.lastCommandError \|\| final\?\.error \|\| '创建工单失败，请稍后重试。'\);/);
@@ -625,8 +627,10 @@ const main = async () => {
       assert.match(saveSlice, /const touched = state\.ticketDueTouched\.get\(ticket\.id\)\?\.touched === true;/);
       assert.match(saveSlice, /if \(supportsDue && touched\) \{/);
       assert.match(saveSlice, /if \(nextDueAt !== ticketDueValue\(ticket\)\) payload\.dueAt = nextDueAt;/);
+      assert.match(saveSlice, /payload\.dueAt = /g);
       assert.equal(countOccurrences(saveSlice, /payload\.dueAt = /g), 1, 'untouched save never sends dueAt');
       assert.match(saveSlice, /setCardDueError\(card, built\.error\);/);
+      assert.match(saveSlice, /if \(!built\.ok\) \{\s*setCardDueError\(card, built\.error\);\s*return;\s*\}[\s\S]*?runCommand\('ticket\.update'/);
       assert.match(saveSlice, /if \(saveButton\) saveButton\.disabled = true;/);
       assert.match(saveSlice, /state\.ticketSaveError = \{ ticketId: ticket\.id, message \};/);
       assert.match(saveSlice, /state\.ticketSaveError\?\.ticketId === ticket\.id/);
@@ -808,6 +812,19 @@ const main = async () => {
         assert.equal(due.buildLocalDue('2000-01-01', '0').dueAt, 946684800000);
         assert.equal(due.buildLocalDue('2099-12-31', '23').dueAt, 4102441200000);
       });
+      withTimeZone('Asia/Kolkata', () => {
+        // UTC+05:30: local 2000-01-01 00:00 is before the lower bound; local
+        // 2099-12-31 23:00 is 17:30Z and still within the closed range.
+        assert.deepEqual(due.buildLocalDue('2000-01-01', '0'), { ok: false, error: rangeError });
+        assert.equal(due.buildLocalDue('2099-12-31', '23').dueAt, Date.UTC(2099, 11, 31, 17, 30));
+        const dueTs = Date.UTC(2026, 11, 27, 12, 30);
+        assert.equal(due.fmtDueFull(dueTs), '2026-12-27 18:00');
+        assert.equal(due.fmtDueShort(dueTs), '12-27 18:00');
+        assert.deepEqual(due.dueToLocalParts(dueTs), { date: '2026-12-27', hour: 18 });
+        const upperTs = Date.UTC(2099, 11, 31, 17, 30);
+        assert.equal(due.fmtDueFull(upperTs), '2099-12-31 23:00');
+        assert.deepEqual(due.dueToLocalParts(upperTs), { date: '2099-12-31', hour: 23 });
+      });
       withTimeZone('America/New_York', () => {
         assert.equal(due.buildLocalDue('2000-01-01', '0').dueAt, 946702800000);
         assert.deepEqual(due.buildLocalDue('2099-12-31', '23'), { ok: false, error: rangeError });
@@ -837,6 +854,11 @@ const main = async () => {
         const after = due.buildLocalDue('2026-10-04', '3');
         assert.equal(after.ok, true);
         assert.equal(new Date(after.dueAt).toISOString(), '2026-10-03T16:00:00.000Z');
+        // 30-minute fall-back splits 01:00-01:59 between +11:00 and +10:30.
+        assert.deepEqual(due.buildLocalDue('2026-04-05', '1'), { ok: false, error: repeatedError });
+        const autumnValid = due.buildLocalDue('2026-04-05', '2');
+        assert.equal(autumnValid.ok, true);
+        assert.equal(new Date(autumnValid.dueAt).toISOString(), '2026-04-04T15:30:00.000Z');
       });
 
       withTimeZone('UTC', () => {

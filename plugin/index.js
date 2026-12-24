@@ -1945,18 +1945,20 @@ function parseDueString(raw) {
       throw new Error(dueLocalError(value));
     }
     const ms = candidate.getTime();
-    // A repeated local hour maps two UTC instants to the same local wall
-    // clock; DST shifts are 30 or 60 minutes (some zones use other offsets),
-    // so probe both directions instead of assuming a one-hour shift.
+    // A repeated local hour maps more than one UTC offset to the same local
+    // hour bucket; DST shifts are 30 or 60 minutes (some zones use other
+    // offsets), so probe both directions instead of assuming a one-hour shift.
+    const baseOffset = candidate.getTimezoneOffset();
     for (const delta of [60_000, 1_800_000, 2_700_000, 3_600_000, 5_400_000, 7_200_000]) {
       for (const direction of [-1, 1]) {
         const probe = new Date(ms + direction * delta);
         if (
-          probe.getFullYear() === year
+          probe.getTime() !== ms
+          && probe.getFullYear() === year
           && probe.getMonth() === month - 1
           && probe.getDate() === day
           && probe.getHours() === hour
-          && probe.getMinutes() === 0
+          && probe.getTimezoneOffset() !== baseOffset
         ) {
           throw new Error(dueLocalError(value));
         }

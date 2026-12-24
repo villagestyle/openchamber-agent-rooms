@@ -15,8 +15,9 @@ import { execFileSync } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
+const sha256 = (value) => createHash('sha256').update(value).digest('hex');
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 const SESSION = {
@@ -3295,6 +3296,490 @@ await check('v0.5.2: plugin local due rejects nonexistent and repeated DST hours
     });
     assert.equal(lordHowe.missing, `Agent Rooms: ${v052DueLocalError('2026-10-04 02:00')}`);
     assert.ok(lordHowe.valid.startsWith('Created #'), lordHowe.valid);
+  } finally {
+    await fs.rm(childRoot, { recursive: true, force: true });
+  }
+});
+
+await check('v0.5.2 plugin cascade: bound docs follow done/cancelled/reopen/done and terminal keeps first archivedAt', async () => {
+  const roomName = 'v052-plugin-cascade';
+  const created = await call('room_create', { name: roomName, handle: 'lead' }, SESSION.lead);
+  assert.ok(created.includes(`Created #${roomName}`), created);
+  const room = (await readStore()).rooms.find((entry) => entry.name === roomName);
+  assert.ok(room, 'cascade fixture room missing');
+  const roomIdValue = room.id;
+  const ticketCreated = await call('room_ticket_create', { room: roomIdValue, title: 'v052 cascade ticket' }, SESSION.lead);
+  assert.ok(ticketCreated.includes('Created #'), ticketCreated);
+  const ticket = (await v052ReadTickets(roomIdValue)).tickets.find((entry) => entry.title === 'v052 cascade ticket');
+  assert.ok(ticket);
+  const docCreated = await call('room_doc_write', {
+    room: roomIdValue,
+    title: 'v052 cascade doc',
+    content: 'cascade body',
+  }, SESSION.lead);
+  assert.ok(docCreated.includes('Stored "v052 cascade doc"'), docCreated);
+  const initialDoc = (await v052ReadDocIndex(roomIdValue)).docs.find((entry) => entry.title === 'v052 cascade doc');
+  assert.ok(initialDoc);
+  const bound = await call('room_doc_write', {
+    room: roomIdValue,
+    doc: initialDoc.id,
+    ticket: `#${ticket.num}`,
+  }, SESSION.lead);
+  assert.ok(bound.includes(`Ticket: #${ticket.num}`), bound);
+  let doc = (await v052ReadDocIndex(roomIdValue)).docs.find((entry) => entry.id === initialDoc.id);
+  assert.equal(doc.rev, 1);
+  assert.equal(doc.ticketId, ticket.id);
+  assert.equal(doc.archivedAt, null);
+
+  const baselineMessages = await readRoomFile(roomIdValue);
+  const baselineDocEvents = v052DocEvents(baselineMessages.messages).length;
+  const baselineWakes = v052SystemWakes(baselineMessages.messages).length;
+  assert.equal(baselineWakes, 0);
+  let ticketEventCount = (await v052ReadTickets(roomIdValue)).tickets.find((entry) => entry.id === ticket.id).events.length;
+  let messageCount = baselineMessages.messages.length;
+
+  await sleep(10);
+  const done = await call('room_ticket_update', { room: roomIdValue, ticket: ticket.id, status: 'done' }, SESSION.lead);
+  assert.ok(done.includes(`Updated #${ticket.num}`), done);
+  let currentTicket = (await v052ReadTickets(roomIdValue)).tickets.find((entry) => entry.id === ticket.id);
+  assert.equal(currentTicket.status, 'done');
+  assert.equal(currentTicket.events.length, ticketEventCount + 1);
+  assert.equal(currentTicket.events.at(-1).kind, 'status');
+  ticketEventCount = currentTicket.events.length;
+  let index = await v052ReadDocIndex(roomIdValue);
+  doc = index.docs.find((entry) => entry.id === initialDoc.id);
+  assert.ok(Number.isSafeInteger(doc.archivedAt) && doc.archivedAt > 0, 'done must archive the bound document');
+  assert.equal(doc.rev, 1, 'cascade must not bump rev');
+  const firstArchivedAt = doc.archivedAt;
+  assert.ok(doc.updatedAt > initialDoc.updatedAt, 'cascade must bump updatedAt');
+  let messages = await readRoomFile(roomIdValue);
+  assert.equal(messages.messages.length, messageCount + 1, 'status-only writes one ticket signal; cascade adds no message');
+  messageCount = messages.messages.length;
+  assert.equal(v052DocEvents(messages.messages).length, baselineDocEvents, 'cascade must not append a doc event');
+  assert.equal(v052SystemWakes(messages.messages).length, baselineWakes, 'status-only done by the creator must not wake');
+
+  await sleep(10);
+  const rawIndexBeforeCancelled = await fs.readFile(v052DocIndexFile(roomIdValue), 'utf8');
+  const cancelled = await call('room_ticket_update', { room: roomIdValue, ticket: ticket.id, status: 'cancelled' }, SESSION.lead);
+  assert.ok(cancelled.includes(`Updated #${ticket.num}`), cancelled);
+  const rawIndexCancelled = await fs.readFile(v052DocIndexFile(roomIdValue), 'utf8');
+  assert.equal(rawIndexCancelled, rawIndexBeforeCancelled, 'terminal to terminal must leave the doc index untouched');
+  doc = JSON.parse(rawIndexCancelled).docs.find((entry) => entry.id === initialDoc.id);
+  assert.equal(doc.archivedAt, firstArchivedAt, 'terminal to terminal keeps the first archivedAt');
+  assert.equal(doc.rev, 1);
+  currentTicket = (await v052ReadTickets(roomIdValue)).tickets.find((entry) => entry.id === ticket.id);
+  assert.equal(currentTicket.status, 'cancelled');
+  assert.equal(currentTicket.events.length, ticketEventCount + 1);
+  assert.equal(currentTicket.events.at(-1).kind, 'status');
+  ticketEventCount = currentTicket.events.length;
+  messages = await readRoomFile(roomIdValue);
+  assert.equal(messages.messages.length, messageCount + 1);
+  messageCount = messages.messages.length;
+  assert.equal(v052DocEvents(messages.messages).length, baselineDocEvents);
+
+  await sleep(10);
+  const reopened = await call('room_ticket_update', { room: roomIdValue, ticket: ticket.id, status: 'open' }, SESSION.lead);
+  assert.ok(reopened.includes(`Updated #${ticket.num}`), reopened);
+  doc = (await v052ReadDocIndex(roomIdValue)).docs.find((entry) => entry.id === initialDoc.id);
+  assert.equal(doc.archivedAt, null, 'reopening restores the bound document to active');
+  assert.equal(doc.rev, 1);
+  currentTicket = (await v052ReadTickets(roomIdValue)).tickets.find((entry) => entry.id === ticket.id);
+  assert.equal(currentTicket.status, 'open');
+  assert.equal(currentTicket.events.length, ticketEventCount + 1);
+  assert.equal(currentTicket.events.at(-1).kind, 'status');
+  ticketEventCount = currentTicket.events.length;
+  messages = await readRoomFile(roomIdValue);
+  assert.equal(messages.messages.length, messageCount + 1);
+  messageCount = messages.messages.length;
+  assert.equal(v052DocEvents(messages.messages).length, baselineDocEvents);
+
+  await sleep(10);
+  const doneAgain = await call('room_ticket_update', { room: roomIdValue, ticket: ticket.id, status: 'done' }, SESSION.lead);
+  assert.ok(doneAgain.includes(`Updated #${ticket.num}`), doneAgain);
+  doc = (await v052ReadDocIndex(roomIdValue)).docs.find((entry) => entry.id === initialDoc.id);
+  assert.ok(Number.isSafeInteger(doc.archivedAt) && doc.archivedAt > firstArchivedAt, 'done again takes a new archivedAt');
+  assert.equal(doc.rev, 1);
+  currentTicket = (await v052ReadTickets(roomIdValue)).tickets.find((entry) => entry.id === ticket.id);
+  assert.equal(currentTicket.status, 'done');
+  assert.equal(currentTicket.events.length, ticketEventCount + 1);
+  assert.equal(currentTicket.events.at(-1).kind, 'status');
+  messages = await readRoomFile(roomIdValue);
+  assert.equal(messages.messages.length, messageCount + 1);
+  assert.equal(v052DocEvents(messages.messages).length, baselineDocEvents);
+  assert.equal(v052SystemWakes(messages.messages).length, baselineWakes);
+});
+
+await check('v0.5.2 plugin combined status+due writes two events without wake and same metadata is a raw-byte no-op', async () => {
+  const roomName = 'v052-plugin-combined';
+  const created = await call('room_create', { name: roomName, handle: 'lead' }, SESSION.lead);
+  assert.ok(created.includes(`Created #${roomName}`), created);
+  const room = (await readStore()).rooms.find((entry) => entry.name === roomName);
+  assert.ok(room);
+  const roomIdValue = room.id;
+  const added = await call('room_add', { room: roomIdValue, sessionId: SESSION.backend, handle: 'backend' }, SESSION.lead);
+  assert.ok(added.includes(`Added ${SESSION.backend} as @backend`), added);
+  const ticketCreated = await call('room_ticket_create', { room: roomIdValue, title: 'v052 combined' }, SESSION.lead);
+  assert.ok(ticketCreated.includes('Created #'), ticketCreated);
+  const ticket = (await v052ReadTickets(roomIdValue)).tickets.find((entry) => entry.title === 'v052 combined');
+  assert.ok(ticket);
+  const docCreated = await call('room_doc_write', {
+    room: roomIdValue,
+    title: 'v052 combined doc',
+    content: 'combined body',
+  }, SESSION.lead);
+  assert.ok(docCreated.includes('Stored "v052 combined doc"'), docCreated);
+  const docBefore = (await v052ReadDocIndex(roomIdValue)).docs.find((entry) => entry.title === 'v052 combined doc');
+  assert.ok(docBefore);
+  const bound = await call('room_doc_write', {
+    room: roomIdValue,
+    doc: docBefore.id,
+    ticket: `#${ticket.num}`,
+  }, SESSION.lead);
+  assert.ok(bound.includes(`Ticket: #${ticket.num}`), bound);
+
+  const dueIso = '2026-12-27T18:00:00+08:00';
+  const dueTs = Date.UTC(2026, 11, 27, 10, 0, 0);
+  const beforeMessages = await readRoomFile(roomIdValue);
+  const wakesBefore = v052SystemWakes(beforeMessages.messages).length;
+  const docEventsBefore = v052DocEvents(beforeMessages.messages).length;
+  const ticketBefore = (await v052ReadTickets(roomIdValue)).tickets.find((entry) => entry.id === ticket.id);
+  const combined = await call('room_ticket_update', {
+    room: roomIdValue,
+    ticket: ticket.id,
+    status: 'done',
+    due: dueIso,
+  }, SESSION.backend);
+  assert.ok(combined.startsWith(`Updated #${ticket.num} "v052 combined"`), combined);
+  assert.ok(combined.includes(`, due ${v052DueText(dueTs)}`), combined);
+  assert.equal(combined.includes('已请求唤醒'), false, 'combined due update must not request a wake');
+  const ticketAfter = (await v052ReadTickets(roomIdValue)).tickets.find((entry) => entry.id === ticket.id);
+  assert.equal(ticketAfter.status, 'done');
+  assert.equal(ticketAfter.dueAt, dueTs);
+  assert.equal(ticketAfter.events.length, ticketBefore.events.length + 2);
+  assert.deepEqual(ticketAfter.events.slice(-2).map((event) => event.kind), ['status', 'due']);
+  assert.equal(ticketAfter.events.at(-1).text, `Due set to ${v052DueText(dueTs)}.`);
+  const afterMessages = await readRoomFile(roomIdValue);
+  assert.equal(afterMessages.messages.length, beforeMessages.messages.length + 1, 'combined update writes one ticket signal');
+  assert.equal(v052SystemWakes(afterMessages.messages).length, wakesBefore, 'due in combined update suppresses systemWake');
+  assert.equal(v052DocEvents(afterMessages.messages).length, docEventsBefore, 'cascade writes no doc event');
+  const docAfter = (await v052ReadDocIndex(roomIdValue)).docs.find((entry) => entry.id === docBefore.id);
+  assert.ok(Number.isSafeInteger(docAfter.archivedAt) && docAfter.archivedAt > 0, 'final status done archives bound doc');
+  assert.equal(docAfter.rev, 1);
+
+  const rawTickets = await fs.readFile(v052TicketsFile(roomIdValue), 'utf8');
+  const rawMessages = (await readRoomFile(roomIdValue)).raw;
+  const rawIndex = await fs.readFile(v052DocIndexFile(roomIdValue), 'utf8');
+  const rawRooms = await fs.readFile(path.join(tempDir, 'rooms.json'), 'utf8');
+  const fingerprintsBefore = {
+    tickets: sha256(rawTickets),
+    messages: sha256(rawMessages),
+    index: sha256(rawIndex),
+    rooms: sha256(rawRooms),
+  };
+  const noopInputs = [
+    { status: 'done', due: '2026-12-27T10:00:00Z' },
+    { status: 'done' },
+    { due: '2026-12-27T18:00:00+08:00' },
+  ];
+  for (const input of noopInputs) {
+    const noop = await call('room_ticket_update', { room: roomIdValue, ticket: ticket.id, ...input }, SESSION.backend);
+    assert.ok(noop.startsWith(`No change: #${ticket.num} "v052 combined"`), noop);
+    assert.ok(noop.includes(`, due ${v052DueText(dueTs)}`), noop);
+    const ticketsRawAfter = await fs.readFile(v052TicketsFile(roomIdValue), 'utf8');
+    const messagesRawAfter = (await readRoomFile(roomIdValue)).raw;
+    const indexRawAfter = await fs.readFile(v052DocIndexFile(roomIdValue), 'utf8');
+    const roomsRawAfter = await fs.readFile(path.join(tempDir, 'rooms.json'), 'utf8');
+    assert.equal(ticketsRawAfter, rawTickets, `no-op ${JSON.stringify(input)} must keep ticket raw bytes`);
+    assert.equal(messagesRawAfter, rawMessages, `no-op ${JSON.stringify(input)} must keep message raw bytes`);
+    assert.equal(indexRawAfter, rawIndex, `no-op ${JSON.stringify(input)} must keep doc index raw bytes`);
+    assert.equal(roomsRawAfter, rawRooms, `no-op ${JSON.stringify(input)} must keep rooms raw bytes`);
+    assert.deepEqual({
+      tickets: sha256(ticketsRawAfter),
+      messages: sha256(messagesRawAfter),
+      index: sha256(indexRawAfter),
+      rooms: sha256(roomsRawAfter),
+    }, fingerprintsBefore, `no-op ${JSON.stringify(input)} must keep sync fingerprints unchanged`);
+  }
+  const ticketFinal = (await v052ReadTickets(roomIdValue)).tickets.find((entry) => entry.id === ticket.id);
+  assert.equal(ticketFinal.updatedAt, ticketAfter.updatedAt);
+  assert.equal(ticketFinal.version, ticketAfter.version);
+  assert.equal(ticketFinal.events.length, ticketAfter.events.length);
+});
+
+await check('v0.5.2 plugin archived duplicate-name error verbatim and archived docs count toward the 1000 cap', async () => {
+  const roomName = 'v052-plugin-docs';
+  const roomCreated = await call('room_create', { name: roomName, handle: 'lead' }, SESSION.lead);
+  assert.ok(roomCreated.includes(`Created #${roomName}`), roomCreated);
+  const room = (await readStore()).rooms.find((entry) => entry.name === roomName);
+  assert.ok(room);
+  const roomIdValue = room.id;
+  const stored = await call('room_doc_write', {
+    room: roomIdValue,
+    title: 'v052 archived duplicate',
+    content: 'original body',
+  }, SESSION.lead);
+  assert.ok(stored.includes('Stored "v052 archived duplicate"'), stored);
+  let duplicateDoc = (await v052ReadDocIndex(roomIdValue)).docs.find((entry) => entry.title === 'v052 archived duplicate');
+  assert.ok(duplicateDoc);
+  const archived = await call('room_doc_write', { room: roomIdValue, doc: duplicateDoc.id, archived: true }, SESSION.lead);
+  assert.ok(archived.includes('metadata only'), archived);
+  duplicateDoc = (await v052ReadDocIndex(roomIdValue)).docs.find((entry) => entry.id === duplicateDoc.id);
+  assert.ok(Number.isSafeInteger(duplicateDoc.archivedAt));
+  const beforeDuplicate = await snapshotFiles(tempDir);
+  const duplicateAttempt = await call('room_doc_write', {
+    room: roomIdValue,
+    title: 'v052 archived duplicate',
+    content: 'duplicate body',
+  }, SESSION.lead);
+  assert.equal(
+    duplicateAttempt,
+    `Agent Rooms: a document named "v052 archived duplicate" already exists (${duplicateDoc.id}) and is archived. Restore it from Archived or use another title.`,
+  );
+  assert.deepEqual(await snapshotFiles(tempDir), beforeDuplicate, 'archived duplicate rejection must not write any file');
+
+  const capRoomName = 'v052-plugin-cap-archived';
+  const capRoomCreated = await call('room_create', { name: capRoomName, handle: 'lead' }, SESSION.lead);
+  assert.ok(capRoomCreated.includes(`Created #${capRoomName}`), capRoomCreated);
+  const capRoom = (await readStore()).rooms.find((entry) => entry.name === capRoomName);
+  assert.ok(capRoom);
+  const capWorkspace = path.join(tempDir, 'workspace', capRoom.id);
+  const capIndexPath = path.join(capWorkspace, 'index.json');
+  let originalCapRaw = null;
+  try {
+    await fs.mkdir(capWorkspace, { recursive: true });
+    originalCapRaw = await fs.readFile(capIndexPath, 'utf8').catch((error) => {
+      if (error?.code === 'ENOENT') return null;
+      throw error;
+    });
+  } catch (error) {
+    if (error?.code !== 'ENOENT') throw error;
+  }
+  let createdCapId = null;
+  try {
+    const seeded = {
+      v: 1,
+      docs: Array.from({ length: 999 }, (_, index) => ({
+        id: `d_v052arch_${index.toString(36)}`,
+        title: `V052 Arch Seed ${index}`,
+        format: 'markdown',
+        summary: '',
+        rev: 1,
+        bytes: 0,
+        createdAt: 1,
+        updatedAt: 1,
+        author: { kind: 'agent', handle: 'lead' },
+        updatedBy: { kind: 'agent', handle: 'lead' },
+        ticketId: null,
+        ...(index % 2 === 0 ? { archivedAt: 1 } : {}),
+      })),
+    };
+    assert.equal(seeded.docs.length, 999);
+    assert.equal(seeded.docs.filter((doc) => doc.archivedAt != null).length, 500);
+    await fs.writeFile(capIndexPath, JSON.stringify(seeded, null, 2), 'utf8');
+    const allowed = await call('room_doc_write', {
+      room: capRoom.id,
+      title: 'V052 Archived Cap 1000th',
+      content: 'allowed at cap with archived docs',
+    }, SESSION.lead);
+    assert.ok(allowed.includes('Stored "V052 Archived Cap 1000th"'), allowed);
+    const atCap = JSON.parse(await fs.readFile(capIndexPath, 'utf8'));
+    assert.equal(atCap.docs.length, 1000);
+    createdCapId = atCap.docs.find((doc) => doc.title === 'V052 Archived Cap 1000th')?.id ?? null;
+    assert.ok(createdCapId);
+    const rawAtCap = await fs.readFile(capIndexPath, 'utf8');
+    const rejected = await call('room_doc_write', {
+      room: capRoom.id,
+      title: 'V052 Archived Cap 1001st',
+      content: 'rejected at cap with archived docs',
+    }, SESSION.lead);
+    assert.equal(
+      rejected,
+      `Agent Rooms: #${capRoomName} already has 1000 documents (archived documents still count toward the limit). Delete archived documents first.`,
+    );
+    assert.equal(await fs.readFile(capIndexPath, 'utf8'), rawAtCap, '1001st rejection must not rewrite the doc index');
+    const list = await call('room_docs', { room: capRoom.id, archived: true }, SESSION.lead);
+    assert.ok(list.includes('archived') && list.includes('V052 Arch Seed 0'), 'archived seed documents remain listed');
+  } finally {
+    if (originalCapRaw === null) await fs.rm(capIndexPath, { force: true });
+    else await fs.writeFile(capIndexPath, originalCapRaw, 'utf8');
+    if (createdCapId) await fs.rm(path.join(capWorkspace, `${createdCapId}.md`), { force: true });
+  }
+});
+
+await check('v0.5.2 plugin I2 local boundary matrix across UTC+8, UTC-5 and UTC+05:30 plus Lord Howe DST errors', async () => {
+  const childRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'agent-rooms-plugin-zones-'));
+  try {
+    const leadsDir = path.join(childRoot, 'leads');
+    await fs.mkdir(leadsDir, { recursive: true });
+    await fs.writeFile(path.join(leadsDir, 'ses_zoneowner.md'), '# Lead brief\n', 'utf8');
+    const scriptPath = path.join(childRoot, 'run-zones.mjs');
+    const script = [
+      "import { promises as fs } from 'node:fs';",
+      "import path from 'node:path';",
+      "import { pathToFileURL } from 'node:url';",
+      "const plugin = (await import(pathToFileURL(process.env.PLUGIN_PATH).href)).default;",
+      'const registered = [];',
+      'await plugin.setup({ tool: { transform: async (fn) => fn({ add: (tool) => registered.push(tool) }) } });',
+      'const tools = new Map(registered.map((tool) => [tool.name, tool]));',
+      "const call = async (name, input, sessionID) => (await tools.get(name).execute(input, { sessionID })).content;",
+      "const owner = 'ses_zoneowner';",
+      "await call('room_create', { name: 'zone-room', handle: 'owner' }, owner);",
+      "const store = JSON.parse(await fs.readFile(path.join(process.env.OPENCHAMBER_AGENT_ROOMS_DIR, 'rooms.json'), 'utf8'));",
+      "const room = store.rooms.find((entry) => entry.name === 'zone-room');",
+      "const ticketsFile = path.join(process.env.OPENCHAMBER_AGENT_ROOMS_DIR, 'tickets', room.id + '.json');",
+      "const messagesFile = path.join(process.env.OPENCHAMBER_AGENT_ROOMS_DIR, 'messages', room.id + '.jsonl');",
+      "const snapshot = async () => ({ tickets: await fs.readFile(ticketsFile, 'utf8').catch(() => ''), messages: await fs.readFile(messagesFile, 'utf8').catch(() => '') });",
+      'const cases = JSON.parse(process.env.ZONE_CASES);',
+      'const out = {};',
+      'for (const [label, due] of Object.entries(cases)) {',
+      '  const before = await snapshot();',
+      "  const result = await call('room_ticket_create', { room: 'zone-room', title: label, due }, owner);",
+      '  const after = await snapshot();',
+      '  let dueAt = null;',
+      "  if (!result.startsWith('Agent Rooms:')) {",
+      '    const stored = JSON.parse(after.tickets);',
+      '    dueAt = stored.tickets.find((ticket) => ticket.title === label)?.dueAt ?? null;',
+      '  }',
+      '  out[label] = { result, dueAt, rawUnchanged: before.tickets === after.tickets && before.messages === after.messages };',
+      '}',
+      'console.log(JSON.stringify(out));',
+    ].join('\n');
+    await fs.writeFile(scriptPath, script, 'utf8');
+    const run = (zone, cases) => {
+      const stdout = execFileSync(process.execPath, [scriptPath], {
+        cwd: process.cwd(),
+        env: {
+          ...process.env,
+          TZ: zone,
+          OPENCHAMBER_AGENT_ROOMS_DIR: path.join(childRoot, `store-${zone.replace(/[^A-Za-z]/g, '')}`),
+          OPENCHAMBER_AGENT_ROOMS_LEADS_DIR: leadsDir,
+          OPENCHAMBER_AGENT_ROOMS_WAKE_AGENT_MODE: 'off',
+          PLUGIN_PATH: path.resolve('plugin/index.js'),
+          ZONE_CASES: JSON.stringify(cases),
+        },
+        encoding: 'utf8',
+      });
+      return JSON.parse(stdout.trim().split('\n').filter(Boolean).pop());
+    };
+
+    const shanghai = run('Asia/Shanghai', { lower: '2000-01-01 00:00', upper: '2099-12-31 23:00' });
+    assert.equal(shanghai.lower.result, `Agent Rooms: ${V052_DUE_RANGE_ERROR}`);
+    assert.equal(shanghai.lower.dueAt, null);
+    assert.equal(shanghai.lower.rawUnchanged, true);
+    assert.ok(shanghai.upper.result.startsWith('Created #'), shanghai.upper.result);
+    assert.equal(shanghai.upper.dueAt, Date.UTC(2099, 11, 31, 15, 0));
+    assert.equal(shanghai.upper.rawUnchanged, false);
+
+    const newYork = run('America/New_York', { lower: '2000-01-01 00:00', upper: '2099-12-31 23:00' });
+    assert.ok(newYork.lower.result.startsWith('Created #'), newYork.lower.result);
+    assert.equal(newYork.lower.dueAt, Date.UTC(2000, 0, 1, 5, 0));
+    assert.equal(newYork.lower.rawUnchanged, false);
+    assert.equal(newYork.upper.result, `Agent Rooms: ${V052_DUE_RANGE_ERROR}`);
+    assert.equal(newYork.upper.dueAt, null);
+    assert.equal(newYork.upper.rawUnchanged, true);
+
+    const kolkata = run('Asia/Kolkata', { lower: '2000-01-01 00:00', upper: '2099-12-31 23:00' });
+    assert.equal(kolkata.lower.result, `Agent Rooms: ${V052_DUE_RANGE_ERROR}`);
+    assert.equal(kolkata.lower.dueAt, null);
+    assert.equal(kolkata.lower.rawUnchanged, true);
+    assert.ok(kolkata.upper.result.startsWith('Created #'), kolkata.upper.result);
+    assert.equal(kolkata.upper.dueAt, Date.UTC(2099, 11, 31, 17, 30));
+    assert.equal(kolkata.upper.rawUnchanged, false);
+
+    const lordHowe = run('Australia/Lord_Howe', {
+      missing: '2026-10-04 02:00',
+      repeated: '2026-04-05 01:00',
+      autumnValid: '2026-04-05 02:00',
+      springValid: '2026-10-04 01:00',
+    });
+    assert.equal(lordHowe.missing.result, `Agent Rooms: ${v052DueLocalError('2026-10-04 02:00')}`);
+    assert.equal(lordHowe.missing.rawUnchanged, true);
+    assert.equal(lordHowe.repeated.result, `Agent Rooms: ${v052DueLocalError('2026-04-05 01:00')}`);
+    assert.equal(lordHowe.repeated.rawUnchanged, true);
+    assert.ok(lordHowe.autumnValid.result.startsWith('Created #'), lordHowe.autumnValid.result);
+    assert.equal(lordHowe.autumnValid.dueAt, Date.UTC(2026, 3, 4, 15, 30));
+    assert.ok(lordHowe.springValid.result.startsWith('Created #'), lordHowe.springValid.result);
+    assert.equal(lordHowe.springValid.dueAt, Date.UTC(2026, 9, 3, 14, 30));
+  } finally {
+    await fs.rm(childRoot, { recursive: true, force: true });
+  }
+});
+
+await check('v0.5.2 plugin I3 Kolkata tool output and persisted history use UTC+05:30 and stay static after UTC restart', async () => {
+  const childRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'agent-rooms-plugin-kolkata-'));
+  try {
+    const leadsDir = path.join(childRoot, 'leads');
+    await fs.mkdir(leadsDir, { recursive: true });
+    await fs.writeFile(path.join(leadsDir, 'ses_tzowner.md'), '# Lead brief\n', 'utf8');
+    const storeDir = path.join(childRoot, 'store');
+    const scriptPath = path.join(childRoot, 'run-history.mjs');
+    const script = [
+      "import { promises as fs } from 'node:fs';",
+      "import path from 'node:path';",
+      "import { pathToFileURL } from 'node:url';",
+      "const plugin = (await import(pathToFileURL(process.env.PLUGIN_PATH).href)).default;",
+      'const registered = [];',
+      'await plugin.setup({ tool: { transform: async (fn) => fn({ add: (tool) => registered.push(tool) }) } });',
+      'const tools = new Map(registered.map((tool) => [tool.name, tool]));',
+      "const call = async (name, input, sessionID) => (await tools.get(name).execute(input, { sessionID })).content;",
+      "const owner = 'ses_tzowner';",
+      'const phase = process.env.PHASE;',
+      'const storeDir = process.env.OPENCHAMBER_AGENT_ROOMS_DIR;',
+      "const readRooms = async () => JSON.parse(await fs.readFile(path.join(storeDir, 'rooms.json'), 'utf8'));",
+      "if (phase === 'set') {",
+      "  await call('room_create', { name: 'tz-history', handle: 'owner' }, owner);",
+      "  const room = (await readRooms()).rooms.find((entry) => entry.name === 'tz-history');",
+      "  await call('room_ticket_create', { room: room.id, title: 'tz history ticket' }, owner);",
+      "  let stored = JSON.parse(await fs.readFile(path.join(storeDir, 'tickets', room.id + '.json'), 'utf8'));",
+      "  const ticket = stored.tickets.find((entry) => entry.title === 'tz history ticket');",
+      "  const set = await call('room_ticket_update', { room: room.id, ticket: ticket.id, due: '2026-12-27T12:30:00Z' }, owner);",
+      "  const changed = await call('room_ticket_update', { room: room.id, ticket: ticket.id, due: '2026-12-28T12:45:00Z' }, owner);",
+      "  const read = await call('room_ticket_read', { room: room.id, ticket: ticket.id }, owner);",
+      "  stored = JSON.parse(await fs.readFile(path.join(storeDir, 'tickets', room.id + '.json'), 'utf8'));",
+      "  const raw = await fs.readFile(path.join(storeDir, 'tickets', room.id + '.json'), 'utf8');",
+      "  const messagesRaw = await fs.readFile(path.join(storeDir, 'messages', room.id + '.jsonl'), 'utf8');",
+      "  const messages = messagesRaw.split('\\n').filter(Boolean).map((line) => JSON.parse(line));",
+      '  console.log(JSON.stringify({ roomId: room.id, ticketId: ticket.id, set, changed, read, raw, events: stored.tickets.find((entry) => entry.id === ticket.id).events.map((event) => event.text), systemWakes: messages.filter((message) => message.systemWake !== undefined).length }));',
+      '} else {',
+      "  const room = (await readRooms()).rooms.find((entry) => entry.name === 'tz-history');",
+      "  const read = await call('room_ticket_read', { room: room.id, ticket: process.env.TICKET_ID }, owner);",
+      "  const raw = await fs.readFile(path.join(storeDir, 'tickets', room.id + '.json'), 'utf8');",
+      '  const stored = JSON.parse(raw);',
+      '  console.log(JSON.stringify({ read, raw, events: stored.tickets.find((entry) => entry.id === process.env.TICKET_ID).events.map((event) => event.text) }));',
+      '}',
+    ].join('\n');
+    await fs.writeFile(scriptPath, script, 'utf8');
+    const baseEnv = {
+      ...process.env,
+      OPENCHAMBER_AGENT_ROOMS_DIR: storeDir,
+      OPENCHAMBER_AGENT_ROOMS_LEADS_DIR: leadsDir,
+      OPENCHAMBER_AGENT_ROOMS_WAKE_AGENT_MODE: 'off',
+      PLUGIN_PATH: path.resolve('plugin/index.js'),
+    };
+    const run = (env) => {
+      const stdout = execFileSync(process.execPath, [scriptPath], {
+        cwd: process.cwd(),
+        env: { ...baseEnv, ...env },
+        encoding: 'utf8',
+      });
+      return JSON.parse(stdout.trim().split('\n').filter(Boolean).pop());
+    };
+    const kolkata = run({ TZ: 'Asia/Kolkata', PHASE: 'set' });
+    assert.ok(kolkata.set.includes(', due 2026-12-27 18:00 (UTC+05:30)'), kolkata.set);
+    assert.ok(kolkata.changed.includes(', due 2026-12-28 18:15 (UTC+05:30)'), kolkata.changed);
+    assert.ok(kolkata.read.split('\n').includes('due: 2026-12-28 18:15 (UTC+05:30)'), kolkata.read);
+    assert.deepEqual(kolkata.events.slice(-2), [
+      'Due set to 2026-12-27 18:00 (UTC+05:30).',
+      'Due changed from 2026-12-27 18:00 (UTC+05:30) to 2026-12-28 18:15 (UTC+05:30).',
+    ]);
+    assert.equal(kolkata.systemWakes, 0);
+    const utc = run({ TZ: 'UTC', PHASE: 'read', TICKET_ID: kolkata.ticketId });
+    const utcDueLine = utc.read.split('\n').find((line) => line.startsWith('due: '));
+    assert.equal(utcDueLine, 'due: 2026-12-28 12:45 (UTC+00:00)', 'tool output recomputes local fields at render time');
+    assert.ok(utc.read.includes('Due set to 2026-12-27 18:00 (UTC+05:30).'), utc.read);
+    assert.ok(utc.read.includes('Due changed from 2026-12-27 18:00 (UTC+05:30) to 2026-12-28 18:15 (UTC+05:30).'), utc.read);
+    assert.deepEqual(utc.events.slice(-2), kolkata.events.slice(-2), 'persisted history text stays static after timezone change');
+    assert.equal(utc.raw, kolkata.raw, 'reading history in another timezone must not rewrite the ticket file');
   } finally {
     await fs.rm(childRoot, { recursive: true, force: true });
   }

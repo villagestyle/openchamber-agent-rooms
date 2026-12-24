@@ -23,6 +23,13 @@ function sameLocalHour(value: Date, year: number, month: number, day: number, ho
     && value.getMilliseconds() === 0;
 }
 
+function sameLocalHourBucket(value: Date, year: number, month: number, day: number, hour: number): boolean {
+  return value.getFullYear() === year
+    && value.getMonth() === month - 1
+    && value.getDate() === day
+    && value.getHours() === hour;
+}
+
 /**
  * Construct a local whole-hour deadline without accepting Date's DST rollover.
  * The nearby probes deliberately use several intervals because not every IANA
@@ -47,11 +54,19 @@ export function buildLocalDue(year: number, month: number, day: number, hour: nu
     return { ok: false, kind: 'invalid' };
   }
 
+  const baseOffset = candidate.getTimezoneOffset();
   const probes = [60_000, 1_800_000, 3_600_000, 7_200_000];
   for (const delta of probes) {
     for (const sign of [-1, 1]) {
       const probe = new Date(time + sign * delta);
-      if (probe.getTime() !== time && sameLocalHour(probe, year, month, day, hour)) {
+      // A whole-hour deadline is ambiguous when the local hour bucket contains
+      // more than one UTC offset (for example Lord Howe's 30-minute fall-back
+      // splits 01:00-01:59 between +11:00 and +10:30).
+      if (
+        probe.getTime() !== time
+        && sameLocalHourBucket(probe, year, month, day, hour)
+        && probe.getTimezoneOffset() !== baseOffset
+      ) {
         return { ok: false, kind: 'ambiguous' };
       }
     }
