@@ -52,10 +52,10 @@ export function remoteDueGate(input: {
   if (!version || !semverAtLeast(version, TICKET_DUE_MIN_NODE_VERSION)) {
     return { supported: false, reason: 'node', message: OLD_NODE_DUE_MESSAGE };
   }
-  if (!nodeIsOnline(input.lastSeenAt ?? undefined, input.now ?? Date.now())) {
+  if (input.lastSeenAt != null && !nodeIsOnline(input.lastSeenAt, input.now ?? Date.now())) {
     return { supported: false, reason: 'offline', message: '' };
   }
-  if (input.syncEnabled !== true) {
+  if (input.syncEnabled === false) {
     return { supported: false, reason: 'readonly', message: '' };
   }
   // The remote due editor is safe only when the Hub explicitly advertises
