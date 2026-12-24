@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import {
   attachMemberStripPan,
@@ -25,6 +26,50 @@ import {
   normalizeMentionHandle,
 } from '../panel/composer-mentions.ts';
 import { memberRole, memberRoleLabel } from '../panel/status.ts';
+import {
+  LEAD_CHATS_PROJECT_ID,
+  LEAD_CHATS_PROJECT_NAME,
+  leadAutoHandle,
+  leadSessionMatchesQuery,
+  leadTitleForId,
+  mergeLeadSessions,
+} from '../panel/lead-sessions.ts';
+import {
+  DUE_DAY_MS,
+  DUE_ERROR_TEXT,
+  MAX_DUE_AT,
+  MIN_DUE_AT,
+  buildLocalDue,
+  deriveDueState,
+  dueErrorText,
+  dueInputValue,
+  dueNonZeroHint,
+  formatDueAt,
+  matchesDueFilter,
+} from '../panel/due-time.ts';
+import {
+  BULK_ERROR_TEXT,
+  DOC_BULK_LIMIT,
+  DOC_BULK_PREVIEW_LIMIT,
+  bulkPreview,
+  classifyBulkDeleteFailure,
+  computeDocCounts,
+  docIsArchived,
+  docTitleMatches,
+  filterDocs,
+  preserveArchivedSelection,
+  selectFirstArchived,
+} from '../panel/doc-controls.ts';
+import {
+  OLD_HUB_DUE_MESSAGE,
+  OLD_NODE_DUE_MESSAGE,
+  TICKET_DUE_CAPABILITY,
+  hasHubCapability,
+  nodeIsOnline,
+  parseSemver,
+  remoteDueGate,
+  semverAtLeast,
+} from '../panel/remote-support.ts';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -710,7 +755,9 @@ test('#63 room-list CSS: desktop sidebar, mobile dialog geometry, hit areas and 
   assert.match(rule('.room-chip[data-tone="primary"]'), /height:\s*20px/);
   assert.match(rule('.room-chip[data-tone="primary"]'), /padding:\s*1px\s+8px/);
   assert.match(rule('.room-drawer-toggle-badge'), /position:\s*absolute/);
-  assert.match(rule('.room-drawer-toggle'), /z-index:\s*42/);
+  // S1-A (#66): the toggle no longer declares z-index (the old 42 came from
+  // the narrow media query and covered every .overlay at <=700px).
+  assert.doesNotMatch(rule('.room-drawer-toggle'), /z-index\s*:/);
   assert.match(rule('.room-drawer-mask'), /z-index:\s*40/);
   assert.match(css, /\.room-drawer-head\s*>\s*\.room-list-head\s*\{[\s\S]*?flex:\s*1\s+1\s+auto/);
   assert.match(css, /\.room-drawer\s*\{[\s\S]*?width:\s*min\(320px,\s*86vw\)/);
@@ -790,7 +837,12 @@ test('#63 M1/M2 topbar CSS: room name leads on desktop, merged toggle on ≤700'
   assert.match(media, /\.topbar-room-current\s*\{\s*display:\s*none/);
   assert.match(media, /\.room-drawer-toggle\s*\{[^}]*order:\s*1/s);
   assert.match(media, /\.room-drawer-toggle\s*\{[^}]*flex:\s*1 1 auto/s);
-  assert.match(media, /\.room-drawer-toggle\s*\{[^}]*z-index:\s*42/s);
+  // S1-A (#66): inside the narrow media query the toggle must not stack above
+  // overlays. The desktop rule above still carries z-index 42.
+  const toggleMediaRule = media.match(/\.room-drawer-toggle\s*\{[^}]*\}/s)?.[0] ?? '';
+  assert.ok(toggleMediaRule, 'missing narrow .room-drawer-toggle rule');
+  assert.doesNotMatch(toggleMediaRule, /z-index\s*:/, 'narrow toggle must not set z-index');
+  assert.match(css, /\.overlay\s*\{[^}]*z-index:\s*20/s);
   assert.match(media, /\.room-drawer-toggle-glyph,[\s\S]*?\.room-drawer-toggle-badge\s*\{\s*display:\s*none/);
   assert.match(rule('.room-drawer-toggle-mention'), /font-weight:\s*700/);
   // M5: hover/selected background transition, disabled under reduced motion.
@@ -832,6 +884,124 @@ test('#51 main.ts wiring: shared memberRole, title/role chip refs, dialog title/
   assert.equal(memberRole({ owner: 'owner-two', leadSessionId: 'fixture-a', members }, { handle: 'member-three' }), 'member');
   assert.equal(memberRole({ owner: 'user', leadSessionId: null, members }, { handle: 'lead-one' }), 'member');
   assert.equal(memberRoleLabel(memberRole({ leadSessionId: 'fixture-a', members }, { handle: 'lead-one' })), '负责人');
+});
+
+// ---------------------------------------------------------------------------
+// S1-B (#67): Add agent merges OpenChamber Chats leads the host cannot list
+// ---------------------------------------------------------------------------
+
+test('S1-B fake host: chat leads merge into candidates, real sessions win and search matches label/Chats/handle', () => {
+  // Fake host: listProjects/listSessions only know workspace projects. The
+  // service /state carries the seven chat leads (labels already derived).
+  const hostRows = [
+    {
+      id: 'ses_ws_0001', title: 'Panel UX fixture', projectId: 'proj_ws', directory: '/work/panel',
+      parentId: null, createdAt: 10, updatedAt: 100, archivedAt: null, worktree: null,
+      activity: 'idle', outcome: null, items: [], projectName: 'openchamber-agent-rooms',
+      doneSuggested: false,
+    },
+    {
+      // Same id as a chat lead: the real host session must win, no duplicate.
+      id: 'ses_chat_hr_4AzF', title: 'Host-visible HR session', projectId: 'proj_ws', directory: '/work/hr',
+      parentId: null, createdAt: 11, updatedAt: 99, archivedAt: null, worktree: null,
+      activity: 'running', outcome: null, items: [], projectName: 'HR project',
+      doneSuggested: false,
+    },
+  ];
+  const leadEntries = [
+    { id: 'ses_chat_hr_4AzF', label: '招聘人事负责人' },
+    { id: 'ses_chat_haimeng_9Kp2', label: '海梦' },
+    { id: 'ses_chat_pmo_7Qw3', label: '产品项目管理（PMO）' },
+    { id: 'ses_chat_chair_2Mn4', label: '智囊团议事长' },
+    { id: 'ses_chat_red_8Zx5', label: '红方 X' },
+    { id: 'ses_chat_m1_3Vc6', label: '智囊团 · 成员 1' },
+    { id: 'ses_chat_m2_Tlxv', label: '' },
+  ];
+  const merged = mergeLeadSessions(hostRows, leadEntries);
+  assert.equal(merged.length, hostRows.length + 6, 'overlap must not duplicate host session');
+  const hr = merged.find((row) => row.id === 'ses_chat_hr_4AzF');
+  assert.equal(hr.title, 'Host-visible HR session', 'real host row wins on id');
+  assert.equal(hr.projectName, 'HR project');
+  assert.equal(hr.leadLabel, '招聘人事负责人');
+
+  const synthetic = merged.filter((row) => row.projectId === LEAD_CHATS_PROJECT_ID);
+  assert.equal(synthetic.length, 6);
+  assert.deepEqual(
+    synthetic.map((row) => row.title).sort(),
+    ['产品项目管理（PMO）', '智囊团 · 成员 1', '智囊团议事长', '海梦', '红方 X', '负责人 Tlxv'].sort(),
+  );
+  const fallbackRow = synthetic.find((row) => row.id === 'ses_chat_m2_Tlxv');
+  assert.equal(fallbackRow.title, '负责人 Tlxv');
+  for (const row of synthetic) {
+    assert.equal(row.projectName, LEAD_CHATS_PROJECT_NAME);
+    assert.equal(row.projectId, LEAD_CHATS_PROJECT_ID);
+    assert.equal(row.directory, '');
+    assert.equal(row.parentId, null);
+    assert.equal(row.createdAt, 0);
+    assert.equal(row.updatedAt, 0);
+    assert.equal(row.archivedAt, null);
+    assert.equal(row.worktree, null);
+    assert.equal(row.activity, 'unknown');
+    assert.equal(row.doneSuggested, false);
+    assert.equal(row.outcome, null);
+    assert.deepEqual(row.items, []);
+  }
+  // autoHandle keeps the existing slug / suffix rule; HR falls back to id suffix.
+  const hrStandalone = mergeLeadSessions([], [{ id: 'ses_chat_hr_4AzF', label: '招聘人事负责人' }])[0];
+  assert.equal(leadAutoHandle(hrStandalone), 'agent-4AzF');
+  assert.equal(leadAutoHandle({ id: 'ses_x', title: 'Panel UX' }), 'panel-ux');
+
+  // Search covers title/label, projectName Chats, autoHandle and agent.
+  const queries = (needle) => merged.filter((row) => leadSessionMatchesQuery(row, needle)).map((row) => row.id);
+  assert.deepEqual(queries('招聘'), ['ses_chat_hr_4AzF']);
+  assert.deepEqual(queries('招聘人事负责人'), ['ses_chat_hr_4AzF']);
+  assert.deepEqual(queries('人事'), ['ses_chat_hr_4AzF']);
+  assert.deepEqual(queries('海梦'), ['ses_chat_haimeng_9Kp2']);
+  assert.deepEqual(queries('chats').sort(), synthetic.map((row) => row.id).sort());
+  assert.equal(leadSessionMatchesQuery(hrStandalone, 'agent-4AzF'), true);
+  assert.deepEqual(queries('tlxv'), ['ses_chat_m2_Tlxv']);
+  assert.equal(queries('zzzz-no-match').length, 0);
+  // A label on a real host row is still searchable even when host title differs.
+  const labeled = mergeLeadSessions(
+    [{ ...hostRows[0], id: 'ses_real_1', title: 'plain title' }],
+    [{ id: 'ses_real_1', label: '招聘人事负责人' }],
+  )[0];
+  assert.equal(leadSessionMatchesQuery(labeled, '招聘'), true);
+  // Member fallback uses the same lead snapshot.
+  assert.equal(leadTitleForId(leadEntries, 'ses_chat_hr_4AzF'), '招聘人事负责人');
+  assert.equal(leadTitleForId(leadEntries, 'ses_chat_m2_Tlxv'), '负责人 Tlxv');
+  assert.equal(leadTitleForId(leadEntries, 'ses_unknown'), '');
+
+  // 120-row truncation stays the existing cap; merge itself never drops rows.
+  const many = Array.from({ length: 130 }, (_, index) => ({
+    ...hostRows[0], id: `ses_many_${index}`, updatedAt: 1000 - index,
+  }));
+  assert.equal(mergeLeadSessions(many, leadEntries).length, 137);
+  assert.equal(mergeLeadSessions(many, leadEntries).slice(0, 120).length, 120);
+});
+
+test('S1-B main.ts wiring: leadEntries merge lifecycle, fallback title, search, join payload and empty state', () => {
+  const main = readFileSync(path.join(ROOT, 'panel', 'main.ts'), 'utf8');
+  assert.match(main, /leadEntries\?: LeadEntry\[\]/);
+  assert.match(main, /allSessions = mergeLeadSessions\(hostSessions, state\?\.leadEntries \?\? \[\]\)/);
+  assert.match(main, /hostSessions = rows;\s*\n\s*applyLeadSessions\(\);/);
+  assert.match(main, /hostSessions = \[\.\.\.others, \.\.\.rows\]\.sort\(\(a, b\) => b\.updatedAt - a\.updatedAt\);\s*\n\s*applyLeadSessions\(\);/);
+  // refreshState and onSessions rebuild the candidate list if the overlay is open.
+  assert.match(main, /state = next;\s*\n\s*refreshLeadSessionUi\(\);/);
+  assert.match(main, /refreshLeadSessionUi\(\):[\s\S]{0,220}renderMembers\(\);[\s\S]{0,120}if \(!overlayEl\.classList\.contains\('hidden'\)\) renderAgentList\(\);/);
+  assert.match(main, /if \(!overlayEl\.classList\.contains\('hidden'\)\) renderAgentList\(\);\s*\n\s*\}\)\.catch/);
+  // Cache freshness and 120-row cap remain as before.
+  assert.match(main, /if \(!force && Date\.now\(\) - sessionsLoadedAt < 20_000 && sessions\.size\) return;/);
+  assert.match(main, /rows\.slice\(0, 120\)\.map/);
+  // sessionTitle and member rows fall back to the same lead snapshot.
+  assert.match(main, /return safePanelText\(leadTitleForId\(state\?\.leadEntries, sessionId\)\)/);
+  assert.match(main, /const fallbackTitle = leadTitleForId\(state\?\.leadEntries, member\.sessionId\)/);
+  assert.match(main, /parts\.push\('unknown'\)/);
+  assert.match(main, /return leadSessionMatchesQuery\(session, query\)/);
+  assert.match(main, /'No matching sessions\.'/);
+  // Add still calls the existing join endpoint with autoHandle(session).
+  assert.match(main, /function autoHandle\(session: SessionRow\): string \{\s*\n\s*return leadAutoHandle\(session\);/);
+  assert.match(main, /service<\{ member: Member; added: boolean \}>\(\s*\n\s*'POST',\s*\n\s*`\/rooms\/\$\{encodeURIComponent\(room\.id\)\}\/join`,\s*\n\s*\{ sessionId: session\.id, handle \},/);
 });
 
 test('#16 main.ts wiring: attachment intake, send payload, message strip and lightbox are connected', () => {
@@ -1039,6 +1209,926 @@ test('#16 main.ts wiring: attachment intake, send payload, message strip and lig
   assert.match(uiSource, /const reserve = attachmentReserveBox\(width, height\);/);
   assert.match(uiSource, /img.style.width = `\$\{reserve.width\}px`;/);
   assert.match(uiSource, /img.style.height = `\$\{reserve.height\}px`;/);
+});
+
+// ---------------------------------------------------------------------------
+// v0.5.2 helpers: due-time, doc-controls, remote-support
+// ---------------------------------------------------------------------------
+
+test('v0.5.2 due-time: buildLocalDue round-trip, validation and exact error copy', () => {
+  const normal = buildLocalDue(2026, 12, 27, 18);
+  assert.equal(normal.ok, true);
+  const expected = new Date(2026, 11, 27, 18, 0, 0, 0).getTime();
+  assert.equal(normal.dueAt, expected);
+  const built = new Date(normal.dueAt);
+  assert.deepEqual(
+    [built.getFullYear(), built.getMonth(), built.getDate(), built.getHours(), built.getMinutes(), built.getSeconds(), built.getMilliseconds()],
+    [2026, 11, 27, 18, 0, 0, 0],
+  );
+  assert.equal(buildLocalDue(2026, 4, 5, 2).ok, true);
+  for (const args of [
+    [1999, 12, 31, 23],
+    [2100, 1, 1, 0],
+    [2026, 2, 31, 12],
+    [2026, 2, 29, 12],
+    [2026, 13, 1, 12],
+    [2026, 0, 10, 12],
+    [2026, 4, 31, 12],
+    [2026, 1, 1, -1],
+    [2026, 1, 1, 24],
+    [2026, 1, 1, 1.5],
+    [2026, 1.5, 1, 12],
+    [2026, 1, 1, Number.NaN],
+  ]) {
+    assert.deepEqual(buildLocalDue(...args), { ok: false, kind: 'invalid' }, `expected invalid for ${args.join(',')}`);
+  }
+  const lower = buildLocalDue(2000, 1, 1, 0);
+  if (lower.ok) assert.ok(lower.dueAt >= MIN_DUE_AT && lower.dueAt <= MAX_DUE_AT);
+  else assert.equal(lower.kind, 'invalid');
+  const upper = buildLocalDue(2099, 12, 31, 23);
+  if (upper.ok) assert.ok(upper.dueAt >= MIN_DUE_AT && upper.dueAt <= MAX_DUE_AT);
+  else assert.equal(upper.kind, 'invalid');
+  assert.equal(MIN_DUE_AT, Date.UTC(2000, 0, 1));
+  assert.equal(MAX_DUE_AT, Date.UTC(2100, 0, 1));
+  assert.equal(DUE_DAY_MS, 86_400_000);
+
+  assert.equal(dueErrorText('invalid'), '截止时间无效，请选择 2000–2100 年之间的日期与小时。');
+  assert.equal(dueErrorText('missing'), '该本地时间在夏令时切换时不存在，请选择其他小时。');
+  assert.equal(dueErrorText('ambiguous'), '该本地时间在夏令时切换时重复，请选择其他小时。');
+  assert.deepEqual(DUE_ERROR_TEXT, {
+    invalid: '截止时间无效，请选择 2000–2100 年之间的日期与小时。',
+    missing: '该本地时间在夏令时切换时不存在，请选择其他小时。',
+    ambiguous: '该本地时间在夏令时切换时重复，请选择其他小时。',
+  });
+});
+
+test('v0.5.2 due-time: DST missing/ambiguous hours rejected in 60-minute and 30-minute DST zones', () => {
+  const dueUrl = pathToFileURL(path.join(ROOT, 'panel', 'due-time.ts')).href;
+  const probe = (tz, cases) => JSON.parse(execFileSync(process.execPath, [
+    '--input-type=module',
+    '-e',
+    `import * as due from ${JSON.stringify(dueUrl)};
+const cases = ${JSON.stringify(cases)};
+console.log(JSON.stringify(cases.map(([y, m, d, h]) => due.buildLocalDue(y, m, d, h))));`,
+  ], { env: { ...process.env, TZ: tz }, cwd: ROOT, encoding: 'utf8' }).trim());
+
+  const ny = probe('America/New_York', [[2026, 3, 8, 2], [2026, 11, 1, 1], [2026, 12, 27, 18]]);
+  assert.deepEqual(ny[0], { ok: false, kind: 'missing' });
+  assert.deepEqual(ny[1], { ok: false, kind: 'ambiguous' });
+  assert.equal(ny[2].ok, true);
+
+  const lordHowe = probe('Australia/Lord_Howe', [[2026, 10, 4, 2], [2026, 4, 5, 2], [2026, 3, 8, 3]]);
+  assert.deepEqual(lordHowe[0], { ok: false, kind: 'missing' });
+  assert.equal(lordHowe[1].ok, true);
+  assert.equal(lordHowe[2].ok, true);
+});
+
+test('v0.5.2 due-time: deriveDueState boundaries, formatDueAt/dueInputValue and non-zero hint', () => {
+  const now = 1_800_000_000_000;
+  assert.equal(deriveDueState(null, 'open', now), 'none');
+  assert.equal(deriveDueState(undefined, 'done', now), 'none');
+  assert.equal(deriveDueState(now - 1, 'done', now), 'terminal');
+  assert.equal(deriveDueState(now + 1000, 'cancelled', now), 'terminal');
+  assert.equal(deriveDueState(now, 'open', now), 'soon');
+  assert.equal(deriveDueState(now + 1, 'open', now), 'soon');
+  assert.equal(deriveDueState(now + DUE_DAY_MS, 'doing', now), 'soon');
+  assert.equal(deriveDueState(now + DUE_DAY_MS + 1, 'blocked', now), 'scheduled');
+  assert.equal(deriveDueState(now - 1, 'open', now), 'overdue');
+
+  const odd = new Date(2026, 11, 27, 9, 5, 30, 123).getTime();
+  assert.equal(formatDueAt(odd), '2026-12-27 09:05');
+  assert.equal(formatDueAt(odd, false), '12-27 09:05');
+  const midnight = new Date(2026, 0, 2, 0, 0).getTime();
+  assert.equal(formatDueAt(midnight), '2026-01-02 00:00');
+  assert.equal(formatDueAt(midnight, false), '01-02 00:00');
+
+  assert.deepEqual(dueInputValue(null), { date: '', hour: '18' });
+  assert.deepEqual(dueInputValue(undefined), { date: '', hour: '18' });
+  assert.deepEqual(dueInputValue(odd), { date: '2026-12-27', hour: '9' });
+  assert.deepEqual(dueInputValue(new Date(2026, 0, 2, 0, 30).getTime()), { date: '2026-01-02', hour: '0' });
+  assert.equal(dueNonZeroHint(odd), '当前截止时间为 2026-12-27 09:05；修改日期或小时后按整点保存。');
+  assert.equal(dueNonZeroHint(new Date(2026, 11, 27, 18, 45).getTime()), '当前截止时间为 2026-12-27 18:45；修改日期或小时后按整点保存。');
+});
+
+test('v0.5.2 due-time: P5 four due filters against eight fixtures (done/cancelled with due only in any)', () => {
+  const now = 1_800_000_000_000;
+  const fixtures = [
+    { id: 'a-scheduled', status: 'open', dueAt: now + 2 * DUE_DAY_MS },
+    { id: 'a-soon', status: 'doing', dueAt: now + 2 * 3_600_000 },
+    { id: 'a-overdue', status: 'blocked', dueAt: now - 1 },
+    { id: 'a-none', status: 'open', dueAt: null },
+    { id: 'd-due', status: 'done', dueAt: now - DUE_DAY_MS },
+    { id: 'd-none', status: 'done', dueAt: null },
+    { id: 'c-due', status: 'cancelled', dueAt: now + 2 * 3_600_000 },
+    { id: 'c-none', status: 'cancelled', dueAt: null },
+  ];
+  const visible = (filter) => fixtures
+    .filter((fixture) => matchesDueFilter(fixture.dueAt, fixture.status, filter, now))
+    .map((fixture) => fixture.id);
+  assert.deepEqual(visible('any'), fixtures.map((fixture) => fixture.id));
+  assert.deepEqual(visible('overdue'), ['a-overdue']);
+  assert.deepEqual(visible('soon'), ['a-soon']);
+  assert.deepEqual(visible('none'), ['a-none', 'd-none', 'c-none']);
+
+  assert.equal(matchesDueFilter(now, 'open', 'soon', now), true);
+  assert.equal(matchesDueFilter(now, 'open', 'overdue', now), false);
+  assert.equal(matchesDueFilter(now + DUE_DAY_MS, 'open', 'soon', now), true);
+  assert.equal(matchesDueFilter(now + DUE_DAY_MS + 1, 'open', 'soon', now), false);
+  assert.equal(matchesDueFilter(now + DUE_DAY_MS + 1, 'open', 'overdue', now), false);
+  assert.equal(matchesDueFilter(now - 1, 'done', 'overdue', now), false);
+  assert.equal(matchesDueFilter(now + 1, 'cancelled', 'soon', now), false);
+  assert.equal(matchesDueFilter(null, 'cancelled', 'none', now), true);
+  assert.equal(matchesDueFilter(0, 'open', 'none', now), false);
+  assert.equal(matchesDueFilter(null, 'done', 'any', now), true);
+});
+
+test('v0.5.2 doc-controls: scope/search filtering, counts and selection truth table', () => {
+  assert.equal(docIsArchived({}), false);
+  assert.equal(docIsArchived({ archivedAt: null }), false);
+  assert.equal(docIsArchived({ archivedAt: 0 }), true);
+  assert.equal(docIsArchived({ archivedAt: 123 }), true);
+  assert.equal(docTitleMatches('设计稿 Review', ''), true);
+  assert.equal(docTitleMatches('设计稿 Review', '   '), true);
+  assert.equal(docTitleMatches('设计稿 Review', ' review '), true);
+  assert.equal(docTitleMatches('设计稿 Review', '设计稿'), true);
+  assert.equal(docTitleMatches('设计稿 Review', 'draft'), false);
+  assert.equal(docTitleMatches('A_B (final) [v2]', '.b'), false);
+  assert.equal(docTitleMatches('A_B (final) [v2]', '(final)'), true);
+
+  const docs = [
+    { id: 'a', title: 'Alpha plan', archivedAt: null },
+    { id: 'b', title: 'Beta notes', archivedAt: null },
+    { id: 'c', title: 'Alpha archived', archivedAt: 100 },
+    { id: 'd', title: 'Beta archived', archivedAt: 200 },
+  ];
+  assert.deepEqual(filterDocs(docs, 'active', '').map((doc) => doc.id), ['a', 'b']);
+  assert.deepEqual(filterDocs(docs, 'archived', '').map((doc) => doc.id), ['c', 'd']);
+  assert.deepEqual(filterDocs(docs, 'active', 'ALP').map((doc) => doc.id), ['a']);
+  assert.deepEqual(filterDocs(docs, 'archived', 'alp').map((doc) => doc.id), ['c']);
+  assert.deepEqual(filterDocs(docs, 'active', 'zzz'), []);
+
+  assert.deepEqual(computeDocCounts([]), { active: 0, archived: 0, total: 0 });
+  assert.deepEqual(computeDocCounts(docs), { active: 2, archived: 2, total: 4 });
+  assert.deepEqual(computeDocCounts([
+    { archivedAt: null },
+    { archivedAt: 0 },
+    { archivedAt: 5 },
+  ]), { active: 1, archived: 2, total: 3 });
+
+  const selection = preserveArchivedSelection(new Set(['a', 'b', 'c', 'd', 'gone']), docs);
+  assert.deepEqual([...selection].sort(), ['c', 'd']);
+  assert.equal(preserveArchivedSelection(new Set(['a', 'b']), docs).size, 0);
+  assert.equal(preserveArchivedSelection(new Set(['c']), []).size, 0);
+  // Recovered-to-active and deleted ids are both dropped, surviving archived ids stay.
+  const afterRestore = preserveArchivedSelection(selection, [
+    { id: 'c', archivedAt: null },
+    { id: 'd', archivedAt: 200 },
+  ]);
+  assert.deepEqual([...afterRestore], ['d']);
+
+  assert.equal(DOC_BULK_LIMIT, 200);
+  assert.equal(DOC_BULK_PREVIEW_LIMIT, 5);
+  const many = Array.from({ length: 250 }, (_, index) => `doc-${index}`);
+  const capped = selectFirstArchived(many);
+  assert.equal(capped.ids.length, 200);
+  assert.equal(capped.ids[0], 'doc-0');
+  assert.equal(capped.ids[199], 'doc-199');
+  assert.equal(capped.truncated, true);
+  const exact = selectFirstArchived(many.slice(0, 200));
+  assert.equal(exact.ids.length, 200);
+  assert.equal(exact.truncated, false);
+  assert.deepEqual(selectFirstArchived(['a', 'b', 'a', 'c']), { ids: ['a', 'b', 'c'], truncated: false });
+  assert.deepEqual(selectFirstArchived(['a', 'b', 'c'], 2), { ids: ['a', 'b'], truncated: true });
+});
+
+test('v0.5.2 doc-controls: bulk preview and delete failure classification copy', () => {
+  const docs = Array.from({ length: 7 }, (_, index) => ({ id: `d${index + 1}`, title: `标题 ${index + 1}` }));
+  const preview = bulkPreview(docs.map((doc) => doc.id), docs);
+  assert.deepEqual(preview, { titles: ['标题 1', '标题 2', '标题 3', '标题 4', '标题 5'], more: 2 });
+  assert.deepEqual(bulkPreview(['d2', 'missing', 'd6'], docs), { titles: ['标题 2', '标题 6'], more: 1 });
+  assert.deepEqual(bulkPreview([], docs), { titles: [], more: 0 });
+  assert.deepEqual(bulkPreview(['d1', 'd2', 'd3'], docs, 2), { titles: ['标题 1', '标题 2'], more: 1 });
+
+  assert.equal(classifyBulkDeleteFailure(400, 'ids must contain 1-200 unique document ids.'), 'limit');
+  assert.equal(classifyBulkDeleteFailure(400, 'all ids must exist and are archived; nothing was deleted.'), 'state-changed');
+  assert.equal(classifyBulkDeleteFailure(400, 'document archived; nothing was deleted.'), 'state-changed');
+  assert.equal(classifyBulkDeleteFailure(500, 'all ids must exist and are archived; nothing was deleted.'), 'state-changed');
+  assert.equal(classifyBulkDeleteFailure(400, 'bad request'), 'generic');
+  assert.equal(classifyBulkDeleteFailure(500, 'boom'), 'generic');
+  assert.equal(classifyBulkDeleteFailure(undefined, 'network down'), 'generic');
+  assert.equal(classifyBulkDeleteFailure(400, 'nothing was deleted'), 'generic');
+
+  assert.deepEqual(BULK_ERROR_TEXT, {
+    stateChanged: '部分文档状态已变化（可能已恢复为活动或被删除），本次未删除任何文档。请关闭后重新选择。',
+    limit: '每次最多删除 200 篇。',
+    incomplete: '删除结果不完整，请刷新后核对。',
+  });
+  assert.equal(`删除失败：${'boom'}`, '删除失败：boom');
+});
+
+test('v0.5.2 remote-support: semver, capability, online threshold and four-condition due gate', () => {
+  assert.equal(TICKET_DUE_CAPABILITY, 'ticket-due');
+  assert.equal(OLD_HUB_DUE_MESSAGE, '当前 Hub 不支持截止时间，请升级 Hub。');
+  assert.equal(OLD_NODE_DUE_MESSAGE, '此节点版本低于 v0.5.2，暂不支持截止时间。');
+
+  assert.deepEqual(parseSemver('0.5.2'), { major: 0, minor: 5, patch: 2, prerelease: false });
+  assert.deepEqual(parseSemver(' 1.2.3-rc.1 '), { major: 1, minor: 2, patch: 3, prerelease: true });
+  assert.deepEqual(parseSemver('1.2.3+build.5'), { major: 1, minor: 2, patch: 3, prerelease: false });
+  assert.deepEqual(parseSemver('0.5.2-rc.1+build'), { major: 0, minor: 5, patch: 2, prerelease: true });
+  for (const bad of ['', '1.2', 'v1.2.3', '1.2.3.4', '1.x.3', '-1.0.0', '1.2.3-', 'latest']) {
+    assert.equal(parseSemver(bad), null, `expected null semver for ${bad}`);
+  }
+  assert.equal(semverAtLeast('0.5.2'), true);
+  assert.equal(semverAtLeast('0.5.1'), false);
+  assert.equal(semverAtLeast('0.5.3'), true);
+  assert.equal(semverAtLeast('0.5.3-rc.1'), true);
+  assert.equal(semverAtLeast('0.6.0'), true);
+  assert.equal(semverAtLeast('1.0.0'), true);
+  assert.equal(semverAtLeast('0.4.99'), false);
+  assert.equal(semverAtLeast('0.5.2-rc.1'), false);
+  assert.equal(semverAtLeast('0.5.2-beta'), false);
+  assert.equal(semverAtLeast('0.5.2+build'), true);
+  assert.equal(semverAtLeast('0.5.2', '0.6.0'), false);
+  assert.equal(semverAtLeast('invalid'), false);
+
+  assert.equal(hasHubCapability(['ticket-due', 'other'], 'ticket-due'), true);
+  assert.equal(hasHubCapability(['ticket-due-v2'], 'ticket-due'), false);
+  assert.equal(hasHubCapability([], 'ticket-due'), false);
+  assert.equal(hasHubCapability(null, 'ticket-due'), false);
+  assert.equal(hasHubCapability(undefined, 'ticket-due'), false);
+  assert.equal(hasHubCapability('ticket-due', 'ticket-due'), false);
+
+  assert.equal(nodeIsOnline(undefined, 5000), false);
+  assert.equal(nodeIsOnline(Number.NaN, 5000), false);
+  assert.equal(nodeIsOnline(1000, 61_000), true);
+  assert.equal(nodeIsOnline(1000, 61_001), false);
+  assert.equal(nodeIsOnline(9000, 5000), true);
+
+  const base = {
+    capabilities: ['ticket-due'],
+    nodeVersion: '0.5.2',
+    lastSeenAt: 1000,
+    ticketWrites: true,
+    syncEnabled: true,
+    now: 5000,
+  };
+  assert.deepEqual(remoteDueGate(base), { supported: true, reason: '', message: '' });
+  assert.equal(remoteDueGate({ ...base, ticketWrites: null }).supported, true);
+  assert.equal(remoteDueGate({ ...base, ticketWrites: undefined }).supported, true);
+  assert.equal(remoteDueGate({ ...base, lastSeenAt: null }).supported, true);
+  assert.equal(remoteDueGate({ ...base, syncEnabled: undefined }).supported, true);
+
+  assert.deepEqual(remoteDueGate({ ...base, capabilities: [] }), {
+    supported: false, reason: 'hub', message: OLD_HUB_DUE_MESSAGE,
+  });
+  assert.deepEqual(remoteDueGate({ ...base, capabilities: undefined }), {
+    supported: false, reason: 'hub', message: OLD_HUB_DUE_MESSAGE,
+  });
+  assert.deepEqual(remoteDueGate({ ...base, nodeVersion: null }), {
+    supported: false, reason: 'node', message: OLD_NODE_DUE_MESSAGE,
+  });
+  assert.deepEqual(remoteDueGate({ ...base, nodeVersion: '' }), {
+    supported: false, reason: 'node', message: OLD_NODE_DUE_MESSAGE,
+  });
+  assert.deepEqual(remoteDueGate({ ...base, nodeVersion: '0.5.1' }), {
+    supported: false, reason: 'node', message: OLD_NODE_DUE_MESSAGE,
+  });
+  assert.deepEqual(remoteDueGate({ ...base, nodeVersion: '0.5.2-rc.1' }), {
+    supported: false, reason: 'node', message: OLD_NODE_DUE_MESSAGE,
+  });
+  assert.deepEqual(remoteDueGate({ ...base, lastSeenAt: 1000, now: 62_000 }), {
+    supported: false, reason: 'offline', message: '',
+  });
+  assert.deepEqual(remoteDueGate({ ...base, syncEnabled: false }), {
+    supported: false, reason: 'readonly', message: '',
+  });
+  assert.deepEqual(remoteDueGate({ ...base, ticketWrites: false }), {
+    supported: false, reason: 'writes', message: '',
+  });
+  // Precedence: old Hub is reported first, then old node, offline, readonly, writes.
+  assert.equal(remoteDueGate({ ...base, capabilities: [], nodeVersion: '0.1.0' }).reason, 'hub');
+  assert.equal(remoteDueGate({ ...base, nodeVersion: '0.1.0', now: 999_999, lastSeenAt: 0 }).reason, 'node');
+  assert.equal(remoteDueGate({ ...base, now: 999_999, lastSeenAt: 0, syncEnabled: false }).reason, 'offline');
+  assert.equal(remoteDueGate({ ...base, syncEnabled: false, ticketWrites: false }).reason, 'readonly');
+  assert.equal(remoteDueGate({ ...base, ticketWrites: false }).reason, 'writes');
+});
+
+test('v0.5.2 panel HTML: U4 scope group, due/docs/ticket-doc/remote controls, persistent alerts and exact copy', () => {
+  const html = readFileSync(path.join(ROOT, 'panel', 'index.html'), 'utf8');
+  const ids = [...html.matchAll(/\sid="([^"]+)"/g)].map((match) => match[1]);
+  const duplicates = [...new Set(ids.filter((id, index) => ids.indexOf(id) !== index))];
+  assert.deepEqual(duplicates, [], `duplicate ids: ${duplicates.join(', ')}`);
+  const tag = (id) => {
+    const match = html.match(new RegExp(`<[^>]*\\bid="${id}"[^>]*>`));
+    assert.ok(match, `missing element #${id}`);
+    return match[0];
+  };
+  const sliceBetween = (startMarker, endMarker) => {
+    const start = html.indexOf(startMarker);
+    assert.ok(start >= 0, `missing ${startMarker}`);
+    const end = html.indexOf(endMarker, start + startMarker.length);
+    assert.ok(end > start, `missing ${endMarker} after ${startMarker}`);
+    return html.slice(start, end);
+  };
+  const persistentAlert = (id) => {
+    const node = tag(id);
+    assert.match(node, /role="alert"/, `#${id} must be role=alert`);
+    assert.match(node, /class="[^"]*\bhidden\b[^"]*"/, `#${id} must start hidden`);
+  };
+
+  // U4: plain button group with aria-pressed, never tab semantics.
+  const scopeTag = tag('docs-scope-tabs');
+  assert.match(scopeTag, /role="group"/);
+  assert.match(scopeTag, /aria-label="文档范围"/);
+  assert.match(scopeTag, /tabindex="-1"/);
+  const scopeBlock = sliceBetween('id="docs-scope-tabs"', '<div class="doc-search-wrap">');
+  assert.doesNotMatch(scopeBlock, /role="tab"|aria-selected|aria-controls|tablist|tabpanel/);
+  assert.match(tag('docs-scope-active'), /class="view-tab docs-scope-tab active"/);
+  assert.match(tag('docs-scope-active'), /aria-pressed="true"/);
+  assert.match(tag('docs-scope-archived'), /class="view-tab docs-scope-tab"/);
+  assert.match(tag('docs-scope-archived'), /aria-pressed="false"/);
+  assert.ok(html.includes('>全部活动 <span id="docs-active-count" class="view-count">—</span></button>'));
+  assert.ok(html.includes('>已归档 <span id="docs-archived-count" class="view-count">—</span></button>'));
+  assert.ok(html.includes('<label for="doc-search">搜索文档标题</label>'));
+  const docSearchTag = tag('doc-search');
+  assert.match(docSearchTag, /type="search"/);
+  assert.match(docSearchTag, /aria-label="搜索文档标题"/);
+  assert.match(docSearchTag, /aria-describedby="doc-search-help"/);
+  assert.ok(html.includes('="搜索文档标题…"'));
+  assert.ok(html.includes('<span id="doc-search-help" class="sr-only">仅按标题筛选当前范围，不改变计数。</span>'));
+  assert.match(tag('doc-search-clear'), /aria-label="清除搜索"/);
+  assert.match(tag('doc-bulk-bar'), /role="region"/);
+  assert.match(tag('doc-bulk-bar'), /aria-label="批量清理"/);
+  assert.match(tag('doc-bulk-count'), /aria-live="polite"/);
+  for (const copy of ['全选当前', '已选 0 篇', '永久删除所选…', '取消选择']) {
+    assert.ok(html.includes(copy), `missing bulk bar copy ${copy}`);
+  }
+  const bulkConfirmTag = tag('doc-bulk-confirm');
+  assert.match(bulkConfirmTag, /role="dialog"/);
+  assert.match(bulkConfirmTag, /aria-modal="true"/);
+  assert.match(bulkConfirmTag, /aria-labelledby="doc-bulk-confirm-title"/);
+  assert.match(tag('doc-bulk-confirm-box'), /tabindex="-1"/);
+  assert.ok(html.includes('删除后不可恢复。文档内容将从房间文件区移除；工单上的关联文档与消息里的文档引用将无法再打开。'));
+  persistentAlert('doc-bulk-confirm-error');
+  assert.match(tag('doc-bulk-confirm-error'), /tabindex="-1"/);
+  for (const id of ['doc-bulk-confirm-title', 'doc-bulk-confirm-preview', 'doc-bulk-confirm-status', 'doc-bulk-cancel', 'doc-bulk-confirm-btn']) {
+    tag(id);
+  }
+
+  // Local due filter + detail + editor groups.
+  assert.ok(html.includes('<label class="ticket-filter-label" for="ticket-due-filter">截止</label>'));
+  assert.match(tag('ticket-due-filter'), /aria-label="按截止筛选"/);
+  assert.match(tag('ticket-due-filter'), /aria-describedby="ticket-due-filter-help"/);
+  const dueFilterBlock = sliceBetween('id="ticket-due-filter"', '</select>');
+  for (const option of ['全部截止', '已逾期', '24 小时内到期', '无截止']) {
+    assert.ok(dueFilterBlock.includes(`>${option}</option>`), `missing due filter option ${option}`);
+  }
+  assert.ok(html.includes('<span id="ticket-due-filter-help" class="sr-only">按截止时间筛选，不隐藏无截止工单。</span>'));
+  const detailDueTag = tag('ticket-due-group');
+  assert.match(detailDueTag, /role="group"/);
+  assert.match(detailDueTag, /aria-labelledby="ticket-due-label"/);
+  assert.match(detailDueTag, /aria-describedby="ticket-due-help ticket-due-error"/);
+  const detailDue = sliceBetween('id="ticket-due-group"', '<div id="ticket-description"');
+  assert.ok(detailDue.includes('<span id="ticket-due-label" class="field-label">截止</span>'));
+  assert.ok(detailDue.includes('<label for="ticket-due-date">截止日期</label>'));
+  assert.ok(detailDue.includes('<label for="ticket-due-hour">截止小时（本地时间）</label>'));
+  const detailDateTag = tag('ticket-due-date');
+  assert.match(detailDateTag, /type="date"/);
+  assert.match(detailDateTag, /min="2000-01-01"/);
+  assert.match(detailDateTag, /max="2099-12-31"/);
+  assert.match(detailDateTag, /aria-label="截止日期"/);
+  assert.match(detailDateTag, /aria-describedby="ticket-due-help ticket-due-error"/);
+  const detailHourTag = tag('ticket-due-hour');
+  assert.match(detailHourTag, /aria-label="截止小时（本地时间）"/);
+  assert.match(detailHourTag, /aria-describedby="ticket-due-help ticket-due-error"/);
+  assert.equal((detailDue.match(/<option value="/g) ?? []).length, 24);
+  assert.match(tag('ticket-due-clear'), /aria-label="清除截止时间"/);
+  assert.match(tag('ticket-due-clear'), /disabled/);
+  assert.ok(html.includes('>清除</button>'));
+  assert.match(tag('ticket-due-saving'), /role="status"/);
+  assert.ok(html.includes('<p id="ticket-due-help" class="hint"></p>'));
+  persistentAlert('ticket-due-error');
+  const editorDueTag = tag('ticket-editor-due-group');
+  assert.match(editorDueTag, /role="group"/);
+  assert.match(editorDueTag, /aria-labelledby="ticket-editor-due-label"/);
+  assert.match(editorDueTag, /aria-describedby="ticket-editor-due-error"/);
+  const editorDue = sliceBetween('id="ticket-editor-due-group"', '<div class="send-row">');
+  assert.ok(editorDue.includes('<span id="ticket-editor-due-label" class="field-label">截止（可选）</span>'));
+  assert.ok(editorDue.includes('<label for="ticket-editor-due-date">截止日期</label>'));
+  assert.ok(editorDue.includes('<label for="ticket-editor-due-hour">截止小时（本地时间）</label>'));
+  const editorDateTag = tag('ticket-editor-due-date');
+  assert.match(editorDateTag, /type="date"/);
+  assert.match(editorDateTag, /min="2000-01-01"/);
+  assert.match(editorDateTag, /max="2099-12-31"/);
+  assert.match(editorDateTag, /aria-label="截止日期"/);
+  assert.match(editorDateTag, /aria-describedby="ticket-editor-due-error"/);
+  const editorHourTag = tag('ticket-editor-due-hour');
+  assert.match(editorHourTag, /aria-label="截止小时（本地时间）"/);
+  assert.match(editorHourTag, /aria-describedby="ticket-editor-due-error"/);
+  assert.match(editorHourTag, /disabled/);
+  assert.match(editorDue, /<option value="18" selected>18:00<\/option>/);
+  assert.equal((editorDue.match(/<option value="/g) ?? []).length, 24);
+  persistentAlert('ticket-editor-due-error');
+
+  // Doc detail relation, archive toggle and editor ticket select.
+  assert.ok(html.includes('<label for="doc-ticket-select">所属工单</label>'));
+  assert.match(tag('doc-ticket-select'), /aria-describedby="doc-relation-hint doc-relation-error"/);
+  tag('doc-relation-hint');
+  persistentAlert('doc-relation-error');
+  assert.match(tag('doc-relation-error'), /tabindex="-1"/);
+  tag('doc-relation-retry');
+  assert.match(tag('doc-archive-toggle'), /aria-describedby="doc-actions-error"/);
+  assert.match(tag('doc-archive-toggle'), /hidden/);
+  assert.ok(html.includes('>归档</button>'));
+  persistentAlert('doc-actions-error');
+  assert.match(tag('doc-actions-error'), /tabindex="-1"/);
+  assert.ok(html.includes('<label class="ticket-field ticket-field-wide" for="doc-editor-ticket">'));
+  assert.ok(html.includes('<span>所属工单</span>'));
+  assert.match(tag('doc-editor-ticket'), /aria-describedby="doc-editor-ticket-help doc-editor-ticket-error"/);
+  assert.ok(html.includes('<span id="doc-editor-ticket-help" class="sr-only">每篇文档最多绑定一个工单；归档状态随工单状态变化。</span>'));
+  persistentAlert('doc-editor-ticket-error');
+  assert.match(tag('doc-editor-ticket-error'), /tabindex="-1"/);
+  tag('doc-editor-ticket-retry');
+
+  // Ticket related docs section + bind row.
+  const ticketDocs = sliceBetween('id="ticket-docs-section"', '<div class="ticket-note">');
+  assert.ok(ticketDocs.includes('关联文档 <span id="ticket-docs-count">(—)</span>'));
+  assert.ok(ticketDocs.includes('>绑定文档</button>'));
+  assert.match(tag('ticket-bind-open'), /aria-expanded="false"/);
+  persistentAlert('ticket-docs-error');
+  assert.match(tag('ticket-docs-error'), /tabindex="-1"/);
+  assert.ok(ticketDocs.includes('>重试</button>'));
+  assert.ok(ticketDocs.includes('<label for="ticket-bind-doc">选择要绑定的文档</label>'));
+  const bindDocTag = tag('ticket-bind-doc');
+  assert.match(bindDocTag, /aria-label="选择要绑定的文档"/);
+  assert.match(bindDocTag, /aria-describedby="ticket-bind-doc-help ticket-bind-error"/);
+  assert.ok(ticketDocs.includes('<label for="ticket-bind-doc-filter">筛选文档</label>'));
+  assert.ok(ticketDocs.includes('="按标题筛选文档…"'));
+  assert.match(tag('ticket-bind-doc-filter'), /aria-label="筛选文档"/);
+  assert.ok(ticketDocs.includes('<p id="ticket-bind-nomatch" class="hint hidden">没有匹配的文档。</p>'));
+  assert.match(tag('ticket-bind-confirm'), /disabled/);
+  assert.ok(ticketDocs.includes('>绑定</button>'));
+  assert.ok(ticketDocs.includes('>取消</button>'));
+  persistentAlert('ticket-bind-error');
+  assert.match(tag('ticket-bind-error'), /tabindex="-1"/);
+  tag('ticket-bind-doc-help');
+  tag('ticket-docs-list');
+
+  // Remote docs controls and remote due editor.
+  assert.ok(html.includes('<label for="remote-doc-filter">文档范围</label>'));
+  assert.match(tag('remote-doc-filter'), /aria-label="文档范围"/);
+  const remoteFilter = sliceBetween('id="remote-doc-filter"', '</select>');
+  assert.ok(remoteFilter.includes('>活动文档</option>'));
+  assert.ok(remoteFilter.includes('>已归档</option>'));
+  assert.ok(html.includes('<label for="remote-doc-search">搜索文档标题</label>'));
+  const remoteSearchTag = tag('remote-doc-search');
+  assert.match(remoteSearchTag, /type="search"/);
+  assert.match(remoteSearchTag, /aria-label="搜索文档标题"/);
+  assert.match(remoteSearchTag, /aria-describedby="remote-doc-search-help"/);
+  assert.ok(html.includes('<span id="remote-doc-search-help" class="sr-only">仅按标题筛选当前范围。</span>'));
+  assert.match(tag('remote-doc-search-clear'), /aria-label="清除搜索"/);
+  persistentAlert('remote-docs-error');
+  assert.ok(html.includes('<button id="remote-docs-retry" class="link-btn hidden" type="button">重试</button>'));
+  assert.ok(html.includes('<span id="remote-doc-count" class="view-count">—</span>'));
+  assert.ok(html.includes('<span id="remote-docs-counts" class="hint">—</span>'));
+  const remoteDueTag = tag('remote-ticket-due-group');
+  assert.match(remoteDueTag, /role="group"/);
+  assert.match(remoteDueTag, /hidden/);
+  assert.match(remoteDueTag, /aria-labelledby="remote-ticket-due-label"/);
+  assert.match(remoteDueTag, /aria-describedby="remote-ticket-due-help remote-ticket-due-error"/);
+  const remoteDue = sliceBetween('id="remote-ticket-due-group"', '<p id="remote-ticket-due-unsupported"');
+  assert.ok(remoteDue.includes('<span id="remote-ticket-due-label" class="field-label">截止（可选）</span>'));
+  assert.ok(remoteDue.includes('<label for="remote-ticket-due-date">截止日期</label>'));
+  assert.ok(remoteDue.includes('<label for="remote-ticket-due-hour">截止小时（本地时间）</label>'));
+  const remoteDateTag = tag('remote-ticket-due-date');
+  assert.match(remoteDateTag, /type="date"/);
+  assert.match(remoteDateTag, /min="2000-01-01"/);
+  assert.match(remoteDateTag, /max="2099-12-31"/);
+  assert.match(remoteDateTag, /aria-label="截止日期"/);
+  assert.match(remoteDateTag, /aria-describedby="remote-ticket-due-error"/);
+  const remoteHourTag = tag('remote-ticket-due-hour');
+  assert.match(remoteHourTag, /aria-label="截止小时（本地时间）"/);
+  assert.match(remoteHourTag, /aria-describedby="remote-ticket-due-error"/);
+  assert.match(remoteHourTag, /disabled/);
+  assert.match(remoteDue, /<option value="18" selected>18:00<\/option>/);
+  assert.equal((remoteDue.match(/<option value="/g) ?? []).length, 24);
+  persistentAlert('remote-ticket-due-error');
+  assert.match(tag('remote-ticket-due-unsupported'), /class="hint due-unsupported hidden"/);
+  persistentAlert('remote-ticket-create-error');
+  assert.match(tag('remote-ticket-create-error'), /tabindex="-1"/);
+});
+
+test('v0.5.2 panel CSS: 44px hit areas, focus rings, token-only new styles and S1-A narrow toggle', () => {
+  const css = readFileSync(path.join(ROOT, 'panel', 'styles.css'), 'utf8');
+  const start = css.indexOf('/* v0.5.2 shared helpers');
+  assert.ok(start > 0, 'missing v0.5.2 CSS section');
+  const clean = css.slice(start).replace(/\/\*[\s\S]*?\*\//g, '');
+  const rules = [...clean.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((match) => ({
+    selectors: match[1].split(',').map((part) => part.trim().replace(/\s+/g, ' ')),
+    body: match[2],
+  }));
+  const blocksFor = (selector) => rules.filter((rule) => rule.selectors.includes(selector));
+  const expectBody = (selector, pattern) => {
+    const blocks = blocksFor(selector);
+    assert.ok(blocks.length, `missing CSS rule for ${selector}`);
+    assert.ok(blocks.some((rule) => pattern.test(rule.body)), `${selector} missing ${pattern}`);
+  };
+  const expect44 = (selector) => {
+    const blocks = blocksFor(selector);
+    assert.ok(blocks.length, `missing CSS rule for ${selector}`);
+    assert.ok(
+      blocks.some((rule) => /min-height:\s*44px/.test(rule.body) && /min-width:\s*44px/.test(rule.body)),
+      `${selector} must have min-height and min-width 44px`,
+    );
+  };
+
+  // Hit areas >= 44x44 on every new actionable control.
+  expect44('.docs-scope-tab');
+  expectBody('.docs-controls .search', /min-height:\s*44px/);
+  expectBody('.doc-search', /min-height:\s*44px/);
+  for (const selector of [
+    '#doc-search-clear', '#doc-search-empty-clear', '#doc-bulk-select-all', '#doc-bulk-delete',
+    '#doc-bulk-clear', '#doc-bulk-cancel', '#doc-bulk-confirm-btn',
+  ]) expect44(selector);
+  expectBody('#doc-search-clear', /width:\s*44px/);
+  expectBody('#doc-search-clear', /height:\s*44px/);
+  expectBody('.doc-select-wrap', /width:\s*44px/);
+  expectBody('.doc-select-wrap', /height:\s*44px/);
+  expect44('.doc-ticket-chip');
+  expectBody('#doc-ticket-select', /min-height:\s*44px/);
+  expect44('.doc-actions .secondary');
+  expectBody('#doc-editor-ticket', /min-height:\s*44px/);
+  for (const selector of ['#ticket-editor-due-date', '#ticket-editor-due-hour', '#ticket-due-date', '#ticket-due-hour', '#ticket-due-clear']) {
+    expect44(selector);
+  }
+  expectBody('.tickets-toolbar .ticket-filters .ticket-filter', /min-height:\s*44px/);
+  expect44('#ticket-bind-open');
+  expectBody('.ticket-doc-open', /min-height:\s*44px/);
+  expect44('.ticket-doc-unbind');
+  expectBody('.ticket-bind-row .search', /min-height:\s*44px/);
+  expect44('#ticket-bind-confirm');
+  expect44('#ticket-bind-cancel');
+  for (const selector of ['#remote-doc-filter', '#remote-doc-search', '#remote-docs-retry']) expect44(selector);
+  expectBody('#remote-doc-search-clear', /width:\s*44px/);
+  expectBody('#remote-doc-search-clear', /height:\s*44px/);
+  expect44('.remote-empty .link-btn');
+  for (const selector of [
+    '#remote-ticket-due-date', '#remote-ticket-due-hour', '#remote-detail-due-date',
+    '#remote-detail-due-hour', '#remote-detail-due-clear',
+  ]) expect44(selector);
+
+  // New controls get the shared 2px focus ring only on their own rules.
+  const focusSelectors = [
+    '#ticket-due-filter:focus-visible', '.ticket-due-field input:focus-visible',
+    '#docs-scope-active:focus-visible', '#docs-scope-archived:focus-visible', '#doc-search:focus-visible',
+    '#doc-search-clear:focus-visible', '#doc-search-empty-clear:focus-visible',
+    '#doc-bulk-select-all:focus-visible', '#doc-bulk-delete:focus-visible', '#doc-bulk-clear:focus-visible',
+    '#doc-bulk-cancel:focus-visible', '#doc-bulk-confirm-btn:focus-visible', '#doc-bulk-confirm-error:focus',
+    '.doc-select:focus-visible', '#doc-ticket-chip:focus-visible', '#doc-ticket-select:focus-visible',
+    '#doc-relation-retry:focus-visible', '#doc-archive-toggle:focus-visible', '#doc-actions-error:focus',
+    '#doc-editor-ticket:focus-visible', '#doc-editor-ticket-retry:focus-visible', '#doc-editor-ticket-error:focus',
+    '#ticket-bind-open:focus-visible', '#ticket-docs-retry:focus-visible', '#ticket-bind-doc:focus-visible',
+    '#ticket-bind-doc-filter:focus-visible', '#ticket-bind-confirm:focus-visible', '#ticket-bind-cancel:focus-visible',
+    '#ticket-docs-error:focus', '#ticket-bind-error:focus', '.ticket-doc-open:focus-visible',
+    '.ticket-doc-unbind:focus-visible', '#remote-doc-filter:focus-visible', '#remote-doc-search:focus-visible',
+    '#remote-doc-search-clear:focus-visible', '#remote-docs-retry:focus-visible',
+    '.remote-empty .link-btn:focus-visible', '#remote-ticket-due-date:focus-visible',
+    '#remote-ticket-due-hour:focus-visible', '#remote-detail-due-date:focus-visible',
+    '#remote-detail-due-hour:focus-visible', '#remote-detail-due-clear:focus-visible',
+    '#remote-detail-due-error:focus', '#remote-detail-error:focus', '#remote-ticket-create-error:focus',
+  ];
+  for (const selector of focusSelectors) {
+    expectBody(selector, /outline:\s*2px solid var\(--oc-focus, var\(--oc-primary\)\)/);
+    expectBody(selector, /outline-offset:\s*2px/);
+  }
+  // Global legacy focus rule stays offset 1px.
+  assert.match(css, /input:focus-visible \{\s*outline: 2px solid var\(--oc-focus, var\(--oc-primary, #4c8eff\)\);\s*outline-offset: 1px;/);
+
+  // Token discipline: no raw colors, no new --oc-* declarations, only existing tokens.
+  const bodies = rules.map((rule) => rule.body).join('\n');
+  assert.doesNotMatch(bodies, /#[0-9a-fA-F]{3,8}\b/);
+  assert.doesNotMatch(bodies, /\brgba?\(|\bhsla?\(/);
+  assert.doesNotMatch(bodies, /(?:^|;)\s*--oc-[a-z0-9-]+\s*:/);
+  const tokens = new Set([...clean.matchAll(/var\((--oc-[a-z0-9-]+)/g)].map((match) => match[1]));
+  const allowed = [
+    '--oc-bg', '--oc-border', '--oc-elevated', '--oc-error', '--oc-fg', '--oc-focus',
+    '--oc-hover', '--oc-muted', '--oc-primary', '--oc-primary-text', '--oc-radius',
+  ];
+  assert.deepEqual([...tokens].filter((token) => !allowed.includes(token)), []);
+  assert.match(css, /\.hidden\s*\{\s*display:\s*none/);
+
+  // Due badges use semantic tokens and always pair color with text.
+  expectBody('.ticket-due-badge', /background:\s*var\(--oc-bg\)/);
+  expectBody('.ticket-due-badge[data-due="overdue"]', /color:\s*var\(--oc-error\)/);
+  expectBody('.ticket-due-badge[data-due="soon"]', /color:\s*var\(--oc-primary-text\)/);
+  expectBody('.ticket-due[data-due="overdue"]', /color:\s*var\(--oc-error\)/);
+  expectBody('.ticket-due[data-due="soon"]', /color:\s*var\(--oc-primary-text\)/);
+  expectBody('.ticket-due[data-due="scheduled"]', /color:\s*var\(--oc-muted\)/);
+  expectBody('.ticket-due-field', /overflow:\s*visible/);
+
+  // S1-A: narrow media query no longer stacks the room toggle above overlays.
+  const firstMedia = css.indexOf('@media (max-width: 700px) {');
+  const secondMedia = css.indexOf('@media (max-width: 700px) {', firstMedia + 1);
+  assert.ok(firstMedia > 0 && secondMedia > firstMedia);
+  const narrow = css.slice(firstMedia, secondMedia);
+  const toggleRule = narrow.match(/\.room-drawer-toggle\s*\{[^}]*\}/s)?.[0] ?? '';
+  assert.ok(toggleRule, 'missing narrow .room-drawer-toggle rule');
+  assert.doesNotMatch(toggleRule, /z-index\s*:/);
+});
+
+test('v0.5.2 main.ts wiring: helper imports used, local due, docs scope/bulk delete, doc bindings and ticket docs', () => {
+  const main = readFileSync(path.join(ROOT, 'panel', 'main.ts'), 'utf8');
+  const has = (needle, label = needle) => assert.ok(main.includes(needle), `missing main.ts snippet: ${label}`);
+  for (const symbol of [
+    'leadAutoHandle', 'leadSessionMatchesQuery', 'leadTitleForId', 'mergeLeadSessions',
+    'buildLocalDue', 'deriveDueState', 'dueErrorText', 'dueInputValue', 'dueNonZeroHint', 'formatDueAt', 'matchesDueFilter',
+    'BULK_ERROR_TEXT', 'DOC_BULK_LIMIT', 'bulkPreview', 'classifyBulkDeleteFailure', 'computeDocCounts',
+    'docIsArchived', 'docTitleMatches', 'filterDocs', 'preserveArchivedSelection', 'selectFirstArchived',
+    'remoteDueGate',
+  ]) {
+    const count = main.match(new RegExp(`\\b${symbol}\\b`, 'g'))?.length ?? 0;
+    assert.ok(count >= 2, `${symbol} must be imported and used (found ${count})`);
+  }
+  assert.equal(main.includes('innerHTML'), false, 'panel rendering must use textContent');
+
+  // 2(a) local due filter, detail draft + validation, editor payload, errors and hint.
+  has('return matchesDueFilter(ticket.dueAt, ticket.status, ticketDueFilter, now);');
+  has("ticketDueFilter = value === 'overdue' || value === 'soon' || value === 'none' ? value : 'any';");
+  has('buildLocalDue(Number(match[1]), Number(match[2]), Number(match[3]), hour)');
+  has('buildLocalDue(Number(match[1]), Number(match[2]), Number(match[3]), Number(ticketEditorDueHourEl.value))');
+  has('const text = dueErrorText(result.kind);');
+  has('showTicketDueError(text);');
+  has('ticketDueDateEl.focus();');
+  has('showTicketEditorDueError(dueErrorText(result.kind));');
+  assert.match(main, /showTicketEditorDueError\(dueErrorText\(result\.kind\)\);\s*ticketEditorDueDateEl\.focus\(\);/);
+  has('{ dueAt: sent }');
+  has('...(dueAt !== undefined ? { dueAt } : {}),');
+  has('保存截止时间失败：${errorMessage(error)}');
+  has('dueNonZeroHint(ticketDueServer)');
+  has('ticketDueDraft = null;');
+  assert.match(main, /function showTicketDueError\(message: string\): void \{\s*ticketDueErrorEl\.textContent = message;\s*ticketDueErrorEl\.classList\.remove\('hidden'\);/);
+  assert.match(main, /function showTicketEditorDueError\(message: string\): void \{\s*ticketEditorDueErrorEl\.textContent = message;\s*ticketEditorDueErrorEl\.classList\.remove\('hidden'\);/);
+  assert.match(main, /ticketDueDateEl\.disabled = locked;[\s\S]*?ticketDueHourEl\.disabled = locked \|\| ticketDueDateEl\.value === '';[\s\S]*?ticketDueClearBtn\.disabled = locked \|\| \(ticketDueServer == null && ticketDueDraft == null\);[\s\S]*?ticketDueGroupEl\.setAttribute\('aria-busy', String\(ticketDueInFlight\)\);/);
+  has("ticketEditorDueHourEl.disabled = ticketEditorDueDateEl.value === '';");
+  has("ticketEditorDueDateEl.value = '';");
+  has("ticketEditorDueHourEl.value = '18';");
+
+  // 2(b) Docs scope/search/counts/selection and bulk delete flow (U2/P2/P3/R7).
+  assert.match(main, /function resetDocsForRoom\(\): void \{[\s\S]*?docsScope = 'active';\s*docSearch = '';\s*docSearchEl\.value = '';\s*selectedArchivedIds = new Set\(\);/);
+  has("docsScopeActiveBtn.addEventListener('click', () => setDocsScope('active'));");
+  has("docsScopeArchivedBtn.addEventListener('click', () => setDocsScope('archived'));");
+  assert.match(main, /docSearchEl\.addEventListener\('input', \(\) => \{\s*if \(docSearchEl\.value === docSearch\) return;\s*docSearch = docSearchEl\.value;\s*selectedArchivedIds = new Set\(\);/);
+  has('answer.counts ?? computeDocCounts(answer.docs)');
+  has('selectedArchivedIds = preserveArchivedSelection(selectedArchivedIds, answer.docs);');
+  has('selectedArchivedIds = preserveArchivedSelection(selectedArchivedIds, docs);');
+  has('const visible = filterDocs(docs, docsScope, docSearch);');
+  has('const result = selectFirstArchived(visible.map((doc) => doc.id), DOC_BULK_LIMIT);');
+  has('box.title = `每次最多删除 ${DOC_BULK_LIMIT} 篇`;');
+  has('每次最多删除 ${DOC_BULK_LIMIT} 篇，已选择前 ${DOC_BULK_LIMIT} 篇。');
+  has('没有匹配“${query}”的已归档文档');
+  has('没有匹配“${query}”的活动文档');
+  has('还没有已归档的文档');
+  has('工单完成或取消时，其绑定的文档会自动归档；未绑定文档可在文档详情中手动归档。');
+  has('id = \'doc-search-empty-clear\'');
+  has("clear.textContent = '清除搜索';");
+  has('docSearchClearBtn.addEventListener(\'click\', () => clearDocSearch(true));');
+  has('const ids = [...selectedArchivedIds].slice(0, DOC_BULK_LIMIT);');
+  has('docBulkFrozenIds = ids;');
+  has('docBulkConfirmTitleEl.textContent = `永久删除 ${ids.length} 篇已归档文档？`;');
+  has('const preview = bulkPreview(ids, docs);');
+  has('… 等 ${preview.more} 篇');
+  has('docBulkConfirmBtn.textContent = `永久删除 ${ids.length} 篇`;');
+  has("docBulkCancelBtn.focus();");
+  has("docBulkConfirmBtn.textContent = '正在删除…';");
+  has("docBulkConfirmBtn.setAttribute('aria-busy', 'true');");
+  has('docBulkCancelBtn.disabled = true;');
+  has('docBulkConfirmBoxEl.focus();');
+  has('/docs/bulk-delete');
+  has('const deleted = Array.isArray(answer.deleted) ? answer.deleted : [];');
+  has('if (deleted.length !== ids.length) {');
+  has('showDocBulkConfirmError(BULK_ERROR_TEXT.incomplete);');
+  has('const kind = classifyBulkDeleteFailure(status, raw);');
+  has('BULK_ERROR_TEXT.stateChanged');
+  has('BULK_ERROR_TEXT.limit');
+  has('docBulkAfterError = true;');
+  has('docBulkConfirmErrorEl.focus();');
+  has('已永久删除 ${ids.length} 篇已归档文档。');
+  has("if (!docBulkInFlight) closeDocBulkConfirm();");
+  has('const focusables = docBulkFocusable();');
+  has('focusables[focusables.length - 1].focus();');
+  has('focusables[0].focus();');
+  has("docBulkConfirmEl.classList.contains('hidden')");
+  assert.match(main, /function maybeCloseBulkConfirmAfterExternalCleanup\(\): void \{[\s\S]*?if \(selectedArchivedIds\.size > 0\) return;[\s\S]*?resetDocBulkConfirmDialog\(\);\s*focusDocScopeArchived\(\);/);
+  has('docsScopeArchivedBtn.focus();');
+
+  // 2(c) Doc detail ticket chip/select, archive toggle and editor relation.
+  has('{ ticketId: nextId },');
+  has('archive ? { archived: true } : { archived: false },');
+  has('PATCH');
+  has('if (!room || !doc || docActionSaving || doc.ticketId) return;');
+  has('const unbound = !doc.ticketId;');
+  has("docArchiveToggleBtn.classList.toggle('hidden', !unbound);");
+  has("docArchiveToggleBtn.textContent = doc.archivedAt != null ? '恢复' : '归档';");
+  assert.match(main, /const chip = document\.createElement\('button'\);\s*chip\.id = 'doc-ticket-chip';\s*chip\.type = 'button';\s*chip\.className = 'link-btn doc-ticket-chip';/);
+  has('chip.textContent = boundTicket ? `#${knownNum} · ${boundTicket.title}` : `#${knownNum}`;');
+  has('已归档 · ${formatDueAt(doc.archivedAt)}');
+  has('归档状态随工单 #${knownNum} 的状态自动变化。');
+  has('未绑定工单；可手动归档或恢复。');
+  has("docRelationErrorEl.textContent = relationErrorText;");
+  has("const relationErrorText = docRelationLoadFailed ? '无法加载工单列表，请重试。' : docRelationSaveError;");
+  has('更新所属工单失败：${errorMessage(error)}');
+  has('已更新「${updated.title || doc.title}」的所属工单。');
+  has('关联工单已结束，文档已归档。');
+  has('文档已恢复为活动。');
+  has('已归档「${title}」。');
+  has('已恢复「${title}」为活动文档。');
+  has('if (!ticketLoadFailed) payload.ticketId = ticketValue;');
+  has("docEditorTicketErrorEl.textContent = editorTicketLoadFailed ? '无法加载工单列表，请重试。' : '';");
+  has("docEditorTicketRetryBtn.classList.toggle('hidden', !editorTicketLoadFailed);");
+  has("docEditorTicketRetryBtn.addEventListener('click', retryEditorTickets);");
+  has('docTicketSelectEl.addEventListener(\'change\', () => { void changeDocTicket(); });');
+  has("docArchiveToggleBtn.addEventListener('click', () => { void toggleDocArchive(); });");
+
+  // 2(c) Ticket related docs section, U3 row semantics, bind/unbind and cascade toasts.
+  has("ticketDocsCountEl.textContent = countKnown ? `(${ticketDocs!.length})` : '(—)';");
+  has('加载关联文档失败：${ticketDocsError}');
+  has("empty.id = 'ticket-docs-empty';");
+  has('empty.tabIndex = -1;');
+  has("title.textContent = '还没有关联文档。';");
+  has('点击“绑定文档”选择一篇；也可在文档详情的“所属工单”中选择本工单。');
+  has("item.setAttribute('role', 'group');");
+  has("item.setAttribute('aria-label', doc.title);");
+  assert.doesNotMatch(main, /item\.tabIndex/);
+  assert.doesNotMatch(main, /item\.addEventListener\('click'/);
+  has("openBtn.className = 'ticket-doc-open';");
+  has("openBtn.setAttribute('aria-label', `打开文档 ${doc.title}`);");
+  has("unbindBtn.className = 'ticket-doc-unbind';");
+  has("unbindBtn.textContent = '解绑';");
+  has("unbindBtn.setAttribute('aria-label', `解绑 ${doc.title}`);");
+  has('event.stopPropagation();');
+  has('item.append(openBtn, unbindBtn);');
+  assert.match(main, /function ticketBindCandidates\(\): Doc\[\] \{[\s\S]*?\.filter\(\(doc\) => doc\.ticketId !== ticket\.id\)[\s\S]*?const archivedA = docIsArchived\(a\) \? 1 : 0;[\s\S]*?return b\.updatedAt - a\.updatedAt;/);
+  has('`${doc.title} · rev ${doc.rev}`');
+  has(' · 已归档');
+  has(' · 当前 #${num}');
+  has('docTitleMatches(doc.title, ticketBindFilter)');
+  has(".textContent = '选择要绑定的文档…';");
+  has('显示 ${filtered.length} / ${all.length} 篇候选');
+  has('没有可绑定的文档。');
+  has('ticketBindConfirmBtn.disabled = busy || selectDisabled || keep === \'\';');
+  has("ticketBindCancelBtn.addEventListener('click', () => closeTicketBindRow(true));");
+  has('{ ticketId: ticket.id },');
+  has('已将「${doc.title}」绑定到工单 #${ticket.num}。');
+  has(' 文档已归档。');
+  has('绑定失败：${errorMessage(error)}');
+  has("findTicketDocButton('open', doc.id)");
+  has('{ ticketId: null },');
+  has('已解除「${doc.title}」与工单 #${ticket.num} 的绑定；文档恢复为活动。');
+  has("findTicketDocButton('open', nextDocId)");
+  has("findTicketDocButton('unbind', doc.id)");
+  has('工单 #${answer.ticket.num} 已结束；${boundDocsCount} 篇关联文档已归档。');
+  has('工单 #${answer.ticket.num} 已重新打开；${boundDocsCount} 篇关联文档已恢复活动。');
+  has('if (patch.status && answer.ticket.status !== previousStatus && boundDocsCount > 0) {');
+  has('await loadDocs(true).catch(() => undefined);');
+});
+
+test('v0.5.2 main.ts wiring: remote Docs read-only filters/counts and Tickets due gate, touched payload and single-flight', () => {
+  const main = readFileSync(path.join(ROOT, 'panel', 'main.ts'), 'utf8').replace(/\r\n/g, '\n');
+  const has = (needle, label = needle) => assert.ok(main.includes(needle), `missing main.ts snippet: ${label}`);
+
+  // Remote due gate: capabilities + node semver + online + ticketWrites + syncEnabled.
+  assert.match(main, /return remoteDueGate\(\{\s*capabilities: detail\.hubCapabilities,\s*nodeVersion: node\?\.version \?\? null,\s*lastSeenAt: node\?\.lastSeenAt \?\? null,\s*ticketWrites: typeof detail\.ticketWrites === 'boolean' \? detail\.ticketWrites : null,\s*syncEnabled: detail\.room\.syncEnabled,\s*now: Date\.now\(\),\s*\}\);/);
+  has("remoteTicketDueGroupEl.classList.toggle('hidden', !supported);");
+  has("remoteTicketDueUnsupportedEl.textContent = supported ? '' : gate.message;");
+  has("remoteTicketDueUnsupportedEl.classList.toggle('hidden', supported || !gate.message);");
+  has('remoteTicketDueDateEl.disabled = !supported || remoteCreateSaving;');
+  has('remoteTicketDueHourEl.disabled = !supported || remoteCreateSaving || !rawDate;');
+  has('const dueSection = gate.supported ? buildRemoteDetailDueSection(ticket) : null;');
+  has("unsupported.className = 'hint due-unsupported';");
+  has('unsupported.textContent = gate.message;');
+
+  // Remote create due: only send dueAt when supported and valid; persistent error + focus.
+  has('if (gate.supported && rawDate) {');
+  has('remoteCreateDueError = dueErrorText(result.kind);');
+  assert.match(main, /remoteCreateDueError = dueErrorText\(result\.kind\);\s*syncRemoteCreateDueUi\(\);\s*remoteTicketDueDateEl\.focus\(\);\s*return;/);
+  has('if (gate.supported && dueAt != null) payload.dueAt = dueAt;');
+  has('if (remoteCreateSaving) return;');
+  has('remoteCreateSaving = true;');
+  has('setRemoteCreateBusy(true);');
+  has('remoteTicketTitleEl.disabled = busy;');
+  has('remoteTicketDescriptionEl.disabled = busy;');
+  has('remoteTicketPriorityEl.disabled = busy;');
+  has('remoteTicketCancelBtn.disabled = busy;');
+  has('remoteTicketCreateBtn.disabled = busy;');
+  has("remoteTicketCreateBtn.setAttribute('aria-busy', 'true');");
+  has('if (succeeded) {\n      showRemoteTicketEditor(false);\n    } else {');
+  has('remoteCreateError = `工单创建失败：${reason}`;');
+  has('remoteCreateError = `工单创建失败：${message}`;');
+  has('remoteTicketCreateErrorEl.textContent = remoteCreateError;');
+  has("remoteTicketCreateErrorEl.classList.toggle('hidden', !remoteCreateError);");
+  has('if (remoteCreateError) remoteTicketCreateErrorEl.focus();');
+  has("remoteTicketEditorEl.classList.toggle('hidden', !show);");
+  has("remoteTicketDueDateEl.value = '';");
+  has("remoteTicketDueHourEl.value = '18';");
+
+  // Remote detail due: touched-only payload keeps non-zero server values bit-for-bit.
+  has('touched: false');
+  has('draft.touched = true;');
+  has('if (!remoteDetailDueDraft.touched) {');
+  has('remoteDetailDueDraft.date = initial.date;');
+  has('remoteDetailDueDraft.hour = initial.hour;');
+  has('dueNonZeroHint(ticket.dueAt)');
+  has('&& !draft.touched');
+  has('if (gate.supported && draft && draft.touched) {');
+  has('remoteDetailDueError = dueErrorText(result.kind);');
+  assert.match(main, /if \(result\.dueAt !== \(ticket\.dueAt \?\? null\)\) dueAtForPayload = result\.dueAt;/);
+  has('...(dueAtForPayload !== undefined ? { dueAt: dueAtForPayload } : {}),');
+  has('保存截止时间失败：${reason}');
+  has('保存截止时间失败：${message}');
+  has('更新工单失败：${reason}');
+  has('更新工单失败：${message}');
+  has("actionError.id = 'remote-detail-error';");
+  has("actionError.setAttribute('role', 'alert');");
+  has('actionError.tabIndex = -1;');
+  has('if (!remoteKey || remoteDetailSaving) return;');
+  has('remoteDetailSaving = true;');
+  has('setRemoteDetailBusy(true);');
+  has("remoteTicketDetailEl.setAttribute('aria-busy', String(remoteDetailSaving));");
+  has('control.disabled = true;');
+  has('remoteDetailSaving = false;');
+  has('if (!ui.date.disabled) ui.date.focus();');
+  has('else if (ui) ui.error.focus();');
+  has("remoteTicketDetailEl.querySelector<HTMLElement>('#remote-detail-error')?.focus();");
+  has("section.setAttribute('role', 'group');");
+  has("label.textContent = '截止';");
+  has("dateLabel.htmlFor = 'remote-detail-due-date';");
+  has("dateInput.id = 'remote-detail-due-date';");
+  has("hourSelect.id = 'remote-detail-due-hour';");
+  has("clear.id = 'remote-detail-due-clear';");
+  has("clear.textContent = '清除';");
+  has("help.id = 'remote-detail-due-help';");
+  has("error.id = 'remote-detail-due-error';");
+  has("error.setAttribute('role', 'alert');");
+  has('error.tabIndex = -1;');
+  has('draft.date = \'\';');
+  has('dateInput.focus();');
+  has('remoteDetailDueDraft = null;');
+
+  // Remote Docs: counts, scope/search, read-only rows, archived banner, errors/retry and safe text.
+  has('const counts = detail ? (detail.docCounts ?? computeDocCounts(detail.docs)) : null;');
+  has("if (!detail) remoteDocCountEl.textContent = '—';");
+  has("remoteDocsCountsEl.textContent = counts\n    ? `活动文档 ${counts.active} · 已归档 ${counts.archived}`\n    : '—';");
+  has('remoteDocFilterEl.value = remoteDocScope;');
+  has('remoteDocFilterEl.disabled = !detail;');
+  has('remoteDocSearchEl.disabled = !detail;');
+  has('remoteDocSearchClearEl.disabled = !detail;');
+  has('remoteDocSearchClearEl.classList.toggle(\'hidden\', !remoteDocQuery.trim());');
+  has('const filtered = filterDocs(detail.docs, remoteDocScope, remoteDocQuery);');
+  has('remoteDocsErrorEl.textContent = remoteDocsError;');
+  has("remoteDocsErrorEl.classList.toggle('hidden', !remoteDocsError);");
+  has("remoteDocsRetryBtn.classList.toggle('hidden', !remoteDocsError);");
+  has('if (remoteDetailError) {');
+  has('没有匹配“${query}”的文档。');
+  has('还没有已归档的文档。');
+  has('Hub 上没有这个房间的文档。');
+  has("clear.textContent = '清除搜索';");
+  assert.match(main, /const text = document\.createElement\('div'\);\s*text\.textContent = `没有匹配“\$\{query\}”的文档。`;/);
+  has('const ticketLabel = remoteDocTicketLabel(doc, detail);');
+  has('return num != null ? `#${num}` : \'已绑定\';');
+  has('subText += ` · ${ticketLabel}`;');
+  has("subText += ' · 已归档';");
+  has('metaText += ` · 所属工单 ${ticketLabel}`;');
+  has("banner.className = 'remote-archived-banner';");
+  has('banner.textContent = `已归档 · ${formatDueAt(doc.archivedAt)}（只读）${ticketNum != null ? ` · 原工单 #${ticketNum}` : \'\'}`;');
+  has('remoteDocsError = `加载文档失败：${remoteErrorMessage(error)}`;');
+  has('remoteDocsRetryDocId = docId;');
+  has('if (remoteDocsRetryDocId) {\n    void openRemoteDoc(remoteDocsRetryDocId);\n    return;\n  }');
+  has('remoteDocsError = `加载文档失败：${remoteDetailError}`;');
+  has('remoteDocsRetryDocId = \'\';');
+  has('remoteDocCountEl.textContent = \'—\';');
+  has('remoteDocsCountsEl.textContent = \'—\';');
+  has("remoteDocScope = 'active';");
+  has("remoteDocQuery = '';");
+  has("remoteDocFilterEl.value = 'active';");
+  has("remoteDocSearchEl.value = '';");
+  has("remoteDocsRetryBtn.addEventListener('click', retryRemoteDocs);");
+  has("remoteDocSearchClearEl.addEventListener('click', () => clearRemoteDocSearch(true));");
+  assert.match(main, /remoteDocFilterEl\.addEventListener\('change', \(\) => \{\s*remoteDocScope = remoteDocFilterEl\.value === 'archived' \? 'archived' : 'active';\s*renderRemoteDocs\(\);/);
+  assert.match(main, /remoteDocSearchEl\.addEventListener\('input', \(\) => \{\s*remoteDocQuery = remoteDocSearchEl\.value;\s*renderRemoteDocs\(\);/);
+  assert.match(main, /if \(event\.key !== 'Escape'\) return;\s*event\.preventDefault\(\);\s*event\.stopPropagation\(\);\s*clearRemoteDocSearch\(true\);/);
+
+  // Remote Tickets due display: row subtext + detail meta/badges.
+  has('subText += ` · 截止 ${formatDueAt(ticket.dueAt, false)}`;');
+  has("if (dueState === 'overdue') subText += ' · 已逾期';");
+  has("else if (dueState === 'soon') subText += ' · 即将到期';");
+  has('meta.append(document.createTextNode(` · 截止 ${formatDueAt(ticket.dueAt)}`));');
+  has("badge.textContent = dueState === 'overdue' ? '已逾期' : '即将到期';");
+  has('remoteTicketDetailEl.append(dueSection);');
+  has("remoteTicketCreateErrorEl.textContent = '';");
+  has("remoteTicketCreateErrorEl.classList.add('hidden');");
+  has("remoteTicketDueErrorEl.textContent = '';");
+  has("remoteTicketDueUnsupportedEl.textContent = '';");
+  has('if (remoteTicketDetail?.id === ticket.id) {\n      renderRemoteTickets();\n      if (!succeeded) {');
 });
 
 console.log(`\n${passed} passed, ${failed} failed.`);

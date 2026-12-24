@@ -218,7 +218,8 @@ function externalSessionPayload(value, field = "", path3 = "") {
 
 // shared/hub-capability.js
 var HUB_CAPABILITY_INQUIRY_GROUP = "inquiry-group";
-var HUB_CAPABILITIES = [HUB_CAPABILITY_INQUIRY_GROUP];
+var HUB_CAPABILITY_TICKET_DUE = "ticket-due";
+var HUB_CAPABILITIES = [HUB_CAPABILITY_INQUIRY_GROUP, HUB_CAPABILITY_TICKET_DUE];
 
 // shared/approval-protocol.ts
 var APPROVAL_ID_RE = /^a_[a-f0-9]{12}$/;
@@ -732,6 +733,8 @@ var MAX_MESSAGE_TEXT = 6e3;
 var MAX_TICKET_TITLE = 160;
 var MAX_TICKET_DESCRIPTION = 2e4;
 var MAX_TICKET_COMMENT = 2e3;
+var MIN_TICKET_DUE_AT = 9466848e5;
+var MAX_TICKET_DUE_AT = 41024448e5;
 var HANDLE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 function isRecord(value) {
   return Boolean(value) && typeof value === "object" && !Array.isArray(value);
@@ -754,6 +757,12 @@ function isTicketPriority(value) {
 function isDocFormat(value) {
   return value === "markdown" || value === "text";
 }
+function isTicketDueAt(value) {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= MIN_TICKET_DUE_AT && value <= MAX_TICKET_DUE_AT;
+}
+function isOptionalNullableTicketDueAt(value) {
+  return value === void 0 || value === null || isTicketDueAt(value);
+}
 function isStringArray(value, maxItem = 200) {
   return Array.isArray(value) && value.length <= 50 && value.every((item) => typeof item === "string" && item.length <= maxItem);
 }
@@ -773,6 +782,7 @@ function isTicketCreatePayload(value) {
   if (value.description !== void 0 && (typeof value.description !== "string" || value.description.length > MAX_TICKET_DESCRIPTION)) return false;
   if (value.priority !== void 0 && !isTicketPriority(value.priority)) return false;
   if (value.assignee !== void 0 && value.assignee !== null && (typeof value.assignee !== "string" || !value.assignee)) return false;
+  if (!isOptionalNullableTicketDueAt(value.dueAt)) return false;
   return true;
 }
 function isTicketUpdatePayload(value) {
@@ -782,8 +792,9 @@ function isTicketUpdatePayload(value) {
   if (value.priority !== void 0 && !isTicketPriority(value.priority)) return false;
   if (value.assignee !== void 0 && value.assignee !== null && (typeof value.assignee !== "string" || !value.assignee)) return false;
   if (value.comment !== void 0 && (typeof value.comment !== "string" || value.comment.length > MAX_TICKET_COMMENT)) return false;
+  if (!isOptionalNullableTicketDueAt(value.dueAt)) return false;
   if (value.expectedUpdatedAt !== void 0 && (typeof value.expectedUpdatedAt !== "number" || !Number.isFinite(value.expectedUpdatedAt))) return false;
-  return value.status !== void 0 || value.priority !== void 0 || value.assignee !== void 0 || value.comment !== void 0;
+  return value.status !== void 0 || value.priority !== void 0 || value.assignee !== void 0 || value.comment !== void 0 || value.dueAt !== void 0;
 }
 function isCommandInput(value) {
   if (!isRecord(value) || typeof value.type !== "string") return false;
@@ -879,7 +890,7 @@ function isMessageView(value) {
 }
 
 // hub/main.ts
-var HUB_VERSION = "0.5.1";
+var HUB_VERSION = "0.5.2";
 var port = Number(process.env.HUB_PORT) || 8787;
 var host = process.env.HUB_HOST?.trim() || "127.0.0.1";
 var dataDir = process.env.HUB_DATA_DIR?.trim() || path2.join(process.cwd(), "hub-data");
@@ -1019,6 +1030,8 @@ db.exec(`
     author_json TEXT NOT NULL,
     updated_by_json TEXT NOT NULL,
     content TEXT NOT NULL,
+    ticket_id TEXT,
+    archived_at INTEGER,
     PRIMARY KEY (node_id, room_id, doc_id)
   );
 
@@ -1036,6 +1049,7 @@ db.exec(`
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     events_json TEXT NOT NULL,
+    due_at INTEGER,
     PRIMARY KEY (node_id, room_id, ticket_id)
   );
 
@@ -1106,6 +1120,15 @@ if (!db.prepare("PRAGMA table_info(rooms)").all().some((column) => column.name =
 }
 if (!db.prepare("PRAGMA table_info(rooms)").all().some((column) => column.name === "leader_status_json")) {
   db.exec("ALTER TABLE rooms ADD COLUMN leader_status_json TEXT");
+}
+if (!db.prepare("PRAGMA table_info(docs)").all().some((column) => column.name === "ticket_id")) {
+  db.exec("ALTER TABLE docs ADD COLUMN ticket_id TEXT");
+}
+if (!db.prepare("PRAGMA table_info(docs)").all().some((column) => column.name === "archived_at")) {
+  db.exec("ALTER TABLE docs ADD COLUMN archived_at INTEGER");
+}
+if (!db.prepare("PRAGMA table_info(tickets)").all().some((column) => column.name === "due_at")) {
+  db.exec("ALTER TABLE tickets ADD COLUMN due_at INTEGER");
 }
 var HttpError = class extends Error {
   status;
@@ -1221,7 +1244,13 @@ function publicMessage(row) {
     ...row.notice === 1 ? { notice: true } : {}
   };
 }
+function ticketNumForDoc(nodeId, roomId, ticketId) {
+  const row = db.prepare("SELECT num FROM tickets WHERE node_id = ? AND room_id = ? AND ticket_id = ?").get(nodeId, roomId, ticketId);
+  return row ? row.num : null;
+}
 function publicDoc(row) {
+  const ticketId = row.ticket_id ?? null;
+  const ticketNum = ticketId ? ticketNumForDoc(row.node_id, row.room_id, ticketId) : null;
   return {
     id: row.doc_id,
     title: row.title,
@@ -1231,7 +1260,10 @@ function publicDoc(row) {
     bytes: row.bytes,
     updatedAt: row.updated_at,
     author: JSON.parse(row.author_json),
-    updatedBy: JSON.parse(row.updated_by_json)
+    updatedBy: JSON.parse(row.updated_by_json),
+    ticketId,
+    archivedAt: row.archived_at ?? null,
+    ...ticketNum !== null ? { ticketNum } : {}
   };
 }
 function publicTicket(row) {
@@ -1246,6 +1278,7 @@ function publicTicket(row) {
     createdBy: JSON.parse(row.created_by_json),
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+    dueAt: row.due_at ?? null,
     events: JSON.parse(row.events_json)
   };
 }
@@ -1378,6 +1411,23 @@ function validateDoc(value) {
   if (!isAuthorView(value.author) || !isAuthorView(value.updatedBy)) {
     throw new HttpError(400, "A document author is invalid.");
   }
+  let ticketId = null;
+  if (value.ticketId !== void 0 && value.ticketId !== null) {
+    if (typeof value.ticketId !== "string" || !value.ticketId || value.ticketId.length > 64 || value.ticketId.trim() !== value.ticketId) {
+      throw new HttpError(400, "A document ticketId is invalid.");
+    }
+    ticketId = value.ticketId;
+  }
+  let archivedAt = null;
+  if (value.archivedAt !== void 0 && value.archivedAt !== null) {
+    if (typeof value.archivedAt !== "number" || !Number.isSafeInteger(value.archivedAt) || value.archivedAt < 0 || value.archivedAt > 41024448e5) {
+      throw new HttpError(400, "A document archivedAt is invalid.");
+    }
+    archivedAt = value.archivedAt;
+  }
+  if (value.ticketNum !== void 0 && value.ticketNum !== null && (typeof value.ticketNum !== "number" || !Number.isSafeInteger(value.ticketNum) || value.ticketNum < 0)) {
+    throw new HttpError(400, "A document ticketNum is invalid.");
+  }
   return {
     id,
     title,
@@ -1388,7 +1438,9 @@ function validateDoc(value) {
     updatedAt: typeof value.updatedAt === "number" ? value.updatedAt : Date.now(),
     author: value.author,
     updatedBy: value.updatedBy,
-    content: typeof value.content === "string" ? value.content : ""
+    content: typeof value.content === "string" ? value.content : "",
+    ticketId,
+    archivedAt
   };
 }
 function validateTicket(value) {
@@ -1399,6 +1451,11 @@ function validateTicket(value) {
     throw new HttpError(400, "A ticket status or priority is invalid.");
   }
   if (!isAuthorView(value.createdBy)) throw new HttpError(400, "A ticket author is invalid.");
+  let dueAt = null;
+  if (value.dueAt !== void 0 && value.dueAt !== null) {
+    if (!isTicketDueAt(value.dueAt)) throw new HttpError(400, "A ticket dueAt is invalid.");
+    dueAt = value.dueAt;
+  }
   const assignee = value.assignee === null || value.assignee === void 0 ? null : isRecord(value.assignee) && isHandle(value.assignee.handle) ? { handle: value.assignee.handle } : null;
   const events = Array.isArray(value.events) ? value.events.filter((event) => isRecord(event) && typeof event.ts === "number" && typeof event.kind === "string" && isAuthorView(event.by) && typeof event.text === "string").map((event) => ({
     ts: event.ts,
@@ -1417,6 +1474,7 @@ function validateTicket(value) {
     createdBy: value.createdBy,
     createdAt: typeof value.createdAt === "number" ? value.createdAt : Date.now(),
     updatedAt: typeof value.updatedAt === "number" ? value.updatedAt : Date.now(),
+    dueAt,
     events
   };
 }
@@ -1548,13 +1606,13 @@ function applyEvent(nodeId, event, pushJobs = []) {
       ensureRoom(nodeId, event.roomId);
       const doc = event.doc;
       db.prepare(`
-        INSERT INTO docs (node_id, room_id, doc_id, title, format, summary, rev, bytes, updated_at, author_json, updated_by_json, content)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO docs (node_id, room_id, doc_id, title, format, summary, rev, bytes, updated_at, author_json, updated_by_json, content, ticket_id, archived_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(node_id, room_id, doc_id) DO UPDATE SET
           title = excluded.title, format = excluded.format, summary = excluded.summary,
           rev = excluded.rev, bytes = excluded.bytes, updated_at = excluded.updated_at,
           author_json = excluded.author_json, updated_by_json = excluded.updated_by_json,
-          content = excluded.content
+          content = excluded.content, ticket_id = excluded.ticket_id, archived_at = excluded.archived_at
       `).run(
         nodeId,
         event.roomId,
@@ -1567,7 +1625,9 @@ function applyEvent(nodeId, event, pushJobs = []) {
         doc.updatedAt,
         JSON.stringify(doc.author),
         JSON.stringify(doc.updatedBy),
-        doc.content
+        doc.content,
+        doc.ticketId ?? null,
+        doc.archivedAt ?? null
       );
       refreshDocCount(nodeId, event.roomId);
       return;
@@ -1581,13 +1641,13 @@ function applyEvent(nodeId, event, pushJobs = []) {
       ensureRoom(nodeId, event.roomId);
       const ticket = event.ticket;
       db.prepare(`
-        INSERT INTO tickets (node_id, room_id, ticket_id, num, title, description, status, priority, assignee_json, created_by_json, created_at, updated_at, events_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO tickets (node_id, room_id, ticket_id, num, title, description, status, priority, assignee_json, created_by_json, created_at, updated_at, events_json, due_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(node_id, room_id, ticket_id) DO UPDATE SET
           num = excluded.num, title = excluded.title, description = excluded.description,
           status = excluded.status, priority = excluded.priority, assignee_json = excluded.assignee_json,
           created_by_json = excluded.created_by_json, created_at = excluded.created_at,
-          updated_at = excluded.updated_at, events_json = excluded.events_json
+          updated_at = excluded.updated_at, events_json = excluded.events_json, due_at = excluded.due_at
       `).run(
         nodeId,
         event.roomId,
@@ -1601,7 +1661,8 @@ function applyEvent(nodeId, event, pushJobs = []) {
         JSON.stringify(ticket.createdBy),
         ticket.createdAt,
         ticket.updatedAt,
-        JSON.stringify(ticket.events)
+        JSON.stringify(ticket.events),
+        ticket.dueAt ?? null
       );
       refreshTicketCount(nodeId, event.roomId);
       return;
@@ -1850,10 +1911,18 @@ function roomDetail(nodeId, roomId, url) {
   `).all(nodeId, roomId, limit).reverse();
   const docs = db.prepare("SELECT * FROM docs WHERE node_id = ? AND room_id = ? ORDER BY updated_at DESC").all(nodeId, roomId).map(publicDoc);
   const tickets = db.prepare("SELECT * FROM tickets WHERE node_id = ? AND room_id = ? ORDER BY updated_at DESC").all(nodeId, roomId).map(publicTicket);
+  const docCounts = db.prepare(`
+    SELECT
+      COALESCE(SUM(CASE WHEN archived_at IS NULL THEN 1 ELSE 0 END), 0) AS active,
+      COALESCE(SUM(CASE WHEN archived_at IS NOT NULL THEN 1 ELSE 0 END), 0) AS archived,
+      count(*) AS total
+    FROM docs WHERE node_id = ? AND room_id = ?
+  `).get(nodeId, roomId);
   return {
     room: publicRoom(room),
     messages: messages.map(publicMessage),
     docs,
+    docCounts: { active: docCounts.active, archived: docCounts.archived, total: docCounts.total },
     tickets
   };
 }
@@ -1923,11 +1992,40 @@ function queueCommand(nodeId, roomId, type, payload, idempotencyKey, allowOfflin
   );
   return db.prepare("SELECT * FROM commands WHERE id = ?").get(command.id);
 }
+var TICKET_DUE_MIN_NODE_VERSION = "0.5.2";
+function parseSemver(value) {
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$/.exec(value.trim());
+  if (!match) return null;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  const patch = Number(match[3]);
+  if (![major, minor, patch].every((part) => Number.isSafeInteger(part))) return null;
+  return { major, minor, patch, prerelease: Boolean(match[4]) };
+}
+function semverAtLeast(version, required) {
+  const left = parseSemver(version);
+  const right = parseSemver(required);
+  if (!left || !right) return false;
+  if (left.major !== right.major) return left.major > right.major;
+  if (left.minor !== right.minor) return left.minor > right.minor;
+  if (left.patch !== right.patch) return left.patch > right.patch;
+  return !left.prerelease || right.prerelease;
+}
 function createCommand(nodeId, roomId, body) {
   if (getRoom(nodeId, roomId).sync_enabled !== 1) throw new HttpError(403, "Room sync was disabled. The stored copy is read-only.");
   const input = parseJson(body);
   if (!isCommandInput(input)) throw new HttpError(400, "The command payload is invalid.");
   if (input.type !== "message.post" && !ticketWrites) throw new HttpError(403, "Remote ticket writes are disabled.");
+  if ((input.type === "ticket.create" || input.type === "ticket.update") && Object.prototype.hasOwnProperty.call(input.payload, "dueAt") && input.payload.dueAt !== void 0) {
+    const node = db.prepare("SELECT version FROM nodes WHERE id = ?").get(nodeId);
+    const version = (node?.version || "").trim();
+    if (!semverAtLeast(version, TICKET_DUE_MIN_NODE_VERSION)) {
+      throw new HttpError(
+        400,
+        `This node (version ${version || "unknown"}) does not support ticket due times. Upgrade it to ${TICKET_DUE_MIN_NODE_VERSION} or later.`
+      );
+    }
+  }
   const idempotencyKey = typeof input.idempotencyKey === "string" && input.idempotencyKey.trim() ? input.idempotencyKey.trim().slice(0, 120) : null;
   if (idempotencyKey) {
     const existing = db.prepare("SELECT * FROM commands WHERE node_id = ? AND idempotency_key = ?").get(nodeId, idempotencyKey);

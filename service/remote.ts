@@ -152,6 +152,9 @@ type LocalDoc = {
   rev: number;
   bytes: number;
   updatedAt: number;
+  ticketId?: string | null;
+  archivedAt?: number | null;
+  ticketNum?: number | null;
   author: { kind: 'agent' | 'user'; sessionId?: string; handle: string };
   updatedBy: { kind: 'agent' | 'user'; sessionId?: string; handle: string };
   content: string;
@@ -168,6 +171,7 @@ type LocalTicket = {
   createdBy: { kind: 'agent' | 'user'; sessionId?: string; handle: string };
   createdAt: number;
   updatedAt: number;
+  dueAt?: number | null;
   events: Array<{
     ts: number;
     kind: TicketView['events'][number]['kind'];
@@ -706,7 +710,9 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
     const seen = new Set<string>();
     for (const doc of docs) {
       seen.add(doc.id);
-      const version = `${doc.rev}:${doc.updatedAt}:${doc.bytes}`;
+      const ticketId = doc.ticketId ?? null;
+      const archivedAt = doc.archivedAt ?? null;
+      const version = `${doc.rev}:${doc.updatedAt}:${doc.bytes}:${ticketId ?? ''}:${archivedAt ?? ''}`;
       if (known.docRevs[doc.id] === version) continue;
       const snapshot: DocSnapshot = {
         id: doc.id,
@@ -718,6 +724,9 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
         updatedAt: doc.updatedAt,
         author: docAuthorOf(doc.author),
         updatedBy: docAuthorOf(doc.updatedBy),
+        ticketId,
+        archivedAt,
+        ...(typeof doc.ticketNum === 'number' ? { ticketNum: doc.ticketNum } : {}),
         content: doc.content,
       };
       enqueue(current, { type: 'doc.upsert', roomId: room.id, doc: snapshot });
@@ -742,6 +751,7 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
         ticket.status,
         ticket.priority,
         ticket.assignee?.handle ?? '',
+        ticket.dueAt ?? '',
       ].join(':');
       if (known.ticketVersions[ticket.id] === version) continue;
       const view: TicketView = {
@@ -755,6 +765,7 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
         createdBy: docAuthorOf(ticket.createdBy),
         createdAt: ticket.createdAt,
         updatedAt: ticket.updatedAt,
+        dueAt: ticket.dueAt ?? null,
         events: ticket.events.map((event) => ({
           ts: event.ts,
           kind: event.kind,
@@ -992,6 +1003,7 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
           description: payload.description,
           priority: payload.priority,
           assignee: payload.assignee,
+          ...(payload.dueAt !== undefined ? { dueAt: payload.dueAt } : {}),
         });
         await markExecuted(current, command.id);
         await finishCommand(config, command.id, 'succeeded', {
@@ -1026,6 +1038,7 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
             priority: payload.priority,
             assignee: payload.assignee,
             comment: payload.comment,
+            ...(payload.dueAt !== undefined ? { dueAt: payload.dueAt } : {}),
           },
         );
         await markExecuted(current, command.id);

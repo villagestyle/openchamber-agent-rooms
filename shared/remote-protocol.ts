@@ -54,6 +54,10 @@ export const MAX_TICKET_DESCRIPTION = 20_000;
 export const MAX_TICKET_COMMENT = 2_000;
 export const MAX_TICKET_EVENTS = 500;
 export const MAX_DOCS_PER_ROOM = 1000;
+// v0.5.2 ticket due times: safe integer UTC epoch milliseconds in the closed
+// range 2000-01-01T00:00:00Z .. 2100-01-01T00:00:00Z (inclusive).
+export const MIN_TICKET_DUE_AT = 946684800000;
+export const MAX_TICKET_DUE_AT = 4102444800000;
 
 export const HANDLE_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 
@@ -61,7 +65,7 @@ export type RuntimeStatus = 'idle' | 'busy' | 'waiting' | 'unknown';
 export type RoomNotify = 'mentions' | 'all';
 export type TicketStatus = 'open' | 'doing' | 'blocked' | 'done' | 'cancelled';
 export type TicketPriority = 'low' | 'normal' | 'high' | 'urgent';
-export type TicketEventKind = 'created' | 'assigned' | 'unassigned' | 'status' | 'priority' | 'comment' | 'edited';
+export type TicketEventKind = 'created' | 'assigned' | 'unassigned' | 'status' | 'priority' | 'comment' | 'edited' | 'due';
 export type DocFormat = 'markdown' | 'text';
 export type CommandStatus = 'queued' | 'running' | 'succeeded' | 'failed' | 'rejected' | 'expired';
 
@@ -207,9 +211,19 @@ export type DocView = {
   updatedAt: number;
   author: AuthorView;
   updatedBy: AuthorView;
+  // v0.5.2, optional for compatibility with older nodes/Hubs. Old docs read as null.
+  ticketId?: string | null;
+  archivedAt?: number | null;
+  ticketNum?: number | null;
 };
 
 export type DocSnapshot = DocView & { content: string };
+
+export type DocCounts = {
+  active: number;
+  archived: number;
+  total: number;
+};
 
 export type TicketEventView = {
   ts: number;
@@ -229,6 +243,7 @@ export type TicketView = {
   createdBy: AuthorView;
   createdAt: number;
   updatedAt: number;
+  dueAt?: number | null;
   events: TicketEventView[];
 };
 
@@ -280,6 +295,7 @@ export type TicketCreatePayload = {
   description?: string;
   priority?: TicketPriority;
   assignee?: string | null;
+  dueAt?: number | null;
 };
 
 export type TicketUpdatePayload = {
@@ -288,6 +304,7 @@ export type TicketUpdatePayload = {
   priority?: TicketPriority;
   assignee?: string | null;
   comment?: string;
+  dueAt?: number | null;
   expectedUpdatedAt?: number;
 };
 
@@ -381,6 +398,17 @@ export function isDocFormat(value: unknown): value is DocFormat {
   return value === 'markdown' || value === 'text';
 }
 
+export function isTicketDueAt(value: unknown): value is number {
+  return typeof value === 'number'
+    && Number.isSafeInteger(value)
+    && value >= MIN_TICKET_DUE_AT
+    && value <= MAX_TICKET_DUE_AT;
+}
+
+function isOptionalNullableTicketDueAt(value: unknown): boolean {
+  return value === undefined || value === null || isTicketDueAt(value);
+}
+
 function isStringArray(value: unknown, maxItem = 200): value is string[] {
   return Array.isArray(value)
     && value.length <= 50
@@ -409,6 +437,7 @@ function isTicketCreatePayload(value: unknown): value is TicketCreatePayload {
   if (value.description !== undefined && (typeof value.description !== 'string' || value.description.length > MAX_TICKET_DESCRIPTION)) return false;
   if (value.priority !== undefined && !isTicketPriority(value.priority)) return false;
   if (value.assignee !== undefined && value.assignee !== null && (typeof value.assignee !== 'string' || !value.assignee)) return false;
+  if (!isOptionalNullableTicketDueAt(value.dueAt)) return false;
   return true;
 }
 
@@ -419,11 +448,13 @@ function isTicketUpdatePayload(value: unknown): value is TicketUpdatePayload {
   if (value.priority !== undefined && !isTicketPriority(value.priority)) return false;
   if (value.assignee !== undefined && value.assignee !== null && (typeof value.assignee !== 'string' || !value.assignee)) return false;
   if (value.comment !== undefined && (typeof value.comment !== 'string' || value.comment.length > MAX_TICKET_COMMENT)) return false;
+  if (!isOptionalNullableTicketDueAt(value.dueAt)) return false;
   if (value.expectedUpdatedAt !== undefined && (typeof value.expectedUpdatedAt !== 'number' || !Number.isFinite(value.expectedUpdatedAt))) return false;
   return value.status !== undefined
     || value.priority !== undefined
     || value.assignee !== undefined
-    || value.comment !== undefined;
+    || value.comment !== undefined
+    || value.dueAt !== undefined;
 }
 
 export function isCommandInput(value: unknown): value is CommandInput {

@@ -43,7 +43,7 @@
         <button id="cancel-room" class="link-btn">Cancel</button>
       </div>
 
-      <div id="banner" class="banner hidden"></div>
+      <div id="banner" class="banner hidden" role="alert"></div>
 
       <div id="empty" class="empty hidden">
         <div class="empty-title">No rooms yet</div>
@@ -110,6 +110,14 @@
                 <option value="cancelled">Cancelled</option>
               </select>
               <select id="ticket-assignee-filter" class="search ticket-filter" aria-label="Filter tickets by assignee" title="Filter tickets by assignee"></select>
+              <label class="ticket-filter-label" for="ticket-due-filter">截止</label>
+              <select id="ticket-due-filter" class="search ticket-filter" aria-label="按截止筛选" aria-describedby="ticket-due-filter-help">
+                <option value="any">全部截止</option>
+                <option value="overdue">已逾期</option>
+                <option value="soon">24 小时内到期</option>
+                <option value="none">无截止</option>
+              </select>
+              <span id="ticket-due-filter-help" class="sr-only">按截止时间筛选，不隐藏无截止工单。</span>
             </div>
             <div class="toolbar-actions">
               <button id="refresh-tickets" class="icon-btn" type="button" title="Refresh tickets" aria-label="Refresh tickets">&#8635;</button>
@@ -126,6 +134,27 @@
               <button id="refresh-docs" class="icon-btn" type="button" title="Refresh documents" aria-label="Refresh documents">&#8635;</button>
               <button id="new-doc" class="primary" type="button">New doc</button>
             </div>
+          </div>
+          <div class="docs-controls">
+            <div id="docs-scope-tabs" class="docs-scope-tabs" role="group" aria-label="文档范围" tabindex="-1">
+              <button id="docs-scope-active" class="view-tab docs-scope-tab active" type="button" aria-pressed="true">全部活动 <span id="docs-active-count" class="view-count">—</span></button>
+              <button id="docs-scope-archived" class="view-tab docs-scope-tab" type="button" aria-pressed="false">已归档 <span id="docs-archived-count" class="view-count">—</span></button>
+            </div>
+            <div class="doc-search-wrap">
+              <label for="doc-search">搜索文档标题</label>
+              <div class="doc-search-row">
+                <input id="doc-search" type="search" class="search doc-search" placeholder="搜索文档标题…" aria-label="搜索文档标题" aria-describedby="doc-search-help" autocomplete="off">
+                <button id="doc-search-clear" class="icon-btn hidden" type="button" aria-label="清除搜索">×</button>
+              </div>
+              <span id="doc-search-help" class="sr-only">仅按标题筛选当前范围，不改变计数。</span>
+            </div>
+          </div>
+          <div id="doc-bulk-bar" class="doc-bulk-bar hidden" role="region" aria-label="批量清理">
+            <button id="doc-bulk-select-all" class="secondary" type="button">全选当前</button>
+            <span id="doc-bulk-count" aria-live="polite">已选 0 篇</span>
+            <button id="doc-bulk-delete" class="secondary btn-danger" type="button" disabled>永久删除所选…</button>
+            <button id="doc-bulk-clear" class="link-btn hidden" type="button">取消选择</button>
+            <span id="doc-bulk-limit-hint" class="hint hidden"></span>
           </div>
           <div id="doc-list" class="doc-list"></div>
         </div>
@@ -168,7 +197,7 @@
           <div class="view-tabs" role="tablist" aria-label="Remote room views">
             <button id="rtab-chat" class="view-tab active" type="button" role="tab" aria-selected="true">消息</button>
             <button id="rtab-tickets" class="view-tab" type="button" role="tab" aria-selected="false">工单 <span id="remote-ticket-count" class="view-count"></span></button>
-            <button id="rtab-docs" class="view-tab" type="button" role="tab" aria-selected="false">文档 <span id="remote-doc-count" class="view-count"></span></button>
+            <button id="rtab-docs" class="view-tab" type="button" role="tab" aria-selected="false">文档 <span id="remote-doc-count" class="view-count">—</span></button>
             <button id="rtab-approvals" class="view-tab" type="button" role="tab" aria-selected="false">待批 <span id="remote-approval-count" class="view-count"></span></button>
           </div>
 
@@ -194,6 +223,30 @@
             <div id="remote-ticket-editor" class="remote-ticket-editor hidden">
               <input id="remote-ticket-title" class="search" placeholder="工单标题" maxlength="160" autocomplete="off">
               <textarea id="remote-ticket-description" class="doc-textarea" placeholder="描述（可选）" maxlength="20000"></textarea>
+              <div id="remote-ticket-due-group" class="ticket-field ticket-field-wide ticket-due-field hidden" role="group" aria-labelledby="remote-ticket-due-label" aria-describedby="remote-ticket-due-help remote-ticket-due-error">
+                <span id="remote-ticket-due-label" class="field-label">截止（可选）</span>
+                <div class="ticket-due-inputs">
+                  <div class="ticket-due-input">
+                    <label for="remote-ticket-due-date">截止日期</label>
+                    <input id="remote-ticket-due-date" type="date" class="search" min="2000-01-01" max="2099-12-31" aria-label="截止日期" aria-describedby="remote-ticket-due-error">
+                  </div>
+                  <div class="ticket-due-input">
+                    <label for="remote-ticket-due-hour">截止小时（本地时间）</label>
+                    <select id="remote-ticket-due-hour" class="search" aria-label="截止小时（本地时间）" aria-describedby="remote-ticket-due-error" disabled>
+                      <option value="0">00:00</option><option value="1">01:00</option><option value="2">02:00</option><option value="3">03:00</option>
+                      <option value="4">04:00</option><option value="5">05:00</option><option value="6">06:00</option><option value="7">07:00</option>
+                      <option value="8">08:00</option><option value="9">09:00</option><option value="10">10:00</option><option value="11">11:00</option>
+                      <option value="12">12:00</option><option value="13">13:00</option><option value="14">14:00</option><option value="15">15:00</option>
+                      <option value="16">16:00</option><option value="17">17:00</option><option value="18" selected>18:00</option><option value="19">19:00</option>
+                      <option value="20">20:00</option><option value="21">21:00</option><option value="22">22:00</option><option value="23">23:00</option>
+                    </select>
+                  </div>
+                </div>
+                <p id="remote-ticket-due-help" class="hint"></p>
+                <p id="remote-ticket-due-error" class="field-error hidden" role="alert"></p>
+              </div>
+              <p id="remote-ticket-due-unsupported" class="hint due-unsupported hidden"></p>
+              <p id="remote-ticket-create-error" class="field-error hidden" role="alert" tabindex="-1"></p>
               <div class="send-row">
                 <select id="remote-ticket-priority" class="search ticket-filter" aria-label="Priority">
                   <option value="normal">Normal</option>
@@ -217,6 +270,20 @@
               <div class="toolbar-actions">
                 <button id="remote-doc-refresh" class="icon-btn" type="button" title="刷新文档" aria-label="Refresh remote documents">&#8635;</button>
               </div>
+            </div>
+            <div class="docs-controls remote-docs-controls">
+              <label for="remote-doc-filter">文档范围</label>
+              <select id="remote-doc-filter" class="search" aria-label="文档范围">
+                <option value="active">活动文档</option>
+                <option value="archived">已归档</option>
+              </select>
+              <span id="remote-docs-counts" class="hint">—</span>
+              <label for="remote-doc-search">搜索文档标题</label>
+              <input id="remote-doc-search" type="search" class="search" placeholder="搜索文档标题…" aria-label="搜索文档标题" aria-describedby="remote-doc-search-help" autocomplete="off">
+              <button id="remote-doc-search-clear" class="icon-btn hidden" type="button" aria-label="清除搜索">×</button>
+              <span id="remote-doc-search-help" class="sr-only">仅按标题筛选当前范围。</span>
+              <span id="remote-docs-error" class="field-error hidden" role="alert"></span>
+              <button id="remote-docs-retry" class="link-btn hidden" type="button">重试</button>
             </div>
             <div id="remote-doc-detail" class="remote-detail hidden"></div>
             <div id="remote-docs" class="remote-list"></div>
@@ -242,10 +309,20 @@
           <button id="doc-close" class="icon-btn" type="button" aria-label="Close">&times;</button>
         </div>
         <div id="doc-meta" class="doc-meta"></div>
+        <div id="doc-flags" class="doc-flags hidden"></div>
+        <div class="doc-relation">
+          <label for="doc-ticket-select">所属工单</label>
+          <select id="doc-ticket-select" class="search" aria-describedby="doc-relation-hint doc-relation-error"></select>
+          <p id="doc-relation-hint" class="hint"></p>
+          <p id="doc-relation-error" class="field-error hidden" role="alert" tabindex="-1"></p>
+          <button id="doc-relation-retry" class="link-btn hidden" type="button">重试</button>
+        </div>
         <div id="doc-content" class="doc-content"></div>
         <div class="doc-actions">
           <button id="doc-delete" class="link-btn danger" type="button">Delete</button>
+          <button id="doc-archive-toggle" class="secondary hidden" type="button" aria-describedby="doc-actions-error">归档</button>
           <button id="doc-edit" class="primary" type="button">Edit</button>
+          <span id="doc-actions-error" class="field-error hidden" role="alert" tabindex="-1"></span>
         </div>
       </div>
 
@@ -256,8 +333,15 @@
         </div>
         <input id="doc-editor-title" class="search" placeholder="Document title" maxlength="120" autocomplete="off">
         <textarea id="doc-editor-content" class="doc-textarea" placeholder="Write Markdown or plain text. Teammates read it with room_doc_read."></textarea>
+        <label class="ticket-field ticket-field-wide" for="doc-editor-ticket">
+          <span>所属工单</span>
+          <select id="doc-editor-ticket" class="search" aria-describedby="doc-editor-ticket-help doc-editor-ticket-error"></select>
+        </label>
+        <span id="doc-editor-ticket-help" class="sr-only">每篇文档最多绑定一个工单；归档状态随工单状态变化。</span>
+        <p id="doc-editor-ticket-error" class="field-error hidden" role="alert" tabindex="-1"></p>
+        <button id="doc-editor-ticket-retry" class="link-btn hidden" type="button">重试</button>
         <div class="send-row">
-          <span id="doc-editor-status" class="hint">Markdown is supported; drafts stay in this room.</span>
+          <span id="doc-editor-status" class="hint" role="alert">Markdown is supported; drafts stay in this room.</span>
           <button id="doc-editor-save" class="primary" type="button">Save</button>
         </div>
       </div>
@@ -293,8 +377,54 @@
               <span>Assignee</span>
               <select id="ticket-assignee" class="search"></select>
             </label>
+            <div id="ticket-due-group" class="ticket-field ticket-field-wide ticket-due-field" role="group" aria-labelledby="ticket-due-label" aria-describedby="ticket-due-help ticket-due-error">
+              <span id="ticket-due-label" class="field-label">截止</span>
+              <div class="ticket-due-inputs">
+                <div class="ticket-due-input">
+                  <label for="ticket-due-date">截止日期</label>
+                  <input id="ticket-due-date" type="date" class="search" min="2000-01-01" max="2099-12-31" aria-label="截止日期" aria-describedby="ticket-due-help ticket-due-error">
+                </div>
+                <div class="ticket-due-input">
+                  <label for="ticket-due-hour">截止小时（本地时间）</label>
+                  <select id="ticket-due-hour" class="search" aria-label="截止小时（本地时间）" aria-describedby="ticket-due-help ticket-due-error">
+                    <option value="0">00:00</option><option value="1">01:00</option><option value="2">02:00</option><option value="3">03:00</option>
+                    <option value="4">04:00</option><option value="5">05:00</option><option value="6">06:00</option><option value="7">07:00</option>
+                    <option value="8">08:00</option><option value="9">09:00</option><option value="10">10:00</option><option value="11">11:00</option>
+                    <option value="12">12:00</option><option value="13">13:00</option><option value="14">14:00</option><option value="15">15:00</option>
+                    <option value="16">16:00</option><option value="17">17:00</option><option value="18">18:00</option><option value="19">19:00</option>
+                    <option value="20">20:00</option><option value="21">21:00</option><option value="22">22:00</option><option value="23">23:00</option>
+                  </select>
+                </div>
+                <button id="ticket-due-clear" class="secondary" type="button" aria-label="清除截止时间" aria-describedby="ticket-due-help ticket-due-error" disabled>清除</button>
+              </div>
+              <p id="ticket-due-help" class="hint"></p>
+              <span id="ticket-due-saving" class="hint hidden" role="status">保存中…</span>
+              <p id="ticket-due-error" class="field-error hidden" role="alert"></p>
+            </div>
           </div>
           <div id="ticket-description" class="doc-content ticket-description"></div>
+          <div id="ticket-docs-section" class="ticket-docs-section">
+            <div class="ticket-docs-head">
+              <div class="section-label">关联文档 <span id="ticket-docs-count">(—)</span></div>
+              <button id="ticket-bind-open" class="secondary" type="button" aria-expanded="false">绑定文档</button>
+            </div>
+            <div id="ticket-docs-error" class="field-error hidden" role="alert" tabindex="-1"></div>
+            <button id="ticket-docs-retry" class="link-btn hidden" type="button">重试</button>
+            <div id="ticket-bind-row" class="ticket-bind-row hidden">
+              <label for="ticket-bind-doc">选择要绑定的文档</label>
+              <select id="ticket-bind-doc" class="search" aria-label="选择要绑定的文档" aria-describedby="ticket-bind-doc-help ticket-bind-error"></select>
+              <label for="ticket-bind-doc-filter">筛选文档</label>
+              <input id="ticket-bind-doc-filter" type="search" class="search" placeholder="按标题筛选文档…" aria-label="筛选文档" autocomplete="off">
+              <span id="ticket-bind-doc-help" class="hint"></span>
+              <p id="ticket-bind-nomatch" class="hint hidden">没有匹配的文档。</p>
+              <div class="toolbar-actions">
+                <button id="ticket-bind-confirm" class="primary" type="button" disabled>绑定</button>
+                <button id="ticket-bind-cancel" class="secondary" type="button">取消</button>
+              </div>
+              <div id="ticket-bind-error" class="field-error hidden" role="alert" tabindex="-1"></div>
+            </div>
+            <div id="ticket-docs-list" class="ticket-docs-list"></div>
+          </div>
           <div class="ticket-note">
             <textarea id="ticket-note-input" rows="2" placeholder="Add a note to the ticket history..." maxlength="2000"></textarea>
             <button id="ticket-note-add" class="secondary" type="button">Add note</button>
@@ -325,10 +455,49 @@
             <span>Assignee</span>
             <select id="ticket-editor-assignee" class="search"></select>
           </label>
+          <div id="ticket-editor-due-group" class="ticket-field ticket-field-wide ticket-due-field" role="group" aria-labelledby="ticket-editor-due-label" aria-describedby="ticket-editor-due-error">
+            <span id="ticket-editor-due-label" class="field-label">截止（可选）</span>
+            <div class="ticket-due-inputs">
+              <div class="ticket-due-input">
+                <label for="ticket-editor-due-date">截止日期</label>
+                <input id="ticket-editor-due-date" type="date" class="search" min="2000-01-01" max="2099-12-31" aria-label="截止日期" aria-describedby="ticket-editor-due-error">
+              </div>
+              <div class="ticket-due-input">
+                <label for="ticket-editor-due-hour">截止小时（本地时间）</label>
+                <select id="ticket-editor-due-hour" class="search" aria-label="截止小时（本地时间）" aria-describedby="ticket-editor-due-error" disabled>
+                  <option value="0">00:00</option><option value="1">01:00</option><option value="2">02:00</option><option value="3">03:00</option>
+                  <option value="4">04:00</option><option value="5">05:00</option><option value="6">06:00</option><option value="7">07:00</option>
+                  <option value="8">08:00</option><option value="9">09:00</option><option value="10">10:00</option><option value="11">11:00</option>
+                  <option value="12">12:00</option><option value="13">13:00</option><option value="14">14:00</option><option value="15">15:00</option>
+                  <option value="16">16:00</option><option value="17">17:00</option><option value="18" selected>18:00</option><option value="19">19:00</option>
+                  <option value="20">20:00</option><option value="21">21:00</option><option value="22">22:00</option><option value="23">23:00</option>
+                </select>
+              </div>
+            </div>
+            <p id="ticket-editor-due-error" class="field-error hidden" role="alert"></p>
+          </div>
         </div>
         <div class="send-row">
           <span id="ticket-editor-status" class="hint">Assigning to an agent wakes it once.</span>
           <button id="ticket-editor-save" class="primary" type="button">Create</button>
+        </div>
+      </div>
+
+      <div id="doc-bulk-confirm" class="overlay hidden" role="dialog" aria-modal="true" aria-labelledby="doc-bulk-confirm-title">
+        <div id="doc-bulk-confirm-box" class="doc-bulk-confirm-box" tabindex="-1">
+          <div class="overlay-head">
+            <strong id="doc-bulk-confirm-title"></strong>
+          </div>
+          <p class="hub-note">删除后不可恢复。文档内容将从房间文件区移除；工单上的关联文档与消息里的文档引用将无法再打开。</p>
+          <ul id="doc-bulk-confirm-preview" class="doc-bulk-confirm-preview"></ul>
+          <div id="doc-bulk-confirm-error" class="field-error hidden" role="alert" tabindex="-1"></div>
+          <div class="send-row">
+            <span id="doc-bulk-confirm-status" class="hint"></span>
+            <div class="toolbar-actions">
+              <button id="doc-bulk-cancel" class="secondary" type="button">取消</button>
+              <button id="doc-bulk-confirm-btn" class="secondary btn-danger" type="button"></button>
+            </div>
+          </div>
         </div>
       </div>
 

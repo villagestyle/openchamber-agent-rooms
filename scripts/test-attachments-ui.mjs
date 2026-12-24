@@ -687,7 +687,7 @@ test('K3: zero attachments means data-count="0", computed display none and a 0px
     onRetry: () => {},
   });
   assert.equal(computedDisplay(row), 'flex');
-  const block = css.slice(css.indexOf('/* Image attachments v1 (G module)'));
+  const block = css.slice(css.indexOf('/* Image attachments v1 (G module)'), css.indexOf('/* v0.5.2 shared helpers'));
   assert.match(block, /\.composer-attach-row\[data-count="0"\]\s*\{[^}]*display:\s*none/s);
   assert.equal(/\.composer-attach-row:empty/.test(css), false);
   // The container declares no min-height, so an empty row cannot reserve space.
@@ -1301,7 +1301,7 @@ test('stylesheet keeps the existing global focus rule and every --oc-* token int
   // The global rule is untouched: new components override it, it is never edited.
   assert.match(css, /button:focus-visible,\s*input:focus-visible \{\s*outline: 2px solid var\(--oc-focus, var\(--oc-primary, #4c8eff\)\);\s*outline-offset: 1px;\s*\}/s);
   // No new token definitions were introduced by the attachment block.
-  const block = css.slice(css.indexOf('/* Image attachments v1 (G module)'));
+  const block = css.slice(css.indexOf('/* Image attachments v1 (G module)'), css.indexOf('/* v0.5.2 shared helpers'));
   assert.equal(/^\s*--oc-[a-z-]+\s*:/m.test(block), false);
   // New components must not inherit the low-contrast --oc-focus ring.
   // rev7: .attach-remove moves its ring to the ::before disk; the button itself
@@ -1319,7 +1319,7 @@ test('stylesheet keeps the existing global focus rule and every --oc-* token int
 });
 
 test('stylesheet uses the frozen geometry, tokens and copy for chips and the lightbox', () => {
-  const block = css.slice(css.indexOf('/* Image attachments v1 (G module)'));
+  const block = css.slice(css.indexOf('/* Image attachments v1 (G module)'), css.indexOf('/* v0.5.2 shared helpers'));
   // Comments are stripped for selector matching: a header comment otherwise
   // merges into the following selector text.
   const blockClean = block.replace(/\/\*[\s\S]*?\*\//g, '');
@@ -1547,7 +1547,7 @@ test('stylesheet uses the frozen geometry, tokens and copy for chips and the lig
 });
 
 test('F8 (rev7): remove hotspot stays 44x44, 22px visible disk on ::before, retry unchanged', () => {
-  const block = css.slice(css.indexOf('/* Image attachments v1 (G module)'));
+  const block = css.slice(css.indexOf('/* Image attachments v1 (G module)'), css.indexOf('/* v0.5.2 shared helpers'));
   const blockClean = block.replace(/\/\*[\s\S]*?\*\//g, '');
   const rule = (selector) => {
     const found = [...blockClean.matchAll(/([^{}]+)\{([^{}]*)\}/g)].filter((entry) =>
@@ -1679,7 +1679,7 @@ test('F8 (rev7): remove hotspot stays 44x44, 22px visible disk on ::before, retr
 });
 
 test('stylesheet status regions are placed and announced correctly', () => {
-  const block = css.slice(css.indexOf('/* Image attachments v1 (G module)'));
+  const block = css.slice(css.indexOf('/* Image attachments v1 (G module)'), css.indexOf('/* v0.5.2 shared helpers'));
   // #attach-status is a plain text region; the assertive error line is separate.
   assert.match(block, /#attach-status\s*\{[^}]*font-size:\s*0\.6875rem/s);
   assert.match(block, /\.composer-attach-error\s*\{[^}]*min-height:\s*44px/s);
@@ -1701,7 +1701,7 @@ test('stylesheet status regions are placed and announced correctly', () => {
 });
 
 test('drop hover state uses a dashed primary outline and never leaks --oc-hover', () => {
-  const block = css.slice(css.indexOf('/* Image attachments v1 (G module)'));
+  const block = css.slice(css.indexOf('/* Image attachments v1 (G module)'), css.indexOf('/* v0.5.2 shared helpers'));
   const rule = /\.composer\[data-drag="over"\]\s*\{([^}]*)\}/.exec(block)?.[1] ?? '';
   assert.match(rule, /outline:\s*2px dashed var\(--oc-primary/);
   assert.match(rule, /outline-offset:\s*-2px/);

@@ -28,7 +28,7 @@ const VERSION = 1;
 // module. VERSION above stays the store schema. Read the installed version
 // from the extension root package.json at runtime (never a static JSON
 // import, so a hot reload query string and disk updates both resolve).
-const PLUGIN_VERSION = '0.5.1';
+const PLUGIN_VERSION = '0.5.2';
 const DATA_DIR = process.env.OPENCHAMBER_AGENT_ROOMS_DIR?.trim()
   || path.join(os.homedir(), '.openchamber-agent-rooms');
 const ROOMS_FILE = path.join(DATA_DIR, 'rooms.json');
@@ -75,6 +75,13 @@ const MAX_TICKET_READ = 8_000;
 const TICKET_ID_RE = /^t_[a-z0-9_]+$/;
 const TICKET_STATUSES = ['open', 'doing', 'blocked', 'done', 'cancelled'];
 const TICKET_PRIORITIES = ['low', 'normal', 'high', 'urgent'];
+// v0.5.2: dueAt is a UTC epoch millisecond timestamp within 2000-01-01..2100-01-01.
+const DUE_MIN = 946684800000;
+const DUE_MAX = 4102444800000;
+const DUE_DAY_MS = 24 * 60 * 60 * 1_000;
+const DUE_FORMAT_ERROR = 'due must be an ISO-8601 timestamp with timezone offset, local "YYYY-MM-DD HH:00", "none", "" or null to clear, or omitted to keep it.';
+const DUE_RANGE_ERROR = 'due must be a safe integer timestamp between 2000-01-01 and 2100-01-01.';
+const dueLocalError = (value) => `due local time "${value}" is nonexistent or ambiguous in the host timezone. Use an ISO-8601 timestamp with an explicit offset.`;
 const APPROVALS_DIR = path.join(DATA_DIR, 'approvals');
 const MAX_APPROVALS_PER_ROOM = 500;
 const MAX_APPROVAL_TITLE = 200;
@@ -688,7 +695,18 @@ async function readDocIndex(roomId) {
     const raw = await fs.readFile(docIndexFile(roomId), 'utf8');
     const parsed = JSON.parse(raw);
     if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.docs)) return { v: 1, docs: [] };
-    return { v: 1, docs: parsed.docs.filter((doc) => doc && typeof doc.id === 'string' && DOC_ID_RE.test(doc.id)) };
+    return {
+      v: 1,
+      docs: parsed.docs
+        .filter((doc) => doc && typeof doc.id === 'string' && DOC_ID_RE.test(doc.id))
+        // v0.5.2: old documents have no ticketId/archivedAt; they read as null
+        // without rewriting the file until the document itself changes.
+        .map((doc) => ({
+          ...doc,
+          ticketId: typeof doc.ticketId === 'string' && TICKET_ID_RE.test(doc.ticketId) ? doc.ticketId : null,
+          archivedAt: Number.isSafeInteger(doc.archivedAt) ? doc.archivedAt : null,
+        })),
+    };
   } catch (error) {
     if (error?.code === 'ENOENT') return { v: 1, docs: [] };
     throw error;
@@ -1769,6 +1787,8 @@ async function readTicketStore(roomId) {
         ))
         .map((ticket) => ({
           ...ticket,
+          // v0.5.2: old tickets have no dueAt; read them as null.
+          dueAt: Number.isSafeInteger(ticket.dueAt) ? ticket.dueAt : null,
           assignee: sanitizeTicketAssignee(ticket.assignee),
           createdBy: sanitizeTicketActor(ticket.createdBy),
           events: ticket.events.map((event) => ({ ...event, by: sanitizeTicketActor(event.by) })),
@@ -1851,8 +1871,165 @@ function cleanTicketPriority(value) {
   return value;
 }
 
+// ---------------------------------------------------------------------------
+// Ticket due times (v0.5.2)
+//
+// dueAt is stored as UTC epoch milliseconds. Agent tools accept either an
+// ISO-8601 timestamp with an explicit offset or a local "YYYY-MM-DD HH:00"
+// whole hour in the host timezone; the latter is validated with a local
+// read-back (nonexistent DST hour) and a probe around the candidate
+// (ambiguous repeated DST hour), never a silent rollover.
+
+const DUE_ISO_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(Z|[+-]\d{2}:?\d{2})$/;
+const DUE_LOCAL_RE = /^(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2})$/;
+
+function isValidCalendarDate(year, month, day) {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return false;
+  if (month < 1 || month > 12 || day < 1) return false;
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+  return day <= days;
+}
+
+function parseDueString(raw) {
+  const value = String(raw);
+  const iso = DUE_ISO_RE.exec(value);
+  if (iso) {
+    const year = Number(iso[1]);
+    const month = Number(iso[2]);
+    const day = Number(iso[3]);
+    const hour = Number(iso[4]);
+    const minute = Number(iso[5]);
+    const second = iso[6] === undefined ? 0 : Number(iso[6]);
+    const millis = iso[7] === undefined ? 0 : Number(iso[7].padEnd(3, '0'));
+    if (!isValidCalendarDate(year, month, day) || hour > 23 || minute > 59 || second > 59) {
+      throw new Error(DUE_FORMAT_ERROR);
+    }
+    let offsetMinutes = 0;
+    if (iso[8] !== 'Z') {
+      const sign = iso[8][0] === '-' ? -1 : 1;
+      const digits = iso[8].slice(1).replace(':', '');
+      const offsetHours = Number(digits.slice(0, 2));
+      const offsetMins = Number(digits.slice(2, 4));
+      if (offsetHours > 23 || offsetMins > 59) throw new Error(DUE_FORMAT_ERROR);
+      offsetMinutes = sign * (offsetHours * 60 + offsetMins);
+    }
+    const date = new Date(0);
+    date.setUTCFullYear(year, month - 1, day);
+    date.setUTCHours(hour, minute, second, millis);
+    const ms = date.getTime() - offsetMinutes * 60_000;
+    if (!Number.isSafeInteger(ms) || ms < DUE_MIN || ms > DUE_MAX) throw new Error(DUE_RANGE_ERROR);
+    return ms;
+  }
+  const local = DUE_LOCAL_RE.exec(value);
+  if (local) {
+    const year = Number(local[1]);
+    const month = Number(local[2]);
+    const day = Number(local[3]);
+    const hour = Number(local[4]);
+    const minute = Number(local[5]);
+    if (minute !== 0 || hour > 23 || !isValidCalendarDate(year, month, day)) {
+      throw new Error(DUE_FORMAT_ERROR);
+    }
+    const candidate = new Date(0);
+    candidate.setFullYear(year, month - 1, day);
+    candidate.setHours(hour, 0, 0, 0);
+    if (
+      candidate.getFullYear() !== year
+      || candidate.getMonth() !== month - 1
+      || candidate.getDate() !== day
+      || candidate.getHours() !== hour
+      || candidate.getMinutes() !== 0
+      || candidate.getSeconds() !== 0
+    ) {
+      throw new Error(dueLocalError(value));
+    }
+    const ms = candidate.getTime();
+    // A repeated local hour maps two UTC instants to the same local wall
+    // clock; DST shifts are 30 or 60 minutes (some zones use other offsets),
+    // so probe both directions instead of assuming a one-hour shift.
+    for (const delta of [60_000, 1_800_000, 2_700_000, 3_600_000, 5_400_000, 7_200_000]) {
+      for (const direction of [-1, 1]) {
+        const probe = new Date(ms + direction * delta);
+        if (
+          probe.getFullYear() === year
+          && probe.getMonth() === month - 1
+          && probe.getDate() === day
+          && probe.getHours() === hour
+          && probe.getMinutes() === 0
+        ) {
+          throw new Error(dueLocalError(value));
+        }
+      }
+    }
+    if (!Number.isSafeInteger(ms) || ms < DUE_MIN || ms > DUE_MAX) throw new Error(DUE_RANGE_ERROR);
+    return ms;
+  }
+  throw new Error(DUE_FORMAT_ERROR);
+}
+
+function parseTicketDueForCreate(value) {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== 'string') throw new Error(DUE_FORMAT_ERROR);
+  const raw = value.trim();
+  if (!raw || raw.toLowerCase() === 'none') return null;
+  return parseDueString(raw);
+}
+
+function parseTicketDueForUpdate(value) {
+  if (value === null) return null;
+  if (typeof value !== 'string') throw new Error(DUE_FORMAT_ERROR);
+  const raw = value.trim();
+  if (!raw || raw.toLowerCase() === 'none') return null;
+  return parseDueString(raw);
+}
+
 function isActiveTicket(ticket) {
   return ticket.status !== 'done' && ticket.status !== 'cancelled';
+}
+
+function pad2(value) {
+  return String(value).padStart(2, '0');
+}
+
+// Host-local due stamp: YYYY-MM-DD HH:MM (UTC±HH:MM) at the due instant.
+function dueLocalStamp(ms) {
+  const date = new Date(ms);
+  const stamp = `${String(date.getFullYear()).padStart(4, '0')}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}`;
+  const offsetMinutes = -date.getTimezoneOffset();
+  const sign = offsetMinutes >= 0 ? '+' : '-';
+  const abs = Math.abs(offsetMinutes);
+  return `${stamp} (UTC${sign}${pad2(Math.floor(abs / 60))}:${pad2(abs % 60)})`;
+}
+
+function ticketDueState(ticket, now = Date.now()) {
+  if (ticket.dueAt == null) return null;
+  if (!isActiveTicket(ticket)) return 'terminal';
+  if (now > ticket.dueAt) return 'overdue';
+  if (ticket.dueAt - now <= DUE_DAY_MS) return 'soon';
+  return 'scheduled';
+}
+
+function ticketDueBracket(state) {
+  if (state === 'overdue') return ' [overdue]';
+  if (state === 'soon') return ' [due within 24h]';
+  return '';
+}
+
+function ticketDueFragment(ticket) {
+  if (ticket.dueAt == null) return '';
+  return `, due ${dueLocalStamp(ticket.dueAt)}${ticketDueBracket(ticketDueState(ticket))}`;
+}
+
+function ticketDueReadLine(ticket) {
+  if (ticket.dueAt == null) return 'due: none';
+  return `due: ${dueLocalStamp(ticket.dueAt)}${ticketDueBracket(ticketDueState(ticket))}`;
+}
+
+function docTicketLabel(ticketStore, ticketId) {
+  if (!ticketId) return null;
+  const ticket = ticketStore.tickets.find((entry) => entry.id === ticketId);
+  return ticket ? `#${ticket.num}` : ticketId;
 }
 
 function compareTickets(a, b) {
@@ -1935,6 +2112,7 @@ function ticketSummary(ticket) {
     createdBy: ticket.createdBy,
     createdAt: ticket.createdAt,
     updatedAt: ticket.updatedAt,
+    dueAt: ticket.dueAt ?? null,
     version: ticket.version,
     eventCount: ticket.events.length,
     lastEvent: ticket.events[ticket.events.length - 1] ?? null,
@@ -1986,7 +2164,29 @@ function ticketAssigneeLabel(assignee) {
 }
 
 function ticketLine(ticket) {
-  return `#${ticket.num} "${ticket.title}" (${ticket.id}) — ${TICKET_STATUS_LABEL[ticket.status] ?? ticket.status}, ${ticket.priority} priority, ${ticketAssigneeLabel(ticket.assignee)}, updated ${new Date(ticket.updatedAt).toLocaleString()}`;
+  return `#${ticket.num} "${ticket.title}" (${ticket.id}) — ${TICKET_STATUS_LABEL[ticket.status] ?? ticket.status}, ${ticket.priority} priority, ${ticketAssigneeLabel(ticket.assignee)}, updated ${new Date(ticket.updatedAt).toLocaleString()}${ticketDueFragment(ticket)}`;
+}
+
+// v0.5.2: ticket status transitions cascade to documents bound to the ticket.
+// Done/cancelled archives them (keeping the first archivedAt), reopening to an
+// active status restores them. The cascade only touches the doc index:
+// updatedAt moves, rev does not, and no doc event / ticket event / room
+// message is appended.
+async function cascadeDocsForTicketStatus(room, ticket, now) {
+  const index = await readDocIndex(room.id);
+  if (!index.docs.some((doc) => doc.ticketId === ticket.id)) return false;
+  const terminal = !isActiveTicket(ticket);
+  let changed = false;
+  const docs = index.docs.map((doc) => {
+    if (doc.ticketId !== ticket.id) return doc;
+    const archivedAt = terminal ? (doc.archivedAt ?? now) : null;
+    if (archivedAt === doc.archivedAt) return doc;
+    changed = true;
+    return { ...doc, archivedAt, updatedAt: now };
+  });
+  if (!changed) return false;
+  await writeDocIndex(room.id, { ...index, docs });
+  return true;
 }
 
 async function createTicketFor(room, member, input) {
@@ -1997,6 +2197,7 @@ async function createTicketFor(room, member, input) {
   const title = cleanTicketTitle(input?.title);
   const description = cleanTicketDescription(input?.description);
   const priority = input?.priority === undefined ? 'normal' : cleanTicketPriority(input.priority);
+  const dueAt = parseTicketDueForCreate(input?.due);
   const assignee = resolveTicketAssignee(room, input?.assignee, member) ?? null;
   const now = Date.now();
   const actor = ticketActor(room, member);
@@ -2009,6 +2210,7 @@ async function createTicketFor(room, member, input) {
     status: 'open',
     priority,
     assignee,
+    dueAt,
     createdBy: actor,
     createdAt: now,
     updatedAt: now,
@@ -2046,6 +2248,8 @@ async function updateTicketFor(room, member, ticketRef, input) {
   let assignmentChanged = false;
   let nextAssignee = ticket.assignee;
   let statusChangedTo = null;
+  let statusChanged = false;
+  let dueChanged = false;
 
   if (input?.title !== undefined) {
     const title = cleanTicketTitle(input.title);
@@ -2083,7 +2287,22 @@ async function updateTicketFor(room, member, ticketRef, input) {
         text: `Status ${TICKET_STATUS_LABEL[ticket.status]} → ${TICKET_STATUS_LABEL[status]}.`,
       });
       ticket.status = status;
+      statusChanged = true;
       if (status === 'blocked' || status === 'done') statusChangedTo = status;
+    }
+  }
+  if (input?.due !== undefined) {
+    const dueAt = parseTicketDueForUpdate(input.due);
+    const currentDueAt = ticket.dueAt ?? null;
+    if (dueAt !== currentDueAt) {
+      const text = dueAt === null
+        ? 'Due cleared.'
+        : currentDueAt === null
+          ? `Due set to ${dueLocalStamp(dueAt)}.`
+          : `Due changed from ${dueLocalStamp(currentDueAt)} to ${dueLocalStamp(dueAt)}.`;
+      events.push({ ts: now, kind: 'due', by: actor, text });
+      ticket.dueAt = dueAt;
+      dueChanged = true;
     }
   }
   if (input?.assignee !== undefined) {
@@ -2114,10 +2333,14 @@ async function updateTicketFor(room, member, ticketRef, input) {
   ticket.updatedAt = now;
   ticket.version += 1;
   await writeTicketStore(room.id, index);
+  // R8: status+dueAt in one update follows the final status; the doc cascade
+  // is silent (doc index only). Any update that changes dueAt never wakes.
+  if (statusChanged) await cascadeDocsForTicketStatus(room, ticket, now);
+  const suppressWake = dueChanged;
   let wroteSpecific = false;
   const nextAssigneeMember = ticketTargetMember(room, nextAssignee);
   if (assignmentChanged && nextAssignee && nextAssignee.handle !== member.handle) {
-    const event = WAKE_AGENT_MODE === 'legacy' && nextAssigneeMember
+    const event = !suppressWake && WAKE_AGENT_MODE === 'legacy' && nextAssigneeMember
       ? ticketSystemWake(ticket, 'assigned', nextAssignee.handle)
       : undefined;
     await appendTicketAssignment(room, ticket, nextAssignee, event, WAKE_AGENT_MODE === 'off');
@@ -2134,7 +2357,7 @@ async function updateTicketFor(room, member, ticketRef, input) {
       const detail = statusChangedTo === 'blocked'
         ? `Ticket #${ticket.num} "${ticket.title}" is blocked (${ticket.id}); ${ticketAssigneeLabel(ticket.assignee)} owns the next step.`
         : `Ticket #${ticket.num} "${ticket.title}" is done (${ticket.id}); the creator should check the result.`;
-      const event = WAKE_AGENT_MODE === 'legacy'
+      const event = !suppressWake && WAKE_AGENT_MODE === 'legacy'
         ? ticketSystemWake(ticket, statusChangedTo, target.handle)
         : undefined;
       await appendTicketSignal(room, detail, event, WAKE_AGENT_MODE === 'off');
@@ -2148,7 +2371,12 @@ async function updateTicketFor(room, member, ticketRef, input) {
       `Ticket #${ticket.num} "${ticket.title}" updated: ${summary.length > 400 ? `${summary.slice(0, 400)}…` : summary}`,
     );
   }
-  return { ticket, assignmentChanged, targets: ticketActionTargets(room, ticket, assignmentChanged, statusChangedTo) };
+  return {
+    ticket,
+    assignmentChanged,
+    dueChanged,
+    targets: dueChanged ? [] : ticketActionTargets(room, ticket, assignmentChanged, statusChangedTo),
+  };
 }
 
 
@@ -3043,6 +3271,10 @@ const tools = [
       type: 'object',
       properties: {
         room: { type: 'string', description: 'Room name or id.' },
+        archived: {
+          type: 'boolean',
+          description: "List archived documents instead of active documents. Default false (active only). Output includes active/archived/total counts and each document's ticket and archived state.",
+        },
       },
       required: ['room'],
       additionalProperties: false,
@@ -3056,16 +3288,31 @@ const tools = [
       const member = memberOf(room, sessionId);
       if (!member) return fail(`this session is not a member of #${room.name}. Ask the room's lead to add it with room_add.`);
       const index = await readDocIndex(room.id);
-      const docs = index.docs.slice().sort((a, b) => b.updatedAt - a.updatedAt);
+      const ticketIndex = await readTicketStore(room.id);
+      const active = index.docs.filter((doc) => doc.archivedAt == null).length;
+      const archivedCount = index.docs.length - active;
+      const total = index.docs.length;
+      const wantArchived = input?.archived === true;
+      const header = `${roomLine(room, member)}\n#${room.name} — ${active} active, ${archivedCount} archived (${total} total) documents:`;
+      const docs = index.docs
+        .filter((doc) => (wantArchived ? doc.archivedAt != null : doc.archivedAt == null))
+        .sort((a, b) => b.updatedAt - a.updatedAt);
       if (!docs.length) {
-        return ok(`${roomLine(room, member)}\nNo documents yet. Store long content with room_doc_write { "room": ${JSON.stringify(room.id)}, "title": "...", "content": "..." } instead of posting it as chat text.`);
+        const empty = wantArchived
+          ? 'No archived documents yet.'
+          : active === 0 && archivedCount > 0
+            ? `No active documents (${archivedCount} archived).`
+            : `No documents yet. Store long content with room_doc_write { "room": ${JSON.stringify(room.id)}, "title": "...", "content": "..." } instead of posting it as chat text.`;
+        return ok(`${header}\n${empty}`);
       }
       const lines = docs.map((doc) => {
         const who = docAuthorLabel(doc.updatedBy ?? doc.author);
         const summary = doc.summary ? ` — ${doc.summary}` : '';
-        return `- "${doc.title}" (${doc.id}, ${formatBytes(doc.bytes)}, rev ${doc.rev}, ${who}, updated ${new Date(doc.updatedAt).toLocaleString()})${summary}`;
+        const ticket = doc.ticketId ? ` · ticket ${docTicketLabel(ticketIndex, doc.ticketId)}` : '';
+        const archived = doc.archivedAt != null ? ` · archived ${new Date(doc.archivedAt).toLocaleString()}` : '';
+        return `- "${doc.title}" (${doc.id}, ${formatBytes(doc.bytes)}, rev ${doc.rev}, ${who}, updated ${new Date(doc.updatedAt).toLocaleString()})${summary}${ticket}${archived}`;
       });
-      return ok(`${roomLine(room, member)}\n${docs.length} document${docs.length === 1 ? '' : 's'}:\n${lines.join('\n')}\n\nRead one with room_doc_read { "room": ${JSON.stringify(room.id)}, "doc": "<id>" }. Cite one in a message with room_post { "room": ${JSON.stringify(room.id)}, "text": "...", "docs": ["<id>"] }.`);
+      return ok(`${header}\n${lines.join('\n')}\n\nRead one with room_doc_read { "room": ${JSON.stringify(room.id)}, "doc": "<id>" }. Cite one in a message with room_post { "room": ${JSON.stringify(room.id)}, "text": "...", "docs": ["<id>"] }.`);
     },
   },
   {
@@ -3092,11 +3339,17 @@ const tools = [
       const index = await readDocIndex(room.id);
       const doc = findDoc(index, String(input?.doc ?? '').trim());
       if (!doc) return fail(`no document matches "${input?.doc}" in #${room.name}. Use room_docs to list them.`);
+      const ticketIndex = await readTicketStore(room.id);
       const content = await readDocContent(room.id, doc);
       const offset = Math.max(0, Math.min(content.length, Math.floor(Number(input?.offset) || 0)));
       const chunk = content.slice(offset, offset + MAX_DOC_READ);
       const author = docAuthorLabel(doc.author);
-      const header = `${roomLine(room, member)}\n"${doc.title}" (${doc.id}) — ${formatBytes(doc.bytes)}, revision ${doc.rev}, by ${author}, updated ${new Date(doc.updatedAt).toLocaleString()}`;
+      const ticketLabel = docTicketLabel(ticketIndex, doc.ticketId);
+      const relation = [
+        `Ticket: ${ticketLabel ?? 'unbound'}`,
+        ...(doc.archivedAt != null ? [`Archived: ${new Date(doc.archivedAt).toLocaleString()} (still readable)`] : []),
+      ].join('\n');
+      const header = `${roomLine(room, member)}\n"${doc.title}" (${doc.id}) — ${formatBytes(doc.bytes)}, revision ${doc.rev}, by ${author}, updated ${new Date(doc.updatedAt).toLocaleString()}\n${relation}`;
       const body = chunk ? `\n\n${chunk}` : (content ? '' : '\n\n(empty document)');
       const next = offset + chunk.length;
       const more = next < content.length
@@ -3113,12 +3366,14 @@ const tools = [
       properties: {
         room: { type: 'string', description: 'Room name or id.' },
         title: { type: 'string', description: 'Document title, 1-120 characters. Required for a new document; omit to keep the existing title.' },
-        content: { type: 'string', description: 'Document body, Markdown or plain text, up to 256 KB. Never paste this into room_post when it is long.' },
+        content: { type: 'string', description: 'Document body, Markdown or plain text, up to 256 KB. Required for a new document. On an existing document, omit content and pass only ticket/archived to update metadata without bumping rev; changes to content, title, summary or format always bump rev by 1.' },
         doc: { type: 'string', description: 'Existing document id to replace. Omit to create a new document.' },
         summary: { type: 'string', description: 'Optional one-line summary, up to 240 characters. Defaults to the first non-empty line.' },
         format: { type: 'string', enum: ['markdown', 'text'], description: 'Document format. Default markdown.' },
+        ticket: { type: 'string', description: 'Bind this document to a ticket: "#12", "t_...", or "none"/"" to unbind. Each document belongs to at most one ticket; binding to a done/cancelled ticket archives it.' },
+        archived: { type: 'boolean', description: 'Manually archive (true) or restore (false) an unbound document. Manual archive is rejected for documents bound to a ticket; their archive state follows the ticket. Not accepted when creating a new document.' },
       },
-      required: ['room', 'content'],
+      required: ['room'],
       additionalProperties: false,
     },
     async execute(input, context) {
@@ -3132,35 +3387,57 @@ const tools = [
         const index = await readDocIndex(room.id);
         const existing = input?.doc ? findDoc(index, String(input.doc).trim()) : null;
         if (input?.doc && !existing) return { missingDoc: String(input.doc), room };
-        const title = existing && input?.title === undefined
-          ? existing.title
-          : cleanDocTitle(input?.title);
-        if (!existing && index.docs.length >= MAX_DOCS_PER_ROOM) {
-          throw new Error(`#${room.name} already has ${MAX_DOCS_PER_ROOM} documents. Delete one with room_doc_delete first.`);
+        const hasTitle = input?.title !== undefined;
+        const hasContent = input?.content !== undefined;
+        const hasSummary = input?.summary !== undefined;
+        const hasFormat = input?.format !== undefined;
+        const hasTicket = input?.ticket !== undefined;
+        const hasArchived = input?.archived !== undefined;
+        // R2: types are validated before combination rules; nothing is stored
+        // when any check fails.
+        if (hasTicket && input.ticket !== null && typeof input.ticket !== 'string') {
+          throw new Error('ticketId must be a string or null.');
         }
-        const duplicate = index.docs.find((doc) => doc.id !== existing?.id && normalize(doc.title) === normalize(title));
-        if (duplicate) {
-          throw new Error(`a document named "${duplicate.title}" already exists (${duplicate.id}). Pass { "doc": ${JSON.stringify(duplicate.id)} } to update it.`);
+        if (hasArchived && typeof input.archived !== 'boolean') {
+          throw new Error('archived must be a boolean.');
         }
-        const content = cleanDocContent(input?.content);
-        const format = cleanDocFormat(input?.format, existing?.format ?? 'markdown');
+        const ticketRaw = hasTicket ? String(input.ticket ?? '').trim() : '';
+        const ticketUnbind = hasTicket && (ticketRaw === '' || ticketRaw.toLowerCase() === 'none');
+        const ticketBind = hasTicket && !ticketUnbind;
         const now = Date.now();
         const author = {
           kind: 'agent',
           handle: member.handle,
         };
-        const doc = existing
-          ? {
-            ...existing,
-            title,
-            format,
-            summary: cleanDocSummary(input?.summary, content),
-            updatedAt: now,
-            updatedBy: author,
-            bytes: Buffer.byteLength(content, 'utf8'),
-            rev: existing.rev + 1,
+        const duplicateError = (duplicate) => (duplicate.archivedAt != null
+          ? `a document named "${duplicate.title}" already exists (${duplicate.id}) and is archived. Restore it from Archived or use another title.`
+          : `a document named "${duplicate.title}" already exists (${duplicate.id}). Pass { "doc": ${JSON.stringify(duplicate.id)} } to update it.`);
+
+        if (!existing) {
+          // Creating a document derives its archive state only from a bound
+          // ticket; passing archived is rejected even when false.
+          if (hasArchived) throw new Error('archived is not accepted when creating a document.');
+          const title = cleanDocTitle(input?.title);
+          if (!hasContent) throw new Error('content is required for a new document.');
+          const content = cleanDocContent(input.content);
+          let ticketId = null;
+          let archivedAt = null;
+          if (ticketBind) {
+            const tickets = await readTicketStore(room.id);
+            const ticket = findTicket(tickets, ticketRaw);
+            if (!ticket) {
+              throw new Error(`no ticket matches "${ticketRaw}" in #${room.name}. Use room_ticket_list to list them.`);
+            }
+            ticketId = ticket.id;
+            if (!isActiveTicket(ticket)) archivedAt = now;
           }
-          : {
+          if (index.docs.length >= MAX_DOCS_PER_ROOM) {
+            throw new Error(`#${room.name} already has ${MAX_DOCS_PER_ROOM} documents (archived documents still count toward the limit). Delete archived documents first.`);
+          }
+          const duplicate = index.docs.find((doc) => normalize(doc.title) === normalize(title));
+          if (duplicate) throw new Error(duplicateError(duplicate));
+          const format = cleanDocFormat(input?.format, 'markdown');
+          const doc = {
             id: newId('d'),
             roomId: room.id,
             title,
@@ -3172,25 +3449,135 @@ const tools = [
             updatedBy: author,
             bytes: Buffer.byteLength(content, 'utf8'),
             rev: 1,
+            ticketId,
+            archivedAt,
           };
+          await writeDocContent(room.id, doc, content);
+          index.docs.push(doc);
+          await writeDocIndex(room.id, index);
+          await appendDocEvent(
+            room,
+            `Document "${doc.title}" added by @${member.handle} (${doc.id}, rev ${doc.rev}, ${formatBytes(doc.bytes)}).`,
+            doc,
+          );
+          return { room, member, doc, updated: false, metadataOnly: false };
+        }
+
+        const hasEditableContent = hasTitle || hasContent || hasSummary || hasFormat;
+        if (!hasEditableContent && !hasTicket && !hasArchived) {
+          throw new Error('nothing to update: pass content, title, summary, format, ticket or archived.');
+        }
+        if (ticketBind && hasArchived) {
+          throw new Error('pass either ticket or archived, not both.');
+        }
+        const tickets = ticketBind || (hasArchived && existing.ticketId) ? await readTicketStore(room.id) : null;
+        if (hasArchived && !ticketUnbind && existing.ticketId) {
+          const bound = tickets.tickets.find((ticket) => ticket.id === existing.ticketId);
+          const label = bound ? `#${bound.num}` : existing.ticketId;
+          const status = bound ? bound.status : 'unknown';
+          throw new Error(`manual archive is only for unbound documents; this document follows ticket ${label} (${status}).`);
+        }
+        let nextTicketId = existing.ticketId ?? null;
+        let boundTicket = null;
+        if (hasTicket) {
+          if (ticketUnbind) {
+            nextTicketId = null;
+          } else {
+            const ticket = findTicket(tickets, ticketRaw);
+            if (!ticket) {
+              throw new Error(`no ticket matches "${ticketRaw}" in #${room.name}. Use room_ticket_list to list them.`);
+            }
+            nextTicketId = ticket.id;
+            boundTicket = ticket;
+          }
+        }
+        let nextArchivedAt = existing.archivedAt ?? null;
+        if (hasTicket) {
+          if (ticketUnbind) {
+            // Unbinding restores the document to active; a same-request
+            // archived flag then acts on the now-unbound document.
+            nextArchivedAt = hasArchived && input.archived ? now : null;
+          } else {
+            nextArchivedAt = isActiveTicket(boundTicket) ? null : (existing.archivedAt ?? now);
+          }
+        } else if (hasArchived) {
+          nextArchivedAt = input.archived ? (existing.archivedAt ?? now) : null;
+        }
+
+        // Metadata-only updates (ticket/archived) do not bump rev and stay
+        // silent: doc index only, no doc event, no ticket event, no message.
+        if (!hasEditableContent) {
+          const ticketChanged = nextTicketId !== (existing.ticketId ?? null);
+          const archivedChanged = nextArchivedAt !== (existing.archivedAt ?? null);
+          if (!ticketChanged && !archivedChanged) {
+            return { room, member, doc: existing, updated: true, metadataOnly: true };
+          }
+          const doc = {
+            ...existing,
+            ticketId: nextTicketId,
+            archivedAt: nextArchivedAt,
+            updatedAt: now,
+            updatedBy: author,
+          };
+          index.docs = index.docs.map((entry) => (entry.id === existing.id ? doc : entry));
+          await writeDocIndex(room.id, index);
+          return { room, member, doc, updated: true, metadataOnly: true };
+        }
+
+        let title = existing.title;
+        if (hasTitle) {
+          title = cleanDocTitle(input.title);
+          if (title !== existing.title) {
+            const duplicate = index.docs.find((doc) => doc.id !== existing.id && normalize(doc.title) === normalize(title));
+            if (duplicate) throw new Error(duplicateError(duplicate));
+          }
+        }
+        const content = hasContent ? cleanDocContent(input.content) : await readDocContent(room.id, existing);
+        const format = cleanDocFormat(input?.format, existing.format);
+        const summary = hasSummary || hasContent ? cleanDocSummary(input?.summary, content) : existing.summary;
+        const doc = {
+          ...existing,
+          title,
+          format,
+          summary,
+          updatedAt: now,
+          updatedBy: author,
+          bytes: Buffer.byteLength(content, 'utf8'),
+          rev: existing.rev + 1,
+          ticketId: nextTicketId,
+          archivedAt: nextArchivedAt,
+        };
         await writeDocContent(room.id, doc, content);
-        if (existing && format !== existing.format) await removeDocContent(room.id, existing);
-        index.docs = existing
-          ? index.docs.map((entry) => (entry.id === existing.id ? doc : entry))
-          : [...index.docs, doc];
+        if (format !== existing.format) await removeDocContent(room.id, existing);
+        index.docs = index.docs.map((entry) => (entry.id === existing.id ? doc : entry));
         await writeDocIndex(room.id, index);
         await appendDocEvent(
           room,
-          `Document "${doc.title}" ${existing ? 'updated' : 'added'} by @${member.handle} (${doc.id}, rev ${doc.rev}, ${formatBytes(doc.bytes)}).`,
+          `Document "${doc.title}" updated by @${member.handle} (${doc.id}, rev ${doc.rev}, ${formatBytes(doc.bytes)}).`,
           doc,
         );
-        return { room, member, doc, updated: Boolean(existing) };
+        return { room, member, doc, updated: true, metadataOnly: false };
       });
       if (result.missing) return fail(`no room matches "${input?.room}". Use room_list to see your rooms.`);
       if (result.notMember) return fail(`this session is not a member of #${result.room.name}. Ask the room's lead to add it with room_add.`);
       if (result.missingDoc) return fail(`no document matches "${result.missingDoc}" in #${result.room.name}. Use room_docs to list them.`);
       const doc = result.doc;
-      return ok(`${result.updated ? 'Updated' : 'Stored'} "${doc.title}" (${doc.id}, ${formatBytes(doc.bytes)}, revision ${doc.rev}) in #${result.room.name}.\nRead it with room_doc_read { "room": ${JSON.stringify(result.room.id)}, "doc": ${JSON.stringify(doc.id)} }.\nCite it with room_post { "room": ${JSON.stringify(result.room.id)}, "text": "short note", "docs": [${JSON.stringify(doc.id)}] }; the message stores this revision and size. Do not paste the document into chat.`);
+      const ticketIndex = await readTicketStore(result.room.id);
+      const ticketLabel = docTicketLabel(ticketIndex, doc.ticketId);
+      const main = result.metadataOnly
+        ? `Updated "${doc.title}" (${doc.id}, metadata only, revision ${doc.rev}) in #${result.room.name}.`
+        : `${result.updated ? 'Updated' : 'Stored'} "${doc.title}" (${doc.id}, ${formatBytes(doc.bytes)}, revision ${doc.rev}) in #${result.room.name}.`;
+      const lines = [
+        main,
+        `Ticket: ${ticketLabel ?? 'unbound'}`,
+        `Archived: ${doc.archivedAt != null ? new Date(doc.archivedAt).toLocaleString() : 'no'}`,
+      ];
+      if (doc.archivedAt != null) {
+        lines.push("Archived documents still count toward the room's 1000-document limit.");
+      }
+      lines.push(`Read it with room_doc_read { "room": ${JSON.stringify(result.room.id)}, "doc": ${JSON.stringify(doc.id)} }.`);
+      lines.push(`Cite it with room_post { "room": ${JSON.stringify(result.room.id)}, "text": "short note", "docs": [${JSON.stringify(doc.id)}] }; the message stores this revision and size. Do not paste the document into chat.`);
+      return ok(lines.join('\n'));
     },
   },
   {
@@ -3327,7 +3714,22 @@ const tools = [
         return `- ${new Date(event.ts).toLocaleString()} ${who}: ${event.text}`;
       }).join('\n');
       const more = ticket.events.length > 50 ? `\n(Showing the last 50 of ${ticket.events.length} events.)` : '';
-      const text = `${roomLine(room, member)}\n#${ticket.num} "${ticket.title}" (${ticket.id})\nStatus: ${TICKET_STATUS_LABEL[ticket.status] ?? ticket.status}; priority: ${ticket.priority}; assignee: ${ticketAssigneeLabel(ticket.assignee)}; created by ${creator} ${new Date(ticket.createdAt).toLocaleString()}; updated ${new Date(ticket.updatedAt).toLocaleString()}.\n\nDescription:\n${description}\n\nHistory:\n${history}${more}`;
+      const docsIndex = await readDocIndex(room.id);
+      const boundDocs = docsIndex.docs
+        .filter((doc) => doc.ticketId === ticket.id)
+        .sort((a, b) => b.updatedAt - a.updatedAt);
+      const boundBlock = boundDocs.length
+        ? [
+          `Bound documents (${boundDocs.length}):`,
+          ...boundDocs.map((doc) => {
+            const state = doc.archivedAt != null
+              ? `archived ${new Date(doc.archivedAt).toLocaleString()} , updated ${new Date(doc.updatedAt).toLocaleString()}`
+              : `active, updated ${new Date(doc.updatedAt).toLocaleString()}`;
+            return `- "${doc.title}" (${doc.id}, rev ${doc.rev}, ${formatBytes(doc.bytes)}, ${state})`;
+          }),
+        ].join('\n')
+        : 'Bound documents: none';
+      const text = `${roomLine(room, member)}\n#${ticket.num} "${ticket.title}" (${ticket.id})\nStatus: ${TICKET_STATUS_LABEL[ticket.status] ?? ticket.status}; priority: ${ticket.priority}; assignee: ${ticketAssigneeLabel(ticket.assignee)}; created by ${creator} ${new Date(ticket.createdAt).toLocaleString()}; updated ${new Date(ticket.updatedAt).toLocaleString()}.\n${ticketDueReadLine(ticket)}\n\nDescription:\n${description}\n\n${boundBlock}\n\nHistory:\n${history}${more}`;
       const clipped = text.length > MAX_TICKET_READ ? `${text.slice(0, MAX_TICKET_READ)}\n… ticket clipped at ${MAX_TICKET_READ} characters.` : text;
       return ok(await appendQuota(clipped, room));
     },
@@ -3343,6 +3745,10 @@ const tools = [
         description: { type: 'string', description: 'Optional Markdown description, up to 20,000 characters.' },
         assignee: { type: 'string', description: 'Member handle, session id, "me", or "user" for the human. Omit for an unassigned ticket.' },
         priority: { type: 'string', enum: ['low', 'normal', 'high', 'urgent'], description: 'Default normal.' },
+        due: {
+          anyOf: [{ type: 'string' }, { type: 'null' }],
+          description: 'Optional due time. Use an ISO-8601 timestamp with timezone offset (e.g. 2026-12-27T18:00:00+08:00) or local "YYYY-MM-DD HH:00" in the host timezone. Omit, null, "none" or "" for no due time.',
+        },
       },
       required: ['room', 'title'],
       additionalProperties: false,
@@ -3387,6 +3793,10 @@ const tools = [
         title: { type: 'string', description: 'New title.' },
         description: { type: 'string', description: 'New description.' },
         comment: { type: 'string', description: 'A note for the history, up to 2,000 characters.' },
+        due: {
+          anyOf: [{ type: 'string' }, { type: 'null' }],
+          description: 'New due time: ISO-8601 with timezone offset, local "YYYY-MM-DD HH:00", "none", "" or null to clear. Omit to keep the current due time.',
+        },
       },
       required: ['room', 'ticket'],
       additionalProperties: false,

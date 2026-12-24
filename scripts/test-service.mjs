@@ -23,6 +23,16 @@ const WAKE_WAIT_MS = 5_500;
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
+const pathExists = async (target) => {
+  try {
+    await fs.stat(target);
+    return true;
+  } catch (error) {
+    if (error?.code === 'ENOENT') return false;
+    throw error;
+  }
+};
+
 const listen = (server, port = 0) => new Promise((resolve, reject) => {
   server.once('error', reject);
   server.listen(port, '127.0.0.1', () => resolve(server.address().port));
@@ -199,7 +209,7 @@ const main = async () => {
   let service = null;
   let api = null;
 
-  const created = { roomId: null, userMessageId: null, lastId: null, opsRoomId: null, docId: null, ticketId: null };
+  const created = { roomId: null, userMessageId: null, lastId: null, opsRoomId: null, docId: null, ticketId: null, v052RoomId: null };
   let orphanFixtures = null;
   const roomId = () => {
     assert.ok(created.roomId, 'room id unavailable because POST /rooms failed');
@@ -214,6 +224,26 @@ const main = async () => {
       // <id>.entry.md (empty at first). Both mark the session as a lead.
       const name = id === 'ses_aaaa' ? `${id}.entry.md` : `${id}.md`;
       await fs.writeFile(path.join(dataDir, 'leads', name), '# Lead brief\n', 'utf8');
+    }
+    // S1-B fixtures: OpenChamber Chats leads use template headings in .md or
+    // .entry.md; cover the 7 chat samples, a workspace sample, duplicate
+    // .entry.md, empty files and entry-only files.
+    const leadFixtures = {
+      'ses_chatHr01.md': '# 招聘人事负责人 · 工作简报\n\n## 当前任务\n- 样例\n',
+      'ses_chatHr01.entry.md': '# 招聘人事负责人 · 工作简报\n\n## 当前任务\n- 样例\n',
+      'ses_chatHaimeng.md': '# 角色与边界\n海梦：老板的资深秘书助理，直接服务老板。\n\n# 对接与规则\n- 样例\n',
+      'ses_chatPmo.md': '# 方向\n产品项目管理（PMO）：统筹整个业务板块的项目进度，向用户上报。\n',
+      'ses_chatChair.md': '# 智囊团议事长\n服务 #think-tank，组织研究、独立红队与选项收敛。\n',
+      'ses_chatRedx.md': '# 红方 X（独立红队评审，lead）\n## 身份与定位\n- 样例\n',
+      'ses_chatMember1.md': '# 智囊团 · 成员 1（lead）简报\n## 用户目标\n- 样例\n',
+      'ses_chatMember2.entry.md': '',
+      'ses_entryonly.entry.md': '# 外部顾问（lead）\n',
+      'ses_emptyMD.md': '',
+      'ses_emptyMD.entry.md': '# 空头衔回退\n',
+      'ses_work01.md': '# UI/产品招聘负责人（角色与边界）\n',
+    };
+    for (const [name, body] of Object.entries(leadFixtures)) {
+      await fs.writeFile(path.join(dataDir, 'leads', name), body, 'utf8');
     }
     // Seed orphan temp fixtures before the service starts to verify the
     // startup sweep end-to-end. All are inside this temporary fixture store.
@@ -265,6 +295,14 @@ const main = async () => {
       liveRuntimeOrphan,
       keptRuntimeFixtures,
     };
+    // 0.5.2: leftover staging entries from an interrupted bulk delete are
+    // best-effort removed at startup without touching real workspace files.
+    const stagingFixtureRoom = 'r_stageleftover';
+    const stagingFixtureDir = path.join(dataDir, 'workspace', stagingFixtureRoom, '.bulk-delete-999-deadbeef');
+    await fs.mkdir(stagingFixtureDir, { recursive: true });
+    await fs.writeFile(path.join(stagingFixtureDir, 'd_leftover.md'), 'leftover', 'utf8');
+    const stagingKeptFile = path.join(dataDir, 'workspace', stagingFixtureRoom, 'keep.txt');
+    await fs.writeFile(stagingKeptFile, 'keep', 'utf8');
     dummy = startDummyHost();
     const dummyPort = await listen(dummy.server);
     const servicePort = await freePort();
@@ -311,6 +349,11 @@ const main = async () => {
         ...orphanFixtures.keptRuntimeFixtures,
       ].includes(name));
       assert.deepEqual(unexpected, [], 'runtime/ contains no unexpected files after startup (no temp left by the A1 write)');
+    });
+
+    await check('startup sweep removes bulk-delete staging leftovers only', async () => {
+      assert.equal(await pathExists(stagingFixtureDir), false, 'staging leftover directory must be removed at startup');
+      assert.equal(await fs.readFile(stagingKeptFile, 'utf8'), 'keep', 'real workspace files must be kept');
     });
 
     await check('GET /health -> 200 {ok:true,version:1,serviceVersion}', async () => {
@@ -384,6 +427,65 @@ const main = async () => {
       assert.ok(response.json.leads.includes('ses_bbbb'), 'the test lead ses_bbbb is missing');
       assert.equal(response.text.includes('ses_aaaa'), true, '/state retains leads needed by local Panel addressing');
       assert.ok(String(response.json?.leadsDir).includes('leads'), `unexpected leadsDir: ${response.json?.leadsDir}`);
+    });
+
+    await check('S1-B: /state leadEntries derive labels from the leads directory', async () => {
+      const response = await api('GET', '/state');
+      assertStatus(response, 200);
+      const leads = response.json?.leads;
+      assert.ok(Array.isArray(leads), 'leads must stay a string array');
+      assert.equal(
+        leads.filter((id) => id === 'ses_chatHr01').length,
+        2,
+        'leads keeps the historical duplicate .md/.entry.md ids',
+      );
+      const entries = response.json?.leadEntries;
+      assert.ok(Array.isArray(entries), 'missing leadEntries in /state');
+      const expectedLabels = {
+        ses_chatHr01: '招聘人事负责人',
+        ses_chatHaimeng: '海梦',
+        ses_chatPmo: '产品项目管理（PMO）',
+        ses_chatChair: '智囊团议事长',
+        ses_chatRedx: '红方 X',
+        ses_chatMember1: '智囊团 · 成员 1',
+        ses_chatMember2: '',
+        ses_entryonly: '外部顾问',
+        ses_emptyMD: '空头衔回退',
+        ses_work01: 'UI/产品招聘负责人',
+        ses_aaaa: 'Lead',
+        ses_bbbb: 'Lead',
+        ses_lead: 'Lead',
+        ses_worker: 'Lead',
+      };
+      const expectedIds = Object.keys(expectedLabels).sort();
+      assert.deepEqual(
+        entries.map((entry) => entry.id),
+        expectedIds,
+        'leadEntries must be unique and sorted by id ascending',
+      );
+      for (const entry of entries) {
+        assert.deepEqual(Object.keys(entry).sort(), ['id', 'label']);
+        assert.equal(entry.label, expectedLabels[entry.id], `unexpected label for ${entry.id}`);
+      }
+      assert.equal(response.text.includes('ses_chatHr01'), true, 'local /state must keep lead ids addressable');
+    });
+
+    await check('S1-B: /state leadEntries fall back to empty when the leads dir is missing', async () => {
+      const missingDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agent-rooms-leads-missing-'));
+      const port = await freePort();
+      const isolated = startService({ port, callbackUrl: 'http://127.0.0.1:1', dataDir: missingDataDir });
+      const isolatedApi = createClient(`http://127.0.0.1:${port}`);
+      try {
+        await waitForHealth(isolatedApi, isolated);
+        const state = await isolatedApi('GET', '/state');
+        assertStatus(state, 200);
+        assert.deepEqual(state.json?.leads, []);
+        assert.deepEqual(state.json?.leadEntries, []);
+        assert.equal(state.json?.leadsDir, null);
+      } finally {
+        await stopChild(isolated.child);
+        await fs.rm(missingDataDir, { recursive: true, force: true }).catch(() => undefined);
+      }
     });
 
     await check('POST /rooms {name:"build"} -> room with 0 members', async () => {
@@ -1506,14 +1608,467 @@ const main = async () => {
       }
     });
 
-    await check('on-disk rooms.json, messages/*.jsonl and wake-state.json parse', async () => {
+    const MIN_DUE_AT = 946684800000;
+  const MAX_DUE_AT = 4102444800000;
+  const DUE_RANGE_ERROR = 'due must be a safe integer timestamp between 2000-01-01 and 2100-01-01.';
+  const pad2 = (value, width = 2) => String(value).padStart(width, '0');
+  const formatDueText = (ts) => {
+    const date = new Date(ts);
+    const offsetMinutes = -date.getTimezoneOffset();
+    const sign = offsetMinutes >= 0 ? '+' : '-';
+    const abs = Math.abs(offsetMinutes);
+    return `${pad2(date.getFullYear(), 4)}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} `
+      + `${pad2(date.getHours())}:${pad2(date.getMinutes())} `
+      + `(UTC${sign}${pad2(Math.floor(abs / 60))}:${pad2(abs % 60)})`;
+  };
+  const dueEventRe = /^Due (?:set to \d{4}-\d{2}-\d{2} \d{2}:\d{2} \(UTC[+-]\d{2}:\d{2}\)|changed from \d{4}-\d{2}-\d{2} \d{2}:\d{2} \(UTC[+-]\d{2}:\d{2}\) to \d{4}-\d{2}-\d{2} \d{2}:\d{2} \(UTC[+-]\d{2}:\d{2}\)|cleared)\.$/;
+
+  const messageCount = async () => {
+    const response = await api('GET', `/rooms/${created.v052RoomId}/messages?limit=200`);
+    assertStatus(response, 200);
+    return response.json?.messages?.length ?? 0;
+  };
+
+  const createV052Doc = async (body) => {
+    const response = await api('POST', `/rooms/${created.v052RoomId}/docs`, { body });
+    assertStatus(response, 200);
+    return response.json.doc;
+  };
+
+  const createV052Ticket = async (body) => {
+    const response = await api('POST', `/rooms/${created.v052RoomId}/tickets`, { body });
+    assertStatus(response, 200);
+    return response.json;
+  };
+
+  const patchV052Ticket = async (ticketId, body) => {
+    const response = await api('PATCH', `/rooms/${created.v052RoomId}/tickets/${ticketId}`, { body });
+    assertStatus(response, 200);
+    return response.json;
+  };
+
+  const readV052Ticket = async (ticketId) => {
+    const response = await api('GET', `/rooms/${created.v052RoomId}/tickets/${ticketId}`);
+    assertStatus(response, 200);
+    return response.json.ticket;
+  };
+
+  await check('0.5.2: dueAt create validation, boundaries and exact due events', async () => {
+    const room = await api('POST', '/rooms', { body: { name: 'v052-due-and-docs' } });
+    assertStatus(room, 200);
+    created.v052RoomId = room.json.room.id;
+
+    const due1 = Date.UTC(2026, 11, 27, 10, 0, 0);
+    const due2 = Date.UTC(2026, 11, 25, 1, 30, 17, 123);
+    const { ticket, systemWakes } = await createV052Ticket({ title: 'Due ticket', dueAt: due1 });
+    assert.equal(ticket.dueAt, due1);
+    assert.deepEqual(systemWakes, []);
+    assert.equal(ticket.events.length, 1);
+    assert.equal(ticket.events[0].kind, 'created');
+
+    const list = await api('GET', `/rooms/${created.v052RoomId}/tickets`);
+    assertStatus(list, 200);
+    assert.equal(list.json.tickets[0].dueAt, due1);
+
+    const noDue = await createV052Ticket({ title: 'No due ticket', dueAt: null });
+    assert.equal(noDue.ticket.dueAt, null);
+    const omitted = await createV052Ticket({ title: 'Omitted due ticket' });
+    assert.equal(omitted.ticket.dueAt, null);
+
+    for (const invalid of [MIN_DUE_AT - 1, MAX_DUE_AT + 1, 1.5, '2026-12-27', {}, -1]) {
+      const bad = await api('POST', `/rooms/${created.v052RoomId}/tickets`, {
+        body: { title: 'Bad due', dueAt: invalid },
+      });
+      assertStatus(bad, 400);
+      assert.equal(bad.json.error, DUE_RANGE_ERROR);
+    }
+    for (const valid of [MIN_DUE_AT, MAX_DUE_AT, MIN_DUE_AT + 86_400_000]) {
+      const good = await createV052Ticket({ title: `Boundary ${valid}`, dueAt: valid });
+      assert.equal(good.ticket.dueAt, valid);
+    }
+    const ticketsAfter = await api('GET', `/rooms/${created.v052RoomId}/tickets`);
+    assert.equal(ticketsAfter.json.tickets.length, 6, 'rejected creates must not persist');
+    created.v052DueTicketId = ticket.id;
+    created.v052Due1 = due1;
+    created.v052Due2 = due2;
+
+    const changed = await patchV052Ticket(ticket.id, { dueAt: due2 });
+    assert.equal(changed.ticket.dueAt, due2);
+    assert.deepEqual(changed.systemWakes, []);
+    assert.equal(changed.ticket.events.at(-1).kind, 'due');
+    assert.equal(
+      changed.ticket.events.at(-1).text,
+      `Due changed from ${formatDueText(due1)} to ${formatDueText(due2)}.`,
+    );
+    assert.match(changed.ticket.events.at(-1).text, dueEventRe);
+
+    const cleared = await patchV052Ticket(ticket.id, { dueAt: null });
+    assert.equal(cleared.ticket.dueAt, null);
+    assert.deepEqual(cleared.systemWakes, []);
+    assert.equal(cleared.ticket.events.at(-1).kind, 'due');
+    assert.equal(cleared.ticket.events.at(-1).text, 'Due cleared.');
+
+    const set = await patchV052Ticket(ticket.id, { dueAt: due1 });
+    assert.equal(set.ticket.dueAt, due1);
+    assert.deepEqual(set.systemWakes, []);
+    assert.equal(set.ticket.events.at(-1).kind, 'due');
+    assert.equal(set.ticket.events.at(-1).text, `Due set to ${formatDueText(due1)}.`);
+
+    for (const invalid of [MIN_DUE_AT - 1, MAX_DUE_AT + 1, 1.5, '2026-12-27', {}, -1]) {
+      const bad = await api('PATCH', `/rooms/${created.v052RoomId}/tickets/${ticket.id}`, {
+        body: { dueAt: invalid },
+      });
+      assertStatus(bad, 400);
+      assert.equal(bad.json.error, DUE_RANGE_ERROR);
+    }
+    const unchanged = await readV052Ticket(created.v052DueTicketId);
+    assert.equal(unchanged.dueAt, due1, 'invalid PATCH must not persist');
+    assert.equal(unchanged.events.length, 4, 'invalid PATCH must not append events');
+  });
+
+  await check('0.5.2: ticket no-op (same status/dueAt) is silent and leaves updatedAt unchanged', async () => {
+    const before = await readV052Ticket(created.v052DueTicketId);
+    const messagesBefore = await messageCount();
+    const sameDue = await patchV052Ticket(created.v052DueTicketId, { dueAt: created.v052Due1 });
+    assert.deepEqual(sameDue.systemWakes, []);
+    assert.equal(sameDue.ticket.updatedAt, before.updatedAt);
+    assert.equal(sameDue.ticket.version, before.version);
+    assert.equal(sameDue.ticket.events.length, before.events.length);
+    const sameStatus = await patchV052Ticket(created.v052DueTicketId, { status: 'open' });
+    assert.deepEqual(sameStatus.systemWakes, []);
+    assert.equal(sameStatus.ticket.updatedAt, before.updatedAt);
+    assert.equal(sameStatus.ticket.events.length, before.events.length);
+    const bothSame = await patchV052Ticket(created.v052DueTicketId, {
+      status: 'open',
+      dueAt: created.v052Due1,
+    });
+    assert.deepEqual(bothSame.systemWakes, []);
+    assert.equal(bothSame.ticket.updatedAt, before.updatedAt);
+    assert.equal(bothSame.ticket.events.length, before.events.length);
+    assert.equal(await messageCount(), messagesBefore, 'no-op must add no room messages');
+  });
+
+  await check('0.5.2: ticket docs binding, due-only and status+dueAt cascade', async () => {
+    const docA = await createV052Doc({ title: 'Bound A', content: 'A' });
+    const docB = await createV052Doc({ title: 'Bound B', content: 'B', ticketId: `#${1}` });
+    const bindA = await api('PATCH', `/rooms/${created.v052RoomId}/docs/${docA.id}`, {
+      body: { ticketId: created.v052DueTicketId },
+    });
+    assertStatus(bindA, 200);
+    assert.equal(docA.ticketId, null);
+    assert.equal(docA.archivedAt, null);
+    assert.equal(docB.ticketId, created.v052DueTicketId, 'a #num ticket reference must resolve to the canonical id');
+    assert.equal(docB.archivedAt, null);
+    assert.equal(docB.ticketNum, 1);
+    assert.equal(bindA.json.doc.rev, 1, 'metadata-only bind must not bump rev');
+    assert.equal(bindA.json.doc.ticketId, created.v052DueTicketId);
+    assert.ok(bindA.json.doc.updatedAt >= docA.updatedAt);
+    const messagesBefore = await messageCount();
+    const detailBefore = await readV052Ticket(created.v052DueTicketId);
+    assert.deepEqual(
+      detailBefore.docs.map((entry) => entry.id).sort(),
+      [docA.id, docB.id].sort(),
+      'ticket detail must list bound docs',
+    );
+    for (const entry of detailBefore.docs) {
+      assert.deepEqual(Object.keys(entry).sort(), ['archivedAt', 'bytes', 'id', 'rev', 'title', 'updatedAt']);
+    }
+
+    const dueOnly = await patchV052Ticket(created.v052DueTicketId, {
+      dueAt: Date.UTC(2027, 0, 2, 12, 0, 0),
+    });
+    assert.deepEqual(dueOnly.systemWakes, []);
+    assert.equal(dueOnly.ticket.events.length, detailBefore.events.length + 1);
+    assert.equal(dueOnly.ticket.events.at(-1).kind, 'due');
+    assert.equal(await messageCount(), messagesBefore + 1, 'due-only writes one ticket signal');
+    const docsAfterDue = await api('GET', `/rooms/${created.v052RoomId}/docs`);
+    assert.equal(docsAfterDue.json.docs.find((entry) => entry.id === docA.id).archivedAt, null);
+
+    const messagesBeforeStatusDue = await messageCount();
+    const statusAndDue = await patchV052Ticket(created.v052DueTicketId, {
+      status: 'done',
+      dueAt: created.v052Due2,
+    });
+    assert.deepEqual(statusAndDue.systemWakes, [], 'status+dueAt PATCH must not trigger a system wake');
+    assert.equal(statusAndDue.ticket.events.length, dueOnly.ticket.events.length + 2);
+    assert.equal(statusAndDue.ticket.events.at(-2).kind, 'status');
+    assert.equal(statusAndDue.ticket.events.at(-1).kind, 'due');
+    assert.equal(
+      statusAndDue.ticket.events.at(-1).text,
+      `Due changed from ${formatDueText(Date.UTC(2027, 0, 2, 12, 0, 0))} to ${formatDueText(created.v052Due2)}.`,
+    );
+    assert.equal(await messageCount(), messagesBeforeStatusDue + 1, 'no extra message for cascade or due event');
+    const afterDone = await api('GET', `/rooms/${created.v052RoomId}/docs`);
+    const archivedA = afterDone.json.docs.find((entry) => entry.id === docA.id);
+    const archivedB = afterDone.json.docs.find((entry) => entry.id === docB.id);
+    assert.ok(Number.isFinite(archivedA.archivedAt) && archivedA.archivedAt > 0);
+    assert.ok(Number.isFinite(archivedB.archivedAt) && archivedB.archivedAt > 0);
+    assert.equal(archivedA.rev, 1, 'cascade must not bump rev');
+    assert.equal(afterDone.json.counts.archived, 2);
+    assert.equal(afterDone.json.counts.total, 2);
+
+    const messagesBeforeReplay = await messageCount();
+    const replay = await patchV052Ticket(created.v052DueTicketId, { status: 'done' });
+    assert.equal(replay.ticket.updatedAt, statusAndDue.ticket.updatedAt);
+    assert.equal(replay.ticket.events.length, statusAndDue.ticket.events.length);
+    assert.equal(await messageCount(), messagesBeforeReplay);
+
+    const doneToCancelled = await patchV052Ticket(created.v052DueTicketId, { status: 'cancelled' });
+    assert.equal(doneToCancelled.ticket.events.length, replay.ticket.events.length + 1);
+    const afterCancelled = await api('GET', `/rooms/${created.v052RoomId}/docs`);
+    assert.equal(afterCancelled.json.docs.find((entry) => entry.id === docA.id).archivedAt, archivedA.archivedAt, 'done→cancelled keeps the first archivedAt');
+
+    const reopened = await patchV052Ticket(created.v052DueTicketId, { status: 'open' });
+    const afterReopen = await api('GET', `/rooms/${created.v052RoomId}/docs`);
+    assert.equal(afterReopen.json.docs.find((entry) => entry.id === docA.id).archivedAt, null, 'reopening restores bound docs');
+    assert.equal(afterReopen.json.docs.find((entry) => entry.id === docB.id).archivedAt, null);
+    assert.equal(afterReopen.json.counts.active, 2);
+    assert.equal(afterReopen.json.counts.archived, 0);
+
+    const joinedWorker = await api('POST', `/rooms/${created.v052RoomId}/join`, {
+      body: { sessionId: 'ses_aaaa', handle: 'worker' },
+    });
+    assertStatus(joinedWorker, 200);
+    const assignedWorker = await patchV052Ticket(created.v052DueTicketId, { assignee: 'worker' });
+    assert.equal(assignedWorker.ticket.assignee?.handle, 'worker');
+
+    const messagesBeforeBlocked = await messageCount();
+    const blocked = await patchV052Ticket(created.v052DueTicketId, { status: 'blocked' });
+    assert.ok(blocked.systemWakes.length >= 1, 'status-only blocked preserves existing wake behavior');
+    assert.equal(blocked.ticket.events.at(-1).kind, 'status');
+    const afterBlocked = await api('GET', `/rooms/${created.v052RoomId}/docs`);
+    assert.equal(afterBlocked.json.docs.find((entry) => entry.id === docA.id).archivedAt, null, 'blocked does not archive');
+    assert.equal(await messageCount(), messagesBeforeBlocked + 1);
+
+    const doneAgain = await patchV052Ticket(created.v052DueTicketId, { status: 'done' });
+    assert.equal(doneAgain.ticket.events.length, blocked.ticket.events.length + 1, 'status-only done appends one status event');
+    assert.equal(doneAgain.ticket.events.at(-1).kind, 'status');
+    const afterDoneAgain = await api('GET', `/rooms/${created.v052RoomId}/docs`);
+    const redoneArchivedAt = afterDoneAgain.json.docs.find((entry) => entry.id === docA.id).archivedAt;
+    assert.ok(redoneArchivedAt > archivedA.archivedAt, 're-done takes a new archive timestamp');
+    assert.equal(afterDoneAgain.json.docs.find((entry) => entry.id === docB.id).archivedAt, redoneArchivedAt);
+    created.v052DocA = docA.id;
+    created.v052DocB = docB.id;
+    created.v052FirstArchivedAt = archivedA.archivedAt;
+  });
+
+  await check('0.5.2: doc write validation, rev boundary, manual archive and ticket detail docs', async () => {
+    const postArchived = await api('POST', `/rooms/${created.v052RoomId}/docs`, {
+      body: { title: 'Post archived', content: 'x', archived: true },
+    });
+    assertStatus(postArchived, 400);
+    assert.equal(postArchived.json.error, 'archived is not accepted when creating a document.');
+    const postArchivedFalse = await api('POST', `/rooms/${created.v052RoomId}/docs`, {
+      body: { title: 'Post archived false', content: 'x', archived: false },
+    });
+    assertStatus(postArchivedFalse, 400);
+    assert.equal(postArchivedFalse.json.error, 'archived is not accepted when creating a document.');
+
+    const both = await api('PATCH', `/rooms/${created.v052RoomId}/docs/${created.v052DocA}`, {
+      body: { ticketId: created.v052DueTicketId, archived: true },
+    });
+    assertStatus(both, 400);
+    assert.equal(both.json.error, 'pass either ticket or archived, not both.');
+
+    for (const [body, expected] of [
+      [{ ticketId: 123 }, 'ticketId must be a string or null.'],
+      [{ archived: 'true' }, 'archived must be a boolean.'],
+      [{ ticketId: '' }, 'ticketId must be a non-empty ticket reference or null.'],
+      [{ ticketId: '   ' }, 'ticketId must be a non-empty ticket reference or null.'],
+      [{ ticketId: 't_missing' }, 'no ticket matches "t_missing" in #v052-due-and-docs. Use room_ticket_list to list them.'],
+    ]) {
+      const bad = await api('PATCH', `/rooms/${created.v052RoomId}/docs/${created.v052DocA}`, { body });
+      assertStatus(bad, 400);
+      assert.equal(bad.json.error, expected);
+    }
+    const postEmpty = await api('POST', `/rooms/${created.v052RoomId}/docs`, {
+      body: { title: 'Empty ref', content: 'x', ticketId: '' },
+    });
+    assertStatus(postEmpty, 400);
+    assert.equal(postEmpty.json.error, 'ticketId must be a non-empty ticket reference or null.');
+
+    const manualBound = await api('PATCH', `/rooms/${created.v052RoomId}/docs/${created.v052DocA}`, {
+      body: { archived: true },
+    });
+    assertStatus(manualBound, 400);
+    assert.equal(
+      manualBound.json.error,
+      'manual archive is only for unbound documents; this document follows ticket #1 (done).',
+    );
+    const manualBoundContent = await api('PATCH', `/rooms/${created.v052RoomId}/docs/${created.v052DocA}`, {
+      body: { content: 'new body', archived: false },
+    });
+    assertStatus(manualBoundContent, 400);
+    assert.match(manualBoundContent.json.error, /^manual archive is only for unbound documents; this document follows ticket #1 \(done\)\.$/);
+
+    const messagesBefore = await messageCount();
+    const unbound = await api('PATCH', `/rooms/${created.v052RoomId}/docs/${created.v052DocA}`, {
+      body: { ticketId: null },
+    });
+    assertStatus(unbound, 200);
+    assert.equal(unbound.json.doc.ticketId, null);
+    assert.equal(unbound.json.doc.archivedAt, null, 'unbind restores active');
+    assert.equal(unbound.json.doc.rev, 1);
+    assert.equal(await messageCount(), messagesBefore, 'metadata-only unbind is silent');
+
+    const manualArchive = await api('PATCH', `/rooms/${created.v052RoomId}/docs/${created.v052DocA}`, {
+      body: { archived: true },
+    });
+    assertStatus(manualArchive, 200);
+    assert.ok(Number.isFinite(manualArchive.json.doc.archivedAt));
+    assert.equal(manualArchive.json.doc.rev, 1);
+    assert.equal(await messageCount(), messagesBefore);
+    const archivedAtFirst = manualArchive.json.doc.archivedAt;
+    const replayArchive = await api('PATCH', `/rooms/${created.v052RoomId}/docs/${created.v052DocA}`, {
+      body: { archived: true },
+    });
+    assertStatus(replayArchive, 200);
+    assert.equal(replayArchive.json.doc.archivedAt, archivedAtFirst, 'archived:true replay preserves archivedAt');
+    assert.equal(replayArchive.json.doc.updatedAt, manualArchive.json.doc.updatedAt, 'I8 no-op keeps updatedAt');
+
+    const duplicateArchived = await api('POST', `/rooms/${created.v052RoomId}/docs`, {
+      body: { title: 'Bound A', content: 'duplicate' },
+    });
+    assertStatus(duplicateArchived, 409);
+    assert.equal(
+      duplicateArchived.json.error,
+      `a document named "Bound A" already exists (${created.v052DocA}) and is archived. Restore it from Archived or use another title.`,
+    );
+
+    const messagesBeforeEdit = await messageCount();
+    const editArchived = await api('PATCH', `/rooms/${created.v052RoomId}/docs/${created.v052DocA}`, {
+      body: { content: 'Still archived body', summary: 'Edited while archived' },
+    });
+    assertStatus(editArchived, 200);
+    assert.equal(editArchived.json.doc.rev, 2, 'content edit bumps rev');
+    assert.equal(editArchived.json.doc.archivedAt, archivedAtFirst, 'archive state stays on content edit');
+    assert.equal(await messageCount(), messagesBeforeEdit + 1, 'content edit keeps its room message');
+
+    const contentAndTicket = await api('PATCH', `/rooms/${created.v052RoomId}/docs/${created.v052DocA}`, {
+      body: { content: 'Bound to done ticket', ticketId: created.v052DueTicketId },
+    });
+    assertStatus(contentAndTicket, 200);
+    assert.equal(contentAndTicket.json.doc.rev, 3);
+    assert.equal(contentAndTicket.json.doc.ticketId, created.v052DueTicketId);
+    assert.ok(Number.isFinite(contentAndTicket.json.doc.archivedAt));
+    assert.ok(contentAndTicket.json.doc.archivedAt >= archivedAtFirst);
+
+    const unboundManual = await createV052Doc({ title: 'Manual only', content: 'm' });
+    const manualFalseNoop = await api('PATCH', `/rooms/${created.v052RoomId}/docs/${unboundManual.id}`, {
+      body: { archived: false },
+    });
+    assertStatus(manualFalseNoop, 200);
+    assert.equal(manualFalseNoop.json.doc.updatedAt, unboundManual.updatedAt);
+    assert.equal(manualFalseNoop.json.doc.rev, 1);
+
+    const detail = await readV052Ticket(created.v052DueTicketId);
+    assert.ok(detail.docs.some((entry) => entry.id === created.v052DocA && entry.archivedAt !== null));
+    assert.ok(detail.docs.some((entry) => entry.id === created.v052DocB && entry.archivedAt !== null));
+    created.v052ManualDocId = unboundManual.id;
+  });
+
+  await check('0.5.2: 1000 limit message includes archived documents', async () => {
+    const workspace = path.join(dataDir, 'workspace', created.v052RoomId);
+    const indexPath = path.join(workspace, 'index.json');
+    const originalRaw = await fs.readFile(indexPath, 'utf8');
+    const seed = Array.from({ length: 999 }, (_, index) => ({
+      id: `d_v052seed_${index.toString(36)}`,
+      title: `V052 Seed ${index}`,
+      format: 'markdown',
+      summary: '',
+      rev: 1,
+      bytes: 0,
+      createdAt: 1,
+      updatedAt: 1,
+      author: { kind: 'user', handle: 'you' },
+      updatedBy: { kind: 'user', handle: 'you' },
+      ...(index % 2 === 0 ? { archivedAt: 1 } : {}),
+      ticketId: null,
+    }));
+    let createdId = null;
+    try {
+      await fs.writeFile(indexPath, JSON.stringify({ v: 1, docs: seed }, null, 2), 'utf8');
+      const allowed = await createV052Doc({ title: 'V052 1000th', content: 'ok' });
+      createdId = allowed.id;
+      const rejected = await api('POST', `/rooms/${created.v052RoomId}/docs`, {
+        body: { title: 'V052 1001st', content: 'no' },
+      });
+      assertStatus(rejected, 409);
+      assert.equal(
+        rejected.json.error,
+        '#v052-due-and-docs already has 1000 documents (archived documents still count toward the limit). Delete archived documents first.',
+      );
+      const list = await api('GET', `/rooms/${created.v052RoomId}/docs`);
+      assert.deepEqual(list.json.counts, { active: 500, archived: 500, total: 1000 });
+    } finally {
+      await fs.writeFile(indexPath, originalRaw, 'utf8');
+      if (createdId) await fs.rm(path.join(workspace, `${createdId}.md`), { force: true });
+    }
+  });
+
+  await check('0.5.2: bulk delete archived documents is atomic and validates ids', async () => {
+    const doc1 = await createV052Doc({ title: 'Bulk 1', content: 'one' });
+    const doc2 = await createV052Doc({ title: 'Bulk 2', content: 'two' });
+    const doc3 = await createV052Doc({ title: 'Bulk 3', content: 'three' });
+    const active = await createV052Doc({ title: 'Bulk active', content: 'active' });
+    for (const doc of [doc1, doc2, doc3]) {
+      const archived = await api('PATCH', `/rooms/${created.v052RoomId}/docs/${doc.id}`, {
+        body: { archived: true },
+      });
+      assertStatus(archived, 200);
+    }
+    const listBefore = await api('GET', `/rooms/${created.v052RoomId}/docs`);
+    const indexBefore = await fs.readFile(path.join(dataDir, 'workspace', created.v052RoomId, 'index.json'), 'utf8');
+    const messagesBefore = await messageCount();
+
+    for (const ids of [[], [doc1.id, doc1.id], [123], [''], Array.from({ length: 201 }, (_, i) => `d_${i}`)]) {
+      const bad = await api('POST', `/rooms/${created.v052RoomId}/docs/bulk-delete`, { body: { ids } });
+      assertStatus(bad, 400);
+      assert.equal(bad.json.error, 'ids must contain 1-200 unique document ids.');
+    }
+    for (const ids of [[active.id], [doc1.id, active.id], [doc1.id, 'd_missing000000000']]) {
+      const bad = await api('POST', `/rooms/${created.v052RoomId}/docs/bulk-delete`, { body: { ids } });
+      assertStatus(bad, 400);
+      assert.equal(bad.json.error, 'all ids must exist and be archived; nothing was deleted.');
+      assert.equal(
+        await fs.readFile(path.join(dataDir, 'workspace', created.v052RoomId, 'index.json'), 'utf8'),
+        indexBefore,
+        'a 400 bulk delete must not rewrite the index',
+      );
+      for (const doc of [doc1, doc2, doc3, active]) {
+        const detail = await api('GET', `/rooms/${created.v052RoomId}/docs/${doc.id}`);
+        assertStatus(detail, 200, `atomic 400 must leave ${doc.id} readable`);
+      }
+    }
+
+    const deleted = await api('POST', `/rooms/${created.v052RoomId}/docs/bulk-delete`, {
+      body: { ids: [doc3.id, doc1.id] },
+    });
+    assertStatus(deleted, 200);
+    assert.deepEqual(deleted.json, { deleted: [doc3.id, doc1.id] });
+    for (const id of [doc1.id, doc3.id]) {
+      assert.equal(await pathExists(path.join(dataDir, 'workspace', created.v052RoomId, `${id}.md`)), false);
+      assertStatus(await api('GET', `/rooms/${created.v052RoomId}/docs/${id}`), 404);
+    }
+    const stillThere = await api('GET', `/rooms/${created.v052RoomId}/docs/${doc2.id}`);
+    assertStatus(stillThere, 200);
+    assert.match(String(stillThere.json.content), /two/);
+    assert.equal(await messageCount(), messagesBefore, 'bulk delete is silent');
+    const listAfter = await api('GET', `/rooms/${created.v052RoomId}/docs`);
+    assert.equal(listAfter.json.counts.total, listBefore.json.counts.total - 2);
+    const stagingDirs = (await fs.readdir(path.join(dataDir, 'workspace', created.v052RoomId)))
+      .filter((name) => name.startsWith('.bulk-delete-'));
+    assert.deepEqual(stagingDirs, [], 'successful bulk delete cleans its staging directory');
+  });
+
+  await check('on-disk rooms.json, messages/*.jsonl and wake-state.json parse', async () => {
       // Ticket creation schedules a system event; let the short wake debounce
       // complete so the host ledger snapshot includes its initial attempt.
       await sleep(WAKE_WAIT_MS);
       const store = JSON.parse(await fs.readFile(path.join(dataDir, 'rooms.json'), 'utf8'));
       assert.equal(store.v, 1);
       assert.ok(Array.isArray(store.rooms), 'rooms is not an array');
-      assert.deepEqual(store.rooms.map((room) => room.name).sort(), ['agent-led', 'build-2', 'ops']);
+      assert.deepEqual(store.rooms.map((room) => room.name).sort(), ['agent-led', 'build-2', 'ops', 'v052-due-and-docs']);
 
       const build = store.rooms.find((room) => room.id === roomId());
       assert.ok(build, 'build room missing from rooms.json');

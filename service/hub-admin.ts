@@ -400,8 +400,35 @@ export function hubAdminRooms(dataDir: string, nodeId: string): Promise<{ rooms:
   return call(dataDir, 'GET', `/v1/admin/rooms${query}`);
 }
 
-export function hubAdminRoomDetail(dataDir: string, nodeId: string, roomId: string, limit: number): Promise<any> {
-  return call(dataDir, 'GET', `/v1/admin/rooms/${encodeURIComponent(nodeId)}/${encodeURIComponent(roomId)}?limit=${limit}`);
+async function hubHealthBestEffort(dataDir: string): Promise<{ capabilities: string[]; version?: string }> {
+  // An older Hub may not expose /health capabilities; a failed probe only
+  // means the caller cannot rely on the new capability ([] = unsupported).
+  try {
+    const config = await readConfig(dataDir);
+    if (!config) return { capabilities: [] };
+    const proxy = await proxyFromNodeConfig(dataDir);
+    const answer = await requestHub({ url: config.url, token: config.token, proxy }, 'GET', '/health');
+    const health = answer.data;
+    const capabilities = Array.isArray(health?.capabilities)
+      ? health.capabilities.filter((entry: unknown): entry is string => typeof entry === 'string').slice(0, 32)
+      : [];
+    const version = typeof health?.version === 'string' && health.version.trim()
+      ? health.version.trim().slice(0, 40)
+      : undefined;
+    return { capabilities, ...(version ? { version } : {}) };
+  } catch {
+    return { capabilities: [] };
+  }
+}
+
+export async function hubAdminRoomDetail(dataDir: string, nodeId: string, roomId: string, limit: number): Promise<any> {
+  const detail = await call(dataDir, 'GET', `/v1/admin/rooms/${encodeURIComponent(nodeId)}/${encodeURIComponent(roomId)}?limit=${limit}`);
+  const health = await hubHealthBestEffort(dataDir);
+  return {
+    ...(detail && typeof detail === 'object' ? detail : {}),
+    hubCapabilities: health.capabilities,
+    ...(health.version ? { hubVersion: health.version } : {}),
+  };
 }
 
 export function hubAdminDocDetail(dataDir: string, nodeId: string, roomId: string, docId: string): Promise<any> {

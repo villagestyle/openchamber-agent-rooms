@@ -526,7 +526,7 @@ await check('room_doc_write stores a document and a short system event', async (
 
 await check('room_docs and room_doc_read expose the workspace to members', async () => {
   const list = await call('room_docs', { room: roomId }, SESSION.backend);
-  assert.ok(list.includes('1 document'), list);
+  assert.ok(list.includes('1 active, 0 archived (1 total) documents:'), list);
   assert.ok(list.includes('"Migration plan"'), list);
   assert.ok(list.includes('rev 1'), list);
 
@@ -680,8 +680,8 @@ await check('room_doc_write allows the 1000th document and refuses the 1001st', 
       content: 'rejected',
     }, SESSION.backend);
     assert.ok(rejected.startsWith('Agent Rooms: '), rejected);
-    assert.ok(rejected.includes('already has 1000 documents'), rejected);
-    assert.ok(rejected.includes('room_doc_delete'), rejected);
+    assert.ok(rejected.includes('(archived documents still count toward the limit)'), rejected);
+    assert.ok(rejected.includes('Delete archived documents first.'), rejected);
     const indexAfter = JSON.parse(await fs.readFile(indexPath, 'utf8'));
     assert.equal(indexAfter.docs.length, 1000, 'the refused document must not be stored');
     assert.ok(!indexAfter.docs.some((doc) => doc.title === 'Cap check 1001'));
@@ -2376,6 +2376,927 @@ await check('#60 H5 room_post rejects garbled question marks and accepts normal 
     const response = await call('room_post', { room: roomId, text }, SESSION.lead);
     assert.ok(response.includes('Posted to #'), `${JSON.stringify(text)}: ${response}`);
     assert.equal((await readRoomFile(roomId)).messages.at(-1).text, text, `accepted text must be stored unchanged: ${JSON.stringify(text)}`);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// v0.5.2: ticket due times and document binding / archive
+
+const V052_DUE_FORMAT_ERROR = 'due must be an ISO-8601 timestamp with timezone offset, local "YYYY-MM-DD HH:00", "none", "" or null to clear, or omitted to keep it.';
+const V052_DUE_RANGE_ERROR = 'due must be a safe integer timestamp between 2000-01-01 and 2100-01-01.';
+const v052DueLocalError = (value) => `due local time "${value}" is nonexistent or ambiguous in the host timezone. Use an ISO-8601 timestamp with an explicit offset.`;
+const v052Pad = (value, width = 2) => String(value).padStart(width, '0');
+const v052DueText = (ts) => {
+  const date = new Date(ts);
+  const offsetMinutes = -date.getTimezoneOffset();
+  const sign = offsetMinutes >= 0 ? '+' : '-';
+  const abs = Math.abs(offsetMinutes);
+  return `${v052Pad(date.getFullYear(), 4)}-${v052Pad(date.getMonth() + 1)}-${v052Pad(date.getDate())} `
+    + `${v052Pad(date.getHours())}:${v052Pad(date.getMinutes())} `
+    + `(UTC${sign}${v052Pad(Math.floor(abs / 60))}:${v052Pad(abs % 60)})`;
+};
+const v052LocalTime = (year, month, day, hour) => new Date(year, month - 1, day, hour, 0, 0, 0).getTime();
+const v052TicketsFile = (room) => path.join(tempDir, 'tickets', `${room}.json`);
+const v052DocIndexFile = (room) => path.join(tempDir, 'workspace', room, 'index.json');
+const v052ReadTickets = async (room) => JSON.parse(await fs.readFile(v052TicketsFile(room), 'utf8'));
+const v052ReadDocIndex = async (room) => JSON.parse(await fs.readFile(v052DocIndexFile(room), 'utf8'));
+const v052DocEvents = (messages) => messages.filter((message) => (
+  message.author?.kind === 'system' && String(message.text ?? '').startsWith('Document "')
+));
+const v052SystemWakes = (messages) => messages.filter((message) => message.systemWake !== undefined);
+const v052FormatBytes = (bytes) => {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+};
+let v052RoomId = '';
+
+await check('v0.5.2: plugin schemas and descriptions match the due/docs contract', async () => {
+  const docsTool = toolByName.get('room_docs');
+  const writeTool = toolByName.get('room_doc_write');
+  const createTool = toolByName.get('room_ticket_create');
+  const updateTool = toolByName.get('room_ticket_update');
+  assert.ok(docsTool && writeTool && createTool && updateTool);
+  assert.equal(
+    docsTool.input.properties.archived.description,
+    `List archived documents instead of active documents. Default false (active only). Output includes active/archived/total counts and each document's ticket and archived state.`,
+  );
+  assert.equal(docsTool.input.properties.archived.type, 'boolean');
+  assert.equal(createTool.input.properties.due.anyOf.some((entry) => entry.type === 'string'), true);
+  assert.equal(createTool.input.properties.due.anyOf.some((entry) => entry.type === 'null'), true);
+  assert.equal(
+    createTool.input.properties.due.description,
+    `Optional due time. Use an ISO-8601 timestamp with timezone offset (e.g. 2026-12-27T18:00:00+08:00) or local "YYYY-MM-DD HH:00" in the host timezone. Omit, null, "none" or "" for no due time.`,
+  );
+  assert.equal(updateTool.input.properties.due.anyOf.some((entry) => entry.type === 'string'), true);
+  assert.equal(updateTool.input.properties.due.anyOf.some((entry) => entry.type === 'null'), true);
+  assert.equal(
+    updateTool.input.properties.due.description,
+    `New due time: ISO-8601 with timezone offset, local "YYYY-MM-DD HH:00", "none", "" or null to clear. Omit to keep the current due time.`,
+  );
+  assert.equal(
+    writeTool.input.properties.ticket.description,
+    `Bind this document to a ticket: "#12", "t_...", or "none"/"" to unbind. Each document belongs to at most one ticket; binding to a done/cancelled ticket archives it.`,
+  );
+  assert.equal(writeTool.input.properties.archived.type, 'boolean');
+  assert.equal(
+    writeTool.input.properties.archived.description,
+    `Manually archive (true) or restore (false) an unbound document. Manual archive is rejected for documents bound to a ticket; their archive state follows the ticket. Not accepted when creating a new document.`,
+  );
+  assert.equal(
+    writeTool.input.properties.content.description,
+    `Document body, Markdown or plain text, up to 256 KB. Required for a new document. On an existing document, omit content and pass only ticket/archived to update metadata without bumping rev; changes to content, title, summary or format always bump rev by 1.`,
+  );
+  assert.deepEqual(writeTool.input.required, ['room']);
+
+  const created = await call('room_create', { name: 'v052-plugin-room', handle: 'lead' }, SESSION.lead);
+  assert.ok(created.includes('Created #v052-plugin-room'), created);
+  const added = await call('room_add', { room: 'v052-plugin-room', sessionId: SESSION.backend, handle: 'backend' }, SESSION.lead);
+  assert.ok(added.includes(`Added ${SESSION.backend} as @backend`), added);
+  const store = await readStore();
+  v052RoomId = store.rooms.find((room) => room.name === 'v052-plugin-room')?.id ?? '';
+  assert.ok(v052RoomId, 'v052-plugin-room missing from rooms.json');
+});
+
+await check('v0.5.2: room_ticket_create accepts due forms, applies the closed range and writes no due event', async () => {
+  const room = v052RoomId;
+  const accepted = [
+    ['2026-12-27T18:00:00+08:00', Date.UTC(2026, 11, 27, 10, 0, 0)],
+    ['2026-12-27T10:00Z', Date.UTC(2026, 11, 27, 10, 0, 0)],
+    ['2026-12-27T18:00+0800', Date.UTC(2026, 11, 27, 10, 0, 0)],
+    ['2026-12-27T18:00:17+08:00', Date.UTC(2026, 11, 27, 10, 0, 17)],
+    ['2026-12-27T18:00:17.123+08:00', Date.UTC(2026, 11, 27, 10, 0, 17, 123)],
+    ['2026-12-27T18:00:17.5+08:00', Date.UTC(2026, 11, 27, 10, 0, 17, 500)],
+    ['2000-01-01T00:00:00Z', 946684800000],
+    ['2100-01-01T00:00:00Z', 4102444800000],
+  ];
+  for (let index = 0; index < accepted.length; index += 1) {
+    const [due, expected] = accepted[index];
+    const title = `v052 due accept ${index}`;
+    const response = await call('room_ticket_create', { room, title, due }, SESSION.backend);
+    assert.ok(response.includes('Created #'), `${due}: ${response}`);
+    assert.ok(response.includes(`, due ${v052DueText(expected)}`), `${due}: ${response}`);
+    const store = await v052ReadTickets(room);
+    const ticket = store.tickets.find((entry) => entry.title === title);
+    assert.ok(ticket, `${due}: ticket missing`);
+    assert.equal(ticket.dueAt, expected, `${due} dueAt mismatch`);
+    assert.deepEqual(ticket.events.map((event) => event.kind), ['created'], 'create must not add a due event');
+  }
+
+  const localMs = v052LocalTime(2026, 12, 27, 18);
+  const localResponse = await call('room_ticket_create', { room, title: 'v052 due accept local', due: '2026-12-27 18:00' }, SESSION.backend);
+  assert.ok(localResponse.includes('Created #'), localResponse);
+  assert.ok(localResponse.includes(`, due ${v052DueText(localMs)}`), localResponse);
+  const localTicket = (await v052ReadTickets(room)).tickets.find((entry) => entry.title === 'v052 due accept local');
+  assert.equal(localTicket.dueAt, localMs, 'local due should map to the host local hour');
+  assert.deepEqual(localTicket.events.map((event) => event.kind), ['created']);
+
+  const clearForms = [
+    ['null', null],
+    ['empty', ''],
+    ['none', 'none'],
+    ['omitted', undefined],
+  ];
+  for (const [label, due] of clearForms) {
+    const title = `v052 due unset ${label}`;
+    const input = { room, title };
+    if (due !== undefined) input.due = due;
+    const response = await call('room_ticket_create', input, SESSION.backend);
+    assert.ok(response.includes('Created #'), `${label}: ${response}`);
+    assert.ok(!response.includes(', due '), `${label} output must have no due fragment: ${response}`);
+    const ticket = (await v052ReadTickets(room)).tickets.find((entry) => entry.title === title);
+    assert.equal(ticket.dueAt, null, `${label} should store dueAt null`);
+  }
+
+  const rawTicketsBefore = await fs.readFile(v052TicketsFile(room), 'utf8');
+  const rawMessagesBefore = (await readRoomFile(room)).raw;
+  const formatRejects = [
+    '2026-12-27',
+    '2026-12-27T18:00',
+    '2026-12-27 18:30',
+    '2026-12-27 18:00:00',
+    '2026-02-29 18:00',
+    '2026-12-27 24:00',
+    '2026-12-27T18:00:00',
+    '2026-12-27T18:00:00+24:00',
+    '2026-12-27T18:00:00+08:60',
+    '12/27/2026 18:00',
+  ];
+  for (const due of formatRejects) {
+    const response = await call('room_ticket_create', { room, title: `v052 bad ${due}`, due }, SESSION.backend);
+    assert.equal(response, `Agent Rooms: ${V052_DUE_FORMAT_ERROR}`, `${due}: ${response}`);
+  }
+  const rangeRejects = [
+    '1999-12-31T23:59:59Z',
+    '2100-01-01T00:00:01Z',
+    '2000-01-01T00:00:00+01:00',
+    '2099-12-31T23:00:00-02:00',
+  ];
+  for (const due of rangeRejects) {
+    const response = await call('room_ticket_create', { room, title: `v052 range ${due}`, due }, SESSION.backend);
+    assert.equal(response, `Agent Rooms: ${V052_DUE_RANGE_ERROR}`, `${due}: ${response}`);
+  }
+  const typeReject = await call('room_ticket_create', { room, title: 'v052 due number', due: 12345 }, SESSION.backend);
+  assert.ok(typeReject.startsWith('Agent Rooms: '), typeReject);
+  assert.equal(await fs.readFile(v052TicketsFile(room), 'utf8'), rawTicketsBefore, 'rejected due creates must not write tickets');
+  assert.equal((await readRoomFile(room)).raw, rawMessagesBefore, 'rejected due creates must not write messages');
+});
+
+await check('v0.5.2: room_ticket_update due set/change/clear, no wake, no-op replay and local due', async () => {
+  const room = v052RoomId;
+  const created = await call('room_ticket_create', { room, title: 'v052 due flow', assignee: 'lead' }, SESSION.backend);
+  assert.ok(created.includes('Created #'), created);
+  const initialTicket = (await v052ReadTickets(room)).tickets.find((entry) => entry.title === 'v052 due flow');
+  assert.ok(initialTicket);
+  assert.equal(initialTicket.dueAt, null);
+  const ticketRef = initialTicket.id;
+  const num = initialTicket.num;
+
+  let read = await call('room_ticket_read', { room, ticket: ticketRef }, SESSION.lead);
+  assert.ok(read.split('\n').includes('due: none'), read);
+  assert.ok(read.includes('Bound documents: none'), read);
+  let list = await call('room_ticket_list', { room }, SESSION.lead);
+  let listLine = list.split('\n').find((line) => line.includes('"v052 due flow"'));
+  assert.ok(listLine, list);
+  assert.ok(!listLine.includes(', due '), listLine);
+
+  const ts1 = Date.UTC(2026, 11, 27, 10, 0, 0);
+  const ts2 = Date.UTC(2026, 11, 28, 1, 30, 15, 250);
+  const before = await readRoomFile(room);
+  const wakesBefore = v052SystemWakes(before.messages).length;
+  let response = await call('room_ticket_update', { room, ticket: ticketRef, due: '2026-12-27T18:00:00+08:00' }, SESSION.lead);
+  assert.ok(response.includes(`Updated #${num} "v052 due flow"`), response);
+  assert.ok(response.includes(`, due ${v052DueText(ts1)}`), response);
+  let updated = (await v052ReadTickets(room)).tickets.find((entry) => entry.id === ticketRef);
+  assert.equal(updated.dueAt, ts1);
+  assert.equal(updated.version, initialTicket.version + 1);
+  assert.equal(updated.events.length, initialTicket.events.length + 1);
+  assert.equal(updated.events.at(-1).kind, 'due');
+  assert.equal(updated.events.at(-1).text, `Due set to ${v052DueText(ts1)}.`);
+  let after = await readRoomFile(room);
+  assert.equal(v052SystemWakes(after.messages).length, wakesBefore, 'due-only update must not add a systemWake');
+  assert.equal(after.messages.length, before.messages.length + 1, 'due-only update writes one silent ticket signal');
+  assert.equal(after.messages.at(-1).systemWake, undefined);
+
+  const rawNoopTickets = await fs.readFile(v052TicketsFile(room), 'utf8');
+  const rawNoopMessages = after.raw;
+  const noop = await call('room_ticket_update', { room, ticket: ticketRef, due: '2026-12-27T10:00:00Z' }, SESSION.lead);
+  assert.ok(noop.startsWith(`No change: #${num} "v052 due flow"`), noop);
+  assert.equal(await fs.readFile(v052TicketsFile(room), 'utf8'), rawNoopTickets, 'same instant due must be a no-op');
+  assert.equal((await readRoomFile(room)).raw, rawNoopMessages, 'no-op due update must not write messages');
+
+  const responseChanged = await call('room_ticket_update', { room, ticket: ticketRef, due: '2026-12-28T09:30:15.250+08:00' }, SESSION.lead);
+  assert.ok(responseChanged.includes(`, due ${v052DueText(ts2)}`), responseChanged);
+  updated = (await v052ReadTickets(room)).tickets.find((entry) => entry.id === ticketRef);
+  assert.equal(updated.dueAt, ts2);
+  assert.equal(updated.events.at(-1).kind, 'due');
+  assert.equal(updated.events.at(-1).text, `Due changed from ${v052DueText(ts1)} to ${v052DueText(ts2)}.`);
+  assert.equal(v052SystemWakes((await readRoomFile(room)).messages).length, wakesBefore, 'changing due must not add a systemWake');
+
+  const clearValues = [null, '', 'none'];
+  const clearSeeds = [
+    '2026-12-29T18:00:00+08:00',
+    '2026-12-30T18:00:00+08:00',
+    '2026-12-31T18:00:00+08:00',
+  ];
+  for (let index = 0; index < clearValues.length; index += 1) {
+    const seed = await call('room_ticket_update', { room, ticket: ticketRef, due: clearSeeds[index] }, SESSION.lead);
+    assert.ok(seed.includes(`Updated #${num} "v052 due flow"`), seed);
+    const seeded = (await v052ReadTickets(room)).tickets.find((entry) => entry.id === ticketRef);
+    assert.ok(Number.isSafeInteger(seeded.dueAt), 'seed due should be set');
+    const wakes = v052SystemWakes((await readRoomFile(room)).messages).length;
+    const cleared = await call('room_ticket_update', { room, ticket: ticketRef, due: clearValues[index] }, SESSION.lead);
+    assert.ok(cleared.includes(`Updated #${num} "v052 due flow"`), cleared);
+    assert.ok(!cleared.includes(', due '), cleared);
+    const afterClear = (await v052ReadTickets(room)).tickets.find((entry) => entry.id === ticketRef);
+    assert.equal(afterClear.dueAt, null, `due ${JSON.stringify(clearValues[index])} clears`);
+    assert.equal(afterClear.events.at(-1).kind, 'due');
+    assert.equal(afterClear.events.at(-1).text, 'Due cleared.');
+    assert.equal(v052SystemWakes((await readRoomFile(room)).messages).length, wakes, 'clearing due must not add a systemWake');
+    const rawTickets = await fs.readFile(v052TicketsFile(room), 'utf8');
+    const rawMessages = (await readRoomFile(room)).raw;
+    const replay = await call('room_ticket_update', { room, ticket: ticketRef, due: clearValues[index] }, SESSION.lead);
+    assert.ok(replay.startsWith('No change:'), replay);
+    assert.equal(await fs.readFile(v052TicketsFile(room), 'utf8'), rawTickets, 'clearing an already cleared due must be a no-op');
+    assert.equal((await readRoomFile(room)).raw, rawMessages);
+  }
+
+  const localMs = v052LocalTime(2026, 12, 27, 18);
+  const localSet = await call('room_ticket_update', { room, ticket: ticketRef, due: '2026-12-27 18:00' }, SESSION.lead);
+  assert.ok(localSet.includes(`, due ${v052DueText(localMs)}`), localSet);
+  let current = (await v052ReadTickets(room)).tickets.find((entry) => entry.id === ticketRef);
+  assert.equal(current.dueAt, localMs);
+  const currentEvents = current.events.length;
+  const keep = await call('room_ticket_update', { room, ticket: ticketRef, comment: 'keep the due' }, SESSION.lead);
+  assert.ok(keep.includes(`, due ${v052DueText(localMs)}`), keep);
+  current = (await v052ReadTickets(room)).tickets.find((entry) => entry.id === ticketRef);
+  assert.equal(current.dueAt, localMs, 'omitted due keeps the current value');
+  assert.equal(current.events.length, currentEvents + 1);
+  assert.equal(current.events.at(-1).kind, 'comment');
+
+  const rawTicketsBeforeBad = await fs.readFile(v052TicketsFile(room), 'utf8');
+  const rawMessagesBeforeBad = (await readRoomFile(room)).raw;
+  for (const due of ['2026-12-27', '2026-12-27T18:00', '2026-12-27 18:30']) {
+    const bad = await call('room_ticket_update', { room, ticket: ticketRef, due }, SESSION.lead);
+    assert.equal(bad, `Agent Rooms: ${V052_DUE_FORMAT_ERROR}`, `${due}: ${bad}`);
+  }
+  for (const due of ['1999-12-31T23:59:59Z', '2100-01-01T00:00:01Z']) {
+    const bad = await call('room_ticket_update', { room, ticket: ticketRef, due }, SESSION.lead);
+    assert.equal(bad, `Agent Rooms: ${V052_DUE_RANGE_ERROR}`, `${due}: ${bad}`);
+  }
+  assert.equal(await fs.readFile(v052TicketsFile(room), 'utf8'), rawTicketsBeforeBad, 'invalid due updates must not write tickets');
+  assert.equal((await readRoomFile(room)).raw, rawMessagesBeforeBad, 'invalid due updates must not write messages');
+
+  read = await call('room_ticket_read', { room, ticket: ticketRef }, SESSION.lead);
+  const dueLine = read.split('\n').find((line) => line.startsWith('due: '));
+  assert.ok(dueLine && dueLine.startsWith(`due: ${v052DueText(localMs)}`), read);
+});
+
+await check('v0.5.2: ticket due fragments show overdue, due within 24h, scheduled and terminal states', async () => {
+  const room = v052RoomId;
+  const past = Date.UTC(2001, 0, 1, 0, 0, 0);
+  const overdueCreated = await call('room_ticket_create', { room, title: 'v052 bracket overdue', due: '2001-01-01T00:00:00Z' }, SESSION.lead);
+  assert.ok(overdueCreated.includes(`due ${v052DueText(past)} [overdue]`), overdueCreated);
+  const overdueTicket = (await v052ReadTickets(room)).tickets.find((entry) => entry.title === 'v052 bracket overdue');
+
+  const soonTs = Date.now() + 3_600_000;
+  const soonCreated = await call('room_ticket_create', { room, title: 'v052 bracket soon', due: new Date(soonTs).toISOString() }, SESSION.lead);
+  assert.ok(soonCreated.includes(`due ${v052DueText(soonTs)} [due within 24h]`), soonCreated);
+  const soonTicket = (await v052ReadTickets(room)).tickets.find((entry) => entry.title === 'v052 bracket soon');
+
+  const far = Date.UTC(2099, 0, 1, 0, 0, 0);
+  const scheduledCreated = await call('room_ticket_create', { room, title: 'v052 bracket scheduled', due: '2099-01-01T00:00:00Z' }, SESSION.lead);
+  assert.ok(scheduledCreated.includes(`, due ${v052DueText(far)} in #`), scheduledCreated);
+  assert.ok(!scheduledCreated.includes('[overdue]') && !scheduledCreated.includes('[due within 24h]'), scheduledCreated);
+  const scheduledTicket = (await v052ReadTickets(room)).tickets.find((entry) => entry.title === 'v052 bracket scheduled');
+
+  let read = await call('room_ticket_read', { room, ticket: overdueTicket.id }, SESSION.lead);
+  assert.ok(read.split('\n').includes(`due: ${v052DueText(past)} [overdue]`), read);
+  read = await call('room_ticket_read', { room, ticket: soonTicket.id }, SESSION.lead);
+  assert.ok(read.split('\n').includes(`due: ${v052DueText(soonTs)} [due within 24h]`), read);
+  read = await call('room_ticket_read', { room, ticket: scheduledTicket.id }, SESSION.lead);
+  assert.ok(read.split('\n').includes(`due: ${v052DueText(far)}`), read);
+
+  let list = await call('room_ticket_list', { room }, SESSION.lead);
+  let line = list.split('\n').find((entry) => entry.includes('"v052 bracket overdue"'));
+  assert.ok(line && line.includes(`due ${v052DueText(past)} [overdue]`), line ?? list);
+  line = list.split('\n').find((entry) => entry.includes('"v052 bracket soon"'));
+  assert.ok(line && line.includes(`due ${v052DueText(soonTs)} [due within 24h]`), line ?? list);
+  line = list.split('\n').find((entry) => entry.includes('"v052 bracket scheduled"'));
+  assert.ok(line && line.includes(`, due ${v052DueText(far)}`), line ?? list);
+  assert.ok(line && !line.includes('[overdue]') && !line.includes('[due within 24h]'), line);
+
+  const overdueDone = await call('room_ticket_update', { room, ticket: overdueTicket.id, status: 'done' }, SESSION.lead);
+  assert.ok(overdueDone.includes(`Updated #${overdueTicket.num} "v052 bracket overdue"`), overdueDone);
+  assert.ok(overdueDone.includes(`, due ${v052DueText(past)} in #`), overdueDone);
+  assert.ok(!overdueDone.includes('[overdue]'), overdueDone);
+  read = await call('room_ticket_read', { room, ticket: overdueTicket.id }, SESSION.lead);
+  assert.ok(read.split('\n').includes(`due: ${v052DueText(past)}`), read);
+
+  const soonCancelled = await call('room_ticket_update', { room, ticket: soonTicket.id, status: 'cancelled' }, SESSION.lead);
+  assert.ok(soonCancelled.includes(`, due ${v052DueText(soonTs)} in #`), soonCancelled);
+  assert.ok(!soonCancelled.includes('[due within 24h]'), soonCancelled);
+  read = await call('room_ticket_read', { room, ticket: soonTicket.id }, SESSION.lead);
+  assert.ok(read.split('\n').includes(`due: ${v052DueText(soonTs)}`), read);
+
+  list = await call('room_ticket_list', { room, status: 'all' }, SESSION.lead);
+  line = list.split('\n').find((entry) => entry.includes('"v052 bracket overdue"'));
+  assert.ok(line && line.includes(', due ') && !line.includes('[overdue]'), line ?? list);
+  line = list.split('\n').find((entry) => entry.includes('"v052 bracket soon"'));
+  assert.ok(line && line.includes(', due ') && !line.includes('[due within 24h]'), line ?? list);
+});
+
+await check('v0.5.2: room_doc_write binds tickets and archives metadata silently without bumping rev', async () => {
+  const room = v052RoomId;
+  for (const title of ['v052 doc open', 'v052 doc done', 'v052 doc cancelled']) {
+    const response = await call('room_ticket_create', { room, title }, SESSION.lead);
+    assert.ok(response.includes('Created #'), response);
+  }
+  const tickets = await v052ReadTickets(room);
+  const openTicket = tickets.tickets.find((ticket) => ticket.title === 'v052 doc open');
+  const doneTicket = tickets.tickets.find((ticket) => ticket.title === 'v052 doc done');
+  const cancelledTicket = tickets.tickets.find((ticket) => ticket.title === 'v052 doc cancelled');
+  assert.ok(openTicket && doneTicket && cancelledTicket);
+  await call('room_ticket_update', { room, ticket: doneTicket.id, status: 'done' }, SESSION.lead);
+  await call('room_ticket_update', { room, ticket: cancelledTicket.id, status: 'cancelled' }, SESSION.lead);
+
+  const docACreated = await call('room_doc_write', { room, title: 'v052 Doc A', content: 'alpha body' }, SESSION.backend);
+  assert.ok(docACreated.includes('Stored "v052 Doc A" ('), docACreated);
+  assert.ok(docACreated.includes('Ticket: unbound'), docACreated);
+  assert.ok(docACreated.includes('\nArchived: no\n'), docACreated);
+  assert.ok(!docACreated.includes('Archived documents still count'), docACreated);
+  assert.ok(docACreated.includes('Read it with room_doc_read'), docACreated);
+  assert.ok(docACreated.includes('Cite it with room_post'), docACreated);
+  let index = await v052ReadDocIndex(room);
+  const docA = index.docs.find((doc) => doc.title === 'v052 Doc A');
+  assert.ok(docA);
+  assert.equal(docA.ticketId, null);
+  assert.equal(docA.archivedAt, null);
+  assert.equal(docA.rev, 1);
+  let read = await call('room_doc_read', { room, doc: docA.id }, SESSION.backend);
+  assert.ok(read.includes('Ticket: unbound'), read);
+  assert.ok(!read.includes('Archived:'), read);
+  assert.ok(read.includes('alpha body'), read);
+
+  await sleep(5);
+  const messagesBeforeBind = await readRoomFile(room);
+  const docEventsBeforeBind = v052DocEvents(messagesBeforeBind.messages).length;
+  const ticketsRawBeforeBind = await fs.readFile(v052TicketsFile(room), 'utf8');
+  const bindResponse = await call('room_doc_write', { room, doc: docA.id, ticket: `#${openTicket.num}` }, SESSION.backend);
+  assert.ok(
+    bindResponse.startsWith(`Updated "v052 Doc A" (${docA.id}, metadata only, revision 1) in #v052-plugin-room.`),
+    bindResponse,
+  );
+  assert.ok(bindResponse.includes(`Ticket: #${openTicket.num}`), bindResponse);
+  assert.ok(bindResponse.includes('\nArchived: no\n'), bindResponse);
+  assert.ok(!bindResponse.includes('Archived documents still count'), bindResponse);
+  assert.ok(bindResponse.includes('Read it with room_doc_read'), bindResponse);
+  assert.ok(bindResponse.includes('Cite it with room_post'), bindResponse);
+  index = await v052ReadDocIndex(room);
+  const docABound = index.docs.find((doc) => doc.id === docA.id);
+  assert.equal(docABound.ticketId, openTicket.id);
+  assert.equal(docABound.rev, 1);
+  assert.equal(docABound.archivedAt, null);
+  assert.ok(docABound.updatedAt > docA.updatedAt, 'metadata update should bump updatedAt');
+  assert.equal((await readRoomFile(room)).raw, messagesBeforeBind.raw, 'binding must not append room messages or doc events');
+  assert.equal(v052DocEvents((await readRoomFile(room)).messages).length, docEventsBeforeBind);
+  assert.equal(await fs.readFile(v052TicketsFile(room), 'utf8'), ticketsRawBeforeBind, 'binding must not write ticket events');
+
+  const rawIndexNoop = await fs.readFile(v052DocIndexFile(room), 'utf8');
+  const rawMessagesNoop = (await readRoomFile(room)).raw;
+  const noopBind = await call('room_doc_write', { room, doc: docA.id, ticket: openTicket.id }, SESSION.backend);
+  assert.ok(noopBind.startsWith(`Updated "v052 Doc A" (${docA.id}, metadata only, revision 1) in #v052-plugin-room.`), noopBind);
+  assert.ok(noopBind.includes(`Ticket: #${openTicket.num}`), noopBind);
+  assert.equal(await fs.readFile(v052DocIndexFile(room), 'utf8'), rawIndexNoop, 'no-op bind must not rewrite the doc index');
+  assert.equal((await readRoomFile(room)).raw, rawMessagesNoop);
+
+  const activeList = await call('room_docs', { room }, SESSION.lead);
+  const listLine = activeList.split('\n').find((entry) => entry.includes('"v052 Doc A"'));
+  assert.ok(listLine && listLine.endsWith(` · ticket #${openTicket.num}`), listLine ?? activeList);
+  read = await call('room_doc_read', { room, doc: docA.id }, SESSION.lead);
+  assert.ok(read.includes(`Ticket: #${openTicket.num}`), read);
+  assert.ok(!read.includes('Archived:'), read);
+
+  const ticketReadOpen = await call('room_ticket_read', { room, ticket: openTicket.id }, SESSION.lead);
+  assert.ok(ticketReadOpen.includes('Bound documents (1):'), ticketReadOpen);
+  const boundOpenLine = ticketReadOpen.split('\n').find((entry) => entry.includes(docA.id));
+  assert.ok(
+    boundOpenLine && boundOpenLine.startsWith(`- "v052 Doc A" (${docA.id}, rev 1, ${v052FormatBytes(docA.bytes)}, active, updated `),
+    boundOpenLine ?? ticketReadOpen,
+  );
+
+  const docBCreated = await call('room_doc_write', { room, title: 'v052 Doc B', content: 'beta body' }, SESSION.backend);
+  assert.ok(docBCreated.includes('Stored "v052 Doc B" ('), docBCreated);
+  const docB = (await v052ReadDocIndex(room)).docs.find((doc) => doc.title === 'v052 Doc B');
+  assert.ok(docB);
+  await sleep(5);
+  const messagesBeforeArchive = await readRoomFile(room);
+  const ticketsRawBeforeArchive = await fs.readFile(v052TicketsFile(room), 'utf8');
+  const archiveResponse = await call('room_doc_write', { room, doc: docB.id, archived: true }, SESSION.backend);
+  assert.ok(archiveResponse.startsWith(`Updated "v052 Doc B" (${docB.id}, metadata only, revision 1) in #v052-plugin-room.`), archiveResponse);
+  assert.ok(archiveResponse.includes('Ticket: unbound'), archiveResponse);
+  assert.ok(!archiveResponse.includes('\nArchived: no\n'), archiveResponse);
+  assert.ok(archiveResponse.includes("Archived documents still count toward the room's 1000-document limit."), archiveResponse);
+  index = await v052ReadDocIndex(room);
+  const docBArchived = index.docs.find((doc) => doc.id === docB.id);
+  assert.ok(Number.isSafeInteger(docBArchived.archivedAt), 'manual archive should set archivedAt');
+  assert.equal(docBArchived.ticketId, null);
+  assert.equal(docBArchived.rev, 1);
+  assert.ok(docBArchived.updatedAt > docB.updatedAt);
+  assert.ok(archiveResponse.includes(`Archived: ${new Date(docBArchived.archivedAt).toLocaleString()}`), archiveResponse);
+  assert.equal((await readRoomFile(room)).raw, messagesBeforeArchive.raw, 'manual archive must be silent');
+  assert.equal(await fs.readFile(v052TicketsFile(room), 'utf8'), ticketsRawBeforeArchive);
+
+  const rawIndexArchived = await fs.readFile(v052DocIndexFile(room), 'utf8');
+  const replayArchive = await call('room_doc_write', { room, doc: docB.id, archived: true }, SESSION.backend);
+  assert.ok(replayArchive.includes('metadata only, revision 1'), replayArchive);
+  assert.ok(replayArchive.includes("Archived documents still count toward the room's 1000-document limit."), replayArchive);
+  assert.equal(await fs.readFile(v052DocIndexFile(room), 'utf8'), rawIndexArchived, 'replaying archived:true keeps the first archivedAt');
+
+  read = await call('room_doc_read', { room, doc: docB.id }, SESSION.backend);
+  assert.ok(read.includes(`Archived: ${new Date(docBArchived.archivedAt).toLocaleString()} (still readable)`), read);
+  assert.ok(read.includes('beta body'), read);
+  const activeAfterArchive = await call('room_docs', { room }, SESSION.lead);
+  assert.ok(!activeAfterArchive.includes('"v052 Doc B"'), activeAfterArchive);
+  const archivedList = await call('room_docs', { room, archived: true }, SESSION.lead);
+  const archivedLineB = archivedList.split('\n').find((entry) => entry.includes('"v052 Doc B"'));
+  assert.ok(
+    archivedLineB && archivedLineB.endsWith(` · archived ${new Date(docBArchived.archivedAt).toLocaleString()}`),
+    archivedLineB ?? archivedList,
+  );
+
+  await sleep(5);
+  const messagesBeforeRestore = await readRoomFile(room);
+  const restoreResponse = await call('room_doc_write', { room, doc: docB.id, archived: false }, SESSION.backend);
+  assert.ok(restoreResponse.startsWith(`Updated "v052 Doc B" (${docB.id}, metadata only, revision 1) in #v052-plugin-room.`), restoreResponse);
+  assert.ok(restoreResponse.includes('\nArchived: no\n'), restoreResponse);
+  assert.ok(!restoreResponse.includes('Archived documents still count'), restoreResponse);
+  const docBActive = (await v052ReadDocIndex(room)).docs.find((doc) => doc.id === docB.id);
+  assert.equal(docBActive.archivedAt, null);
+  assert.ok(docBActive.updatedAt > docBArchived.updatedAt);
+  assert.equal((await readRoomFile(room)).raw, messagesBeforeRestore.raw, 'restore must be silent');
+  const rawIndexActive = await fs.readFile(v052DocIndexFile(room), 'utf8');
+  const replayRestore = await call('room_doc_write', { room, doc: docB.id, archived: false }, SESSION.backend);
+  assert.ok(replayRestore.includes('metadata only, revision 1'), replayRestore);
+  assert.equal(await fs.readFile(v052DocIndexFile(room), 'utf8'), rawIndexActive, 'replaying archived:false must be a no-op');
+});
+
+await check('v0.5.2: binding derives archive state from terminal tickets and unbind restores active', async () => {
+  const room = v052RoomId;
+  const tickets = await v052ReadTickets(room);
+  const openTicket = tickets.tickets.find((ticket) => ticket.title === 'v052 doc open');
+  const doneTicket = tickets.tickets.find((ticket) => ticket.title === 'v052 doc done');
+  const cancelledTicket = tickets.tickets.find((ticket) => ticket.title === 'v052 doc cancelled');
+  let docB = (await v052ReadDocIndex(room)).docs.find((doc) => doc.title === 'v052 Doc B');
+
+  await sleep(5);
+  const messagesBefore = await readRoomFile(room);
+  const ticketsRawBefore = await fs.readFile(v052TicketsFile(room), 'utf8');
+  const bindDone = await call('room_doc_write', { room, doc: docB.id, ticket: `#${doneTicket.num}` }, SESSION.backend);
+  assert.ok(bindDone.startsWith(`Updated "v052 Doc B" (${docB.id}, metadata only, revision 1) in #v052-plugin-room.`), bindDone);
+  assert.ok(bindDone.includes(`Ticket: #${doneTicket.num}`), bindDone);
+  assert.ok(bindDone.includes("Archived documents still count toward the room's 1000-document limit."), bindDone);
+  let index = await v052ReadDocIndex(room);
+  let bound = index.docs.find((doc) => doc.id === docB.id);
+  assert.equal(bound.ticketId, doneTicket.id);
+  assert.ok(Number.isSafeInteger(bound.archivedAt), 'binding to done must archive');
+  assert.equal(bound.rev, 1);
+  assert.ok(bound.updatedAt > docB.updatedAt);
+  assert.equal((await readRoomFile(room)).raw, messagesBefore.raw, 'terminal bind cascade must be silent');
+  assert.equal(await fs.readFile(v052TicketsFile(room), 'utf8'), ticketsRawBefore, 'terminal bind must not write ticket events');
+
+  const rawIndexNoop = await fs.readFile(v052DocIndexFile(room), 'utf8');
+  const firstArchivedAt = bound.archivedAt;
+  const noop = await call('room_doc_write', { room, doc: docB.id, ticket: doneTicket.id }, SESSION.backend);
+  assert.ok(noop.includes('metadata only, revision 1'), noop);
+  assert.equal(await fs.readFile(v052DocIndexFile(room), 'utf8'), rawIndexNoop, 'same terminal ticket replay keeps archivedAt');
+
+  await sleep(5);
+  const bindCancelled = await call('room_doc_write', { room, doc: docB.id, ticket: cancelledTicket.id }, SESSION.backend);
+  assert.ok(bindCancelled.includes(`Ticket: #${cancelledTicket.num}`), bindCancelled);
+  index = await v052ReadDocIndex(room);
+  bound = index.docs.find((doc) => doc.id === docB.id);
+  assert.equal(bound.ticketId, cancelledTicket.id);
+  assert.equal(bound.archivedAt, firstArchivedAt, 'terminal -> terminal keeps the first archivedAt');
+  assert.equal(bound.rev, 1);
+
+  await sleep(5);
+  const bindActive = await call('room_doc_write', { room, doc: docB.id, ticket: `#${openTicket.num}` }, SESSION.backend);
+  assert.ok(bindActive.includes(`Ticket: #${openTicket.num}`), bindActive);
+  assert.ok(bindActive.includes('\nArchived: no\n'), bindActive);
+  assert.ok(!bindActive.includes('Archived documents still count'), bindActive);
+  index = await v052ReadDocIndex(room);
+  bound = index.docs.find((doc) => doc.id === docB.id);
+  assert.equal(bound.ticketId, openTicket.id);
+  assert.equal(bound.archivedAt, null, 'binding to active ticket restores');
+  assert.equal(bound.rev, 1);
+
+  await call('room_doc_write', { room, doc: docB.id, ticket: doneTicket.id }, SESSION.backend);
+  bound = (await v052ReadDocIndex(room)).docs.find((doc) => doc.id === docB.id);
+  assert.ok(Number.isSafeInteger(bound.archivedAt));
+  const archivedBeforeUnbind = bound.archivedAt;
+  await sleep(5);
+  const unbindEmpty = await call('room_doc_write', { room, doc: docB.id, ticket: '' }, SESSION.backend);
+  assert.ok(unbindEmpty.startsWith(`Updated "v052 Doc B" (${docB.id}, metadata only, revision 1) in #v052-plugin-room.`), unbindEmpty);
+  assert.ok(unbindEmpty.includes('Ticket: unbound'), unbindEmpty);
+  assert.ok(unbindEmpty.includes('\nArchived: no\n'), unbindEmpty);
+  bound = (await v052ReadDocIndex(room)).docs.find((doc) => doc.id === docB.id);
+  assert.equal(bound.ticketId, null);
+  assert.equal(bound.archivedAt, null);
+  assert.equal(bound.rev, 1);
+  assert.ok(bound.updatedAt > archivedBeforeUnbind);
+
+  await call('room_doc_write', { room, doc: docB.id, ticket: doneTicket.id }, SESSION.backend);
+  bound = (await v052ReadDocIndex(room)).docs.find((doc) => doc.id === docB.id);
+  assert.ok(Number.isSafeInteger(bound.archivedAt));
+  const unbindNone = await call('room_doc_write', { room, doc: docB.id, ticket: ' NONE ' }, SESSION.backend);
+  assert.ok(unbindNone.includes('Ticket: unbound'), unbindNone);
+  assert.ok(unbindNone.includes('\nArchived: no\n'), unbindNone);
+  bound = (await v052ReadDocIndex(room)).docs.find((doc) => doc.id === docB.id);
+  assert.equal(bound.ticketId, null);
+  assert.equal(bound.archivedAt, null);
+  assert.equal(bound.rev, 1);
+});
+
+await check('v0.5.2: room_doc_write enforces combination, type, create and ticket errors without writing', async () => {
+  const room = v052RoomId;
+  const created = await call('room_doc_write', { room, title: 'v052 Doc V', content: 'validation body' }, SESSION.backend);
+  assert.ok(created.includes('Stored "v052 Doc V"'), created);
+  const index = await v052ReadDocIndex(room);
+  const docV = index.docs.find((doc) => doc.title === 'v052 Doc V');
+  const docA = index.docs.find((doc) => doc.title === 'v052 Doc A');
+  const tickets = await v052ReadTickets(room);
+  const openTicket = tickets.tickets.find((ticket) => ticket.title === 'v052 doc open');
+  assert.ok(docV && docA && openTicket);
+  const before = await snapshotFiles(tempDir);
+  const cases = [
+    ['create archived true', { title: 'v052 new archived', content: 'x', archived: true }, 'archived is not accepted when creating a document.'],
+    ['create archived false', { title: 'v052 new unarchived', content: 'x', archived: false }, 'archived is not accepted when creating a document.'],
+    ['create ticket+archived', { title: 'v052 new combo', content: 'x', ticket: `#${openTicket.num}`, archived: true }, 'archived is not accepted when creating a document.'],
+    ['create ticket type', { title: 'v052 new type', content: 'x', ticket: 123 }, 'ticketId must be a string or null.'],
+    ['create archived type', { title: 'v052 new archived type', content: 'x', archived: 'yes' }, 'archived must be a boolean.'],
+    ['create missing ticket', { title: 'v052 new missing ticket', content: 'x', ticket: '#9999' }, 'no ticket matches "#9999" in #v052-plugin-room. Use room_ticket_list to list them.'],
+    ['update no fields', { doc: docV.id }, 'nothing to update: pass content, title, summary, format, ticket or archived.'],
+    ['update ticket+archived', { doc: docV.id, ticket: openTicket.id, archived: true }, 'pass either ticket or archived, not both.'],
+    ['update ticket+archived false', { doc: docV.id, ticket: openTicket.id, archived: false }, 'pass either ticket or archived, not both.'],
+    ['update ticket type', { doc: docV.id, ticket: 123 }, 'ticketId must be a string or null.'],
+    ['update archived type', { doc: docV.id, archived: 'yes' }, 'archived must be a boolean.'],
+    ['update missing ticket', { doc: docV.id, ticket: '#9999' }, 'no ticket matches "#9999" in #v052-plugin-room. Use room_ticket_list to list them.'],
+    ['manual archive bound', { doc: docA.id, archived: true }, `manual archive is only for unbound documents; this document follows ticket #${openTicket.num} (open).`],
+    ['manual restore bound', { doc: docA.id, archived: false }, `manual archive is only for unbound documents; this document follows ticket #${openTicket.num} (open).`],
+    ['content + archived bound', { doc: docA.id, content: 'changed', archived: true }, `manual archive is only for unbound documents; this document follows ticket #${openTicket.num} (open).`],
+  ];
+  for (const [label, input, message] of cases) {
+    const response = await call('room_doc_write', { room, ...input }, SESSION.backend);
+    assert.equal(response, `Agent Rooms: ${message}`, `${label}: ${response}`);
+    assert.deepEqual(await snapshotFiles(tempDir), before, `${label} must not write any file`);
+  }
+  for (const input of [
+    { title: 'v052 missing content' },
+    { content: 'v052 missing title' },
+    {},
+  ]) {
+    const response = await call('room_doc_write', { room, ...input }, SESSION.backend);
+    assert.ok(response.startsWith('Agent Rooms: '), response);
+    assert.deepEqual(await snapshotFiles(tempDir), before, `create reject must not write: ${JSON.stringify(input)}`);
+  }
+});
+
+await check('v0.5.2: content edits bump rev, preserve archivedAt, keep the standard output, and append a doc event', async () => {
+  const room = v052RoomId;
+  let index = await v052ReadDocIndex(room);
+  const docA = index.docs.find((doc) => doc.title === 'v052 Doc A');
+  const docV = index.docs.find((doc) => doc.title === 'v052 Doc V');
+  const tickets = await v052ReadTickets(room);
+  const openTicket = tickets.tickets.find((ticket) => ticket.title === 'v052 doc open');
+  const doneTicket = tickets.tickets.find((ticket) => ticket.title === 'v052 doc done');
+  assert.ok(docA && docV && openTicket && doneTicket);
+
+  const messagesBefore = await readRoomFile(room);
+  const editA = await call('room_doc_write', { room, doc: docA.id, content: 'alpha body v2' }, SESSION.backend);
+  assert.ok(editA.includes(`Updated "v052 Doc A" (${docA.id}, `), editA);
+  assert.ok(editA.includes('revision 2'), editA);
+  assert.ok(!editA.includes('metadata only'), editA);
+  assert.ok(editA.includes(`Ticket: #${openTicket.num}`), editA);
+  assert.ok(editA.includes('\nArchived: no\n'), editA);
+  const messagesAfter = await readRoomFile(room);
+  assert.equal(messagesAfter.messages.length, messagesBefore.messages.length + 1, 'content edit appends one doc event');
+  assert.ok(messagesAfter.messages.at(-1).text.includes('Document "v052 Doc A" updated'), messagesAfter.messages.at(-1).text);
+  index = await v052ReadDocIndex(room);
+  let doc = index.docs.find((entry) => entry.id === docA.id);
+  assert.equal(doc.rev, 2);
+  assert.equal(doc.ticketId, openTicket.id);
+  assert.equal(doc.archivedAt, null);
+
+  const metaBefore = (await readRoomFile(room)).messages.length;
+  const titleUpdate = await call('room_doc_write', {
+    room,
+    doc: docA.id,
+    title: 'v052 Doc A renamed',
+    summary: 'renamed summary',
+    format: 'text',
+  }, SESSION.backend);
+  assert.ok(titleUpdate.includes('Updated "v052 Doc A renamed"'), titleUpdate);
+  assert.ok(titleUpdate.includes('revision 3'), titleUpdate);
+  assert.ok(!titleUpdate.includes('metadata only'), titleUpdate);
+  assert.ok(titleUpdate.includes(`Ticket: #${openTicket.num}`), titleUpdate);
+  assert.equal((await readRoomFile(room)).messages.length, metaBefore + 1);
+  index = await v052ReadDocIndex(room);
+  doc = index.docs.find((entry) => entry.id === docA.id);
+  assert.equal(doc.rev, 3);
+  assert.equal(doc.format, 'text');
+  assert.equal(doc.summary, 'renamed summary');
+  await assert.rejects(fs.access(path.join(tempDir, 'workspace', room, `${docA.id}.md`)));
+  assert.equal(await fs.readFile(path.join(tempDir, 'workspace', room, `${docA.id}.txt`), 'utf8'), 'alpha body v2');
+
+  const archivedCreate = await call('room_doc_write', {
+    room,
+    title: 'v052 Doc Archived',
+    content: 'archived body',
+    ticket: doneTicket.id,
+  }, SESSION.backend);
+  assert.ok(archivedCreate.includes('Stored "v052 Doc Archived"'), archivedCreate);
+  assert.ok(archivedCreate.includes(`Ticket: #${doneTicket.num}`), archivedCreate);
+  assert.ok(archivedCreate.includes("Archived documents still count toward the room's 1000-document limit."), archivedCreate);
+  index = await v052ReadDocIndex(room);
+  let archivedDoc = index.docs.find((entry) => entry.title === 'v052 Doc Archived');
+  assert.ok(archivedDoc);
+  assert.equal(archivedDoc.rev, 1);
+  assert.equal(archivedDoc.ticketId, doneTicket.id);
+  assert.ok(Number.isSafeInteger(archivedDoc.archivedAt));
+  const archivedAtBeforeEdit = archivedDoc.archivedAt;
+  await sleep(5);
+  const archivedEdit = await call('room_doc_write', { room, doc: archivedDoc.id, content: 'archived body v2' }, SESSION.backend);
+  assert.ok(archivedEdit.includes('revision 2'), archivedEdit);
+  assert.ok(!archivedEdit.includes('metadata only'), archivedEdit);
+  assert.ok(archivedEdit.includes(`Ticket: #${doneTicket.num}`), archivedEdit);
+  assert.ok(archivedEdit.includes(`Archived: ${new Date(archivedAtBeforeEdit).toLocaleString()}`), archivedEdit);
+  assert.ok(archivedEdit.includes("Archived documents still count toward the room's 1000-document limit."), archivedEdit);
+  index = await v052ReadDocIndex(room);
+  archivedDoc = index.docs.find((entry) => entry.id === archivedDoc.id);
+  assert.equal(archivedDoc.rev, 2);
+  assert.equal(archivedDoc.archivedAt, archivedAtBeforeEdit, 'editing an archived doc keeps archivedAt');
+  assert.ok(archivedDoc.updatedAt > archivedAtBeforeEdit);
+
+  const comboActive = await call('room_doc_write', { room, doc: docV.id, content: 'combo body', ticket: openTicket.id }, SESSION.backend);
+  assert.ok(comboActive.includes('revision 2'), comboActive);
+  assert.ok(!comboActive.includes('metadata only'), comboActive);
+  assert.ok(comboActive.includes(`Ticket: #${openTicket.num}`), comboActive);
+  assert.ok(comboActive.includes('\nArchived: no\n'), comboActive);
+  index = await v052ReadDocIndex(room);
+  let docVAfter = index.docs.find((entry) => entry.id === docV.id);
+  assert.equal(docVAfter.rev, 2);
+  assert.equal(docVAfter.ticketId, openTicket.id);
+  assert.equal(docVAfter.archivedAt, null);
+
+  await sleep(5);
+  const comboTerminal = await call('room_doc_write', { room, doc: docV.id, content: 'combo terminal body', ticket: doneTicket.id }, SESSION.backend);
+  assert.ok(comboTerminal.includes('revision 3'), comboTerminal);
+  assert.ok(comboTerminal.includes(`Ticket: #${doneTicket.num}`), comboTerminal);
+  assert.ok(comboTerminal.includes("Archived documents still count toward the room's 1000-document limit."), comboTerminal);
+  index = await v052ReadDocIndex(room);
+  docVAfter = index.docs.find((entry) => entry.id === docV.id);
+  assert.equal(docVAfter.rev, 3);
+  assert.equal(docVAfter.ticketId, doneTicket.id);
+  assert.ok(Number.isSafeInteger(docVAfter.archivedAt));
+});
+
+await check('v0.5.2: room_docs counts, archived filter and empty states', async () => {
+  const room = v052RoomId;
+  const index = await v052ReadDocIndex(room);
+  const activeDocs = index.docs.filter((doc) => doc.archivedAt == null);
+  const archivedDocs = index.docs.filter((doc) => doc.archivedAt != null);
+  assert.ok(archivedDocs.length >= 1, 'expected archived docs for filtering checks');
+  const activeList = await call('room_docs', { room }, SESSION.lead);
+  assert.ok(activeList.includes(`#v052-plugin-room — ${activeDocs.length} active, ${archivedDocs.length} archived (${index.docs.length} total) documents:`), activeList);
+  const activeLines = activeList.split('\n').filter((line) => line.startsWith('- '));
+  assert.equal(activeLines.length, activeDocs.length, activeList);
+  for (const doc of activeDocs) {
+    assert.ok(activeLines.some((line) => line.includes(`"${doc.title}"`)), `active doc missing: ${doc.title}`);
+  }
+  const activeExplicit = await call('room_docs', { room, archived: false }, SESSION.lead);
+  assert.equal(activeExplicit, activeList);
+  const archivedList = await call('room_docs', { room, archived: true }, SESSION.lead);
+  assert.ok(archivedList.includes(`#v052-plugin-room — ${activeDocs.length} active, ${archivedDocs.length} archived (${index.docs.length} total) documents:`), archivedList);
+  const archivedLines = archivedList.split('\n').filter((line) => line.startsWith('- '));
+  assert.equal(archivedLines.length, archivedDocs.length, archivedList);
+  for (const doc of archivedDocs) {
+    const line = archivedLines.find((entry) => entry.includes(`"${doc.title}"`));
+    assert.ok(line, `archived doc missing: ${doc.title}`);
+    assert.ok(line.includes(` · archived ${new Date(doc.archivedAt).toLocaleString()}`), line);
+  }
+
+  const emptyName = 'v052-empty-docs';
+  const created = await call('room_create', { name: emptyName, handle: 'lead' }, SESSION.lead);
+  assert.ok(created.includes(`Created #${emptyName}`), created);
+  const emptyRoomId = (await readStore()).rooms.find((entry) => entry.name === emptyName).id;
+  const emptyActive = await call('room_docs', { room: emptyRoomId }, SESSION.lead);
+  assert.ok(emptyActive.includes(`#${emptyName} — 0 active, 0 archived (0 total) documents:`), emptyActive);
+  assert.ok(emptyActive.includes('No documents yet.'), emptyActive);
+  const emptyArchived = await call('room_docs', { room: emptyRoomId, archived: true }, SESSION.lead);
+  assert.ok(emptyArchived.includes(`#${emptyName} — 0 active, 0 archived (0 total) documents:`), emptyArchived);
+  assert.ok(emptyArchived.includes('No archived documents yet.'), emptyArchived);
+
+  const only = await call('room_doc_write', { room: emptyRoomId, title: 'v052 only archived', content: 'only body' }, SESSION.lead);
+  assert.ok(only.includes('Stored "v052 only archived"'), only);
+  const onlyDoc = (await v052ReadDocIndex(emptyRoomId)).docs.find((doc) => doc.title === 'v052 only archived');
+  const archived = await call('room_doc_write', { room: emptyRoomId, doc: onlyDoc.id, archived: true }, SESSION.lead);
+  assert.ok(archived.includes('metadata only'), archived);
+  const onlyArchivedList = await call('room_docs', { room: emptyRoomId }, SESSION.lead);
+  assert.ok(onlyArchivedList.includes(`#${emptyName} — 0 active, 1 archived (1 total) documents:`), onlyArchivedList);
+  assert.ok(onlyArchivedList.includes('No active documents (1 archived).'), onlyArchivedList);
+  const onlyArchivedFilter = await call('room_docs', { room: emptyRoomId, archived: true }, SESSION.lead);
+  assert.ok(onlyArchivedFilter.includes('"v052 only archived"'), onlyArchivedFilter);
+  assert.ok(onlyArchivedFilter.includes(' · archived '), onlyArchivedFilter);
+});
+
+await check('v0.5.2: archived documents stay readable and can be deleted by author or lead', async () => {
+  const room = v052RoomId;
+  const created = await call('room_doc_write', { room, title: 'v052 Doc Delete', content: 'delete body' }, SESSION.backend);
+  assert.ok(created.includes('Stored "v052 Doc Delete"'), created);
+  const doc = (await v052ReadDocIndex(room)).docs.find((entry) => entry.title === 'v052 Doc Delete');
+  assert.ok(doc);
+  const archived = await call('room_doc_write', { room, doc: doc.id, archived: true }, SESSION.backend);
+  assert.ok(archived.includes('metadata only'), archived);
+  const read = await call('room_doc_read', { room, doc: doc.id }, SESSION.backend);
+  assert.ok(read.includes('delete body'), read);
+  assert.ok(read.includes('(still readable)'), read);
+  const removedByLead = await call('room_doc_delete', { room, doc: doc.id }, SESSION.lead);
+  assert.ok(removedByLead.includes('Deleted "v052 Doc Delete"'), removedByLead);
+  assert.ok(!(await v052ReadDocIndex(room)).docs.some((entry) => entry.id === doc.id));
+  await assert.rejects(fs.access(path.join(tempDir, 'workspace', room, `${doc.id}.md`)));
+
+  const createdOwn = await call('room_doc_write', { room, title: 'v052 Doc Delete Own', content: 'delete body own' }, SESSION.backend);
+  assert.ok(createdOwn.includes('Stored "v052 Doc Delete Own"'), createdOwn);
+  const ownDoc = (await v052ReadDocIndex(room)).docs.find((entry) => entry.title === 'v052 Doc Delete Own');
+  const ownArchived = await call('room_doc_write', { room, doc: ownDoc.id, archived: true }, SESSION.backend);
+  assert.ok(ownArchived.includes('metadata only'), ownArchived);
+  const removedByAuthor = await call('room_doc_delete', { room, doc: ownDoc.id }, SESSION.backend);
+  assert.ok(removedByAuthor.includes('Deleted "v052 Doc Delete Own"'), removedByAuthor);
+});
+
+await check('v0.5.2: room_ticket_read lists bound documents sorted by updatedAt and marks archive state', async () => {
+  const room = v052RoomId;
+  const tickets = await v052ReadTickets(room);
+  const openTicket = tickets.tickets.find((ticket) => ticket.title === 'v052 doc open');
+  const doneTicket = tickets.tickets.find((ticket) => ticket.title === 'v052 doc done');
+  const index = await v052ReadDocIndex(room);
+  const doneDocs = index.docs.filter((doc) => doc.ticketId === doneTicket.id).sort((a, b) => b.updatedAt - a.updatedAt);
+  assert.ok(doneDocs.length >= 2, 'expected at least two archived bound docs');
+  const doneRead = await call('room_ticket_read', { room, ticket: doneTicket.id }, SESSION.lead);
+  assert.ok(doneRead.includes(`Bound documents (${doneDocs.length}):`), doneRead);
+  const doneLines = doneRead.split('\n');
+  let previousLineIndex = -1;
+  for (const doc of doneDocs) {
+    const line = doneLines.find((entry) => entry.startsWith(`- "${doc.title}" (${doc.id}, `));
+    assert.ok(line, `missing bound doc line for ${doc.title}:\n${doneRead}`);
+    assert.ok(
+      line.includes(`rev ${doc.rev}, ${v052FormatBytes(doc.bytes)}, archived ${new Date(doc.archivedAt).toLocaleString()} , updated ${new Date(doc.updatedAt).toLocaleString()})`),
+      line,
+    );
+    const lineIndex = doneLines.indexOf(line);
+    assert.ok(lineIndex > previousLineIndex, 'bound documents should be ordered by updatedAt desc');
+    previousLineIndex = lineIndex;
+  }
+  const openDocs = index.docs.filter((doc) => doc.ticketId === openTicket.id).sort((a, b) => b.updatedAt - a.updatedAt);
+  assert.ok(openDocs.length >= 1);
+  const openRead = await call('room_ticket_read', { room, ticket: openTicket.id }, SESSION.lead);
+  assert.ok(openRead.includes(`Bound documents (${openDocs.length}):`), openRead);
+  for (const doc of openDocs) {
+    const line = openRead.split('\n').find((entry) => entry.startsWith(`- "${doc.title}" (${doc.id}, `));
+    assert.ok(line, `missing bound doc line for ${doc.title}:\n${openRead}`);
+    assert.ok(
+      line.includes(`rev ${doc.rev}, ${v052FormatBytes(doc.bytes)}, active, updated ${new Date(doc.updatedAt).toLocaleString()})`),
+      line,
+    );
+  }
+  const dueFlowTicket = tickets.tickets.find((ticket) => ticket.title === 'v052 due flow');
+  const noneRead = await call('room_ticket_read', { room, ticket: dueFlowTicket.id }, SESSION.lead);
+  assert.ok(noneRead.includes('Bound documents: none'), noneRead);
+});
+
+await check('v0.5.2: legacy docs and tickets without new fields read as null and stay editable', async () => {
+  const room = v052RoomId;
+  const indexPath = v052DocIndexFile(room);
+  const ticketsPath = v052TicketsFile(room);
+  const rawIndex = await fs.readFile(indexPath, 'utf8');
+  const rawTickets = await fs.readFile(ticketsPath, 'utf8');
+  const index = JSON.parse(rawIndex);
+  const tickets = JSON.parse(rawTickets);
+  const legacyDoc = {
+    id: 'd_legacy_v052',
+    title: 'v052 legacy doc',
+    format: 'markdown',
+    summary: 'legacy',
+    rev: 1,
+    bytes: 11,
+    createdAt: 1,
+    updatedAt: 1,
+    author: { kind: 'agent', handle: 'backend' },
+    updatedBy: { kind: 'agent', handle: 'backend' },
+  };
+  const createdAt = Date.now();
+  const legacyTicket = {
+    id: 't_legacy_v052',
+    roomId: room,
+    num: tickets.next,
+    title: 'v052 legacy ticket',
+    description: '',
+    status: 'open',
+    priority: 'normal',
+    assignee: null,
+    createdBy: { kind: 'agent', handle: 'backend' },
+    createdAt,
+    updatedAt: createdAt,
+    version: 1,
+    events: [{ ts: createdAt, kind: 'created', by: { kind: 'agent', handle: 'backend' }, text: 'Created the ticket.' }],
+  };
+  index.docs.push(legacyDoc);
+  tickets.tickets.push(legacyTicket);
+  tickets.next += 1;
+  await fs.writeFile(indexPath, JSON.stringify(index, null, 2), 'utf8');
+  await fs.writeFile(ticketsPath, JSON.stringify(tickets, null, 2), 'utf8');
+  await fs.writeFile(path.join(tempDir, 'workspace', room, 'd_legacy_v052.md'), 'legacy body', 'utf8');
+  try {
+    const list = await call('room_docs', { room }, SESSION.lead);
+    const line = list.split('\n').find((entry) => entry.includes('"v052 legacy doc"'));
+    assert.ok(line && !line.includes(' · ticket ') && !line.includes(' · archived '), line ?? list);
+    const read = await call('room_doc_read', { room, doc: legacyDoc.id }, SESSION.lead);
+    assert.ok(read.includes('Ticket: unbound'), read);
+    assert.ok(!read.includes('Archived:'), read);
+    assert.ok(read.includes('legacy body'), read);
+    const ticketRead = await call('room_ticket_read', { room, ticket: legacyTicket.id }, SESSION.lead);
+    assert.ok(ticketRead.split('\n').includes('due: none'), ticketRead);
+    assert.ok(ticketRead.includes('Bound documents: none'), ticketRead);
+    const update = await call('room_doc_write', { room, doc: legacyDoc.id, archived: true }, SESSION.lead);
+    assert.ok(update.includes('metadata only, revision 1'), update);
+  } finally {
+    await fs.writeFile(indexPath, rawIndex, 'utf8');
+    await fs.writeFile(ticketsPath, rawTickets, 'utf8');
+    await fs.rm(path.join(tempDir, 'workspace', room, 'd_legacy_v052.md'), { force: true });
+  }
+});
+
+await check('v0.5.2: plugin local due rejects nonexistent and repeated DST hours', async () => {
+  const childRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'agent-rooms-dst-'));
+  try {
+    const leadsDir = path.join(childRoot, 'leads');
+    await fs.mkdir(leadsDir, { recursive: true });
+    await fs.writeFile(path.join(leadsDir, 'ses_dstowner.md'), '# Lead brief\n', 'utf8');
+    const scriptPath = path.join(childRoot, 'run.mjs');
+    const script = [
+      "import { pathToFileURL } from 'node:url';",
+      "const plugin = (await import(pathToFileURL(process.env.PLUGIN_PATH).href)).default;",
+      'const registered = [];',
+      'await plugin.setup({ tool: { transform: async (fn) => fn({ add: (tool) => registered.push(tool) }) } });',
+      'const tools = new Map(registered.map((tool) => [tool.name, tool]));',
+      "const call = async (name, input, sessionID) => (await tools.get(name).execute(input, { sessionID })).content;",
+      "const owner = 'ses_dstowner';",
+      "await call('room_create', { name: 'dst-room', handle: 'owner' }, owner);",
+      'const cases = JSON.parse(process.env.DST_CASES);',
+      'const out = {};',
+      'for (const [label, due] of Object.entries(cases)) {',
+      "  out[label] = await call('room_ticket_create', { room: 'dst-room', title: label, due }, owner);",
+      '}',
+      'console.log(JSON.stringify(out));',
+    ].join('\n');
+    await fs.writeFile(scriptPath, script, 'utf8');
+    const run = (zone, cases) => {
+      const stdout = execFileSync(process.execPath, [scriptPath], {
+        cwd: process.cwd(),
+        env: {
+          ...process.env,
+          TZ: zone,
+          OPENCHAMBER_AGENT_ROOMS_DIR: path.join(childRoot, `store-${zone.replace(/[^A-Za-z]/g, '')}`),
+          OPENCHAMBER_AGENT_ROOMS_LEADS_DIR: leadsDir,
+          OPENCHAMBER_AGENT_ROOMS_WAKE_AGENT_MODE: 'off',
+          PLUGIN_PATH: path.resolve('plugin/index.js'),
+          DST_CASES: JSON.stringify(cases),
+        },
+        encoding: 'utf8',
+      });
+      return JSON.parse(stdout.trim().split('\n').filter(Boolean).pop());
+    };
+
+    const newYork = run('America/New_York', {
+      missing: '2026-03-08 02:00',
+      ambiguous: '2026-11-01 01:00',
+      valid: '2026-11-01 02:00',
+      iso: '2026-03-08T02:00:00-05:00',
+    });
+    assert.equal(newYork.missing, `Agent Rooms: ${v052DueLocalError('2026-03-08 02:00')}`);
+    assert.equal(newYork.ambiguous, `Agent Rooms: ${v052DueLocalError('2026-11-01 01:00')}`);
+    assert.ok(newYork.valid.startsWith('Created #'), newYork.valid);
+    assert.ok(newYork.iso.startsWith('Created #'), newYork.iso);
+
+    const lordHowe = run('Australia/Lord_Howe', {
+      missing: '2026-10-04 02:00',
+      valid: '2026-10-04 01:00',
+    });
+    assert.equal(lordHowe.missing, `Agent Rooms: ${v052DueLocalError('2026-10-04 02:00')}`);
+    assert.ok(lordHowe.valid.startsWith('Created #'), lordHowe.valid);
+  } finally {
+    await fs.rm(childRoot, { recursive: true, force: true });
   }
 });
 

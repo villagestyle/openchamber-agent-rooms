@@ -20,8 +20,10 @@ export const MAX_APPROVAL_EVENTS = 200;
 export const INQUIRY_GROUP_KIND = 'inquiry-group' as const;
 export {
   HUB_CAPABILITY_INQUIRY_GROUP,
+  HUB_CAPABILITY_TICKET_DUE,
   HUB_CAPABILITIES,
   hubHealthSupportsInquiryGroup,
+  hubHealthSupportsTicketDue,
 } from './hub-capability.js';
 export const MAX_INQUIRY_QUESTIONS = 12;
 export const MAX_INQUIRY_QUESTION_ID = 64;

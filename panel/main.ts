@@ -116,6 +116,43 @@ import {
   type UploadedRef,
 } from './attachments-client';
 import './styles.css';
+import {
+  leadAutoHandle,
+  leadSessionMatchesQuery,
+  leadTitleForId,
+  mergeLeadSessions,
+  type LeadEntry,
+  type LeadSessionRow,
+} from './lead-sessions';
+import {
+  buildLocalDue,
+  deriveDueState,
+  dueErrorText,
+  dueInputValue,
+  dueNonZeroHint,
+  formatDueAt,
+  matchesDueFilter,
+  type DueErrorKind,
+  type DueState,
+} from './due-time';
+import {
+  BULK_ERROR_TEXT,
+  DOC_BULK_LIMIT,
+  bulkPreview,
+  classifyBulkDeleteFailure,
+  computeDocCounts,
+  docIsArchived,
+  docTitleMatches,
+  filterDocs,
+  preserveArchivedSelection,
+  selectFirstArchived,
+  type DocCounts,
+  type DocScope,
+} from './doc-controls';
+import {
+  remoteDueGate,
+  type RemoteDueGate,
+} from './remote-support';
 
 type Author = { kind: 'agent' | 'user' | 'system'; sessionId?: string; handle: string };
 type DocRef = { id: string; title: string; rev: number; bytes: number };
@@ -156,6 +193,7 @@ type Room = {
   members: Member[];
   messageCount: number;
   docCount?: number;
+  docUpdatedAt?: number;
   ticketCount?: number;
   ticketTotal?: number;
   ticketUpdatedAt?: number;
@@ -178,10 +216,21 @@ type Doc = {
   updatedBy: DocAuthor;
   bytes: number;
   rev: number;
+  ticketId?: string | null;
+  archivedAt?: number | null;
+  ticketNum?: number | null;
 };
 type TicketStatus = 'open' | 'doing' | 'blocked' | 'done' | 'cancelled';
 type TicketPriority = 'low' | 'normal' | 'high' | 'urgent';
 type TicketEvent = { ts: number; kind: string; by: DocAuthor; text: string };
+type TicketBoundDoc = {
+  id: string;
+  title: string;
+  rev: number;
+  bytes: number;
+  archivedAt?: number | null;
+  updatedAt: number;
+};
 type TicketSummary = {
   id: string;
   roomId: string;
@@ -190,13 +239,14 @@ type TicketSummary = {
   status: TicketStatus;
   priority: TicketPriority;
   assignee: { sessionId?: string | null; handle: string } | null;
+  dueAt?: number | null;
   createdBy: DocAuthor;
   createdAt: number;
   updatedAt: number;
   eventCount: number;
   lastEvent: TicketEvent | null;
 };
-type Ticket = TicketSummary & { description: string; events: TicketEvent[] };
+type Ticket = TicketSummary & { description: string; events: TicketEvent[]; docs?: TicketBoundDoc[] };
 type ApprovalKind = 'approval' | 'inquiry' | 'inquiry-group';
 type ApprovalStatus = 'pending' | 'approved' | 'denied' | 'answered' | 'expired' | 'cancelled';
 type ApprovalOption = { value: string; label: string };
@@ -315,6 +365,9 @@ type RemoteDoc = {
   updatedAt: number;
   author: DocAuthor;
   updatedBy: DocAuthor;
+  ticketId?: string | null;
+  archivedAt?: number | null;
+  ticketNum?: number | null;
 };
 type RemoteTicket = {
   id: string;
@@ -324,6 +377,7 @@ type RemoteTicket = {
   status: TicketStatus;
   priority: TicketPriority;
   assignee: { sessionId?: string | null; handle: string } | null;
+  dueAt?: number | null;
   createdBy: DocAuthor;
   createdAt: number;
   updatedAt: number;
@@ -334,6 +388,10 @@ type RemoteRoomDetail = {
   messages: RoomMessage[];
   docs: RemoteDoc[];
   tickets: RemoteTicket[];
+  docCounts?: { active: number; archived: number; total: number };
+  hubCapabilities?: string[];
+  hubVersion?: string;
+  ticketWrites?: boolean;
 };
 type RemoteCommand = {
   id: string;
@@ -422,6 +480,7 @@ type StateAnswer = {
   wake: WakeView;
   storage: string;
   leads: string[];
+  leadEntries?: LeadEntry[];
   leadsDir: string | null;
   pendingApprovals: number;
   // 0.4.2 H1/H2 (#56/#57): merged system status from the service. Kept as
@@ -429,7 +488,7 @@ type StateAnswer = {
   // malformed is unknown and never raises a notice).
   system?: unknown;
 };
-type SessionRow = GuestSessionRecord & { projectName: string; doneSuggested?: boolean };
+type SessionRow = LeadSessionRow;
 
 type Method = 'GET' | 'POST' | 'PATCH' | 'DELETE';
 
@@ -499,6 +558,7 @@ const viewTicketsEl = $<HTMLDivElement>('#view-tickets');
 const viewDocsEl = $<HTMLDivElement>('#view-docs');
 const ticketFilterEl = $<HTMLSelectElement>('#ticket-filter');
 const ticketAssigneeFilterEl = $<HTMLSelectElement>('#ticket-assignee-filter');
+const ticketDueFilterEl = $<HTMLSelectElement>('#ticket-due-filter');
 const newTicketBtn = $<HTMLButtonElement>('#new-ticket');
 const refreshTicketsBtn = $<HTMLButtonElement>('#refresh-tickets');
 const ticketListEl = $<HTMLDivElement>('#ticket-list');
@@ -508,8 +568,28 @@ const ticketMetaEl = $<HTMLDivElement>('#ticket-meta');
 const ticketStatusEl = $<HTMLSelectElement>('#ticket-status');
 const ticketPriorityEl = $<HTMLSelectElement>('#ticket-priority');
 const ticketAssigneeEl = $<HTMLSelectElement>('#ticket-assignee');
+const ticketDueGroupEl = $<HTMLDivElement>('#ticket-due-group');
+const ticketDueDateEl = $<HTMLInputElement>('#ticket-due-date');
+const ticketDueHourEl = $<HTMLSelectElement>('#ticket-due-hour');
+const ticketDueClearBtn = $<HTMLButtonElement>('#ticket-due-clear');
+const ticketDueHelpEl = $<HTMLParagraphElement>('#ticket-due-help');
+const ticketDueSavingEl = $<HTMLSpanElement>('#ticket-due-saving');
+const ticketDueErrorEl = $<HTMLParagraphElement>('#ticket-due-error');
 const ticketDescriptionEl = $<HTMLDivElement>('#ticket-description');
 const ticketHistoryEl = $<HTMLDivElement>('#ticket-history');
+const ticketDocsCountEl = $<HTMLSpanElement>('#ticket-docs-count');
+const ticketBindOpenBtn = $<HTMLButtonElement>('#ticket-bind-open');
+const ticketDocsErrorEl = $<HTMLDivElement>('#ticket-docs-error');
+const ticketDocsRetryBtn = $<HTMLButtonElement>('#ticket-docs-retry');
+const ticketBindRowEl = $<HTMLDivElement>('#ticket-bind-row');
+const ticketBindDocEl = $<HTMLSelectElement>('#ticket-bind-doc');
+const ticketBindDocFilterEl = $<HTMLInputElement>('#ticket-bind-doc-filter');
+const ticketBindDocHelpEl = $<HTMLSpanElement>('#ticket-bind-doc-help');
+const ticketBindNomatchEl = $<HTMLParagraphElement>('#ticket-bind-nomatch');
+const ticketBindConfirmBtn = $<HTMLButtonElement>('#ticket-bind-confirm');
+const ticketBindCancelBtn = $<HTMLButtonElement>('#ticket-bind-cancel');
+const ticketBindErrorEl = $<HTMLDivElement>('#ticket-bind-error');
+const ticketDocsListEl = $<HTMLDivElement>('#ticket-docs-list');
 const ticketNoteEl = $<HTMLTextAreaElement>('#ticket-note-input');
 const ticketNoteBtn = $<HTMLButtonElement>('#ticket-note-add');
 const ticketCloseBtn = $<HTMLButtonElement>('#ticket-close');
@@ -518,12 +598,36 @@ const ticketEditorTitleEl = $<HTMLInputElement>('#ticket-editor-title');
 const ticketEditorDescriptionEl = $<HTMLTextAreaElement>('#ticket-editor-description');
 const ticketEditorPriorityEl = $<HTMLSelectElement>('#ticket-editor-priority');
 const ticketEditorAssigneeEl = $<HTMLSelectElement>('#ticket-editor-assignee');
+const ticketEditorDueDateEl = $<HTMLInputElement>('#ticket-editor-due-date');
+const ticketEditorDueHourEl = $<HTMLSelectElement>('#ticket-editor-due-hour');
+const ticketEditorDueErrorEl = $<HTMLParagraphElement>('#ticket-editor-due-error');
 const ticketEditorStatusEl = $<HTMLSpanElement>('#ticket-editor-status');
 const ticketEditorSaveBtn = $<HTMLButtonElement>('#ticket-editor-save');
 const ticketEditorCloseBtn = $<HTMLButtonElement>('#ticket-editor-close');
 const newDocBtn = $<HTMLButtonElement>('#new-doc');
 const refreshDocsBtn = $<HTMLButtonElement>('#refresh-docs');
 const docListEl = $<HTMLDivElement>('#doc-list');
+const docsScopeTabsEl = $<HTMLDivElement>('#docs-scope-tabs');
+const docsScopeActiveBtn = $<HTMLButtonElement>('#docs-scope-active');
+const docsScopeArchivedBtn = $<HTMLButtonElement>('#docs-scope-archived');
+const docsActiveCountEl = $<HTMLSpanElement>('#docs-active-count');
+const docsArchivedCountEl = $<HTMLSpanElement>('#docs-archived-count');
+const docSearchEl = $<HTMLInputElement>('#doc-search');
+const docSearchClearBtn = $<HTMLButtonElement>('#doc-search-clear');
+const docBulkBarEl = $<HTMLDivElement>('#doc-bulk-bar');
+const docBulkSelectAllBtn = $<HTMLButtonElement>('#doc-bulk-select-all');
+const docBulkCountEl = $<HTMLSpanElement>('#doc-bulk-count');
+const docBulkDeleteBtn = $<HTMLButtonElement>('#doc-bulk-delete');
+const docBulkClearBtn = $<HTMLButtonElement>('#doc-bulk-clear');
+const docBulkLimitHintEl = $<HTMLSpanElement>('#doc-bulk-limit-hint');
+const docBulkConfirmEl = $<HTMLDivElement>('#doc-bulk-confirm');
+const docBulkConfirmBoxEl = $<HTMLDivElement>('#doc-bulk-confirm-box');
+const docBulkConfirmTitleEl = $<HTMLElement>('#doc-bulk-confirm-title');
+const docBulkConfirmPreviewEl = $<HTMLUListElement>('#doc-bulk-confirm-preview');
+const docBulkConfirmErrorEl = $<HTMLDivElement>('#doc-bulk-confirm-error');
+const docBulkConfirmStatusEl = $<HTMLSpanElement>('#doc-bulk-confirm-status');
+const docBulkCancelBtn = $<HTMLButtonElement>('#doc-bulk-cancel');
+const docBulkConfirmBtn = $<HTMLButtonElement>('#doc-bulk-confirm-btn');
 const docOverlayEl = $<HTMLDivElement>('#doc-overlay');
 const docTitleEl = $<HTMLElement>('#doc-title');
 const docMetaEl = $<HTMLDivElement>('#doc-meta');
@@ -531,10 +635,20 @@ const docViewContentEl = $<HTMLDivElement>('#doc-content');
 const docCloseBtn = $<HTMLButtonElement>('#doc-close');
 const docDeleteBtn = $<HTMLButtonElement>('#doc-delete');
 const docEditBtn = $<HTMLButtonElement>('#doc-edit');
+const docFlagsEl = $<HTMLDivElement>('#doc-flags');
+const docTicketSelectEl = $<HTMLSelectElement>('#doc-ticket-select');
+const docRelationHintEl = $<HTMLParagraphElement>('#doc-relation-hint');
+const docRelationErrorEl = $<HTMLParagraphElement>('#doc-relation-error');
+const docRelationRetryBtn = $<HTMLButtonElement>('#doc-relation-retry');
+const docArchiveToggleBtn = $<HTMLButtonElement>('#doc-archive-toggle');
+const docActionsErrorEl = $<HTMLSpanElement>('#doc-actions-error');
 const docEditorEl = $<HTMLDivElement>('#doc-editor');
 const docEditorHeading = $<HTMLElement>('#doc-editor-heading');
 const docEditorTitleEl = $<HTMLInputElement>('#doc-editor-title');
 const docEditorContentEl = $<HTMLTextAreaElement>('#doc-editor-content');
+const docEditorTicketEl = $<HTMLSelectElement>('#doc-editor-ticket');
+const docEditorTicketErrorEl = $<HTMLParagraphElement>('#doc-editor-ticket-error');
+const docEditorTicketRetryBtn = $<HTMLButtonElement>('#doc-editor-ticket-retry');
 const docEditorStatusEl = $<HTMLSpanElement>('#doc-editor-status');
 const docEditorSaveBtn = $<HTMLButtonElement>('#doc-editor-save');
 const docEditorCloseBtn = $<HTMLButtonElement>('#doc-editor-close');
@@ -605,11 +719,24 @@ const remoteTicketEditorEl = $<HTMLDivElement>('#remote-ticket-editor');
 const remoteTicketTitleEl = $<HTMLInputElement>('#remote-ticket-title');
 const remoteTicketDescriptionEl = $<HTMLTextAreaElement>('#remote-ticket-description');
 const remoteTicketPriorityEl = $<HTMLSelectElement>('#remote-ticket-priority');
+const remoteTicketDueGroupEl = $<HTMLDivElement>('#remote-ticket-due-group');
+const remoteTicketDueDateEl = $<HTMLInputElement>('#remote-ticket-due-date');
+const remoteTicketDueHourEl = $<HTMLSelectElement>('#remote-ticket-due-hour');
+const remoteTicketDueHelpEl = $<HTMLParagraphElement>('#remote-ticket-due-help');
+const remoteTicketDueErrorEl = $<HTMLParagraphElement>('#remote-ticket-due-error');
+const remoteTicketDueUnsupportedEl = $<HTMLParagraphElement>('#remote-ticket-due-unsupported');
+const remoteTicketCreateErrorEl = $<HTMLParagraphElement>('#remote-ticket-create-error');
 const remoteTicketCancelBtn = $<HTMLButtonElement>('#remote-ticket-cancel');
 const remoteTicketCreateBtn = $<HTMLButtonElement>('#remote-ticket-create');
 const remoteTicketDetailEl = $<HTMLDivElement>('#remote-ticket-detail');
 const remoteTicketListEl = $<HTMLDivElement>('#remote-tickets');
 const remoteDocRefreshBtn = $<HTMLButtonElement>('#remote-doc-refresh');
+const remoteDocFilterEl = $<HTMLSelectElement>('#remote-doc-filter');
+const remoteDocsCountsEl = $<HTMLSpanElement>('#remote-docs-counts');
+const remoteDocSearchEl = $<HTMLInputElement>('#remote-doc-search');
+const remoteDocSearchClearEl = $<HTMLButtonElement>('#remote-doc-search-clear');
+const remoteDocsErrorEl = $<HTMLSpanElement>('#remote-docs-error');
+const remoteDocsRetryBtn = $<HTMLButtonElement>('#remote-docs-retry');
 const remoteDocDetailEl = $<HTMLDivElement>('#remote-doc-detail');
 const remoteDocListEl = $<HTMLDivElement>('#remote-docs');
 const remoteApprovalRefreshBtn = $<HTMLButtonElement>('#remote-approval-refresh');
@@ -669,6 +796,7 @@ let loadedRoomId: string | null = null;
 let messages: RoomMessage[] = [];
 let lastId = '';
 let sessions = new Map<string, SessionRow>();
+let hostSessions: SessionRow[] = [];
 let allSessions: SessionRow[] = [];
 let sessionsLoadedAt = 0;
 let sessionsState: SessionLoadState = 'loading';
@@ -691,6 +819,18 @@ let mentionLoadedFor: string | null = null;
 let docs: Doc[] = [];
 let docsLoadedFor: string | null = null;
 let docsLoading = false;
+let docsCounts: DocCounts | null = null;
+let docsScope: DocScope = 'active';
+let docSearch = '';
+let docsLoadError = '';
+let docsRequestSeq = 0;
+let selectedArchivedIds = new Set<string>();
+let focusArchivedScopePending = false;
+let docBulkTrigger: HTMLElement | null = null;
+let docBulkFrozenIds: string[] | null = null;
+let docBulkInFlight = false;
+let docBulkAfterError = false;
+let docBulkSubmitted = false;
 let docIndex: Doc[] = [];
 let docIndexFor: string | null = null;
 let docIndexLoading: Promise<void> | null = null;
@@ -699,16 +839,54 @@ let editorDoc: Doc | null = null;
 let savingDoc = false;
 let deleteArmed = false;
 let deleteTimer: number | null = null;
+let docRelationTickets: TicketSummary[] | null = null;
+let docRelationLoading = false;
+let docRelationLoadFailed = false;
+let docRelationSaving = false;
+let docRelationSaveError = '';
+let docRelationSeq = 0;
+let docRelationFocusPending = false;
+let docActionSaving = false;
+let docActionError = '';
+let editorTicketTickets: TicketSummary[] | null = null;
+let editorTicketLoading = false;
+let editorTicketLoadFailed = false;
+let editorTicketSeq = 0;
 let tickets: TicketSummary[] = [];
 let ticketsLoadedFor: string | null = null;
 let ticketsLoading = false;
 let ticketsUpdatedAt = 0;
+let ticketsLoadError = '';
 let currentTicket: Ticket | null = null;
 let ticketFilter = 'active';
 let ticketAssigneeFilter = '';
+let ticketDueFilter: 'any' | 'overdue' | 'soon' | 'none' = 'any';
 let ticketToken = 0;
 let ticketSaving = false;
 let creatingTicket = false;
+let ticketDueServer: number | null = null;
+let ticketDueDraft: number | null = null;
+let ticketDueInFlight = false;
+let ticketDueTimer: number | null = null;
+let ticketDueError = '';
+let ticketDueErrorFor = '';
+let ticketDueFocusPending = false;
+let ticketDueLocked = true;
+let ticketDueRequestSeq = 0;
+let ticketDocs: TicketBoundDoc[] | null = null;
+let ticketDocsLoading = false;
+let ticketDocsError = '';
+let ticketDocsLoadFailed = false;
+let ticketDocsTicketId = '';
+let ticketDocsSeq = 0;
+let ticketBindOpen = false;
+let ticketBindDocs: Doc[] | null = null;
+let ticketBindDocsSeq = 0;
+let ticketBindLoading = false;
+let ticketBindFilter = '';
+let ticketBindSaving = false;
+let ticketBindError = '';
+let ticketUnbindSavingId = '';
 let roomApprovals: ApprovalSummary[] = [];
 let roomApprovalsFor: string | null = null;
 let roomApprovalsUpdatedAt = 0;
@@ -757,6 +935,35 @@ let approvalMode: 'local' | 'remote' = 'local';
 let approvalRemoteNode = '';
 let remoteTicketDetail: RemoteTicket | null = null;
 let remoteDocContent: { doc: RemoteDoc; content: string } | null = null;
+let remoteDetailLoading = false;
+let remoteDetailError = '';
+let remoteDetailSeq = 0;
+let remoteDocScope: DocScope = 'active';
+let remoteDocQuery = '';
+let remoteDocsError = '';
+let remoteDocsRetryDocId = '';
+let remoteCreateDueError = '';
+let remoteCreateError = '';
+let remoteCreateSaving = false;
+type RemoteDetailDueDraft = {
+  ticketId: string;
+  date: string;
+  hour: string;
+  touched: boolean;
+};
+let remoteDetailDueDraft: RemoteDetailDueDraft | null = null;
+let remoteDetailDueError = '';
+let remoteDetailDueErrorTicketId = '';
+let remoteDetailSaving = false;
+let remoteDetailActionError = '';
+type RemoteDetailDueUi = {
+  date: HTMLInputElement;
+  hour: HTMLSelectElement;
+  clear: HTMLButtonElement;
+  help: HTMLParagraphElement;
+  error: HTMLParagraphElement;
+};
+let remoteDetailDueUi: RemoteDetailDueUi | null = null;
 let remoteConfirmAction: (() => Promise<void>) | null = null;
 let remoteConfirmExpected = '';
 let remoteSettingsReplace = '';
@@ -2558,23 +2765,31 @@ async function serviceBytes(method: Method, path: string): Promise<{ status: num
   return { status: answer.status, bytes: answer.bytes };
 }
 
-function slug(value: string): string {
-  return value
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 28);
-}
-
 function autoHandle(session: SessionRow): string {
-  return slug(session.title) || `agent-${session.id.slice(-4)}`;
+  return leadAutoHandle(session);
 }
 
 // A member is identified in text by its handle, but people recognize the
 // session by its title. Show the title first and keep the handle next to it.
 function sessionTitle(sessionId: string | undefined): string {
   if (!sessionId) return '';
-  return safePanelText(sessions.get(sessionId)?.title?.trim() ?? '');
+  const title = sessions.get(sessionId)?.title?.trim();
+  if (title) return safePanelText(title);
+  return safePanelText(leadTitleForId(state?.leadEntries, sessionId));
+}
+
+// Rebuild the render map from the real host sessions plus /state.leadEntries.
+// Chats leads are invisible to host.listSessions (outside every project root),
+// so they are synthesized only for the panel and never written back.
+function applyLeadSessions(): void {
+  allSessions = mergeLeadSessions(hostSessions, state?.leadEntries ?? []);
+  sessions = new Map(allSessions.map((session) => [session.id, session]));
+}
+
+function refreshLeadSessionUi(): void {
+  applyLeadSessions();
+  renderMembers();
+  if (!overlayEl.classList.contains('hidden')) renderAgentList();
 }
 
 // Stable hue per agent so the avatar and the message edge stay the same color
@@ -6113,6 +6328,7 @@ async function refreshState(): Promise<boolean> {
   const next = await service<StateAnswer>('GET', '/state');
   if (token !== stateToken) return false;
   state = next;
+  refreshLeadSessionUi();
   sysBootBlocked = false;
   sysServiceUnavailable = false;
   applySystemPayload(next.system);
@@ -6131,9 +6347,7 @@ async function refreshState(): Promise<boolean> {
   }
   renderHeader();
   if (selectedId !== loadedRoomId) {
-    docs = [];
-    docsLoadedFor = null;
-    docsLoading = false;
+    resetDocsForRoom();
     docIndex = [];
     docIndexFor = null;
     docIndexLoading = null;
@@ -6141,7 +6355,10 @@ async function refreshState(): Promise<boolean> {
     ticketsLoadedFor = null;
     ticketsLoading = false;
     ticketsUpdatedAt = 0;
+    ticketsLoadError = '';
     ticketAssigneeFilter = '';
+    ticketDueFilter = 'any';
+    ticketDueFilterEl.value = 'any';
     closeTicket();
     renderDocBadge();
     renderTicketBadge();
@@ -7427,9 +7644,7 @@ function openRoom(roomId: string): void {
   forYouEl.checked = false;
   mentionMessages = [];
   mentionLoadedFor = null;
-  docs = [];
-  docsLoadedFor = null;
-  docsLoading = false;
+  resetDocsForRoom();
   docIndex = [];
   docIndexFor = null;
   docIndexLoading = null;
@@ -7437,7 +7652,10 @@ function openRoom(roomId: string): void {
   ticketsLoadedFor = null;
   ticketsLoading = false;
   ticketsUpdatedAt = 0;
+  ticketsLoadError = '';
   ticketAssigneeFilter = '';
+  ticketDueFilter = 'any';
+  ticketDueFilterEl.value = 'any';
   closeDoc();
   closeEditor();
   closeTicket();
@@ -7988,12 +8206,13 @@ function subscribeProjectSessions(projectId: string): void {
       if (session.archivedAt) continue;
       rows.push({ ...session, projectName, doneSuggested: session.doneSuggested === true });
     }
-    const others = allSessions.filter((session) => session.projectId !== snapshot.projectId);
-    allSessions = [...others, ...rows].sort((a, b) => b.updatedAt - a.updatedAt);
-    sessions = new Map(allSessions.map((session) => [session.id, session]));
+    const others = hostSessions.filter((session) => session.projectId !== snapshot.projectId);
+    hostSessions = [...others, ...rows].sort((a, b) => b.updatedAt - a.updatedAt);
+    applyLeadSessions();
     sessionsLoadedAt = Date.now();
     sessionsState = 'ready';
     renderMembers();
+    if (!overlayEl.classList.contains('hidden')) renderAgentList();
   }).catch(() => {
     subscribedProjects.delete(projectId);
   });
@@ -8021,8 +8240,8 @@ async function loadSessions(force = false): Promise<void> {
         }
       }));
       rows.sort((a, b) => b.updatedAt - a.updatedAt);
-      allSessions = rows;
-      sessions = new Map(rows.map((session) => [session.id, session]));
+      hostSessions = rows;
+      applyLeadSessions();
       sessionsLoadedAt = Date.now();
       sessionsState = 'ready';
     } catch (error) {
@@ -8072,11 +8291,13 @@ function renderAgentList(): void {
       grow.className = 'grow';
       const title = document.createElement('div');
       title.className = 'title';
-      title.textContent = safePanelText(session?.title?.trim() || handleTag(member.handle));
+      const fallbackTitle = leadTitleForId(state?.leadEntries, member.sessionId);
+      title.textContent = safePanelText(session?.title?.trim() || fallbackTitle || handleTag(member.handle));
       const sub = document.createElement('div');
       sub.className = 'sub';
       const parts = [handleTag(member.handle)];
       if (session) parts.push(ACTIVITY_LABEL[session.activity] ?? session.activity);
+      else if (fallbackTitle) parts.push('unknown');
       else parts.push('Session unavailable');
       sub.textContent = parts.join(' · ');
       grow.append(title, sub);
@@ -8096,17 +8317,13 @@ function renderAgentList(): void {
   const rows = allSessions.filter((session) => {
     if (memberIds.has(session.id)) return false;
     if (onlyLeads ? !leadIds.has(session.id) : Boolean(session.parentId)) return false;
-    if (!query) return true;
-    return session.title.toLowerCase().includes(query)
-      || session.projectName.toLowerCase().includes(query)
-      || autoHandle(session).includes(query)
-      || session.agent?.toLowerCase().includes(query);
+    return leadSessionMatchesQuery(session, query);
   });
   if (!rows.length) {
     const empty = document.createElement('div');
     empty.className = 'agent-empty';
     empty.textContent = query
-      ? 'No matching sessions. Open a project and start a session first.'
+      ? 'No matching sessions.'
       : onlyLeads
         ? 'No other lead sessions. Mark a session as a lead (负责人) in OpenChamber, then reopen this picker.'
         : 'Every known top-level session is already in this room.';
@@ -8221,61 +8438,299 @@ function renderDocBody(container: HTMLElement, text: string): void {
 
 function renderDocBadge(): void {
   const room = selectedRoom();
-  const count = room?.docCount ?? (docsLoadedFor === room?.id ? docs.length : 0);
-  docsCountEl.textContent = count ? String(count) : '';
+  if (!room) {
+    docsCountEl.textContent = '';
+    return;
+  }
+  if (docsLoadedFor === room.id && docsCounts) {
+    docsCountEl.textContent = docsCounts.active ? String(docsCounts.active) : '';
+  } else {
+    docsCountEl.textContent = '—';
+  }
+}
+
+function docsLoadedForSelected(): boolean {
+  const room = selectedRoom();
+  return Boolean(room && docsLoadedFor === room.id);
+}
+
+function docsInitialLoading(): boolean {
+  const room = selectedRoom();
+  return Boolean(room && docsLoading && docsLoadedFor !== room.id);
+}
+
+function syncDocScopeUi(): void {
+  const room = selectedRoom();
+  const loaded = docsLoadedForSelected();
+  const counts = loaded ? docsCounts : null;
+  const initialLoading = docsInitialLoading();
+  docsScopeActiveBtn.classList.toggle('active', docsScope === 'active');
+  docsScopeArchivedBtn.classList.toggle('active', docsScope === 'archived');
+  docsScopeActiveBtn.setAttribute('aria-pressed', String(docsScope === 'active'));
+  docsScopeArchivedBtn.setAttribute('aria-pressed', String(docsScope === 'archived'));
+  docsActiveCountEl.textContent = counts ? String(counts.active) : '—';
+  docsArchivedCountEl.textContent = counts ? String(counts.archived) : '—';
+  docsScopeActiveBtn.disabled = initialLoading;
+  docsScopeArchivedBtn.disabled = initialLoading;
+  docSearchEl.disabled = initialLoading;
+  docSearchClearBtn.disabled = initialLoading;
+  docSearchClearBtn.classList.toggle('hidden', docSearch.length === 0);
+  docsScopeTabsEl.setAttribute('aria-busy', String(Boolean(room && docsLoading)));
+}
+
+function docBulkBarVisible(): boolean {
+  return docsScope === 'archived'
+    && docsLoadedForSelected()
+    && !docsLoadError
+    && (docsCounts?.archived ?? 0) > 0;
+}
+
+function updateDocSelectBoxes(): void {
+  const atLimit = selectedArchivedIds.size >= DOC_BULK_LIMIT;
+  const boxes = docListEl.querySelectorAll<HTMLInputElement>('.doc-select');
+  for (const box of boxes) {
+    const id = box.dataset.docId ?? '';
+    const checked = selectedArchivedIds.has(id);
+    box.checked = checked;
+    const disabled = !checked && atLimit;
+    box.disabled = disabled;
+    if (disabled) box.title = `每次最多删除 ${DOC_BULK_LIMIT} 篇`;
+    else box.removeAttribute('title');
+  }
+}
+
+function resetDocBulkConfirmDialog(): void {
+  docBulkConfirmEl.classList.add('hidden');
+  docBulkFrozenIds = null;
+  docBulkInFlight = false;
+  docBulkAfterError = false;
+  docBulkSubmitted = false;
+  docBulkTrigger = null;
+  docBulkConfirmErrorEl.textContent = '';
+  docBulkConfirmErrorEl.classList.add('hidden');
+  docBulkConfirmStatusEl.textContent = '';
+  docBulkConfirmBtn.disabled = false;
+  docBulkConfirmBtn.removeAttribute('aria-busy');
+  docBulkConfirmBtn.textContent = '';
+  docBulkCancelBtn.disabled = false;
+}
+
+function maybeCloseBulkConfirmAfterExternalCleanup(): void {
+  if (docBulkConfirmEl.classList.contains('hidden')) return;
+  if (docBulkInFlight || docBulkSubmitted) return;
+  if (selectedArchivedIds.size > 0) return;
+  resetDocBulkConfirmDialog();
+  focusDocScopeArchived();
+}
+
+function syncDocBulkUi(): void {
+  const visible = docBulkBarVisible();
+  docBulkBarEl.classList.toggle('hidden', !visible);
+  const count = selectedArchivedIds.size;
+  docBulkCountEl.textContent = `已选 ${count} 篇`;
+  docBulkDeleteBtn.disabled = count === 0 || docBulkInFlight;
+  docBulkClearBtn.classList.toggle('hidden', count === 0);
+  docBulkClearBtn.disabled = count === 0 || docBulkInFlight;
+  const atLimit = count >= DOC_BULK_LIMIT;
+  docBulkLimitHintEl.classList.toggle('hidden', !atLimit);
+  docBulkLimitHintEl.textContent = atLimit
+    ? `每次最多删除 ${DOC_BULK_LIMIT} 篇，已选择前 ${DOC_BULK_LIMIT} 篇。`
+    : '';
+  const visibleArchived = filterDocs(docs, 'archived', docSearch);
+  docBulkSelectAllBtn.disabled = !visible || visibleArchived.length === 0 || docBulkInFlight;
+  updateDocSelectBoxes();
+  maybeCloseBulkConfirmAfterExternalCleanup();
+}
+
+function focusDocScopeArchived(): void {
+  if (docsScopeArchivedBtn.disabled) {
+    focusArchivedScopePending = true;
+    return;
+  }
+  focusArchivedScopePending = false;
+  docsScopeArchivedBtn.focus();
+}
+
+function docsErrorBlock(): HTMLElement {
+  const block = document.createElement('div');
+  block.className = 'doc-empty doc-error-block';
+  block.setAttribute('role', 'alert');
+  block.textContent = `加载文档失败：${docsLoadError}`;
+  const retry = document.createElement('button');
+  retry.type = 'button';
+  retry.className = 'secondary';
+  retry.textContent = '重试';
+  retry.addEventListener('click', () => {
+    void loadDocs(true).catch((error) => toastError(error));
+  });
+  block.append(' ', retry);
+  return block;
+}
+
+function docEmptyState(titleText: string, bodyText: string, withClear: boolean): HTMLElement {
+  const empty = document.createElement('div');
+  empty.className = 'doc-empty';
+  const title = document.createElement('strong');
+  title.textContent = titleText;
+  empty.append(title);
+  if (bodyText) empty.append(document.createTextNode(bodyText));
+  if (withClear) {
+    const clear = document.createElement('button');
+    clear.id = 'doc-search-empty-clear';
+    clear.type = 'button';
+    clear.className = 'secondary';
+    clear.textContent = '清除搜索';
+    clear.addEventListener('click', () => clearDocSearch(true));
+    empty.append(clear);
+  }
+  return empty;
+}
+
+function docTicketFlagLabel(doc: Doc): string | null {
+  if (!doc.ticketId) return null;
+  if (typeof doc.ticketNum === 'number' && Number.isFinite(doc.ticketNum)) return `#${doc.ticketNum}`;
+  const local = tickets.find((ticket) => ticket.id === doc.ticketId);
+  return local ? `#${local.num}` : '已绑定';
+}
+
+function buildDocRowButton(doc: Doc, archived: boolean): HTMLButtonElement {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.className = 'doc-row';
+  button.title = doc.title;
+  const grow = document.createElement('div');
+  grow.className = 'grow';
+  const title = document.createElement('div');
+  title.className = 'title';
+  title.textContent = doc.title;
+  const sub = document.createElement('div');
+  sub.className = 'sub';
+  const baseSub = `${docAuthorLabel(doc.updatedBy ?? doc.author)} · ${formatWhen(doc.updatedAt)} · ${formatBytes(doc.bytes)}`;
+  sub.textContent = archived && doc.archivedAt != null
+    ? `已归档 ${formatDueAt(doc.archivedAt, false)} · ${baseSub}`
+    : baseSub;
+  grow.append(title, sub);
+  if (doc.summary) {
+    const summary = document.createElement('div');
+    summary.className = 'summary';
+    summary.textContent = doc.summary;
+    grow.append(summary);
+  }
+  button.append(grow);
+  const ticketLabel = docTicketFlagLabel(doc);
+  if (ticketLabel) {
+    const flag = document.createElement('span');
+    flag.className = 'doc-flag';
+    flag.textContent = ticketLabel;
+    button.append(flag);
+  }
+  if (archived) {
+    const flag = document.createElement('span');
+    flag.className = 'doc-flag';
+    flag.textContent = '已归档';
+    button.append(flag);
+  }
+  const badge = document.createElement('span');
+  badge.className = 'doc-badge';
+  badge.textContent = `rev ${doc.rev}`;
+  button.append(badge);
+  button.addEventListener('click', () => { void openDoc(doc.id); });
+  return button;
+}
+
+function buildArchivedDocRow(doc: Doc): HTMLElement {
+  const item = document.createElement('div');
+  item.className = 'doc-item-row';
+  const wrap = document.createElement('label');
+  wrap.className = 'doc-select-wrap';
+  wrap.title = '选择文档';
+  const checkbox = document.createElement('input');
+  checkbox.type = 'checkbox';
+  checkbox.className = 'doc-select';
+  checkbox.dataset.docId = doc.id;
+  checkbox.setAttribute('aria-label', `选择 ${doc.title}`);
+  checkbox.checked = selectedArchivedIds.has(doc.id);
+  checkbox.addEventListener('change', () => {
+    if (checkbox.checked) {
+      if (selectedArchivedIds.size >= DOC_BULK_LIMIT) {
+        checkbox.checked = false;
+        return;
+      }
+      selectedArchivedIds.add(doc.id);
+    } else {
+      selectedArchivedIds.delete(doc.id);
+    }
+    syncDocBulkUi();
+  });
+  wrap.append(checkbox);
+  item.append(wrap, buildDocRowButton(doc, true));
+  return item;
 }
 
 function renderDocList(): void {
   renderDocBadge();
+  syncDocScopeUi();
   refreshDocsBtn.disabled = docsLoading;
   refreshDocsBtn.setAttribute('aria-busy', String(docsLoading));
-  if (docsLoading) {
+  const room = selectedRoom();
+  const loadedForRoom = docsLoadedForSelected();
+  const initialLoading = docsInitialLoading();
+  docListEl.setAttribute('aria-busy', String(Boolean(room && (docsLoading || initialLoading))));
+  if (!room) {
+    docListEl.replaceChildren();
+    syncDocBulkUi();
+    return;
+  }
+  if (initialLoading || (!loadedForRoom && !docsLoadError && !docsLoading)) {
     const loading = document.createElement('div');
     loading.className = 'doc-empty';
-    loading.textContent = 'Loading documents…';
+    loading.textContent = '正在加载…';
     docListEl.replaceChildren(loading);
+    syncDocBulkUi();
     return;
   }
-  if (!docs.length) {
-    const empty = document.createElement('div');
-    empty.className = 'doc-empty';
-    const title = document.createElement('strong');
-    title.textContent = 'No documents yet';
-    empty.append(
-      title,
-      document.createTextNode('Use New doc for specs, reports and notes. Agents read and write the same workspace with room_docs and room_doc_write.'),
-    );
-    docListEl.replaceChildren(empty);
+  if (!loadedForRoom) {
+    docListEl.replaceChildren(docsErrorBlock());
+    syncDocBulkUi();
     return;
   }
-  const rows = docs.map((doc) => {
-    const button = document.createElement('button');
-    button.type = 'button';
-    button.className = 'doc-row';
-    button.title = doc.title;
-    const grow = document.createElement('div');
-    grow.className = 'grow';
-    const title = document.createElement('div');
-    title.className = 'title';
-    title.textContent = doc.title;
-    const sub = document.createElement('div');
-    sub.className = 'sub';
-    sub.textContent = `${docAuthorLabel(doc.updatedBy ?? doc.author)} · ${formatWhen(doc.updatedAt)} · ${formatBytes(doc.bytes)}`;
-    grow.append(title, sub);
-    if (doc.summary) {
-      const summary = document.createElement('div');
-      summary.className = 'summary';
-      summary.textContent = doc.summary;
-      grow.append(summary);
+  const nodes: HTMLElement[] = [];
+  if (docsLoadError) nodes.push(docsErrorBlock());
+  const visible = filterDocs(docs, docsScope, docSearch);
+  const query = docSearch.trim();
+  if (!visible.length) {
+    if (!docsLoadError) {
+      if (docsScope === 'archived') {
+        if (query) {
+          nodes.push(docEmptyState(`没有匹配“${query}”的已归档文档`, '', true));
+        } else {
+          nodes.push(docEmptyState(
+            '还没有已归档的文档',
+            '工单完成或取消时，其绑定的文档会自动归档；未绑定文档可在文档详情中手动归档。',
+            false,
+          ));
+        }
+      } else if (query) {
+        nodes.push(docEmptyState(`没有匹配“${query}”的活动文档`, '', true));
+      } else {
+        nodes.push(docEmptyState(
+          'No documents yet',
+          'Use New doc for specs, reports and notes. Agents read and write the same workspace with room_docs and room_doc_write.',
+          false,
+        ));
+      }
     }
-    const badge = document.createElement('span');
-    badge.className = 'doc-badge';
-    badge.textContent = `rev ${doc.rev}`;
-    button.append(grow, badge);
-    button.addEventListener('click', () => { void openDoc(doc.id); });
-    return button;
-  });
-  docListEl.replaceChildren(...rows);
+  } else if (docsScope === 'archived') {
+    for (const doc of visible) nodes.push(buildArchivedDocRow(doc));
+  } else {
+    for (const doc of visible) nodes.push(buildDocRowButton(doc, false));
+  }
+  docListEl.replaceChildren(...nodes);
+  syncDocBulkUi();
+  if (focusArchivedScopePending && !docsScopeArchivedBtn.disabled && docBulkConfirmEl.classList.contains('hidden')) {
+    focusArchivedScopePending = false;
+    docsScopeArchivedBtn.focus();
+  }
 }
 
 function ensureDocIndex(roomId: string, force = false): Promise<void> {
@@ -8303,12 +8758,30 @@ function ensureDocIndex(roomId: string, force = false): Promise<void> {
   return docIndexLoading;
 }
 
+function resetDocsForRoom(): void {
+  docs = [];
+  docsLoadedFor = null;
+  docsLoading = false;
+  docsCounts = null;
+  docsLoadError = '';
+  docsRequestSeq += 1;
+  docsScope = 'active';
+  docSearch = '';
+  docSearchEl.value = '';
+  selectedArchivedIds = new Set();
+  focusArchivedScopePending = false;
+  resetDocBulkConfirmDialog();
+}
+
 async function loadDocs(force = false): Promise<void> {
   const room = selectedRoom();
   if (!room) {
     docs = [];
     docsLoadedFor = null;
     docsLoading = false;
+    docsCounts = null;
+    docsLoadError = '';
+    selectedArchivedIds = new Set();
     renderDocList();
     return;
   }
@@ -8316,32 +8789,195 @@ async function loadDocs(force = false): Promise<void> {
     renderDocList();
     return;
   }
-  if (docsLoadedFor !== room.id) docs = [];
+  if (docsLoadedFor !== room.id) {
+    docs = [];
+    docsCounts = null;
+    docsLoadError = '';
+  }
+  const seq = ++docsRequestSeq;
   docsLoading = true;
   renderDocList();
   try {
-    const answer = await service<{ roomId: string; docs: Doc[] }>(
+    const answer = await service<{ roomId: string; docs: Doc[]; counts?: DocCounts }>(
       'GET',
       `/rooms/${encodeURIComponent(room.id)}/docs`,
     );
-    if (selectedId !== room.id) return;
+    if (seq !== docsRequestSeq || selectedId !== room.id) return;
+    const counts = answer.counts ?? computeDocCounts(answer.docs);
     docs = answer.docs;
+    docsCounts = counts;
     docsLoadedFor = room.id;
+    docsLoadError = '';
+    selectedArchivedIds = preserveArchivedSelection(selectedArchivedIds, answer.docs);
     docIndex = answer.docs;
     docIndexFor = room.id;
-    if (selectedRoom()?.docCount !== docs.length) {
-      const current = selectedRoom();
-      if (current) current.docCount = docs.length;
+    const current = selectedRoom();
+    if (current && current.docCount !== counts.total) current.docCount = counts.total;
+  } catch (error) {
+    if (seq === docsRequestSeq && selectedId === room.id) {
+      docsLoadError = errorMessage(error);
     }
+    throw error;
   } finally {
-    docsLoading = false;
-    if (selectedId === room.id) renderDocList();
+    if (seq === docsRequestSeq) {
+      docsLoading = false;
+      if (selectedId === room.id) renderDocList();
+    }
   }
 }
 
 function refreshDocsNow(): void {
   if (!selectedRoom() || docsLoading) return;
   void loadDocs(true).catch((error) => toastError(error));
+}
+
+function clearDocSearch(focusSearch = false): void {
+  docSearch = '';
+  docSearchEl.value = '';
+  selectedArchivedIds = new Set();
+  renderDocList();
+  if (focusSearch) docSearchEl.focus();
+}
+
+function setDocsScope(scope: DocScope): void {
+  if (docsScope === scope) return;
+  docsScope = scope;
+  selectedArchivedIds = preserveArchivedSelection(selectedArchivedIds, docs);
+  renderDocList();
+}
+
+function selectAllFilteredArchived(): void {
+  if (docBulkInFlight || !docBulkBarVisible()) return;
+  const visible = filterDocs(docs, 'archived', docSearch);
+  const result = selectFirstArchived(visible.map((doc) => doc.id), DOC_BULK_LIMIT);
+  selectedArchivedIds = new Set(result.ids);
+  syncDocBulkUi();
+}
+
+function renderDocBulkConfirmFrozen(): void {
+  const ids = docBulkFrozenIds ?? [];
+  docBulkConfirmTitleEl.textContent = `永久删除 ${ids.length} 篇已归档文档？`;
+  const preview = bulkPreview(ids, docs);
+  const nodes: HTMLElement[] = preview.titles.map((title) => {
+    const li = document.createElement('li');
+    li.textContent = `· ${title}`;
+    return li;
+  });
+  if (preview.more > 0) {
+    const li = document.createElement('li');
+    li.className = 'doc-bulk-confirm-more';
+    li.textContent = `… 等 ${preview.more} 篇`;
+    nodes.push(li);
+  }
+  docBulkConfirmPreviewEl.replaceChildren(...nodes);
+  docBulkConfirmBtn.textContent = `永久删除 ${ids.length} 篇`;
+}
+
+function showDocBulkConfirmError(message: string): void {
+  docBulkConfirmErrorEl.textContent = message;
+  docBulkConfirmErrorEl.classList.remove('hidden');
+}
+
+function restoreDocBulkConfirmButtons(): void {
+  const count = docBulkFrozenIds?.length ?? 0;
+  docBulkConfirmBtn.textContent = `永久删除 ${count} 篇`;
+  docBulkConfirmBtn.disabled = docBulkAfterError || count === 0;
+  docBulkConfirmBtn.removeAttribute('aria-busy');
+  docBulkCancelBtn.disabled = false;
+}
+
+function openDocBulkConfirm(): void {
+  if (docBulkInFlight || !docBulkBarVisible()) return;
+  if (selectedArchivedIds.size === 0) return;
+  const ids = [...selectedArchivedIds].slice(0, DOC_BULK_LIMIT);
+  docBulkFrozenIds = ids;
+  docBulkSubmitted = false;
+  docBulkAfterError = false;
+  docBulkInFlight = false;
+  docBulkTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : docBulkDeleteBtn;
+  docBulkConfirmErrorEl.textContent = '';
+  docBulkConfirmErrorEl.classList.add('hidden');
+  docBulkConfirmStatusEl.textContent = '';
+  renderDocBulkConfirmFrozen();
+  docBulkConfirmBtn.disabled = false;
+  docBulkConfirmBtn.removeAttribute('aria-busy');
+  docBulkCancelBtn.disabled = false;
+  docBulkConfirmEl.classList.remove('hidden');
+  docBulkCancelBtn.focus();
+}
+
+function closeDocBulkConfirm(): void {
+  if (docBulkInFlight) return;
+  resetDocBulkConfirmDialog();
+  selectedArchivedIds = new Set();
+  renderDocList();
+  focusDocScopeArchived();
+}
+
+async function confirmDocBulkDelete(): Promise<void> {
+  const room = selectedRoom();
+  const ids = docBulkFrozenIds;
+  if (!room || !ids || ids.length === 0 || docBulkInFlight || docBulkAfterError || docBulkConfirmBtn.disabled) return;
+  docBulkSubmitted = true;
+  docBulkInFlight = true;
+  docBulkConfirmBtn.disabled = true;
+  docBulkConfirmBtn.textContent = '正在删除…';
+  docBulkConfirmBtn.setAttribute('aria-busy', 'true');
+  docBulkCancelBtn.disabled = true;
+  docBulkConfirmErrorEl.textContent = '';
+  docBulkConfirmErrorEl.classList.add('hidden');
+  docBulkConfirmBoxEl.focus();
+  try {
+    const answer = await service<{ deleted?: string[] }>(
+      'POST',
+      `/rooms/${encodeURIComponent(room.id)}/docs/bulk-delete`,
+      { ids },
+    );
+    const deleted = Array.isArray(answer.deleted) ? answer.deleted : [];
+    if (deleted.length !== ids.length) {
+      docBulkInFlight = false;
+      restoreDocBulkConfirmButtons();
+      showDocBulkConfirmError(BULK_ERROR_TEXT.incomplete);
+      docBulkConfirmErrorEl.focus();
+      void loadDocs(true).catch(() => undefined);
+      return;
+    }
+    const deletedSet = new Set(ids);
+    docBulkInFlight = false;
+    resetDocBulkConfirmDialog();
+    selectedArchivedIds = new Set();
+    if (currentDoc && deletedSet.has(currentDoc.id)) closeDoc();
+    await Promise.allSettled([
+      loadDocs(true),
+      loadTickets(true),
+      refreshState(),
+    ]);
+    if (selectedId === room.id) renderDocList();
+    void host.toast({ kind: 'success', message: `已永久删除 ${ids.length} 篇已归档文档。` });
+    focusDocScopeArchived();
+  } catch (error) {
+    docBulkInFlight = false;
+    const status = (error as { status?: number } | null)?.status;
+    const raw = errorMessage(error);
+    const kind = classifyBulkDeleteFailure(status, raw);
+    if (kind === 'state-changed' || kind === 'limit') {
+      docBulkAfterError = true;
+      restoreDocBulkConfirmButtons();
+      showDocBulkConfirmError(kind === 'limit' ? BULK_ERROR_TEXT.limit : BULK_ERROR_TEXT.stateChanged);
+      docBulkConfirmErrorEl.focus();
+      toastError(error);
+      await loadDocs(true).catch(() => undefined);
+    } else {
+      restoreDocBulkConfirmButtons();
+      showDocBulkConfirmError(`删除失败：${raw}`);
+      docBulkConfirmErrorEl.focus();
+      toastError(error);
+    }
+  }
+}
+
+function docBulkFocusable(): HTMLElement[] {
+  return [docBulkCancelBtn, docBulkConfirmBtn].filter((button) => !button.disabled);
 }
 
 function setView(next: 'chat' | 'tickets' | 'docs'): void {
@@ -8389,15 +9025,290 @@ function resetDeleteConfirm(): void {
   docDeleteBtn.dataset.armed = 'false';
 }
 
+function resetDocRelationState(): void {
+  docRelationSeq += 1;
+  docRelationTickets = null;
+  docRelationLoading = false;
+  docRelationLoadFailed = false;
+  docRelationSaving = false;
+  docRelationSaveError = '';
+  docRelationFocusPending = false;
+}
+
 function closeDoc(): void {
   closeReadingSizePopover(false);
   docToken += 1;
   currentDoc = null;
+  resetDocRelationState();
+  docActionSaving = false;
+  docActionError = '';
+  docFlagsEl.replaceChildren();
+  docFlagsEl.classList.add('hidden');
+  docTicketSelectEl.replaceChildren();
+  docTicketSelectEl.disabled = true;
+  docRelationHintEl.textContent = '';
+  docRelationErrorEl.textContent = '';
+  docRelationErrorEl.classList.add('hidden');
+  docRelationRetryBtn.classList.add('hidden');
+  docArchiveToggleBtn.classList.add('hidden');
+  docArchiveToggleBtn.disabled = false;
+  docArchiveToggleBtn.removeAttribute('aria-busy');
+  docActionsErrorEl.textContent = '';
+  docActionsErrorEl.classList.add('hidden');
   docOverlayEl.classList.add('hidden');
   resetDeleteConfirm();
 }
 
+function ticketSelectOptionLabel(ticket: TicketSummary): string {
+  return `#${ticket.num} ${ticket.title}（${TICKET_STATUS_LABEL[ticket.status] ?? ticket.status}）`;
+}
+
+function fillTicketSelect(
+  select: HTMLSelectElement,
+  list: TicketSummary[] | null,
+  currentId: string | null,
+  failed: boolean,
+): void {
+  const options: HTMLOptionElement[] = [];
+  const add = (value: string, label: string) => {
+    const option = document.createElement('option');
+    option.value = value;
+    option.textContent = label;
+    options.push(option);
+  };
+  if (list && !failed) {
+    add('', '未绑定');
+    const sorted = list.slice().sort((a, b) => b.num - a.num);
+    for (const ticket of sorted) add(ticket.id, ticketSelectOptionLabel(ticket));
+    if (currentId && !sorted.some((ticket) => ticket.id === currentId)) {
+      const known = tickets.find((ticket) => ticket.id === currentId);
+      add(currentId, known ? ticketSelectOptionLabel(known) : '已绑定工单');
+    }
+  } else if (currentId) {
+    const known = tickets.find((ticket) => ticket.id === currentId);
+    add(currentId, known ? ticketSelectOptionLabel(known) : '已绑定工单');
+  } else {
+    add('', '未绑定');
+  }
+  select.replaceChildren(...options);
+  select.value = currentId ?? '';
+}
+
+function renderDocActionsError(): void {
+  docActionsErrorEl.textContent = docActionError;
+  docActionsErrorEl.classList.toggle('hidden', !docActionError);
+}
+
+function renderDocDetailAux(): void {
+  const doc = currentDoc;
+  if (!doc) {
+    docFlagsEl.replaceChildren();
+    docFlagsEl.classList.add('hidden');
+    return;
+  }
+  docFlagsEl.replaceChildren();
+  const boundTicket = doc.ticketId
+    ? (docRelationTickets?.find((ticket) => ticket.id === doc.ticketId)
+      ?? tickets.find((ticket) => ticket.id === doc.ticketId)
+      ?? null)
+    : null;
+  const knownNum = doc.ticketNum ?? boundTicket?.num ?? null;
+  let flagCount = 0;
+  if (doc.ticketId && knownNum != null) {
+    const chip = document.createElement('button');
+    chip.id = 'doc-ticket-chip';
+    chip.type = 'button';
+    chip.className = 'link-btn doc-ticket-chip';
+    chip.textContent = boundTicket ? `#${knownNum} · ${boundTicket.title}` : `#${knownNum}`;
+    chip.setAttribute('aria-label', boundTicket ? `打开工单 #${knownNum} ${boundTicket.title}` : `打开工单 #${knownNum}`);
+    chip.addEventListener('click', () => {
+      const ticketId = doc.ticketId;
+      if (!ticketId) return;
+      closeDoc();
+      void openTicket(ticketId);
+    });
+    docFlagsEl.append(chip);
+    flagCount += 1;
+  }
+  if (doc.archivedAt != null) {
+    const flag = document.createElement('span');
+    flag.id = 'doc-archived-flag';
+    flag.className = 'doc-flag doc-archived-flag';
+    flag.dataset.tone = 'archived';
+    flag.textContent = `已归档 · ${formatDueAt(doc.archivedAt)}`;
+    docFlagsEl.append(flag);
+    flagCount += 1;
+  }
+  docFlagsEl.classList.toggle('hidden', flagCount === 0);
+
+  docRelationHintEl.textContent = doc.ticketId
+    ? (knownNum != null ? `归档状态随工单 #${knownNum} 的状态自动变化。` : '归档状态随工单的状态自动变化。')
+    : '未绑定工单；可手动归档或恢复。';
+  fillTicketSelect(docTicketSelectEl, docRelationTickets, doc.ticketId ?? null, docRelationLoadFailed);
+  const relationDisabled = docRelationSaving || docRelationLoading || docRelationLoadFailed || !docRelationTickets;
+  docTicketSelectEl.disabled = relationDisabled;
+  docTicketSelectEl.setAttribute('aria-busy', String(docRelationLoading || docRelationSaving));
+  const relationErrorText = docRelationLoadFailed ? '无法加载工单列表，请重试。' : docRelationSaveError;
+  docRelationErrorEl.textContent = relationErrorText;
+  docRelationErrorEl.classList.toggle('hidden', !relationErrorText);
+  docRelationRetryBtn.classList.toggle('hidden', !docRelationLoadFailed);
+  docRelationRetryBtn.disabled = docRelationLoading;
+  if (docRelationFocusPending && !relationDisabled && !docOverlayEl.classList.contains('hidden')) {
+    docRelationFocusPending = false;
+    docTicketSelectEl.focus();
+  }
+
+  const unbound = !doc.ticketId;
+  docArchiveToggleBtn.classList.toggle('hidden', !unbound);
+  docArchiveToggleBtn.textContent = doc.archivedAt != null ? '恢复' : '归档';
+  docArchiveToggleBtn.disabled = docActionSaving || docRelationSaving;
+  docArchiveToggleBtn.setAttribute('aria-busy', String(docActionSaving));
+  renderDocActionsError();
+}
+
+async function loadDocRelationTickets(expectedDocId: string): Promise<void> {
+  const room = selectedRoom();
+  if (!room) return;
+  const seq = ++docRelationSeq;
+  docRelationLoading = true;
+  docRelationLoadFailed = false;
+  renderDocDetailAux();
+  try {
+    const answer = await service<{ tickets: TicketSummary[] }>(
+      'GET',
+      `/rooms/${encodeURIComponent(room.id)}/tickets`,
+    );
+    if (seq !== docRelationSeq || currentDoc?.id !== expectedDocId || docOverlayEl.classList.contains('hidden')) return;
+    docRelationTickets = answer.tickets;
+    docRelationLoading = false;
+    docRelationLoadFailed = false;
+    renderDocDetailAux();
+  } catch (error) {
+    if (seq !== docRelationSeq || currentDoc?.id !== expectedDocId || docOverlayEl.classList.contains('hidden')) return;
+    docRelationTickets = null;
+    docRelationLoading = false;
+    docRelationLoadFailed = true;
+    if (docRelationFocusPending) {
+      docRelationFocusPending = false;
+      docRelationErrorEl.focus();
+    }
+    renderDocDetailAux();
+    toastError(error);
+  }
+}
+
+function retryDocRelationTickets(): void {
+  if (!currentDoc || docRelationLoading) return;
+  docRelationLoadFailed = false;
+  docRelationSaveError = '';
+  void loadDocRelationTickets(currentDoc.id);
+}
+
+async function changeDocTicket(): Promise<void> {
+  const room = selectedRoom();
+  const doc = currentDoc;
+  if (!room || !doc || docRelationSaving || docRelationLoadFailed || !docRelationTickets) return;
+  const previousId = doc.ticketId ?? null;
+  const nextId = docTicketSelectEl.value || null;
+  if (previousId === nextId) return;
+  const targetTicket = nextId ? docRelationTickets.find((ticket) => ticket.id === nextId) ?? null : null;
+  const wasArchived = doc.archivedAt != null;
+  docRelationSaving = true;
+  docRelationSaveError = '';
+  docRelationFocusPending = true;
+  renderDocDetailAux();
+  try {
+    const answer = await service<{ doc: Doc }>(
+      'PATCH',
+      `/rooms/${encodeURIComponent(room.id)}/docs/${encodeURIComponent(doc.id)}`,
+      { ticketId: nextId },
+    );
+    const updated = answer.doc;
+    docRelationSaving = false;
+    await Promise.allSettled([loadDocs(true), loadTickets(true), refreshState()]);
+    if (docOverlayEl.classList.contains('hidden') || currentDoc?.id !== doc.id) return;
+    await openDoc(doc.id);
+    docRelationFocusPending = true;
+    renderDocDetailAux();
+    const targetTerminal = targetTicket?.status === 'done' || targetTicket?.status === 'cancelled';
+    const nowArchived = updated.archivedAt != null;
+    let message = `已更新「${updated.title || doc.title}」的所属工单。`;
+    if (!wasArchived && nowArchived && targetTerminal) {
+      message += ' 关联工单已结束，文档已归档。';
+    } else if (wasArchived && !nowArchived) {
+      message += ' 文档已恢复为活动。';
+    }
+    void host.toast({ kind: 'success', message });
+  } catch (error) {
+    docRelationSaving = false;
+    if (currentDoc?.id !== doc.id) return;
+    docRelationSaveError = `更新所属工单失败：${errorMessage(error)}`;
+    docRelationFocusPending = false;
+    renderDocDetailAux();
+    docTicketSelectEl.focus();
+    toastError(error);
+    void loadDocs(true).catch(() => undefined);
+    void loadTickets(true).catch(() => undefined);
+  }
+}
+
+async function toggleDocArchive(): Promise<void> {
+  const room = selectedRoom();
+  const doc = currentDoc;
+  if (!room || !doc || docActionSaving || doc.ticketId) return;
+  const archive = doc.archivedAt == null;
+  const title = doc.title;
+  docActionSaving = true;
+  docActionError = '';
+  renderDocDetailAux();
+  try {
+    await service<{ doc: Doc }>(
+      'PATCH',
+      `/rooms/${encodeURIComponent(room.id)}/docs/${encodeURIComponent(doc.id)}`,
+      archive ? { archived: true } : { archived: false },
+    );
+    docActionSaving = false;
+    await Promise.allSettled([loadDocs(true), refreshState()]);
+    const message = archive ? `已归档「${title}」。` : `已恢复「${title}」为活动文档。`;
+    if (docOverlayEl.classList.contains('hidden') || currentDoc?.id !== doc.id) {
+      void host.toast({ kind: 'success', message });
+      return;
+    }
+    await openDoc(doc.id);
+    void host.toast({ kind: 'success', message });
+    if (!docArchiveToggleBtn.classList.contains('hidden') && !docArchiveToggleBtn.disabled) {
+      docArchiveToggleBtn.focus();
+    } else {
+      docCloseBtn.focus();
+    }
+  } catch (error) {
+    docActionSaving = false;
+    docActionError = errorMessage(error);
+    renderDocDetailAux();
+    toastError(error);
+    if (currentDoc?.id === doc.id) {
+      await openDoc(doc.id, { keepActionError: true });
+    }
+    if (!docOverlayEl.classList.contains('hidden') && currentDoc?.id === doc.id) {
+      if (!docArchiveToggleBtn.classList.contains('hidden') && !docArchiveToggleBtn.disabled) {
+        docArchiveToggleBtn.focus();
+      } else {
+        docActionsErrorEl.focus();
+      }
+    }
+  }
+}
+
 function closeEditor(): void {
+  editorTicketSeq += 1;
+  editorTicketTickets = null;
+  editorTicketLoading = false;
+  editorTicketLoadFailed = false;
+  docEditorTicketEl.replaceChildren();
+  docEditorTicketEl.disabled = true;
+  docEditorTicketErrorEl.textContent = '';
+  docEditorTicketErrorEl.classList.add('hidden');
+  docEditorTicketRetryBtn.classList.add('hidden');
   docEditorEl.classList.add('hidden');
   editorDoc = null;
   savingDoc = false;
@@ -8405,15 +9316,76 @@ function closeEditor(): void {
   docEditorStatusEl.textContent = 'Markdown is supported; every room member can read this.';
 }
 
-async function openDoc(docId: string): Promise<void> {
+function fillEditorTicketSelect(currentId: string | null): void {
+  fillTicketSelect(docEditorTicketEl, editorTicketTickets, currentId, editorTicketLoadFailed);
+  docEditorTicketEl.disabled = editorTicketLoading || editorTicketLoadFailed || !editorTicketTickets;
+  docEditorTicketEl.setAttribute('aria-busy', String(editorTicketLoading));
+  docEditorTicketErrorEl.textContent = editorTicketLoadFailed ? '无法加载工单列表，请重试。' : '';
+  docEditorTicketErrorEl.classList.toggle('hidden', !editorTicketLoadFailed);
+  docEditorTicketRetryBtn.classList.toggle('hidden', !editorTicketLoadFailed);
+  docEditorTicketRetryBtn.disabled = editorTicketLoading;
+}
+
+async function loadEditorTickets(targetDoc: Doc | null): Promise<void> {
+  const room = selectedRoom();
+  if (!room) return;
+  const seq = ++editorTicketSeq;
+  editorTicketLoading = true;
+  editorTicketLoadFailed = false;
+  fillEditorTicketSelect(targetDoc?.ticketId ?? null);
+  try {
+    const answer = await service<{ tickets: TicketSummary[] }>(
+      'GET',
+      `/rooms/${encodeURIComponent(room.id)}/tickets`,
+    );
+    if (seq !== editorTicketSeq || docEditorEl.classList.contains('hidden')) return;
+    editorTicketTickets = answer.tickets;
+    editorTicketLoading = false;
+    editorTicketLoadFailed = false;
+    fillEditorTicketSelect(targetDoc?.ticketId ?? null);
+  } catch (error) {
+    if (seq !== editorTicketSeq || docEditorEl.classList.contains('hidden')) return;
+    editorTicketTickets = null;
+    editorTicketLoading = false;
+    editorTicketLoadFailed = true;
+    fillEditorTicketSelect(targetDoc?.ticketId ?? null);
+    toastError(error);
+  }
+}
+
+function retryEditorTickets(): void {
+  if (editorTicketLoading) return;
+  void loadEditorTickets(editorDoc);
+}
+
+async function openDoc(docId: string, options: { keepActionError?: boolean } = {}): Promise<void> {
   const room = selectedRoom();
   if (!room) return;
   closeReadingSizePopover(false);
   const token = ++docToken;
   currentDoc = null;
+  resetDocRelationState();
+  if (!options.keepActionError) {
+    docActionSaving = false;
+    docActionError = '';
+  }
   docTitleEl.textContent = 'Document';
   docMetaEl.textContent = '';
+  docFlagsEl.replaceChildren();
+  docFlagsEl.classList.add('hidden');
+  docTicketSelectEl.replaceChildren();
+  docTicketSelectEl.disabled = true;
+  docTicketSelectEl.removeAttribute('aria-busy');
+  docRelationHintEl.textContent = '';
+  docRelationErrorEl.textContent = '';
+  docRelationErrorEl.classList.add('hidden');
+  docRelationRetryBtn.classList.add('hidden');
+  docArchiveToggleBtn.classList.add('hidden');
+  docArchiveToggleBtn.disabled = false;
+  docArchiveToggleBtn.removeAttribute('aria-busy');
+  renderDocActionsError();
   docViewContentEl.textContent = 'Loading…';
+  docViewContentEl.setAttribute('aria-busy', 'true');
   resetDeleteConfirm();
   docOverlayEl.classList.remove('hidden');
   try {
@@ -8422,13 +9394,25 @@ async function openDoc(docId: string): Promise<void> {
       `/rooms/${encodeURIComponent(room.id)}/docs/${encodeURIComponent(docId)}`,
     );
     if (token !== docToken) return;
+    docViewContentEl.removeAttribute('aria-busy');
     currentDoc = answer.doc;
     docTitleEl.textContent = answer.doc.title;
     docMetaEl.textContent = `${docAuthorLabel(answer.doc.author)} · rev ${answer.doc.rev} · ${formatBytes(answer.doc.bytes)} · updated ${formatWhen(answer.doc.updatedAt)} by ${docAuthorLabel(answer.doc.updatedBy)}`;
+    renderDocDetailAux();
     renderDocBody(docViewContentEl, answer.content);
+    void loadDocRelationTickets(answer.doc.id);
   } catch (error) {
     if (token !== docToken) return;
-    docViewContentEl.textContent = errorMessage(error);
+    docViewContentEl.removeAttribute('aria-busy');
+    const block = document.createElement('div');
+    block.setAttribute('role', 'alert');
+    block.textContent = `加载文档失败：${errorMessage(error)}`;
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.className = 'secondary';
+    retry.textContent = '重试';
+    retry.addEventListener('click', () => { void openDoc(docId, options); });
+    docViewContentEl.replaceChildren(block, document.createTextNode(' '), retry);
     toastError(error);
   }
 }
@@ -8437,13 +9421,19 @@ async function openEditor(doc: Doc | null): Promise<void> {
   const room = selectedRoom();
   if (!room) return;
   editorDoc = doc;
+  editorTicketSeq += 1;
+  editorTicketTickets = null;
+  editorTicketLoading = true;
+  editorTicketLoadFailed = false;
   docEditorHeading.textContent = doc ? 'Edit document' : 'New document';
   docEditorTitleEl.value = doc?.title ?? '';
   docEditorContentEl.value = '';
   docEditorStatusEl.textContent = doc ? 'Loading…' : 'Markdown is supported; every room member can read this.';
   docEditorSaveBtn.disabled = true;
+  fillEditorTicketSelect(doc?.ticketId ?? null);
   docEditorEl.classList.remove('hidden');
   docEditorTitleEl.focus();
+  void loadEditorTickets(doc);
   if (!doc) {
     docEditorSaveBtn.disabled = false;
     return;
@@ -8478,33 +9468,50 @@ async function saveDoc(): Promise<void> {
   docEditorStatusEl.textContent = 'Saving…';
   try {
     const content = docEditorContentEl.value;
+    const ticketLoadFailed = editorTicketLoadFailed;
+    const ticketValue = docEditorTicketEl.value || null;
+    const payload: Record<string, unknown> = { title, content };
+    if (!ticketLoadFailed) payload.ticketId = ticketValue;
     const answer = editorDoc
       ? await service<{ doc: Doc }>(
         'PATCH',
         `/rooms/${encodeURIComponent(room.id)}/docs/${encodeURIComponent(editorDoc.id)}`,
-        { title, content },
+        payload,
       )
       : await service<{ doc: Doc }>(
         'POST',
         `/rooms/${encodeURIComponent(room.id)}/docs`,
-        { title, content },
+        payload,
       );
     const saved = answer.doc;
     const wasEdit = Boolean(editorDoc);
+    const wasArchived = editorDoc?.archivedAt != null;
+    const targetTicket = ticketValue && editorTicketTickets
+      ? editorTicketTickets.find((ticket) => ticket.id === ticketValue) ?? null
+      : null;
+    const targetTerminal = targetTicket?.status === 'done' || targetTicket?.status === 'cancelled';
+    const terminalArchiveHint = !ticketLoadFailed && saved.archivedAt != null && !wasArchived && targetTerminal;
     docEditorEl.classList.add('hidden');
     editorDoc = null;
-    await loadDocs(true);
-    await refreshState();
+    await Promise.allSettled([loadDocs(true), loadTickets(true), refreshState()]);
     if (!docOverlayEl.classList.contains('hidden') && currentDoc?.id === saved.id) {
       await openDoc(saved.id);
     }
     void host.toast({
       kind: 'success',
-      message: `${wasEdit ? 'Updated' : 'Created'} "${saved.title}" in #${room.name}.`,
+      message: `${wasEdit ? 'Updated' : 'Created'} "${saved.title}" in #${room.name}.${terminalArchiveHint ? ' 关联工单已结束，文档已归档。' : ''}`,
     });
   } catch (error) {
-    docEditorStatusEl.textContent = errorMessage(error);
+    const message = errorMessage(error);
+    docEditorStatusEl.textContent = message;
     toastError(error);
+    if (!docEditorEl.classList.contains('hidden')) {
+      if (!docEditorTicketEl.disabled && /ticket|工单/i.test(message)) {
+        docEditorTicketEl.focus();
+      } else {
+        docEditorTitleEl.focus();
+      }
+    }
   } finally {
     savingDoc = false;
     if (!docEditorEl.classList.contains('hidden')) docEditorSaveBtn.disabled = false;
@@ -8619,12 +9626,27 @@ function fillEditorAssignees(): void {
   ticketEditorAssigneeEl.value = '';
 }
 
-function setTicketControlsEnabled(enabled: boolean): void {
+function setNonDueTicketControlsEnabled(enabled: boolean): void {
   ticketStatusEl.disabled = !enabled;
   ticketPriorityEl.disabled = !enabled;
   ticketAssigneeEl.disabled = !enabled;
   ticketNoteEl.disabled = !enabled;
   ticketNoteBtn.disabled = !enabled;
+}
+
+function updateTicketDueControlStates(): void {
+  const locked = ticketDueLocked;
+  ticketDueDateEl.disabled = locked;
+  ticketDueHourEl.disabled = locked || ticketDueDateEl.value === '';
+  ticketDueClearBtn.disabled = locked || (ticketDueServer == null && ticketDueDraft == null);
+  ticketDueGroupEl.setAttribute('aria-busy', String(ticketDueInFlight));
+  ticketDueSavingEl.classList.toggle('hidden', !ticketDueInFlight);
+}
+
+function setTicketControlsEnabled(enabled: boolean): void {
+  ticketDueLocked = !enabled;
+  setNonDueTicketControlsEnabled(enabled);
+  updateTicketDueControlStates();
 }
 
 function ticketChip(label: string, kind: 'status' | 'priority', value: string): HTMLSpanElement {
@@ -8668,6 +9690,25 @@ function matchesTicketAssigneeFilter(ticket: TicketSummary): boolean {
   return ticket.assignee?.handle === member?.handle || ticket.assignee?.sessionId === ticketAssigneeFilter;
 }
 
+function matchesTicketDueFilter(ticket: TicketSummary, now: number): boolean {
+  return matchesDueFilter(ticket.dueAt, ticket.status, ticketDueFilter, now);
+}
+
+function ticketDueElement(ticket: TicketSummary, dueState: DueState): HTMLSpanElement | null {
+  if (ticket.dueAt == null || dueState === 'none') return null;
+  const due = document.createElement('span');
+  due.className = 'ticket-due';
+  due.dataset.due = dueState;
+  if (dueState === 'overdue' || dueState === 'soon') {
+    const badge = document.createElement('span');
+    badge.className = 'ticket-due-badge';
+    badge.textContent = dueState === 'overdue' ? '已逾期' : '即将到期';
+    due.append(badge);
+  }
+  due.append(document.createTextNode(`截止 ${formatDueAt(ticket.dueAt, false)}`));
+  return due;
+}
+
 function renderTicketBadge(): void {
   const room = selectedRoom();
   const count = room?.ticketCount
@@ -8678,40 +9719,83 @@ function renderTicketBadge(): void {
 function renderTicketList(): void {
   renderTicketBadge();
   renderTicketAssigneeFilter();
+  ticketDueFilterEl.value = ticketDueFilter;
   refreshTicketsBtn.disabled = ticketsLoading;
   refreshTicketsBtn.setAttribute('aria-busy', String(ticketsLoading));
-  if (ticketsLoading) {
+  ticketDueFilterEl.disabled = ticketsLoading;
+  ticketListEl.setAttribute('aria-busy', String(ticketsLoading));
+  const room = selectedRoom();
+  const loadedForRoom = Boolean(room && ticketsLoadedFor === room.id);
+  const nodes: HTMLElement[] = [];
+  if (ticketsLoadError) {
+    const error = document.createElement('div');
+    error.className = 'doc-empty';
+    error.setAttribute('role', 'alert');
+    error.textContent = `加载工单失败：${ticketsLoadError}`;
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.className = 'secondary';
+    retry.textContent = '重试';
+    retry.addEventListener('click', () => { void loadTickets(true).catch((loadError) => toastError(loadError)); });
+    error.append(' ', retry);
+    nodes.push(error);
+  }
+  if (ticketsLoading && !loadedForRoom) {
     const loading = document.createElement('div');
     loading.className = 'doc-empty';
-    loading.textContent = 'Loading tickets…';
-    ticketListEl.replaceChildren(loading);
+    loading.textContent = '正在加载…';
+    nodes.push(loading);
+    ticketListEl.replaceChildren(...nodes);
     return;
   }
-  const visible = tickets.filter((ticket) => matchesTicketFilter(ticket) && matchesTicketAssigneeFilter(ticket));
+  if (!loadedForRoom && !ticketsLoadError) {
+    const loading = document.createElement('div');
+    loading.className = 'doc-empty';
+    loading.textContent = '正在加载…';
+    nodes.push(loading);
+    ticketListEl.replaceChildren(...nodes);
+    return;
+  }
+  const now = Date.now();
+  const visible = tickets.filter((ticket) => matchesTicketFilter(ticket)
+    && matchesTicketAssigneeFilter(ticket)
+    && matchesTicketDueFilter(ticket, now));
   if (!visible.length) {
+    if (ticketsLoadError && !loadedForRoom) {
+      ticketListEl.replaceChildren(...nodes);
+      return;
+    }
     const empty = document.createElement('div');
     empty.className = 'doc-empty';
     const noTickets = tickets.length === 0;
-    const activeOnly = ticketFilter === 'active' && !ticketAssigneeFilter;
+    const dueFiltered = ticketDueFilter !== 'any';
+    const activeOnly = ticketFilter === 'active' && !ticketAssigneeFilter && !dueFiltered;
     const title = document.createElement('strong');
-    title.textContent = noTickets ? 'No tickets yet' : activeOnly ? 'No active tickets' : 'No matching tickets';
+    title.textContent = dueFiltered
+      ? '没有匹配的工单'
+      : noTickets ? 'No tickets yet' : activeOnly ? 'No active tickets' : 'No matching tickets';
     empty.append(
       title,
-      document.createTextNode(noTickets
-        ? 'Use New ticket for a task that needs an owner and a history. Agents create and update the same tickets with room_ticket_create and room_ticket_update.'
-        : activeOnly
-          ? 'Every ticket is done or cancelled. Switch the status filter to All to see the history.'
-          : 'No ticket matches the current filters. Change the status or assignee filter to see more.'),
+      document.createTextNode(dueFiltered
+        ? '没有工单符合当前状态、负责人与截止筛选。调整筛选条件查看其他工单。'
+        : noTickets
+          ? 'Use New ticket for a task that needs an owner and a history. Agents create and update the same tickets with room_ticket_create and room_ticket_update.'
+          : activeOnly
+            ? 'Every ticket is done or cancelled. Switch the status filter to All to see the history.'
+            : 'No ticket matches the current filters. Change the status or assignee filter to see more.'),
     );
-    ticketListEl.replaceChildren(empty);
+    nodes.push(empty);
+    ticketListEl.replaceChildren(...nodes);
     return;
   }
   const rows = visible.map((ticket) => {
+    const dueState = deriveDueState(ticket.dueAt, ticket.status, now);
     const button = document.createElement('button');
     button.type = 'button';
     button.className = 'ticket-row';
     button.dataset.status = ticket.status;
     button.dataset.priority = ticket.priority;
+    button.dataset.due = dueState;
     button.title = `#${ticket.num} ${ticket.title}`;
 
     const head = document.createElement('span');
@@ -8730,10 +9814,13 @@ function renderTicketList(): void {
     const assignee = document.createElement('span');
     assignee.className = 'ticket-assignee';
     assignee.textContent = ticket.assignee ? `assigned to ${assigneeLabel(ticket.assignee)}` : 'unassigned';
+    const due = ticketDueElement(ticket, dueState);
     const when = document.createElement('span');
     when.className = 'muted';
     when.textContent = `updated ${formatWhen(ticket.updatedAt)}`;
-    sub.append(assignee, when);
+    sub.append(assignee);
+    if (due) sub.append(due);
+    sub.append(when);
 
     const last = document.createElement('span');
     last.className = 'ticket-row-last';
@@ -8745,7 +9832,7 @@ function renderTicketList(): void {
     button.addEventListener('click', () => { void openTicket(ticket.id); });
     return button;
   });
-  ticketListEl.replaceChildren(...rows);
+  ticketListEl.replaceChildren(...nodes, ...rows);
 }
 
 async function loadTickets(force = false): Promise<void> {
@@ -8754,6 +9841,7 @@ async function loadTickets(force = false): Promise<void> {
     tickets = [];
     ticketsLoadedFor = null;
     ticketsLoading = false;
+    ticketsLoadError = '';
     renderTicketList();
     return;
   }
@@ -8761,7 +9849,10 @@ async function loadTickets(force = false): Promise<void> {
     renderTicketList();
     return;
   }
-  if (ticketsLoadedFor !== room.id) tickets = [];
+  if (ticketsLoadedFor !== room.id) {
+    tickets = [];
+    ticketsLoadError = '';
+  }
   ticketsLoading = true;
   renderTicketList();
   try {
@@ -8773,12 +9864,16 @@ async function loadTickets(force = false): Promise<void> {
     if (selectedId !== room.id) return;
     tickets = answer.tickets;
     ticketsLoadedFor = room.id;
+    ticketsLoadError = '';
     ticketsUpdatedAt = tickets.reduce((max, ticket) => Math.max(max, ticket.updatedAt), 0);
     const current = selectedRoom();
     if (current) {
       current.ticketCount = answer.counts.active;
       current.ticketUpdatedAt = ticketsUpdatedAt;
     }
+  } catch (error) {
+    if (selectedId === room.id) ticketsLoadError = errorMessage(error);
+    throw error;
   } finally {
     ticketsLoading = false;
     if (selectedId === room.id) renderTicketList();
@@ -8827,13 +9922,591 @@ function renderTicketHistory(events: TicketEvent[]): void {
   ticketHistoryEl.replaceChildren(...nodes);
 }
 
-function renderTicketDetail(ticket: Ticket): void {
+function hideTicketDueError(): void {
+  ticketDueErrorEl.textContent = '';
+  ticketDueErrorEl.classList.add('hidden');
+}
+
+function showTicketDueError(message: string): void {
+  ticketDueErrorEl.textContent = message;
+  ticketDueErrorEl.classList.remove('hidden');
+}
+
+function clearTicketDueTimer(): void {
+  if (ticketDueTimer != null) {
+    window.clearTimeout(ticketDueTimer);
+    ticketDueTimer = null;
+  }
+}
+
+function syncTicketDueControls(): void {
+  const view = dueInputValue(ticketDueDraft);
+  ticketDueDateEl.value = view.date;
+  ticketDueHourEl.value = view.hour;
+  updateTicketDueControlStates();
+}
+
+function updateTicketDueHelp(): void {
+  if (!currentTicket) {
+    ticketDueHelpEl.textContent = '';
+    return;
+  }
+  if (ticketDueServer != null && new Date(ticketDueServer).getMinutes() !== 0) {
+    ticketDueHelpEl.textContent = dueNonZeroHint(ticketDueServer);
+  } else {
+    ticketDueHelpEl.textContent = '';
+  }
+}
+
+function resetTicketDueDraft(ticket: Ticket): void {
+  clearTicketDueTimer();
+  ticketDueServer = ticket.dueAt ?? null;
+  ticketDueDraft = ticketDueServer;
+  ticketDueInFlight = false;
+  ticketDueLocked = false;
+  syncTicketDueControls();
+  updateTicketDueHelp();
+}
+
+function scheduleTicketDueFlush(): void {
+  clearTicketDueTimer();
+  ticketDueTimer = window.setTimeout(() => {
+    ticketDueTimer = null;
+    void flushTicketDue();
+  }, 500);
+}
+
+function handleTicketDueChange(): void {
+  if (!currentTicket || ticketDueLocked) return;
+  const rawDate = ticketDueDateEl.value;
+  const hour = Number(ticketDueHourEl.value);
+  if (!rawDate) {
+    ticketDueDraft = null;
+  } else {
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(rawDate);
+    const result = match
+      ? buildLocalDue(Number(match[1]), Number(match[2]), Number(match[3]), hour)
+      : { ok: false as const, kind: 'invalid' as DueErrorKind };
+    if (!result.ok) {
+      const text = dueErrorText(result.kind);
+      ticketDueError = text;
+      ticketDueErrorFor = currentTicket.id;
+      showTicketDueError(text);
+      clearTicketDueTimer();
+      syncTicketDueControls();
+      ticketDueDateEl.focus();
+      return;
+    }
+    ticketDueDraft = result.dueAt;
+  }
+  ticketDueError = '';
+  ticketDueErrorFor = '';
+  hideTicketDueError();
+  updateTicketDueHelp();
+  syncTicketDueControls();
+  if (ticketDueDraft === ticketDueServer) clearTicketDueTimer();
+  else scheduleTicketDueFlush();
+}
+
+function clearTicketDue(): void {
+  if (!currentTicket || ticketDueLocked) return;
+  clearTicketDueTimer();
+  ticketDueDraft = null;
+  ticketDueError = '';
+  ticketDueErrorFor = '';
+  hideTicketDueError();
+  updateTicketDueHelp();
+  syncTicketDueControls();
+  void flushTicketDue();
+}
+
+async function flushTicketDue(): Promise<void> {
+  clearTicketDueTimer();
+  const ticket = currentTicket;
+  const room = selectedRoom();
+  if (!ticket || !room || ticketDueLocked || ticketDueInFlight || ticketSaving) return;
+  if (ticketDueDraft === ticketDueServer) return;
+  const ticketId = ticket.id;
+  const sent = ticketDueDraft;
+  const seq = ++ticketDueRequestSeq;
+  ticketDueInFlight = true;
+  updateTicketDueControlStates();
+  setNonDueTicketControlsEnabled(false);
+  const isCurrent = () => seq === ticketDueRequestSeq
+    && selectedId === room.id
+    && currentTicket?.id === ticketId;
+  try {
+    const answer = await service<{ ticket: Ticket }>(
+      'PATCH',
+      `/rooms/${encodeURIComponent(room.id)}/tickets/${encodeURIComponent(ticketId)}`,
+      { dueAt: sent },
+    );
+    if (seq !== ticketDueRequestSeq) return;
+    ticketDueInFlight = false;
+    if (isCurrent()) {
+      ticketDueServer = answer.ticket.dueAt ?? null;
+      ticketDueError = '';
+      ticketDueErrorFor = '';
+      hideTicketDueError();
+      renderTicketDetail(answer.ticket, { preserveDue: true });
+      const view = dueInputValue(ticketDueDraft);
+      ticketDueDateEl.value = view.date;
+      ticketDueHourEl.value = view.hour;
+      updateTicketDueControlStates();
+    }
+    const hasNewerDraft = isCurrent() && ticketDueDraft !== ticketDueServer;
+    await Promise.allSettled([loadTickets(true), refreshState()]);
+    if (hasNewerDraft && isCurrent() && !ticketDueLocked) void flushTicketDue();
+  } catch (error) {
+    if (seq !== ticketDueRequestSeq) return;
+    ticketDueInFlight = false;
+    if (isCurrent()) {
+      const text = `保存截止时间失败：${errorMessage(error)}`;
+      ticketDueError = text;
+      ticketDueErrorFor = ticketId;
+      showTicketDueError(text);
+      toastError(error);
+      clearTicketDueTimer();
+      ticketDueDraft = ticketDueServer;
+      updateTicketDueControlStates();
+      await loadTickets(true).catch(() => undefined);
+      if (isCurrent()) await openTicket(ticketId, { keepDueError: true, focusDue: true });
+    } else {
+      toastError(error);
+    }
+  } finally {
+    if (seq === ticketDueRequestSeq) {
+      ticketDueInFlight = false;
+      if (currentTicket?.id === ticketId) {
+        updateTicketDueControlStates();
+        setNonDueTicketControlsEnabled(!ticketSaving);
+      }
+    }
+  }
+}
+
+type RenderTicketOptions = { preserveDue?: boolean };
+
+function findTicketDocButton(kind: 'open' | 'unbind', docId: string): HTMLButtonElement | null {
+  const selector = kind === 'open' ? '.ticket-doc-open' : '.ticket-doc-unbind';
+  for (const button of ticketDocsListEl.querySelectorAll<HTMLButtonElement>(selector)) {
+    if (button.dataset.docId === docId) return button;
+  }
+  return null;
+}
+
+function ticketBindCandidates(): Doc[] {
+  const ticket = currentTicket;
+  if (!ticket || !ticketBindDocs) return [];
+  return ticketBindDocs
+    .filter((doc) => doc.ticketId !== ticket.id)
+    .slice()
+    .sort((a, b) => {
+      const archivedA = docIsArchived(a) ? 1 : 0;
+      const archivedB = docIsArchived(b) ? 1 : 0;
+      if (archivedA !== archivedB) return archivedA - archivedB;
+      return b.updatedAt - a.updatedAt;
+    });
+}
+
+function ticketBindOptionLabel(doc: Doc, ticket: Ticket): string {
+  let label = `${doc.title} · rev ${doc.rev}`;
+  if (docIsArchived(doc)) return `${label} · 已归档`;
+  if (doc.ticketId && doc.ticketId !== ticket.id) {
+    const other = tickets.find((entry) => entry.id === doc.ticketId);
+    const num = doc.ticketNum ?? other?.num ?? null;
+    if (num != null) label += ` · 当前 #${num}`;
+  }
+  return label;
+}
+
+function renderTicketBindRow(): void {
+  const ticket = currentTicket;
+  const visible = ticketBindOpen
+    && Boolean(ticket)
+    && !ticketDocsLoading
+    && !ticketDocsLoadFailed
+    && !ticketUnbindSavingId;
+  ticketBindRowEl.classList.toggle('hidden', !visible);
+  ticketBindRowEl.setAttribute('aria-busy', String(ticketBindLoading || ticketBindSaving));
+  ticketBindErrorEl.textContent = ticketBindError;
+  ticketBindErrorEl.classList.toggle('hidden', !ticketBindError);
+  if (ticketBindDocFilterEl.value !== ticketBindFilter) ticketBindDocFilterEl.value = ticketBindFilter;
+  if (!visible || !ticket) return;
+  const all = ticketBindCandidates();
+  const filtered = all.filter((doc) => docTitleMatches(doc.title, ticketBindFilter));
+  const previous = ticketBindDocEl.value;
+  const keep = filtered.some((doc) => doc.id === previous) ? previous : '';
+  const options: HTMLOptionElement[] = [];
+  const placeholder = document.createElement('option');
+  placeholder.value = '';
+  placeholder.textContent = '选择要绑定的文档…';
+  options.push(placeholder);
+  for (const doc of filtered) {
+    const option = document.createElement('option');
+    option.value = doc.id;
+    option.textContent = ticketBindOptionLabel(doc, ticket);
+    options.push(option);
+  }
+  ticketBindDocEl.replaceChildren(...options);
+  ticketBindDocEl.value = keep;
+  const busy = ticketBindLoading || ticketBindSaving;
+  const noCandidates = !ticketBindLoading && ticketBindDocs !== null && all.length === 0;
+  const selectDisabled = busy || noCandidates || filtered.length === 0;
+  ticketBindDocEl.disabled = selectDisabled;
+  ticketBindDocEl.setAttribute('aria-busy', String(busy));
+  ticketBindDocFilterEl.disabled = busy;
+  if (ticketBindLoading) {
+    ticketBindDocHelpEl.textContent = '正在加载…';
+  } else if (noCandidates) {
+    ticketBindDocHelpEl.textContent = '没有可绑定的文档。';
+  } else {
+    ticketBindDocHelpEl.textContent = `显示 ${filtered.length} / ${all.length} 篇候选`;
+  }
+  ticketBindNomatchEl.classList.toggle('hidden', !(!ticketBindLoading && all.length > 0 && filtered.length === 0));
+  ticketBindConfirmBtn.disabled = busy || selectDisabled || keep === '';
+  ticketBindConfirmBtn.setAttribute('aria-busy', String(ticketBindSaving));
+  ticketBindCancelBtn.disabled = ticketBindSaving;
+}
+
+function renderTicketDocsSection(): void {
+  const loading = ticketDocsLoading;
+  const countKnown = !loading && !ticketDocsLoadFailed && ticketDocs !== null;
+  ticketDocsCountEl.textContent = countKnown ? `(${ticketDocs!.length})` : '(—)';
+  ticketDocsListEl.setAttribute('aria-busy', String(loading || Boolean(ticketUnbindSavingId) || ticketBindSaving));
+  const blocked = loading || ticketDocsLoadFailed || !currentTicket;
+  ticketBindOpenBtn.disabled = blocked || ticketBindSaving || Boolean(ticketUnbindSavingId);
+  ticketBindOpenBtn.setAttribute('aria-expanded', String(ticketBindOpen));
+  ticketBindOpenBtn.setAttribute('aria-busy', String(ticketBindLoading));
+  let errorText = '';
+  if (ticketDocsLoadFailed) errorText = `加载关联文档失败：${ticketDocsError}`;
+  else if (ticketDocsError) errorText = ticketDocsError;
+  ticketDocsErrorEl.textContent = errorText;
+  ticketDocsErrorEl.classList.toggle('hidden', !errorText);
+  ticketDocsRetryBtn.classList.toggle('hidden', !ticketDocsLoadFailed);
+  ticketDocsRetryBtn.disabled = loading;
+  if (loading) {
+    const loadingNode = document.createElement('div');
+    loadingNode.className = 'ticket-docs-empty';
+    loadingNode.textContent = '正在加载…';
+    ticketDocsListEl.replaceChildren(loadingNode);
+  } else if (ticketDocsLoadFailed || ticketDocs === null) {
+    ticketDocsListEl.replaceChildren();
+  } else if (ticketDocs.length === 0) {
+    const empty = document.createElement('div');
+    empty.id = 'ticket-docs-empty';
+    empty.className = 'ticket-docs-empty';
+    empty.tabIndex = -1;
+    const title = document.createElement('strong');
+    title.textContent = '还没有关联文档。';
+    empty.append(title, document.createTextNode('点击“绑定文档”选择一篇；也可在文档详情的“所属工单”中选择本工单。'));
+    ticketDocsListEl.replaceChildren(empty);
+  } else {
+    const rows = ticketDocs.map((doc) => {
+      const pending = ticketUnbindSavingId === doc.id;
+      const item = document.createElement('div');
+      item.className = 'ticket-doc-item';
+      item.setAttribute('role', 'group');
+      item.setAttribute('aria-label', doc.title);
+      item.dataset.docId = doc.id;
+      item.setAttribute('aria-busy', String(pending));
+
+      const openBtn = document.createElement('button');
+      openBtn.type = 'button';
+      openBtn.className = 'ticket-doc-open';
+      openBtn.dataset.docId = doc.id;
+      openBtn.setAttribute('aria-label', `打开文档 ${doc.title}`);
+      openBtn.disabled = pending;
+      const titleEl = document.createElement('span');
+      titleEl.className = 'ticket-doc-title';
+      titleEl.textContent = doc.title;
+      const subEl = document.createElement('span');
+      subEl.className = 'ticket-doc-sub';
+      subEl.append(document.createTextNode(`rev ${doc.rev} · ${formatBytes(doc.bytes)} · 更新 ${formatDueAt(doc.updatedAt, false)}`));
+      if (doc.archivedAt != null) {
+        subEl.append(document.createTextNode(' '));
+        const flag = document.createElement('span');
+        flag.className = 'ticket-doc-archived';
+        flag.textContent = '已归档';
+        subEl.append(flag);
+      }
+      openBtn.append(titleEl, subEl);
+      openBtn.addEventListener('click', () => {
+        closeTicket();
+        void openDoc(doc.id);
+      });
+
+      const unbindBtn = document.createElement('button');
+      unbindBtn.type = 'button';
+      unbindBtn.className = 'ticket-doc-unbind';
+      unbindBtn.dataset.docId = doc.id;
+      unbindBtn.setAttribute('aria-label', `解绑 ${doc.title}`);
+      unbindBtn.textContent = '解绑';
+      unbindBtn.disabled = loading || Boolean(ticketUnbindSavingId) || ticketBindSaving;
+      unbindBtn.setAttribute('aria-busy', String(pending));
+      unbindBtn.addEventListener('click', (event) => {
+        event.stopPropagation();
+        void unbindTicketDoc(doc);
+      });
+      item.append(openBtn, unbindBtn);
+      return item;
+    });
+    ticketDocsListEl.replaceChildren(...rows);
+  }
+  renderTicketBindRow();
+}
+
+async function loadTicketBindDocs(): Promise<void> {
+  const room = selectedRoom();
+  if (!room) return;
+  const seq = ++ticketBindDocsSeq;
+  ticketBindLoading = true;
+  ticketBindDocs = null;
+  ticketBindError = '';
+  renderTicketBindRow();
+  try {
+    const answer = await service<{ roomId: string; docs: Doc[] }>(
+      'GET',
+      `/rooms/${encodeURIComponent(room.id)}/docs`,
+    );
+    if (seq !== ticketBindDocsSeq || !ticketBindOpen || !currentTicket) return;
+    ticketBindDocs = answer.docs;
+    ticketBindLoading = false;
+    ticketBindError = '';
+    renderTicketBindRow();
+  } catch (error) {
+    if (seq !== ticketBindDocsSeq || !ticketBindOpen || !currentTicket) return;
+    ticketBindDocs = null;
+    ticketBindLoading = false;
+    ticketBindError = errorMessage(error);
+    renderTicketBindRow();
+    toastError(error);
+  }
+}
+
+function closeTicketBindRow(focusOpen = false): void {
+  if (ticketBindSaving) return;
+  ticketBindDocsSeq += 1;
+  ticketBindOpen = false;
+  ticketBindLoading = false;
+  ticketBindDocs = null;
+  ticketBindFilter = '';
+  ticketBindError = '';
+  ticketBindDocFilterEl.value = '';
+  ticketBindRowEl.classList.add('hidden');
+  ticketBindOpenBtn.setAttribute('aria-expanded', 'false');
+  if (focusOpen) ticketBindOpenBtn.focus();
+  renderTicketDocsSection();
+}
+
+function toggleTicketBindRow(): void {
+  if (!currentTicket || ticketDocsLoading || ticketDocsLoadFailed) return;
+  if (ticketBindOpen) {
+    closeTicketBindRow(true);
+    return;
+  }
+  ticketBindOpen = true;
+  ticketBindFilter = '';
+  ticketBindError = '';
+  ticketBindDocFilterEl.value = '';
+  ticketDocsError = '';
+  ticketDocsLoadFailed = false;
+  renderTicketDocsSection();
+  if (!ticketBindDocEl.disabled) ticketBindDocEl.focus();
+  else ticketBindDocFilterEl.focus();
+  void loadTicketBindDocs();
+}
+
+async function refreshTicketDocsFromServer(ticketId: string): Promise<boolean> {
+  const room = selectedRoom();
+  if (!room) return false;
+  const seq = ++ticketDocsSeq;
+  ticketDocsLoading = true;
+  ticketDocsError = '';
+  ticketDocsLoadFailed = false;
+  renderTicketDocsSection();
+  try {
+    const answer = await service<{ ticket: Ticket }>(
+      'GET',
+      `/rooms/${encodeURIComponent(room.id)}/tickets/${encodeURIComponent(ticketId)}`,
+    );
+    if (seq !== ticketDocsSeq || currentTicket?.id !== ticketId) return false;
+    ticketDocsLoading = false;
+    ticketDocs = Array.isArray(answer.ticket.docs) ? answer.ticket.docs : [];
+    ticketDocsError = '';
+    ticketDocsLoadFailed = false;
+    currentTicket = { ...currentTicket, ...answer.ticket, docs: ticketDocs };
+    renderTicketDocsSection();
+    return true;
+  } catch (error) {
+    if (seq !== ticketDocsSeq || currentTicket?.id !== ticketId) return false;
+    ticketDocsLoading = false;
+    ticketDocs = null;
+    ticketDocsError = errorMessage(error);
+    ticketDocsLoadFailed = true;
+    renderTicketDocsSection();
+    return false;
+  }
+}
+
+function retryTicketDocs(): void {
+  if (ticketDocsLoading) return;
+  const ticketId = currentTicket?.id ?? ticketDocsTicketId;
+  if (!ticketId) return;
+  if (!currentTicket) {
+    void openTicket(ticketId);
+    return;
+  }
+  void refreshTicketDocsFromServer(ticketId).then((ok) => {
+    if (ok && currentTicket?.id === ticketId && !ticketBindOpenBtn.disabled) {
+      if (!ticketBindOpenBtn.classList.contains('hidden')) ticketBindOpenBtn.focus();
+    }
+  });
+}
+
+async function submitTicketBind(): Promise<void> {
+  const room = selectedRoom();
+  const ticket = currentTicket;
+  if (!room || !ticket || ticketBindSaving) return;
+  const docId = ticketBindDocEl.value;
+  if (!docId) return;
+  const doc = ticketBindCandidates().find((entry) => entry.id === docId);
+  if (!doc) return;
+  const terminal = ticket.status === 'done' || ticket.status === 'cancelled';
+  ticketBindSaving = true;
+  ticketBindError = '';
+  renderTicketBindRow();
+  const refreshes = Promise.allSettled([loadDocs(true), loadTickets(true), refreshState()]);
+  try {
+    await service<{ doc: Doc }>(
+      'PATCH',
+      `/rooms/${encodeURIComponent(room.id)}/docs/${encodeURIComponent(doc.id)}`,
+      { ticketId: ticket.id },
+    );
+    ticketBindSaving = false;
+    ticketBindDocsSeq += 1;
+    ticketBindOpen = false;
+    ticketBindDocs = null;
+    ticketBindFilter = '';
+    ticketBindDocFilterEl.value = '';
+    ticketBindError = '';
+    renderTicketDocsSection();
+    const docsOk = await refreshTicketDocsFromServer(ticket.id);
+    await refreshes;
+    if (currentTicket?.id !== ticket.id) return;
+    renderTicketDocsSection();
+    let message = `已将「${doc.title}」绑定到工单 #${ticket.num}。`;
+    if (terminal) message += ' 文档已归档。';
+    void host.toast({ kind: 'success', message });
+    const newOpen = docsOk ? findTicketDocButton('open', doc.id) : null;
+    if (newOpen) newOpen.focus();
+    else ticketBindOpenBtn.focus();
+  } catch (error) {
+    ticketBindSaving = false;
+    if (currentTicket?.id !== ticket.id) return;
+    ticketBindError = `绑定失败：${errorMessage(error)}`;
+    renderTicketBindRow();
+    toastError(error);
+    if (!ticketBindDocEl.disabled) ticketBindDocEl.focus();
+    else if (!ticketBindErrorEl.classList.contains('hidden')) ticketBindErrorEl.focus();
+    void loadDocs(true).catch(() => undefined);
+    void loadTickets(true).catch(() => undefined);
+    void refreshState().catch(() => undefined);
+  }
+}
+
+async function unbindTicketDoc(doc: TicketBoundDoc): Promise<void> {
+  const room = selectedRoom();
+  const ticket = currentTicket;
+  if (!room || !ticket || ticketUnbindSavingId || ticketBindSaving) return;
+  ticketUnbindSavingId = doc.id;
+  ticketDocsError = '';
+  ticketDocsLoadFailed = false;
+  renderTicketDocsSection();
+  const index = (ticketDocs ?? []).findIndex((entry) => entry.id === doc.id);
+  const nextDocId = index >= 0 ? (ticketDocs ?? [])[index + 1]?.id ?? null : null;
+  const refreshes = Promise.allSettled([loadDocs(true), loadTickets(true), refreshState()]);
+  try {
+    await service(
+      'PATCH',
+      `/rooms/${encodeURIComponent(room.id)}/docs/${encodeURIComponent(doc.id)}`,
+      { ticketId: null },
+    );
+    ticketUnbindSavingId = '';
+    const docsOk = await refreshTicketDocsFromServer(ticket.id);
+    await refreshes;
+    if (currentTicket?.id !== ticket.id) return;
+    renderTicketDocsSection();
+    void host.toast({ kind: 'success', message: `已解除「${doc.title}」与工单 #${ticket.num} 的绑定；文档恢复为活动。` });
+    if (!docsOk) {
+      if (!ticketDocsRetryBtn.classList.contains('hidden')) ticketDocsRetryBtn.focus();
+      else ticketDocsErrorEl.focus();
+      return;
+    }
+    const nextOpen = nextDocId ? findTicketDocButton('open', nextDocId) : null;
+    if (nextOpen) nextOpen.focus();
+    else ticketBindOpenBtn.focus();
+  } catch (error) {
+    ticketUnbindSavingId = '';
+    if (currentTicket?.id !== ticket.id) return;
+    const errorText = errorMessage(error);
+    toastError(error);
+    const docsOk = await refreshTicketDocsFromServer(ticket.id);
+    await refreshes;
+    if (currentTicket?.id !== ticket.id) return;
+    if (docsOk) {
+      ticketDocsError = errorText;
+      ticketDocsLoadFailed = false;
+      renderTicketDocsSection();
+      const unbindBtn = findTicketDocButton('unbind', doc.id);
+      if (unbindBtn && !unbindBtn.disabled) unbindBtn.focus();
+      else ticketDocsErrorEl.focus();
+    } else if (!ticketDocsRetryBtn.classList.contains('hidden')) {
+      ticketDocsRetryBtn.focus();
+    } else {
+      ticketDocsErrorEl.focus();
+    }
+  }
+}
+
+function renderTicketDetail(ticket: Ticket, options: RenderTicketOptions = {}): void {
   currentTicket = ticket;
+  if (Array.isArray(ticket.docs)) {
+    ticketDocs = ticket.docs;
+    ticketDocsLoading = false;
+    ticketDocsLoadFailed = false;
+    ticketDocsError = '';
+  }
   ticketTitleEl.textContent = `#${ticket.num} ${ticket.title}`;
-  ticketMetaEl.textContent = `${TICKET_STATUS_LABEL[ticket.status] ?? ticket.status} · ${TICKET_PRIORITY_LABEL[ticket.priority] ?? ticket.priority} priority · ${ticket.assignee ? `assigned to ${assigneeLabel(ticket.assignee)}` : 'unassigned'} · opened by ${docAuthorLabel(ticket.createdBy)} ${formatWhen(ticket.createdAt)} · updated ${formatWhen(ticket.updatedAt)}`;
+  const baseMeta = `${TICKET_STATUS_LABEL[ticket.status] ?? ticket.status} · ${TICKET_PRIORITY_LABEL[ticket.priority] ?? ticket.priority} priority · ${ticket.assignee ? `assigned to ${assigneeLabel(ticket.assignee)}` : 'unassigned'} · opened by ${docAuthorLabel(ticket.createdBy)} ${formatWhen(ticket.createdAt)} · updated ${formatWhen(ticket.updatedAt)}`;
+  ticketMetaEl.replaceChildren(document.createTextNode(baseMeta));
+  if (ticket.dueAt != null) {
+    ticketMetaEl.append(document.createTextNode(` · 截止 ${formatDueAt(ticket.dueAt)}`));
+    const dueState = deriveDueState(ticket.dueAt, ticket.status, Date.now());
+    if (dueState === 'overdue' || dueState === 'soon') {
+      const badge = document.createElement('span');
+      badge.className = 'ticket-due-badge';
+      badge.dataset.due = dueState;
+      badge.textContent = dueState === 'overdue' ? '已逾期' : '即将到期';
+      ticketMetaEl.append(document.createTextNode(' '), badge);
+    }
+  }
   ticketStatusEl.value = ticket.status;
   ticketPriorityEl.value = ticket.priority;
   fillAssigneeSelect(ticketAssigneeEl, ticket.assignee);
+  if (!options.preserveDue) {
+    if (ticketDueErrorFor !== ticket.id) {
+      ticketDueError = '';
+      ticketDueErrorFor = '';
+    }
+    resetTicketDueDraft(ticket);
+    if (ticketDueErrorFor === ticket.id && ticketDueError) showTicketDueError(ticketDueError);
+    else hideTicketDueError();
+  } else {
+    updateTicketDueHelp();
+    if (ticketDueErrorFor === ticket.id && ticketDueError) showTicketDueError(ticketDueError);
+    else hideTicketDueError();
+  }
   if (ticket.description.trim()) {
     renderDocBody(ticketDescriptionEl, ticket.description);
   } else {
@@ -8845,19 +10518,58 @@ function renderTicketDetail(ticket: Ticket): void {
   renderTicketHistory(ticket.events);
   ticketNoteEl.value = '';
   setTicketControlsEnabled(!ticketSaving);
+  if (ticketDueInFlight) setNonDueTicketControlsEnabled(false);
+  renderTicketDocsSection();
 }
 
-async function openTicket(ticketId: string): Promise<void> {
+async function openTicket(
+  ticketId: string,
+  options: { keepDueError?: boolean; focusDue?: boolean } = {},
+): Promise<void> {
   const room = selectedRoom();
   if (!room) return;
   const token = ++ticketToken;
   currentTicket = null;
+  clearTicketDueTimer();
+  ticketDueRequestSeq += 1;
+  ticketDueInFlight = false;
+  ticketDueServer = null;
+  ticketDueDraft = null;
+  ticketDueLocked = true;
+  ticketDueHelpEl.textContent = '正在加载…';
+  ticketDueSavingEl.classList.add('hidden');
+  ticketDueDateEl.value = '';
+  ticketDueHourEl.value = '18';
+  updateTicketDueControlStates();
+  if (!options.keepDueError || ticketDueErrorFor !== ticketId) {
+    ticketDueError = '';
+    ticketDueErrorFor = '';
+  }
+  if (ticketDueErrorFor === ticketId && ticketDueError) showTicketDueError(ticketDueError);
+  else hideTicketDueError();
+  ticketDueFocusPending = options.focusDue === true;
   ticketTitleEl.textContent = 'Ticket';
   ticketMetaEl.textContent = '';
   fillAssigneeSelect(ticketAssigneeEl, null);
   ticketDescriptionEl.textContent = 'Loading…';
   ticketHistoryEl.replaceChildren();
   ticketNoteEl.value = '';
+  ticketDocsSeq += 1;
+  ticketDocsTicketId = ticketId;
+  ticketDocs = null;
+  ticketDocsLoading = true;
+  ticketDocsError = '';
+  ticketDocsLoadFailed = false;
+  ticketBindDocsSeq += 1;
+  ticketBindOpen = false;
+  ticketBindDocs = null;
+  ticketBindLoading = false;
+  ticketBindFilter = '';
+  ticketBindSaving = false;
+  ticketBindError = '';
+  ticketUnbindSavingId = '';
+  ticketBindDocFilterEl.value = '';
+  renderTicketDocsSection();
   setTicketControlsEnabled(false);
   ticketOverlayEl.classList.remove('hidden');
   try {
@@ -8866,10 +10578,36 @@ async function openTicket(ticketId: string): Promise<void> {
       `/rooms/${encodeURIComponent(room.id)}/tickets/${encodeURIComponent(ticketId)}`,
     );
     if (token !== ticketToken) return;
+    ticketDocsSeq += 1;
+    ticketDocsLoading = false;
+    ticketDocs = Array.isArray(answer.ticket.docs) ? answer.ticket.docs : [];
+    ticketDocsError = '';
+    ticketDocsLoadFailed = false;
     renderTicketDetail(answer.ticket);
+    if (ticketDueFocusPending) {
+      ticketDueFocusPending = false;
+      ticketDueDateEl.focus();
+    }
   } catch (error) {
     if (token !== ticketToken) return;
-    ticketDescriptionEl.textContent = errorMessage(error);
+    ticketDueHelpEl.textContent = '';
+    ticketDocsSeq += 1;
+    ticketDocsLoading = false;
+    ticketDocs = null;
+    ticketDocsError = errorMessage(error);
+    ticketDocsLoadFailed = true;
+    renderTicketDocsSection();
+    const block = document.createElement('div');
+    block.setAttribute('role', 'alert');
+    block.textContent = `加载工单失败：${errorMessage(error)}`;
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.className = 'secondary';
+    retry.textContent = '重试';
+    retry.addEventListener('click', () => {
+      void openTicket(ticketId, { keepDueError: ticketDueErrorFor === ticketId, focusDue: ticketDueFocusPending });
+    });
+    ticketDescriptionEl.replaceChildren(block, document.createTextNode(' '), retry);
     toastError(error);
   }
 }
@@ -8877,6 +10615,53 @@ async function openTicket(ticketId: string): Promise<void> {
 function closeTicket(): void {
   ticketToken += 1;
   currentTicket = null;
+  clearTicketDueTimer();
+  ticketDueRequestSeq += 1;
+  ticketDueInFlight = false;
+  ticketDueServer = null;
+  ticketDueDraft = null;
+  ticketDueLocked = true;
+  ticketDueError = '';
+  ticketDueErrorFor = '';
+  ticketDueFocusPending = false;
+  ticketDueHelpEl.textContent = '';
+  hideTicketDueError();
+  ticketDueSavingEl.classList.add('hidden');
+  updateTicketDueControlStates();
+  ticketDocsSeq += 1;
+  ticketBindDocsSeq += 1;
+  ticketDocs = null;
+  ticketDocsLoading = false;
+  ticketDocsError = '';
+  ticketDocsLoadFailed = false;
+  ticketDocsTicketId = '';
+  ticketBindOpen = false;
+  ticketBindDocs = null;
+  ticketBindLoading = false;
+  ticketBindFilter = '';
+  ticketBindSaving = false;
+  ticketBindError = '';
+  ticketUnbindSavingId = '';
+  ticketDocsCountEl.textContent = '(—)';
+  ticketDocsListEl.replaceChildren();
+  ticketDocsListEl.removeAttribute('aria-busy');
+  ticketDocsErrorEl.textContent = '';
+  ticketDocsErrorEl.classList.add('hidden');
+  ticketDocsRetryBtn.classList.add('hidden');
+  ticketBindRowEl.classList.add('hidden');
+  ticketBindOpenBtn.setAttribute('aria-expanded', 'false');
+  ticketBindOpenBtn.disabled = false;
+  ticketBindOpenBtn.removeAttribute('aria-busy');
+  ticketBindErrorEl.textContent = '';
+  ticketBindErrorEl.classList.add('hidden');
+  ticketBindDocEl.replaceChildren();
+  ticketBindDocEl.disabled = false;
+  ticketBindDocFilterEl.value = '';
+  ticketBindDocHelpEl.textContent = '';
+  ticketBindNomatchEl.classList.add('hidden');
+  ticketBindConfirmBtn.disabled = true;
+  ticketBindConfirmBtn.removeAttribute('aria-busy');
+  ticketBindCancelBtn.disabled = false;
   ticketOverlayEl.classList.add('hidden');
   ticketSaving = false;
   setTicketControlsEnabled(true);
@@ -8885,7 +10670,17 @@ function closeTicket(): void {
 async function applyTicketChange(patch: Record<string, string>, toast?: string): Promise<void> {
   const room = selectedRoom();
   const ticket = currentTicket;
-  if (!room || !ticket || ticketSaving) return;
+  if (!room || !ticket || ticketSaving || ticketDueInFlight) return;
+  if (ticketDueDraft !== ticketDueServer) {
+    clearTicketDueTimer();
+    await flushTicketDue();
+    if (ticketSaving || ticketDueInFlight || currentTicket?.id !== ticket.id) return;
+  }
+  const previousStatus = ticket.status;
+  const wasTerminal = previousStatus === 'done' || previousStatus === 'cancelled';
+  const boundDocsCount = ticket.docs != null
+    ? ticket.docs.length
+    : docs.filter((doc) => doc.ticketId === ticket.id).length;
   ticketSaving = true;
   setTicketControlsEnabled(false);
   try {
@@ -8896,9 +10691,20 @@ async function applyTicketChange(patch: Record<string, string>, toast?: string):
     );
     if (currentTicket?.id !== ticket.id) return;
     renderTicketDetail(answer.ticket);
-    await loadTickets(true);
-    await refreshState();
-    if (toast) void host.toast({ kind: 'success', message: toast });
+    const nowTerminal = answer.ticket.status === 'done' || answer.ticket.status === 'cancelled';
+    let cascadeToast = '';
+    if (patch.status && answer.ticket.status !== previousStatus && boundDocsCount > 0) {
+      if (nowTerminal && !wasTerminal) {
+        cascadeToast = `工单 #${answer.ticket.num} 已结束；${boundDocsCount} 篇关联文档已归档。`;
+      } else if (wasTerminal && !nowTerminal) {
+        cascadeToast = `工单 #${answer.ticket.num} 已重新打开；${boundDocsCount} 篇关联文档已恢复活动。`;
+      }
+    }
+    const message = cascadeToast || toast || '';
+    await loadTickets(true).catch(() => undefined);
+    await loadDocs(true).catch(() => undefined);
+    await refreshState().catch(() => undefined);
+    if (message) void host.toast({ kind: 'success', message });
   } catch (error) {
     toastError(error);
     await loadTickets(true).catch(() => undefined);
@@ -8918,10 +10724,24 @@ async function addTicketNote(): Promise<void> {
   await applyTicketChange({ comment: note }, 'Note added to the ticket.');
 }
 
+function hideTicketEditorDueError(): void {
+  ticketEditorDueErrorEl.textContent = '';
+  ticketEditorDueErrorEl.classList.add('hidden');
+}
+
+function showTicketEditorDueError(message: string): void {
+  ticketEditorDueErrorEl.textContent = message;
+  ticketEditorDueErrorEl.classList.remove('hidden');
+}
+
 function openTicketEditor(): void {
   ticketEditorTitleEl.value = '';
   ticketEditorDescriptionEl.value = '';
   ticketEditorPriorityEl.value = 'normal';
+  ticketEditorDueDateEl.value = '';
+  ticketEditorDueHourEl.value = '18';
+  ticketEditorDueHourEl.disabled = true;
+  hideTicketEditorDueError();
   fillEditorAssignees();
   ticketEditorStatusEl.textContent = 'Assigning to an agent wakes it once; assigning to you does not.';
   ticketEditorSaveBtn.disabled = false;
@@ -8933,6 +10753,7 @@ function closeTicketEditor(): void {
   ticketEditorEl.classList.add('hidden');
   creatingTicket = false;
   ticketEditorSaveBtn.disabled = false;
+  hideTicketEditorDueError();
 }
 
 async function createTicketFromEditor(): Promise<void> {
@@ -8943,6 +10764,21 @@ async function createTicketFromEditor(): Promise<void> {
     ticketEditorTitleEl.focus();
     return;
   }
+  let dueAt: number | undefined;
+  const rawDate = ticketEditorDueDateEl.value;
+  if (rawDate) {
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(rawDate);
+    const result = match
+      ? buildLocalDue(Number(match[1]), Number(match[2]), Number(match[3]), Number(ticketEditorDueHourEl.value))
+      : { ok: false as const, kind: 'invalid' as DueErrorKind };
+    if (!result.ok) {
+      showTicketEditorDueError(dueErrorText(result.kind));
+      ticketEditorDueDateEl.focus();
+      return;
+    }
+    dueAt = result.dueAt;
+  }
+  hideTicketEditorDueError();
   creatingTicket = true;
   ticketEditorSaveBtn.disabled = true;
   ticketEditorStatusEl.textContent = 'Creating…';
@@ -8955,6 +10791,7 @@ async function createTicketFromEditor(): Promise<void> {
         description: ticketEditorDescriptionEl.value,
         priority: ticketEditorPriorityEl.value,
         assignee: ticketEditorAssigneeEl.value || undefined,
+        ...(dueAt !== undefined ? { dueAt } : {}),
       },
     );
     ticketEditorEl.classList.add('hidden');
@@ -9356,6 +11193,64 @@ function renderRemoteBrowser(): void {
 
 // --- Remote room ------------------------------------------------------------
 
+function resetRemoteRoomViewState(): void {
+  remoteDetailSeq += 1;
+  remoteDetailLoading = false;
+  remoteDetailError = '';
+  remoteDocsError = '';
+  remoteDocsRetryDocId = '';
+  remoteDocScope = 'active';
+  remoteDocQuery = '';
+  remoteDocFilterEl.value = 'active';
+  remoteDocSearchEl.value = '';
+  remoteDocSearchClearEl.classList.add('hidden');
+  remoteDocContent = null;
+  remoteTicketDetail = null;
+  remoteDetailDueDraft = null;
+  remoteDetailDueError = '';
+  remoteDetailDueErrorTicketId = '';
+  remoteDetailDueUi = null;
+  remoteDetailSaving = false;
+  remoteDetailActionError = '';
+  remoteCreateDueError = '';
+  remoteCreateError = '';
+  remoteCreateSaving = false;
+  remoteTicketEditorEl.classList.add('hidden');
+  remoteTicketTitleEl.disabled = false;
+  remoteTicketDescriptionEl.disabled = false;
+  remoteTicketPriorityEl.disabled = false;
+  remoteTicketCreateErrorEl.textContent = '';
+  remoteTicketCreateErrorEl.classList.add('hidden');
+  remoteTicketDetailEl.replaceChildren();
+  remoteTicketDetailEl.classList.add('hidden');
+  remoteTicketDetailEl.removeAttribute('aria-busy');
+  remoteDocDetailEl.replaceChildren();
+  remoteDocDetailEl.classList.add('hidden');
+  remoteTicketListEl.replaceChildren();
+  remoteDocListEl.replaceChildren();
+  remoteDocListEl.removeAttribute('aria-busy');
+  remoteTicketListEl.removeAttribute('aria-busy');
+  remoteTicketDueErrorEl.textContent = '';
+  remoteTicketDueErrorEl.classList.add('hidden');
+  remoteTicketDueUnsupportedEl.textContent = '';
+  remoteTicketDueUnsupportedEl.classList.add('hidden');
+  remoteTicketDueDateEl.value = '';
+  remoteTicketDueHourEl.value = '18';
+  remoteDocCountEl.textContent = '—';
+  remoteTicketCountEl.textContent = '—';
+  remoteDocsCountsEl.textContent = '—';
+  remoteDocsErrorEl.textContent = '';
+  remoteDocsErrorEl.classList.add('hidden');
+  remoteDocsRetryBtn.classList.add('hidden');
+  remoteDocsRetryBtn.disabled = false;
+  remoteDocFilterEl.disabled = true;
+  remoteDocSearchEl.disabled = true;
+  remoteDocSearchClearEl.disabled = true;
+  remoteTicketCreateBtn.disabled = false;
+  remoteTicketCreateBtn.removeAttribute('aria-busy');
+  remoteTicketCancelBtn.disabled = false;
+}
+
 async function enterRemoteRoom(room: RemoteRoom): Promise<void> {
   remoteMentionUi?.close();
   remoteNodeId = room.nodeId;
@@ -9363,17 +11258,19 @@ async function enterRemoteRoom(room: RemoteRoom): Promise<void> {
   remoteKey = `${remoteStatus?.url ?? ''}|${room.nodeId}|${room.roomId}`;
   remoteDetail = null;
   remoteApprovals = [];
-  remoteTicketDetail = null;
-  remoteDocContent = null;
-  remoteView = 'chat';
   remoteReceiptCommand = '';
   remoteReceiptEl.classList.add('hidden');
+  resetRemoteRoomViewState();
+  remoteDetailLoading = true;
+  remoteDetailError = '';
   remoteBrowserEl.classList.add('hidden');
   remoteRoomPaneEl.classList.remove('hidden');
   remoteRoomNameEl.textContent = `#${room.name}`;
   remoteRoomMetaEl.textContent = remotePlaceLabel(room);
   renderRoomList();
   setRemoteTab('chat');
+  renderRemoteDocs();
+  renderRemoteTickets();
   await loadRemoteRoom().catch((error) => showRemoteNotice(remoteErrorMessage(error), 'error'));
   await loadRemoteRoomApprovals().catch(() => undefined);
 }
@@ -9385,8 +11282,7 @@ function leaveRemoteRoom(): void {
   remoteRoomId = '';
   remoteDetail = null;
   remoteApprovals = [];
-  remoteTicketDetail = null;
-  remoteDocContent = null;
+  resetRemoteRoomViewState();
   remoteRoomPaneEl.classList.add('hidden');
   remoteBrowserEl.classList.remove('hidden');
   renderRemoteBrowser();
@@ -9397,13 +11293,43 @@ function leaveRemoteRoom(): void {
 
 async function loadRemoteRoom(): Promise<void> {
   if (!remoteNodeId || !remoteRoomId) return;
-  const detail = await service<RemoteRoomDetail>(
-    'GET',
-    `/hub/admin/rooms/${encodeURIComponent(remoteNodeId)}/${encodeURIComponent(remoteRoomId)}?limit=200`,
-  );
-  if (remoteKey !== `${remoteStatus?.url ?? ''}|${remoteNodeId}|${remoteRoomId}`) return;
-  remoteDetail = detail;
-  renderRemoteRoom();
+  const key = `${remoteStatus?.url ?? ''}|${remoteNodeId}|${remoteRoomId}`;
+  const seq = ++remoteDetailSeq;
+  remoteDetailLoading = true;
+  remoteDetailError = '';
+  remoteDocsError = '';
+  remoteDocsRetryDocId = '';
+  if (remoteDetail) {
+    remoteDocListEl.setAttribute('aria-busy', 'true');
+    remoteTicketListEl.setAttribute('aria-busy', 'true');
+    renderRemoteDocsErrorState();
+  } else {
+    renderRemoteDocs();
+    renderRemoteTickets();
+  }
+  try {
+    const detail = await service<RemoteRoomDetail>(
+      'GET',
+      `/hub/admin/rooms/${encodeURIComponent(remoteNodeId)}/${encodeURIComponent(remoteRoomId)}?limit=200`,
+    );
+    if (seq !== remoteDetailSeq || remoteKey !== key) return;
+    remoteDetail = detail;
+    remoteDetailLoading = false;
+    remoteDetailError = '';
+    remoteDocContent = remoteDocContent
+      ? { ...remoteDocContent, doc: detail.docs.find((doc) => doc.id === remoteDocContent!.doc.id) ?? remoteDocContent.doc }
+      : null;
+    renderRemoteRoom();
+  } catch (error) {
+    if (seq !== remoteDetailSeq || remoteKey !== key) return;
+    remoteDetailLoading = false;
+    remoteDetailError = errorMessage(error);
+    remoteDocsError = `加载文档失败：${remoteDetailError}`;
+    remoteDocsRetryDocId = '';
+    renderRemoteDocs();
+    renderRemoteTickets();
+    throw error;
+  }
 }
 
 async function loadRemoteRoomApprovals(): Promise<void> {
@@ -9441,11 +11367,12 @@ function renderRemoteRoom(): void {
   const detail = remoteDetail;
   if (!detail) return;
   const room = detail.room;
+  const detailDocCounts = detail.docCounts ?? computeDocCounts(detail.docs);
   remoteRoomNameEl.textContent = `#${room.name}`;
   remoteRoomMetaEl.textContent = `${remotePlaceLabel(room)} · ${room.members.length} 成员 · ${room.syncEnabled ? '可写' : '只读'}`;
   renderRemoteSignals(room);
   remoteTicketCountEl.textContent = room.ticketCount ? String(room.ticketCount) : '';
-  remoteDocCountEl.textContent = room.docCount ? String(room.docCount) : '';
+  remoteDocCountEl.textContent = String(detailDocCounts.active);
   remoteApprovalCountEl.textContent = String(remoteApprovals.filter((entry) => entry.status === 'pending').length || '');
   remoteInputEl.disabled = !room.syncEnabled || remoteSending;
   remoteSendBtn.disabled = !room.syncEnabled || remoteSending;
@@ -9462,6 +11389,7 @@ function renderRemoteRoom(): void {
   renderRemoteTickets();
   renderRemoteDocs();
   renderRemoteApprovals();
+  if (!remoteTicketEditorEl.classList.contains('hidden')) syncRemoteCreateDueUi();
 }
 
 function remoteSignalChip(label: string, text: string, tone: string): HTMLSpanElement {
@@ -9671,17 +11599,89 @@ async function sendRemoteMessage(): Promise<void> {
 
 // --- Remote documents -------------------------------------------------------
 
+function renderRemoteDocsErrorState(): void {
+  remoteDocsErrorEl.textContent = remoteDocsError;
+  remoteDocsErrorEl.classList.toggle('hidden', !remoteDocsError);
+  remoteDocsRetryBtn.classList.toggle('hidden', !remoteDocsError);
+  remoteDocsRetryBtn.disabled = remoteDetailLoading;
+}
+
+function remoteDocTicketLabel(doc: RemoteDoc, detail: RemoteRoomDetail): string | null {
+  if (!doc.ticketId) return null;
+  const num = doc.ticketNum ?? detail.tickets.find((ticket) => ticket.id === doc.ticketId)?.num ?? null;
+  return num != null ? `#${num}` : '已绑定';
+}
+
+function clearRemoteDocSearch(focus = true): void {
+  remoteDocQuery = '';
+  remoteDocSearchEl.value = '';
+  renderRemoteDocs();
+  if (focus && !remoteDocSearchEl.disabled) remoteDocSearchEl.focus();
+}
+
+function retryRemoteDocs(): void {
+  if (remoteDetailLoading) return;
+  if (remoteDocsRetryDocId) {
+    void openRemoteDoc(remoteDocsRetryDocId);
+    return;
+  }
+  void loadRemoteRoom().catch((error) => showRemoteNotice(remoteErrorMessage(error), 'error'));
+}
+
 function renderRemoteDocs(): void {
   const detail = remoteDetail;
-  if (!detail) return;
+  const counts = detail ? (detail.docCounts ?? computeDocCounts(detail.docs)) : null;
+  remoteDocFilterEl.value = remoteDocScope;
+  remoteDocFilterEl.disabled = !detail;
+  remoteDocSearchEl.disabled = !detail;
+  remoteDocSearchClearEl.disabled = !detail;
+  if (!detail) remoteDocCountEl.textContent = '—';
+  remoteDocsCountsEl.textContent = counts
+    ? `活动文档 ${counts.active} · 已归档 ${counts.archived}`
+    : '—';
+  remoteDocSearchClearEl.classList.toggle('hidden', !remoteDocQuery.trim());
+  remoteDocListEl.setAttribute('aria-busy', String(remoteDetailLoading));
+  renderRemoteDocsErrorState();
+
   remoteDocListEl.replaceChildren();
-  if (!detail.docs.length) {
-    const empty = document.createElement('div');
-    empty.className = 'remote-empty';
-    empty.textContent = 'Hub 上没有这个房间的文档。';
-    remoteDocListEl.append(empty);
+  if (!detail) {
+    if (remoteDetailLoading) {
+      const loading = document.createElement('div');
+      loading.className = 'remote-empty';
+      loading.textContent = '正在加载…';
+      remoteDocListEl.append(loading);
+    }
+    remoteDocDetailEl.replaceChildren();
+    remoteDocDetailEl.classList.add('hidden');
+    return;
+  }
+
+  const filtered = filterDocs(detail.docs, remoteDocScope, remoteDocQuery);
+  if (!filtered.length) {
+    if (remoteDetailError) {
+      // Keep the persistent error + retry visible instead of a stale empty state.
+    } else {
+      const empty = document.createElement('div');
+      empty.className = 'remote-empty';
+      const query = remoteDocQuery.trim();
+      if (query) {
+        const text = document.createElement('div');
+        text.textContent = `没有匹配“${query}”的文档。`;
+        const clear = document.createElement('button');
+        clear.type = 'button';
+        clear.className = 'link-btn';
+        clear.textContent = '清除搜索';
+        clear.addEventListener('click', () => clearRemoteDocSearch(true));
+        empty.append(text, clear);
+      } else if (remoteDocScope === 'archived') {
+        empty.textContent = '还没有已归档的文档。';
+      } else {
+        empty.textContent = 'Hub 上没有这个房间的文档。';
+      }
+      remoteDocListEl.append(empty);
+    }
   } else {
-    for (const doc of detail.docs) {
+    for (const doc of filtered) {
       const row = document.createElement('button');
       row.type = 'button';
       row.className = 'remote-row';
@@ -9692,20 +11692,37 @@ function renderRemoteDocs(): void {
       title.textContent = doc.title;
       const sub = document.createElement('div');
       sub.className = 'remote-row-sub';
-      sub.textContent = `rev ${doc.rev} · ${formatBytes(doc.bytes)} · 更新 ${formatWhen(doc.updatedAt)} · @${doc.updatedBy.handle}`;
+      let subText = `rev ${doc.rev} · ${formatBytes(doc.bytes)} · 更新 ${formatWhen(doc.updatedAt)} · @${doc.updatedBy.handle}`;
+      const ticketLabel = remoteDocTicketLabel(doc, detail);
+      if (ticketLabel) subText += ` · ${ticketLabel}`;
+      if (doc.archivedAt != null) subText += ' · 已归档';
+      sub.textContent = subText;
       main.append(title, sub);
       row.append(main);
       row.addEventListener('click', () => { void openRemoteDoc(doc.id); });
       remoteDocListEl.append(row);
     }
   }
+
   remoteDocDetailEl.replaceChildren();
   if (!remoteDocContent) {
     remoteDocDetailEl.classList.add('hidden');
     return;
   }
-  const { doc, content } = remoteDocContent;
+  const fresh = detail.docs.find((doc) => doc.id === remoteDocContent!.doc.id);
+  const doc = fresh ?? remoteDocContent.doc;
+  const { content } = remoteDocContent;
   remoteDocDetailEl.classList.remove('hidden');
+  const ticketLabel = remoteDocTicketLabel(doc, detail);
+  const ticketNum = doc.ticketId
+    ? (doc.ticketNum ?? detail.tickets.find((ticket) => ticket.id === doc.ticketId)?.num ?? null)
+    : null;
+  if (doc.archivedAt != null) {
+    const banner = document.createElement('div');
+    banner.className = 'remote-archived-banner';
+    banner.textContent = `已归档 · ${formatDueAt(doc.archivedAt)}（只读）${ticketNum != null ? ` · 原工单 #${ticketNum}` : ''}`;
+    remoteDocDetailEl.append(banner);
+  }
   const head = document.createElement('div');
   head.className = 'remote-detail-actions';
   const title = document.createElement('h3');
@@ -9716,12 +11733,16 @@ function renderRemoteDocs(): void {
   close.textContent = '关闭';
   close.addEventListener('click', () => {
     remoteDocContent = null;
+    remoteDocsError = '';
+    remoteDocsRetryDocId = '';
     renderRemoteDocs();
   });
   head.append(title, close);
   const meta = document.createElement('div');
   meta.className = 'remote-row-sub';
-  meta.textContent = `rev ${doc.rev} · ${formatBytes(doc.bytes)} · 更新 ${formatWhen(doc.updatedAt)} · @${doc.updatedBy.handle}`;
+  let metaText = `rev ${doc.rev} · ${formatBytes(doc.bytes)} · 更新 ${formatWhen(doc.updatedAt)} · @${doc.updatedBy.handle}`;
+  if (ticketLabel) metaText += ` · 所属工单 ${ticketLabel}`;
+  meta.textContent = metaText;
   const body = document.createElement('div');
   body.className = 'doc-content';
   renderDocBody(body, content);
@@ -9735,12 +11756,18 @@ async function openRemoteDoc(docId: string): Promise<void> {
       'GET',
       `/hub/admin/rooms/${encodeURIComponent(remoteNodeId)}/${encodeURIComponent(remoteRoomId)}/docs/${encodeURIComponent(docId)}`,
     );
+    if (!remoteKey) return;
     remoteDocContent = { doc: answer.doc, content: answer.content };
+    remoteDocsError = '';
+    remoteDocsRetryDocId = '';
     setRemoteTab('docs');
     renderRemoteDocs();
     remoteDocDetailEl.scrollIntoView({ block: 'nearest' });
   } catch (error) {
-    showRemoteNotice(remoteErrorMessage(error), 'error');
+    remoteDocsError = `加载文档失败：${remoteErrorMessage(error)}`;
+    remoteDocsRetryDocId = docId;
+    if (remoteView === 'docs') renderRemoteDocs();
+    showRemoteNotice(remoteDocsError, 'error');
   }
 }
 
@@ -9757,28 +11784,278 @@ function remoteTicketRow(ticket: RemoteTicket): HTMLElement {
   title.textContent = `#${ticket.num} ${ticket.title}`;
   const sub = document.createElement('div');
   sub.className = 'remote-row-sub';
-  sub.textContent = `${ticket.status} · ${ticket.priority} · ${ticket.assignee ? `@${ticket.assignee.handle}` : '未指派'} · 更新 ${formatWhen(ticket.updatedAt)}`;
+  let subText = `${ticket.status} · ${ticket.priority} · ${ticket.assignee ? `@${ticket.assignee.handle}` : '未指派'} · 更新 ${formatWhen(ticket.updatedAt)}`;
+  if (ticket.dueAt != null) {
+    subText += ` · 截止 ${formatDueAt(ticket.dueAt, false)}`;
+    const dueState = deriveDueState(ticket.dueAt, ticket.status, Date.now());
+    if (dueState === 'overdue') subText += ' · 已逾期';
+    else if (dueState === 'soon') subText += ' · 即将到期';
+  }
+  sub.textContent = subText;
   main.append(title, sub);
   row.append(main);
   row.addEventListener('click', () => {
     remoteTicketDetail = ticket;
+    remoteDetailDueDraft = null;
+    remoteDetailDueError = '';
+    remoteDetailDueErrorTicketId = '';
+    remoteDetailActionError = '';
     renderRemoteTickets();
     remoteTicketDetailEl.scrollIntoView({ block: 'nearest' });
   });
   return row;
 }
 
+function remoteTicketDueGate(): RemoteDueGate {
+  const detail = remoteDetail;
+  if (!detail) return { supported: false, reason: 'offline', message: '' };
+  const node = remoteNodes.find((entry) => entry.id === detail.room.nodeId)
+    ?? remoteNodes.find((entry) => entry.id === remoteNodeId);
+  return remoteDueGate({
+    capabilities: detail.hubCapabilities,
+    nodeVersion: node?.version ?? null,
+    lastSeenAt: node?.lastSeenAt ?? null,
+    ticketWrites: typeof detail.ticketWrites === 'boolean' ? detail.ticketWrites : null,
+    syncEnabled: detail.room.syncEnabled,
+    now: Date.now(),
+  });
+}
+
+function syncRemoteCreateDueUi(): void {
+  const gate = remoteTicketDueGate();
+  const supported = gate.supported && Boolean(remoteDetail);
+  remoteTicketDueGroupEl.classList.toggle('hidden', !supported);
+  remoteTicketDueUnsupportedEl.textContent = supported ? '' : gate.message;
+  remoteTicketDueUnsupportedEl.classList.toggle('hidden', supported || !gate.message);
+  const rawDate = remoteTicketDueDateEl.value;
+  remoteTicketDueDateEl.disabled = !supported || remoteCreateSaving;
+  remoteTicketDueHourEl.disabled = !supported || remoteCreateSaving || !rawDate;
+  remoteTicketDueHelpEl.textContent = '';
+  remoteTicketDueErrorEl.textContent = supported ? remoteCreateDueError : '';
+  remoteTicketDueErrorEl.classList.toggle('hidden', !supported || !remoteCreateDueError);
+}
+
+function ensureRemoteDetailDueDraft(ticket: RemoteTicket): RemoteDetailDueDraft {
+  const initial = dueInputValue(ticket.dueAt ?? null);
+  if (!remoteDetailDueDraft || remoteDetailDueDraft.ticketId !== ticket.id) {
+    remoteDetailDueDraft = { ticketId: ticket.id, date: initial.date, hour: initial.hour, touched: false };
+    remoteDetailDueError = '';
+    remoteDetailDueErrorTicketId = '';
+  } else if (!remoteDetailDueDraft.touched) {
+    remoteDetailDueDraft.date = initial.date;
+    remoteDetailDueDraft.hour = initial.hour;
+  }
+  return remoteDetailDueDraft;
+}
+
+function remoteDetailDraftDue(
+  draft: RemoteDetailDueDraft,
+): { ok: true; dueAt: number | null } | { ok: false; kind: DueErrorKind } {
+  if (!draft.date) return { ok: true, dueAt: null };
+  const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(draft.date);
+  const hour = Number(draft.hour);
+  const result = match
+    ? buildLocalDue(Number(match[1]), Number(match[2]), Number(match[3]), hour)
+    : { ok: false as const, kind: 'invalid' as DueErrorKind };
+  return result.ok ? { ok: true, dueAt: result.dueAt } : { ok: false, kind: result.kind };
+}
+
+function syncRemoteDetailDueUi(ticket: RemoteTicket): void {
+  const ui = remoteDetailDueUi;
+  if (!ui) return;
+  const gate = remoteTicketDueGate();
+  const draft = ensureRemoteDetailDueDraft(ticket);
+  ui.date.value = draft.date;
+  ui.hour.value = draft.hour;
+  ui.date.disabled = remoteDetailSaving || !gate.supported;
+  ui.hour.disabled = remoteDetailSaving || !gate.supported || !draft.date;
+  const clearVisible = ticket.dueAt != null || draft.date !== '';
+  ui.clear.classList.toggle('hidden', !clearVisible);
+  ui.clear.disabled = remoteDetailSaving || !gate.supported;
+  ui.help.textContent = ticket.dueAt != null
+    && new Date(ticket.dueAt).getMinutes() !== 0
+    && !draft.touched
+    ? dueNonZeroHint(ticket.dueAt)
+    : '';
+  const errorText = remoteDetailDueErrorTicketId === ticket.id ? remoteDetailDueError : '';
+  ui.error.textContent = errorText;
+  ui.error.classList.toggle('hidden', !errorText);
+}
+
+function buildRemoteDetailDueSection(ticket: RemoteTicket): HTMLDivElement {
+  ensureRemoteDetailDueDraft(ticket);
+  const section = document.createElement('div');
+  section.className = 'ticket-due-field remote-detail-due-field';
+  section.setAttribute('role', 'group');
+  section.setAttribute('aria-labelledby', 'remote-detail-due-label');
+  section.setAttribute('aria-describedby', 'remote-detail-due-help remote-detail-due-error');
+  const label = document.createElement('span');
+  label.id = 'remote-detail-due-label';
+  label.className = 'field-label';
+  label.textContent = '截止';
+  const inputs = document.createElement('div');
+  inputs.className = 'ticket-due-inputs';
+  const dateWrap = document.createElement('div');
+  dateWrap.className = 'ticket-due-input';
+  const dateLabel = document.createElement('label');
+  dateLabel.htmlFor = 'remote-detail-due-date';
+  dateLabel.textContent = '截止日期';
+  const dateInput = document.createElement('input');
+  dateInput.id = 'remote-detail-due-date';
+  dateInput.type = 'date';
+  dateInput.className = 'search';
+  dateInput.min = '2000-01-01';
+  dateInput.max = '2099-12-31';
+  dateInput.setAttribute('aria-label', '截止日期');
+  dateInput.setAttribute('aria-describedby', 'remote-detail-due-help remote-detail-due-error');
+  dateWrap.append(dateLabel, dateInput);
+  const hourWrap = document.createElement('div');
+  hourWrap.className = 'ticket-due-input';
+  const hourLabel = document.createElement('label');
+  hourLabel.htmlFor = 'remote-detail-due-hour';
+  hourLabel.textContent = '截止小时（本地时间）';
+  const hourSelect = document.createElement('select');
+  hourSelect.id = 'remote-detail-due-hour';
+  hourSelect.className = 'search';
+  hourSelect.setAttribute('aria-label', '截止小时（本地时间）');
+  hourSelect.setAttribute('aria-describedby', 'remote-detail-due-help remote-detail-due-error');
+  for (let hour = 0; hour < 24; hour += 1) {
+    const option = document.createElement('option');
+    option.value = String(hour);
+    option.textContent = `${String(hour).padStart(2, '0')}:00`;
+    hourSelect.append(option);
+  }
+  hourWrap.append(hourLabel, hourSelect);
+  const clear = document.createElement('button');
+  clear.type = 'button';
+  clear.id = 'remote-detail-due-clear';
+  clear.className = 'secondary';
+  clear.textContent = '清除';
+  clear.setAttribute('aria-label', '清除截止时间');
+  clear.setAttribute('aria-describedby', 'remote-detail-due-help remote-detail-due-error');
+  inputs.append(dateWrap, hourWrap, clear);
+  const help = document.createElement('p');
+  help.id = 'remote-detail-due-help';
+  help.className = 'hint';
+  const error = document.createElement('p');
+  error.id = 'remote-detail-due-error';
+  error.className = 'field-error hidden';
+  error.setAttribute('role', 'alert');
+  error.tabIndex = -1;
+  section.append(label, inputs, help, error);
+  remoteDetailDueUi = { date: dateInput, hour: hourSelect, clear, help, error };
+
+  const applyDraftChange = (focusDateOnError: boolean): void => {
+    const draft = ensureRemoteDetailDueDraft(ticket);
+    draft.touched = true;
+    remoteDetailDueError = '';
+    remoteDetailDueErrorTicketId = '';
+    const result = remoteDetailDraftDue(draft);
+    if (!result.ok) {
+      remoteDetailDueError = dueErrorText(result.kind);
+      remoteDetailDueErrorTicketId = ticket.id;
+    }
+    syncRemoteDetailDueUi(ticket);
+    if (!result.ok && focusDateOnError) dateInput.focus();
+  };
+  dateInput.addEventListener('change', () => {
+    const draft = ensureRemoteDetailDueDraft(ticket);
+    draft.date = dateInput.value;
+    applyDraftChange(true);
+  });
+  hourSelect.addEventListener('change', () => {
+    const draft = ensureRemoteDetailDueDraft(ticket);
+    draft.hour = hourSelect.value;
+    applyDraftChange(true);
+  });
+  clear.addEventListener('click', () => {
+    const draft = ensureRemoteDetailDueDraft(ticket);
+    draft.date = '';
+    draft.touched = true;
+    remoteDetailDueError = '';
+    remoteDetailDueErrorTicketId = '';
+    syncRemoteDetailDueUi(ticket);
+    dateInput.focus();
+  });
+  syncRemoteDetailDueUi(ticket);
+  return section;
+}
+
+function setRemoteDetailBusy(busy: boolean): void {
+  remoteTicketDetailEl.setAttribute('aria-busy', String(busy));
+  const controls = remoteTicketDetailEl.querySelectorAll<
+    HTMLButtonElement | HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement
+  >('button, input, select, textarea');
+  for (const control of controls) {
+    if (busy) {
+      if (!control.disabled) {
+        control.dataset.remoteWasEnabled = '1';
+        control.disabled = true;
+      }
+    } else if (control.dataset.remoteWasEnabled === '1') {
+      delete control.dataset.remoteWasEnabled;
+      control.disabled = false;
+    }
+  }
+  if (!busy && remoteTicketDetail) syncRemoteDetailDueUi(remoteTicketDetail);
+}
+
 function renderRemoteTickets(): void {
   const detail = remoteDetail;
-  if (!detail) return;
+  remoteTicketNewBtn.disabled = !detail;
+  remoteDetailDueUi = null;
+  remoteTicketListEl.setAttribute('aria-busy', String(remoteDetailLoading));
   remoteTicketListEl.replaceChildren();
+  if (!detail) {
+    if (remoteDetailLoading) {
+      const loading = document.createElement('div');
+      loading.className = 'remote-empty';
+      loading.textContent = '正在加载…';
+      remoteTicketListEl.append(loading);
+    } else if (remoteDetailError) {
+      const block = document.createElement('div');
+      block.className = 'doc-error-block';
+      block.setAttribute('role', 'alert');
+      block.textContent = `加载工单失败：${remoteDetailError}`;
+      const retry = document.createElement('button');
+      retry.type = 'button';
+      retry.className = 'secondary';
+      retry.textContent = '重试';
+      retry.addEventListener('click', () => {
+        void loadRemoteRoom().catch((error) => showRemoteNotice(remoteErrorMessage(error), 'error'));
+      });
+      block.append(document.createTextNode(' '), retry);
+      remoteTicketListEl.append(block);
+    }
+    remoteTicketDetailEl.replaceChildren();
+    remoteTicketDetailEl.classList.add('hidden');
+    remoteTicketDetailEl.removeAttribute('aria-busy');
+    return;
+  }
   if (!detail.tickets.length) {
-    const empty = document.createElement('div');
-    empty.className = 'remote-empty';
-    empty.textContent = 'Hub 上没有这个房间的工单。';
-    remoteTicketListEl.append(empty);
+    if (!remoteDetailError) {
+      const empty = document.createElement('div');
+      empty.className = 'remote-empty';
+      empty.textContent = 'Hub 上没有这个房间的工单。';
+      remoteTicketListEl.append(empty);
+    }
   } else {
     for (const ticket of detail.tickets) remoteTicketListEl.append(remoteTicketRow(ticket));
+  }
+  if (remoteDetailError) {
+    const block = document.createElement('div');
+    block.className = 'doc-error-block';
+    block.setAttribute('role', 'alert');
+    block.textContent = `加载工单失败：${remoteDetailError}`;
+    const retry = document.createElement('button');
+    retry.type = 'button';
+    retry.className = 'secondary';
+    retry.textContent = '重试';
+    retry.addEventListener('click', () => {
+      void loadRemoteRoom().catch((error) => showRemoteNotice(remoteErrorMessage(error), 'error'));
+    });
+    block.append(document.createTextNode(' '), retry);
+    remoteTicketListEl.append(block);
   }
 
   remoteTicketDetailEl.replaceChildren();
@@ -9786,13 +12063,16 @@ function renderRemoteTickets(): void {
   if (ticket) {
     const fresh = detail.tickets.find((entry) => entry.id === ticket!.id);
     if (fresh) ticket = fresh;
+    else ticket = null;
     remoteTicketDetail = ticket;
   }
   if (!ticket) {
     remoteTicketDetailEl.classList.add('hidden');
+    remoteTicketDetailEl.removeAttribute('aria-busy');
     return;
   }
   remoteTicketDetailEl.classList.remove('hidden');
+  remoteTicketDetailEl.setAttribute('aria-busy', String(remoteDetailSaving));
   const head = document.createElement('div');
   head.className = 'remote-detail-actions';
   const title = document.createElement('h3');
@@ -9803,15 +12083,33 @@ function renderRemoteTickets(): void {
   close.textContent = '关闭';
   close.addEventListener('click', () => {
     remoteTicketDetail = null;
+    remoteDetailDueDraft = null;
+    remoteDetailDueError = '';
+    remoteDetailDueErrorTicketId = '';
+    remoteDetailActionError = '';
     renderRemoteTickets();
   });
   head.append(title, close);
   const meta = document.createElement('div');
   meta.className = 'remote-row-sub';
   meta.textContent = `${ticket.status} · ${ticket.priority} · ${ticket.assignee ? `@${ticket.assignee.handle}` : '未指派'} · 创建 ${formatWhen(ticket.createdAt)}`;
+  if (ticket.dueAt != null) {
+    meta.append(document.createTextNode(` · 截止 ${formatDueAt(ticket.dueAt)}`));
+    const dueState = deriveDueState(ticket.dueAt, ticket.status, Date.now());
+    if (dueState === 'overdue' || dueState === 'soon') {
+      const badge = document.createElement('span');
+      badge.className = 'ticket-due-badge';
+      badge.dataset.due = dueState;
+      badge.textContent = dueState === 'overdue' ? '已逾期' : '即将到期';
+      meta.append(document.createTextNode(' '), badge);
+    }
+  }
   const body = document.createElement('div');
   body.className = 'doc-content';
   renderDocBody(body, ticket.description || '（没有描述）');
+  const gate = remoteTicketDueGate();
+  ensureRemoteDetailDueDraft(ticket);
+  const dueSection = gate.supported ? buildRemoteDetailDueSection(ticket) : null;
   const actions = document.createElement('div');
   actions.className = 'remote-detail-actions';
   const status = document.createElement('select');
@@ -9859,14 +12157,56 @@ function renderRemoteTickets(): void {
     row.textContent = `${formatWhen(event.ts)} · @${event.by.handle} · ${event.kind}${event.text ? ` · ${event.text}` : ''}`;
     history.append(row);
   }
-  remoteTicketDetailEl.append(head, meta, body, actions, history);
+  remoteTicketDetailEl.append(head, meta, body);
+  if (dueSection) {
+    remoteTicketDetailEl.append(dueSection);
+  } else if (gate.message) {
+    const unsupported = document.createElement('p');
+    unsupported.className = 'hint due-unsupported';
+    unsupported.textContent = gate.message;
+    remoteTicketDetailEl.append(unsupported);
+  }
+  if (remoteDetailActionError) {
+    const actionError = document.createElement('p');
+    actionError.id = 'remote-detail-error';
+    actionError.className = 'field-error';
+    actionError.setAttribute('role', 'alert');
+    actionError.tabIndex = -1;
+    actionError.textContent = remoteDetailActionError;
+    remoteTicketDetailEl.append(actionError);
+  }
+  remoteTicketDetailEl.append(actions, history);
 }
 
 async function updateRemoteTicket(
   ticket: RemoteTicket,
   patch: { status?: string; priority?: string; comment?: string },
 ): Promise<void> {
-  if (!remoteKey) return;
+  if (!remoteKey || remoteDetailSaving) return;
+  const gate = remoteTicketDueGate();
+  let dueAtForPayload: number | null | undefined;
+  const draft = gate.supported && remoteDetailDueDraft?.ticketId === ticket.id
+    ? remoteDetailDueDraft
+    : null;
+  if (gate.supported && draft && draft.touched) {
+    const result = remoteDetailDraftDue(draft);
+    if (!result.ok) {
+      remoteDetailDueError = dueErrorText(result.kind);
+      remoteDetailDueErrorTicketId = ticket.id;
+      syncRemoteDetailDueUi(ticket);
+      const ui = remoteDetailDueUi;
+      if (ui && !ui.date.disabled) ui.date.focus();
+      else if (ui) ui.error.focus();
+      return;
+    }
+    remoteDetailDueError = '';
+    remoteDetailDueErrorTicketId = '';
+    if (result.dueAt !== (ticket.dueAt ?? null)) dueAtForPayload = result.dueAt;
+  }
+  remoteDetailActionError = '';
+  remoteDetailSaving = true;
+  setRemoteDetailBusy(true);
+  let succeeded = false;
   try {
     const command = await service<RemoteCommand>('POST', '/hub/admin/commands', {
       nodeId: remoteNodeId,
@@ -9877,50 +12217,156 @@ async function updateRemoteTicket(
         status: patch.status,
         priority: patch.priority,
         ...(patch.comment ? { comment: patch.comment } : {}),
+        ...(dueAtForPayload !== undefined ? { dueAt: dueAtForPayload } : {}),
         expectedUpdatedAt: ticket.updatedAt,
       },
     });
-    await watchRemoteCommand(command, '工单更新');
+    const latest = await watchRemoteCommand(command, '工单更新');
+    succeeded = latest.status === 'succeeded';
+    if (succeeded) {
+      remoteDetailDueDraft = null;
+      remoteDetailDueError = '';
+      remoteDetailDueErrorTicketId = '';
+      remoteDetailActionError = '';
+    } else {
+      const reason = latest.error || commandStatusLabel(latest.status);
+      if (dueAtForPayload !== undefined) {
+        remoteDetailDueError = `保存截止时间失败：${reason}`;
+        remoteDetailDueErrorTicketId = ticket.id;
+      } else {
+        remoteDetailActionError = `更新工单失败：${reason}`;
+      }
+    }
   } catch (error) {
-    showRemoteReceipt(remoteErrorMessage(error), 'error');
+    const message = remoteErrorMessage(error);
+    showRemoteReceipt(message, 'error');
+    if (dueAtForPayload !== undefined) {
+      remoteDetailDueError = `保存截止时间失败：${message}`;
+      remoteDetailDueErrorTicketId = ticket.id;
+    } else {
+      remoteDetailActionError = `更新工单失败：${message}`;
+    }
+  } finally {
+    remoteDetailSaving = false;
+    if (remoteTicketDetail?.id === ticket.id) {
+      renderRemoteTickets();
+      if (!succeeded) {
+        const ui = remoteDetailDueUi;
+        if (ui && remoteDetailDueErrorTicketId === ticket.id && remoteDetailDueError) {
+          if (!ui.date.disabled) ui.date.focus();
+          else ui.error.focus();
+        } else {
+          remoteTicketDetailEl.querySelector<HTMLElement>('#remote-detail-error')?.focus();
+        }
+      }
+    }
   }
+}
+
+function setRemoteCreateBusy(busy: boolean): void {
+  remoteTicketTitleEl.disabled = busy;
+  remoteTicketDescriptionEl.disabled = busy;
+  remoteTicketPriorityEl.disabled = busy;
+  remoteTicketCancelBtn.disabled = busy;
+  remoteTicketCreateBtn.disabled = busy;
+  if (busy) remoteTicketCreateBtn.setAttribute('aria-busy', 'true');
+  else remoteTicketCreateBtn.removeAttribute('aria-busy');
+}
+
+function syncRemoteCreateErrorUi(): void {
+  remoteTicketCreateErrorEl.textContent = remoteCreateError;
+  remoteTicketCreateErrorEl.classList.toggle('hidden', !remoteCreateError);
 }
 
 function showRemoteTicketEditor(show: boolean): void {
   remoteTicketEditorEl.classList.toggle('hidden', !show);
+  remoteCreateError = '';
+  syncRemoteCreateErrorUi();
   if (show) {
     remoteTicketTitleEl.value = '';
     remoteTicketDescriptionEl.value = '';
     remoteTicketPriorityEl.value = 'normal';
+    remoteTicketDueDateEl.value = '';
+    remoteTicketDueHourEl.value = '18';
+    remoteCreateDueError = '';
+    setRemoteCreateBusy(false);
+    syncRemoteCreateDueUi();
     remoteTicketTitleEl.focus();
+  } else {
+    remoteCreateDueError = '';
+    remoteTicketDueErrorEl.textContent = '';
+    remoteTicketDueErrorEl.classList.add('hidden');
+    remoteTicketDueDateEl.value = '';
+    remoteTicketDueHourEl.value = '18';
+    setRemoteCreateBusy(false);
+    syncRemoteCreateDueUi();
   }
 }
 
 async function createRemoteTicket(): Promise<void> {
+  if (remoteCreateSaving) return;
   const title = remoteTicketTitleEl.value.trim();
   if (!title) {
     remoteTicketTitleEl.focus();
     return;
   }
   if (!remoteKey) return;
-  remoteTicketCreateBtn.disabled = true;
+  const gate = remoteTicketDueGate();
+  const rawDate = remoteTicketDueDateEl.value;
+  let dueAt: number | undefined;
+  if (gate.supported && rawDate) {
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(rawDate);
+    const hour = Number(remoteTicketDueHourEl.value);
+    const result = match
+      ? buildLocalDue(Number(match[1]), Number(match[2]), Number(match[3]), hour)
+      : { ok: false as const, kind: 'invalid' as DueErrorKind };
+    if (!result.ok) {
+      remoteCreateDueError = dueErrorText(result.kind);
+      syncRemoteCreateDueUi();
+      remoteTicketDueDateEl.focus();
+      return;
+    }
+    dueAt = result.dueAt;
+  }
+  remoteCreateError = '';
+  syncRemoteCreateErrorUi();
+  remoteCreateSaving = true;
+  setRemoteCreateBusy(true);
+  syncRemoteCreateDueUi();
+  let succeeded = false;
   try {
+    const payload: Record<string, unknown> = {
+      title,
+      description: remoteTicketDescriptionEl.value.trim(),
+      priority: remoteTicketPriorityEl.value,
+    };
+    if (gate.supported && dueAt != null) payload.dueAt = dueAt;
     const command = await service<RemoteCommand>('POST', '/hub/admin/commands', {
       nodeId: remoteNodeId,
       roomId: remoteRoomId,
       type: 'ticket.create',
-      payload: {
-        title,
-        description: remoteTicketDescriptionEl.value.trim(),
-        priority: remoteTicketPriorityEl.value,
-      },
+      payload,
     });
-    showRemoteTicketEditor(false);
-    await watchRemoteCommand(command, '工单创建');
+    const latest = await watchRemoteCommand(command, '工单创建');
+    succeeded = latest.status === 'succeeded';
+    if (succeeded) {
+      showRemoteTicketEditor(false);
+    } else {
+      const reason = latest.error || commandStatusLabel(latest.status);
+      remoteCreateError = `工单创建失败：${reason}`;
+    }
   } catch (error) {
-    showRemoteReceipt(remoteErrorMessage(error), 'error');
+    const message = remoteErrorMessage(error);
+    showRemoteReceipt(message, 'error');
+    remoteCreateError = `工单创建失败：${message}`;
   } finally {
-    remoteTicketCreateBtn.disabled = false;
+    remoteCreateSaving = false;
+    setRemoteCreateBusy(false);
+    if (!remoteTicketEditorEl.classList.contains('hidden')) {
+      syncRemoteCreateDueUi();
+      syncRemoteCreateErrorUi();
+      if (remoteCreateError) remoteTicketCreateErrorEl.focus();
+    }
   }
 }
 
@@ -10637,12 +13083,47 @@ ticketAssigneeFilterEl.addEventListener('change', () => {
   ticketAssigneeFilter = ticketAssigneeFilterEl.value;
   renderTicketList();
 });
+ticketDueFilterEl.addEventListener('change', () => {
+  const value = ticketDueFilterEl.value;
+  ticketDueFilter = value === 'overdue' || value === 'soon' || value === 'none' ? value : 'any';
+  renderTicketList();
+});
 newTicketBtn.addEventListener('click', openTicketEditor);
 refreshTicketsBtn.addEventListener('click', refreshTicketsNow);
 ticketCloseBtn.addEventListener('click', closeTicket);
 ticketOverlayEl.addEventListener('click', (event) => {
   if (event.target === ticketOverlayEl) closeTicket();
 });
+ticketBindOpenBtn.addEventListener('click', toggleTicketBindRow);
+ticketBindCancelBtn.addEventListener('click', () => closeTicketBindRow(true));
+ticketBindDocEl.addEventListener('change', () => {
+  ticketBindError = '';
+  renderTicketBindRow();
+});
+ticketBindDocFilterEl.addEventListener('input', () => {
+  ticketBindFilter = ticketBindDocFilterEl.value;
+  ticketBindError = '';
+  renderTicketBindRow();
+});
+ticketBindConfirmBtn.addEventListener('click', () => { void submitTicketBind(); });
+ticketDocsRetryBtn.addEventListener('click', retryTicketDocs);
+ticketDueDateEl.addEventListener('change', handleTicketDueChange);
+ticketDueHourEl.addEventListener('change', handleTicketDueChange);
+ticketDueClearBtn.addEventListener('click', clearTicketDue);
+ticketDueGroupEl.addEventListener('focusout', (event) => {
+  const next = event.relatedTarget as Node | null;
+  if (next && ticketDueGroupEl.contains(next)) return;
+  if (ticketDueTimer != null) clearTicketDueTimer();
+  void flushTicketDue();
+});
+for (const control of [ticketDueDateEl, ticketDueHourEl]) {
+  control.addEventListener('keydown', (event) => {
+    if (event.key !== 'Enter') return;
+    event.preventDefault();
+    clearTicketDueTimer();
+    void flushTicketDue();
+  });
+}
 ticketStatusEl.addEventListener('change', () => {
   void applyTicketChange({ status: ticketStatusEl.value });
 });
@@ -10669,6 +13150,14 @@ ticketEditorEl.addEventListener('click', (event) => {
   if (event.target === ticketEditorEl) closeTicketEditor();
 });
 ticketEditorSaveBtn.addEventListener('click', () => { void createTicketFromEditor(); });
+ticketEditorDueDateEl.addEventListener('change', () => {
+  ticketEditorDueHourEl.disabled = ticketEditorDueDateEl.value === '';
+  if (!ticketEditorDueDateEl.value) ticketEditorDueHourEl.value = '18';
+  hideTicketEditorDueError();
+});
+ticketEditorDueHourEl.addEventListener('change', () => {
+  hideTicketEditorDueError();
+});
 ticketEditorTitleEl.addEventListener('keydown', (event) => {
   if (event.key === 'Enter') {
     event.preventDefault();
@@ -10695,12 +13184,61 @@ docEditBtn.addEventListener('click', () => {
   if (currentDoc) void openEditor(currentDoc);
 });
 docDeleteBtn.addEventListener('click', () => { void deleteOpenDoc(); });
+docTicketSelectEl.addEventListener('change', () => { void changeDocTicket(); });
+docRelationRetryBtn.addEventListener('click', retryDocRelationTickets);
+docArchiveToggleBtn.addEventListener('click', () => { void toggleDocArchive(); });
+docsScopeActiveBtn.addEventListener('click', () => setDocsScope('active'));
+docsScopeArchivedBtn.addEventListener('click', () => setDocsScope('archived'));
+docSearchEl.addEventListener('input', () => {
+  if (docSearchEl.value === docSearch) return;
+  docSearch = docSearchEl.value;
+  selectedArchivedIds = new Set();
+  renderDocList();
+});
+docSearchEl.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && docSearch !== '') {
+    event.preventDefault();
+    event.stopPropagation();
+    clearDocSearch(true);
+  }
+});
+docSearchClearBtn.addEventListener('click', () => clearDocSearch(true));
+docBulkSelectAllBtn.addEventListener('click', selectAllFilteredArchived);
+docBulkDeleteBtn.addEventListener('click', openDocBulkConfirm);
+docBulkClearBtn.addEventListener('click', () => {
+  selectedArchivedIds = new Set();
+  syncDocBulkUi();
+});
+docBulkCancelBtn.addEventListener('click', closeDocBulkConfirm);
+docBulkConfirmBtn.addEventListener('click', () => { void confirmDocBulkDelete(); });
+document.addEventListener('keydown', (event) => {
+  if (docBulkConfirmEl.classList.contains('hidden')) return;
+  if (event.key !== 'Tab') return;
+  const focusables = docBulkFocusable();
+  if (!focusables.length) {
+    event.preventDefault();
+    docBulkConfirmBoxEl.focus();
+    return;
+  }
+  const current = document.activeElement;
+  const index = focusables.indexOf(current as HTMLElement);
+  if (event.shiftKey) {
+    if (index <= 0) {
+      event.preventDefault();
+      focusables[focusables.length - 1].focus();
+    }
+  } else if (index === -1 || index === focusables.length - 1) {
+    event.preventDefault();
+    focusables[0].focus();
+  }
+});
 
 docEditorCloseBtn.addEventListener('click', closeEditor);
 docEditorEl.addEventListener('click', (event) => {
   if (event.target === docEditorEl) closeEditor();
 });
 docEditorSaveBtn.addEventListener('click', () => { void saveDoc(); });
+docEditorTicketRetryBtn.addEventListener('click', retryEditorTickets);
 docEditorTitleEl.addEventListener('keydown', (event) => {
   if (event.key === 'Enter') {
     event.preventDefault();
@@ -10785,9 +13323,33 @@ remoteTicketRefreshBtn.addEventListener('click', () => {
 remoteTicketNewBtn.addEventListener('click', () => showRemoteTicketEditor(true));
 remoteTicketCancelBtn.addEventListener('click', () => showRemoteTicketEditor(false));
 remoteTicketCreateBtn.addEventListener('click', () => { void createRemoteTicket(); });
+remoteTicketDueDateEl.addEventListener('change', () => {
+  remoteCreateDueError = '';
+  syncRemoteCreateDueUi();
+});
+remoteTicketDueHourEl.addEventListener('change', () => {
+  remoteCreateDueError = '';
+  syncRemoteCreateDueUi();
+});
 remoteDocRefreshBtn.addEventListener('click', () => {
   void loadRemoteRoom().catch((error) => showRemoteNotice(remoteErrorMessage(error), 'error'));
 });
+remoteDocFilterEl.addEventListener('change', () => {
+  remoteDocScope = remoteDocFilterEl.value === 'archived' ? 'archived' : 'active';
+  renderRemoteDocs();
+});
+remoteDocSearchEl.addEventListener('input', () => {
+  remoteDocQuery = remoteDocSearchEl.value;
+  renderRemoteDocs();
+});
+remoteDocSearchEl.addEventListener('keydown', (event) => {
+  if (event.key !== 'Escape') return;
+  event.preventDefault();
+  event.stopPropagation();
+  clearRemoteDocSearch(true);
+});
+remoteDocSearchClearEl.addEventListener('click', () => clearRemoteDocSearch(true));
+remoteDocsRetryBtn.addEventListener('click', retryRemoteDocs);
 remoteApprovalRefreshBtn.addEventListener('click', () => {
   void loadRemoteRoomApprovals().catch((error) => showRemoteNotice(remoteErrorMessage(error), 'error'));
 });
@@ -10923,6 +13485,11 @@ host.onReady((context) => {
 // The overlay starts hidden; make sure Escape also closes the new-room form.
 document.addEventListener('keydown', (event) => {
   if (event.key !== 'Escape') return;
+  if (!docBulkConfirmEl.classList.contains('hidden')) {
+    event.preventDefault();
+    if (!docBulkInFlight) closeDocBulkConfirm();
+    return;
+  }
   if (sysPopoverOpen) {
     event.preventDefault();
     closeSysPopover(true);

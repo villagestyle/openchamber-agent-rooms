@@ -61,7 +61,7 @@ import { attachmentStore, AttachmentError, type AttachmentRef } from './attachme
 import { assertHubSupportsInquiryGroup, HubCapabilityError } from './hub-capabilities.ts';
 import { findLatestStatusLine } from '../panel/status.ts';
 import { sanitizeLeaderStatusLabel, sanitizeLeaderStatusText } from '../shared/leader-status.ts';
-import type { LeaderStatusView, RoomQuotaQueueReason, RoomQuotaSummary } from '../shared/remote-protocol.ts';
+import { isTicketDueAt, type LeaderStatusView, type RoomQuotaQueueReason, type RoomQuotaSummary } from '../shared/remote-protocol.ts';
 import {
   HubAdminError,
   hubAdminApprovalDetail,
@@ -84,7 +84,7 @@ import {
 } from './hub-admin.ts';
 
 const VERSION = 1;
-const SERVICE_VERSION = '0.5.1';
+const SERVICE_VERSION = '0.5.2';
 const DATA_DIR = process.env.OPENCHAMBER_AGENT_ROOMS_DIR?.trim()
   || path.join(os.homedir(), '.openchamber-agent-rooms');
 const ROOMS_FILE = path.join(DATA_DIR, 'rooms.json');
@@ -135,6 +135,80 @@ const SERVICE_DATA_DIR = process.env.OPENCHAMBER_SERVICE_DATA_DIR?.trim();
 const LEADS_DIR_OVERRIDE = process.env.OPENCHAMBER_AGENT_ROOMS_LEADS_DIR?.trim();
 const LEAD_ID_RE = /^ses_[A-Za-z0-9]+$/;
 const LEAD_CACHE_MS = 5_000;
+// S1-B: panel Add-agent candidates need a human-readable label for leads that
+// live in OpenChamber Chats and therefore never show up in host project
+// sessions. Labels are derived best-effort from the same leads directory and
+// cached with the snapshot; no host DB or extra files are read.
+const LEAD_LABEL_MAX_PREFIX = 16;
+const LEAD_GENERIC_TITLES = new Set([
+  '方向',
+  '目标',
+  '角色与边界',
+  '当前目标与组织',
+  '当前目标',
+  '当前任务',
+  '当前状态',
+  '当前目标与状态',
+  '当前目标与现状',
+  '目标与当前状态',
+  '目标与方向',
+  '目标与定位',
+  '目标与边界',
+  '角色与定位',
+  '角色与职责',
+  '身份与定位',
+  '职责',
+  '职责与边界',
+  '角色',
+  '定位',
+  '边界',
+  '简报',
+  '工作简报',
+]);
+
+function cleanLeadTitle(raw: string): string {
+  let text = raw.replace(/^\uFEFF/, '').trim().replace(/^#+\s*/, '').trim();
+  for (let pass = 0; pass < 4; pass += 1) {
+    const before = text;
+    text = text.replace(/[（(][^（）()]*[）)]/g, ' ');
+    text = text.replace(/(?:^|[\s·•\-—–])*(?:工作简报|简报|brief)$/i, '');
+    text = text.replace(/[\s·•\-—–]+$/g, '').trim();
+    if (text === before) break;
+  }
+  return text;
+}
+
+function deriveLeadLabel(raw: string): string {
+  const lines = raw.replace(/^\uFEFF/, '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  if (!lines.length) return '';
+  const title = cleanLeadTitle(lines[0]!);
+  if (title && !LEAD_GENERIC_TITLES.has(title.replace(/\s+/g, ''))) return title;
+  // Generic or empty heading: fall back to the first body line written as
+  // "Name：..." (e.g. 海梦：... / 产品项目管理（PMO）：...). Headings, list
+  // bullets and quotes are not name lines.
+  for (const line of lines.slice(1)) {
+    if (/^#{1,6}\s/.test(line) || /^(?:[-*+>|]|\d+[.)、]\s)/.test(line)) continue;
+    const match = line.match(/^([^：:]{1,16})[：:]/);
+    const prefix = match?.[1]?.trim() ?? '';
+    if (!prefix || LEAD_GENERIC_TITLES.has(prefix.replace(/\s+/g, ''))) continue;
+    return prefix.slice(0, LEAD_LABEL_MAX_PREFIX * 4);
+  }
+  return '';
+}
+
+async function readLeadLabel(dir: string, id: string): Promise<string> {
+  for (const suffix of ['.md', '.entry.md']) {
+    let raw: string;
+    try {
+      raw = await fs.readFile(path.join(dir, `${id}${suffix}`), 'utf8');
+    } catch {
+      continue;
+    }
+    if (!raw.trim()) continue;
+    return deriveLeadLabel(raw);
+  }
+  return '';
+}
 
 // 0.4.0 reserves the host prompt channel for user-triggered work. Agent wakes
 // are disabled by default; `legacy` preserves the 0.3.x behavior as an escape
@@ -456,6 +530,11 @@ type Doc = {
   updatedBy: DocAuthor;
   bytes: number;
   rev: number;
+  // v0.5.2: each document belongs to at most one ticket; the archive state is
+  // derived from the ticket while bound, or set manually while unbound. Older
+  // index files have neither field and read as null without rewriting the file.
+  ticketId?: string | null;
+  archivedAt?: number | null;
 };
 type DocIndex = { v: 1; docs: Doc[] };
 type DocRef = { id: string; title: string; rev: number; bytes: number };
@@ -463,7 +542,7 @@ type DocRef = { id: string; title: string; rev: number; bytes: number };
 type TicketStatus = typeof TICKET_STATUSES[number];
 type TicketPriority = typeof TICKET_PRIORITIES[number];
 type TicketAssignee = { sessionId?: string | null; handle: string };
-type TicketEventKind = 'created' | 'assigned' | 'unassigned' | 'status' | 'priority' | 'comment' | 'edited';
+type TicketEventKind = 'created' | 'assigned' | 'unassigned' | 'status' | 'priority' | 'comment' | 'edited' | 'due';
 type TicketEvent = { ts: number; kind: TicketEventKind; by: DocAuthor; text: string };
 type Ticket = {
   id: string;
@@ -477,6 +556,8 @@ type Ticket = {
   createdBy: DocAuthor;
   createdAt: number;
   updatedAt: number;
+  // v0.5.2: optional safe-integer UTC epoch milliseconds; older tickets read as null.
+  dueAt?: number | null;
   // Monotonic revision, one per accepted change. System-wake event ids use it
   // so a repeated scan cannot deliver the same ticket decision twice. Older
   // tickets without the field start at their event count.
@@ -934,12 +1015,18 @@ async function readDocIndex(roomId: string): Promise<DocIndex> {
     if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.docs)) return emptyDocIndex();
     return {
       v: 1,
-      docs: parsed.docs.filter((doc) => (
-        doc
-        && typeof doc.id === 'string'
-        && DOC_ID_RE.test(doc.id)
-        && typeof doc.title === 'string'
-      )),
+      docs: parsed.docs
+        .filter((doc) => (
+          doc
+          && typeof doc.id === 'string'
+          && DOC_ID_RE.test(doc.id)
+          && typeof doc.title === 'string'
+        ))
+        .map((doc) => ({
+          ...doc,
+          ticketId: typeof doc.ticketId === 'string' && doc.ticketId ? doc.ticketId : null,
+          archivedAt: typeof doc.archivedAt === 'number' && Number.isFinite(doc.archivedAt) ? doc.archivedAt : null,
+        })),
     };
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return emptyDocIndex();
@@ -960,6 +1047,46 @@ async function writeDocIndex(roomId: string, index: DocIndex): Promise<void> {
     })),
   };
   await atomicWriteFile(target, JSON.stringify(safeIndex, null, 2));
+}
+
+const BULK_DELETE_MAX = 200;
+const BULK_DELETE_STAGING_PREFIX = '.bulk-delete-';
+const BULK_DELETE_FAILED_MESSAGE = 'Could not delete archived documents. No documents were deleted.';
+
+// Remove leftover sibling staging entries from an interrupted bulk delete.
+// Only names created by this service's `.bulk-delete-` prefix are candidates.
+async function cleanupBulkDeleteStaging(roomId: string): Promise<void> {
+  const dir = workspaceDir(roomId);
+  let entries;
+  try {
+    entries = await fs.readdir(dir, { withFileTypes: true });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return;
+    throw error;
+  }
+  for (const entry of entries) {
+    const name = typeof entry === 'string' ? entry : entry.name;
+    if (!name.startsWith(BULK_DELETE_STAGING_PREFIX)) continue;
+    await fs.rm(path.join(dir, name), { recursive: true, force: true });
+  }
+}
+
+async function sweepBulkDeleteStaging(): Promise<void> {
+  let rooms: string[];
+  try {
+    rooms = await fs.readdir(WORKSPACE_DIR);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return;
+    throw error;
+  }
+  for (const roomId of rooms) {
+    if (!/^r_[a-z0-9_]+$/.test(roomId)) continue;
+    try {
+      await cleanupBulkDeleteStaging(roomId);
+    } catch (error) {
+      console.warn(`Agent Rooms: could not clean bulk-delete staging files for ${roomId}:`, error);
+    }
+  }
 }
 
 function docContentFile(roomId: string, doc: Doc): string {
@@ -1070,7 +1197,7 @@ function cleanDocFormat(value: unknown, fallback: DocFormat = 'markdown'): DocFo
   return value === 'text' ? 'text' : value === 'markdown' ? 'markdown' : fallback;
 }
 
-function docView(doc: Doc) {
+function docView(doc: Doc, ticketNum?: number | null) {
   return {
     id: doc.id,
     roomId: doc.roomId,
@@ -1083,6 +1210,9 @@ function docView(doc: Doc) {
     updatedBy: { kind: doc.updatedBy.kind, handle: doc.updatedBy.handle },
     bytes: doc.bytes,
     rev: doc.rev,
+    ticketId: doc.ticketId ?? null,
+    archivedAt: doc.archivedAt ?? null,
+    ticketNum: ticketNum ?? null,
   };
 }
 
@@ -1123,9 +1253,16 @@ function leadsCandidates(): string[] {
   return [...new Set(candidates)];
 }
 
-let leadCache: { at: number; dir: string | null; ids: string[] } = { at: 0, dir: null, ids: [] };
+type LeadEntry = { id: string; label: string };
 
-async function leadSnapshot(): Promise<{ dir: string | null; ids: string[] }> {
+let leadCache: { at: number; dir: string | null; ids: string[]; entries: LeadEntry[] } = {
+  at: 0,
+  dir: null,
+  ids: [],
+  entries: [],
+};
+
+async function leadSnapshot(): Promise<{ dir: string | null; ids: string[]; entries: LeadEntry[] }> {
   if (Date.now() - leadCache.at < LEAD_CACHE_MS) return leadCache;
   let dir: string | null = null;
   for (const candidate of leadsCandidates()) {
@@ -1140,6 +1277,7 @@ async function leadSnapshot(): Promise<{ dir: string | null; ids: string[] }> {
     }
   }
   let ids: string[] = [];
+  const entries: LeadEntry[] = [];
   if (dir) {
     try {
       ids = (await fs.readdir(dir))
@@ -1149,11 +1287,23 @@ async function leadSnapshot(): Promise<{ dir: string | null; ids: string[] }> {
           : name.slice(0, -'.md'.length))
         .filter((id) => LEAD_ID_RE.test(id))
         .sort();
+      // Fixed order: id ascending. `ids` keeps the historical list (including
+      // duplicate .md/.entry.md IDs); `leadEntries` is deduplicated.
+      for (const id of [...new Set(ids)].sort()) {
+        let label = '';
+        try {
+          label = await readLeadLabel(dir, id);
+        } catch {
+          label = '';
+        }
+        entries.push({ id, label });
+      }
     } catch {
       ids = [];
+      entries.length = 0;
     }
   }
-  leadCache = { at: Date.now(), dir, ids };
+  leadCache = { at: Date.now(), dir, ids, entries };
   return leadCache;
 }
 
@@ -1177,6 +1327,7 @@ const LOCAL_SESSION_ID_PATHS = new Set([
   'rooms[].members[].sessionId',
   'rooms[].leadSessionId',
   'leads[]',
+  'leadEntries[].id',
   'wake.pending[].sessionId',
   'room.members[].sessionId',
   'room.leadSessionId',
@@ -4942,6 +5093,7 @@ async function stateAnswer() {
     wake: await wakeView(),
     leads: leadData.ids,
     leadsDir: leadData.dir,
+    leadEntries: leadData.entries,
     pendingApprovals,
     rooms,
     system: await systemStatusAnswer(),
@@ -4953,10 +5105,17 @@ async function listDocs(roomId: string) {
   const room = findRoom(store, roomId);
   if (!room) throw new HttpError(404, 'Room not found.');
   const index = await readDocIndex(room.id);
+  const ticketStore = await readTicketStore(room.id).catch(() => null);
+  const ticketNums = new Map((ticketStore?.tickets ?? []).map((ticket) => [ticket.id, ticket.num]));
   const docs = index.docs
-    .map(docView)
+    .map((doc) => docView(doc, doc.ticketId ? ticketNums.get(doc.ticketId) ?? null : null))
     .sort((a, b) => b.updatedAt - a.updatedAt);
-  return { roomId: room.id, docs };
+  const archived = index.docs.filter((doc) => (doc.archivedAt ?? null) !== null).length;
+  return {
+    roomId: room.id,
+    docs,
+    counts: { active: index.docs.length - archived, archived, total: index.docs.length },
+  };
 }
 
 async function readDocDetail(roomId: string, docId: string) {
@@ -4967,25 +5126,88 @@ async function readDocDetail(roomId: string, docId: string) {
   const doc = findDoc(index, docId);
   if (!doc) throw new HttpError(404, 'Document not found.');
   const content = await readDocContent(room.id, doc);
-  return { doc: docView(doc), content };
+  let ticketNum: number | null = null;
+  if (doc.ticketId) {
+    const ticketStore = await readTicketStore(room.id).catch(() => null);
+    ticketNum = ticketStore?.tickets.find((ticket) => ticket.id === doc.ticketId)?.num ?? null;
+  }
+  return { doc: docView(doc, ticketNum), content };
 }
 
-async function createDoc(roomId: string, input: { title?: unknown; content?: unknown; summary?: unknown; format?: unknown }) {
+function duplicateDocNameError(duplicate: Doc): HttpError {
+  if ((duplicate.archivedAt ?? null) !== null) {
+    return new HttpError(
+      409,
+      `a document named "${duplicate.title}" already exists (${duplicate.id}) and is archived. Restore it from Archived or use another title.`,
+    );
+  }
+  return new HttpError(
+    409,
+    `a document named "${duplicate.title}" already exists (${duplicate.id}). Pass { "doc": "${duplicate.id}" } to update it.`,
+  );
+}
+
+function ticketForDocRef(ticketStore: TicketStore, raw: string): Ticket | null {
+  return ticketStore.tickets.find((ticket) => ticket.id === raw || `#${ticket.num}` === raw) ?? null;
+}
+
+function docTicketMissingError(room: Room, raw: string): HttpError {
+  return new HttpError(400, `no ticket matches "${raw}" in #${room.name}. Use room_ticket_list to list them.`);
+}
+
+function isTerminalTicketStatus(status: TicketStatus): boolean {
+  return status === 'done' || status === 'cancelled';
+}
+
+async function createDoc(
+  roomId: string,
+  input: {
+    title?: unknown;
+    content?: unknown;
+    summary?: unknown;
+    format?: unknown;
+    ticketId?: unknown;
+    archived?: unknown;
+  },
+) {
   return withStore(async (store) => {
     const room = findRoom(store, roomId);
     if (!room) throw new HttpError(404, 'Room not found.');
     const index = await readDocIndex(room.id);
+    if (input.ticketId !== undefined && input.ticketId !== null && typeof input.ticketId !== 'string') {
+      throw new HttpError(400, 'ticketId must be a string or null.');
+    }
+    if (input.archived !== undefined && typeof input.archived !== 'boolean') {
+      throw new HttpError(400, 'archived must be a boolean.');
+    }
+    if (input.archived !== undefined) {
+      throw new HttpError(400, 'archived is not accepted when creating a document.');
+    }
+    const now = Date.now();
+    let ticketId: string | null = null;
+    let ticketNum: number | null = null;
+    let archivedAt: number | null = null;
+    if (typeof input.ticketId === 'string') {
+      const raw = input.ticketId.trim();
+      if (!raw) throw new HttpError(400, 'ticketId must be a non-empty ticket reference or null.');
+      const ticketStore = await readTicketStore(room.id);
+      const ticket = ticketForDocRef(ticketStore, raw);
+      if (!ticket) throw docTicketMissingError(room, raw);
+      ticketId = ticket.id;
+      ticketNum = ticket.num;
+      if (isTerminalTicketStatus(ticket.status)) archivedAt = now;
+    }
     if (index.docs.length >= MAX_DOCS_PER_ROOM) {
-      throw new HttpError(409, `This room already has ${MAX_DOCS_PER_ROOM} documents. Delete one first.`);
+      throw new HttpError(
+        409,
+        `#${room.name} already has ${MAX_DOCS_PER_ROOM} documents (archived documents still count toward the limit). Delete archived documents first.`,
+      );
     }
     const title = cleanDocTitle(input.title);
     const duplicate = index.docs.find((doc) => normalize(doc.title) === normalize(title));
-    if (duplicate) {
-      throw new HttpError(409, `A document named "${duplicate.title}" already exists (${duplicate.id}). Update it instead.`);
-    }
+    if (duplicate) throw duplicateDocNameError(duplicate);
     const content = cleanDocContent(input.content);
     const format = cleanDocFormat(input.format);
-    const now = Date.now();
     const author: DocAuthor = { kind: 'user', handle: 'you' };
     const doc: Doc = {
       id: newId('d'),
@@ -4999,6 +5221,8 @@ async function createDoc(roomId: string, input: { title?: unknown; content?: unk
       updatedBy: author,
       bytes: Buffer.byteLength(content, 'utf8'),
       rev: 1,
+      ticketId,
+      archivedAt,
     };
     await writeDocContent(room.id, doc, content);
     index.docs.push(doc);
@@ -5008,14 +5232,21 @@ async function createDoc(roomId: string, input: { title?: unknown; content?: unk
       `Document "${title}" added by the user (${doc.id}, rev ${doc.rev}, ${formatBytes(doc.bytes)}).`,
       doc,
     );
-    return docView(doc);
+    return docView(doc, ticketNum);
   });
 }
 
 async function updateDoc(
   roomId: string,
   docId: string,
-  input: { title?: unknown; content?: unknown; summary?: unknown; format?: unknown },
+  input: {
+    title?: unknown;
+    content?: unknown;
+    summary?: unknown;
+    format?: unknown;
+    ticketId?: unknown;
+    archived?: unknown;
+  },
 ) {
   return withStore(async (store) => {
     const room = findRoom(store, roomId);
@@ -5023,12 +5254,84 @@ async function updateDoc(
     const index = await readDocIndex(room.id);
     const doc = findDoc(index, docId);
     if (!doc) throw new HttpError(404, 'Document not found.');
+    if (input.ticketId !== undefined && input.ticketId !== null && typeof input.ticketId !== 'string') {
+      throw new HttpError(400, 'ticketId must be a string or null.');
+    }
+    if (input.archived !== undefined && typeof input.archived !== 'boolean') {
+      throw new HttpError(400, 'archived must be a boolean.');
+    }
+    const ticketIdProvided = input.ticketId !== undefined;
+    const archivedProvided = input.archived !== undefined;
+    let ticketRefRaw: string | null = null;
+    if (typeof input.ticketId === 'string') {
+      ticketRefRaw = input.ticketId.trim();
+      if (!ticketRefRaw) throw new HttpError(400, 'ticketId must be a non-empty ticket reference or null.');
+      if (archivedProvided) throw new HttpError(400, 'pass either ticket or archived, not both.');
+    }
+    const now = Date.now();
+    const currentTicketId = doc.ticketId ?? null;
+    const currentArchivedAt = doc.archivedAt ?? null;
+    const ticketStore = (ticketIdProvided || archivedProvided || currentTicketId)
+      ? await readTicketStore(room.id)
+      : null;
+    if (archivedProvided && currentTicketId !== null && !(ticketIdProvided && input.ticketId === null)) {
+      const boundTicket = ticketStore?.tickets.find((ticket) => ticket.id === currentTicketId) ?? null;
+      if (boundTicket) {
+        throw new HttpError(
+          400,
+          `manual archive is only for unbound documents; this document follows ticket #${boundTicket.num} (${boundTicket.status}).`,
+        );
+      }
+      throw new HttpError(400, 'manual archive is only for unbound documents; this document follows a ticket.');
+    }
+    let nextTicketId = currentTicketId;
+    let nextArchivedAt = currentArchivedAt;
+    let nextTicketNum: number | null = null;
+    if (ticketIdProvided) {
+      if (input.ticketId === null) {
+        nextTicketId = null;
+        nextArchivedAt = null;
+      } else {
+        const ticket = ticketStore && ticketRefRaw ? ticketForDocRef(ticketStore, ticketRefRaw) : null;
+        if (!ticket || !ticketRefRaw) throw docTicketMissingError(room, ticketRefRaw ?? '');
+        nextTicketId = ticket.id;
+        nextTicketNum = ticket.num;
+        if (isTerminalTicketStatus(ticket.status)) {
+          nextArchivedAt = currentArchivedAt ?? now;
+        } else {
+          nextArchivedAt = null;
+        }
+      }
+    } else {
+      nextTicketNum = currentTicketId
+        ? ticketStore?.tickets.find((ticket) => ticket.id === currentTicketId)?.num ?? null
+        : null;
+    }
+    if (archivedProvided) {
+      nextArchivedAt = input.archived === true ? (nextArchivedAt ?? now) : null;
+    }
+
+    const contentFieldsPresent = input.title !== undefined || input.content !== undefined
+      || input.summary !== undefined || input.format !== undefined;
+    const metadataChanged = nextTicketId !== currentTicketId || nextArchivedAt !== currentArchivedAt;
+
+    if (!contentFieldsPresent) {
+      if (!metadataChanged) return docView(doc, nextTicketNum);
+      const next: Doc = {
+        ...doc,
+        ticketId: nextTicketId,
+        archivedAt: nextArchivedAt,
+        updatedAt: now,
+      };
+      index.docs = index.docs.map((entry) => (entry.id === doc.id ? next : entry));
+      await writeDocIndex(room.id, index);
+      return docView(next, nextTicketNum);
+    }
+
     const title = input.title === undefined ? doc.title : cleanDocTitle(input.title);
     if (title !== doc.title) {
       const duplicate = index.docs.find((entry) => entry.id !== doc.id && normalize(entry.title) === normalize(title));
-      if (duplicate) {
-        throw new HttpError(409, `A document named "${duplicate.title}" already exists (${duplicate.id}).`);
-      }
+      if (duplicate) throw duplicateDocNameError(duplicate);
     }
     const content = input.content === undefined ? await readDocContent(room.id, doc) : cleanDocContent(input.content);
     const format = cleanDocFormat(input.format, doc.format);
@@ -5040,7 +5343,9 @@ async function updateDoc(
       title,
       format,
       summary,
-      updatedAt: Date.now(),
+      ticketId: nextTicketId,
+      archivedAt: nextArchivedAt,
+      updatedAt: now,
       updatedBy: { kind: 'user', handle: 'you' },
       bytes: Buffer.byteLength(content, 'utf8'),
       rev: doc.rev + 1,
@@ -5054,7 +5359,7 @@ async function updateDoc(
       `Document "${title}" updated by the user (${doc.id}, rev ${next.rev}, ${formatBytes(next.bytes)}).`,
       next,
     );
-    return docView(next);
+    return docView(next, nextTicketNum);
   });
 }
 
@@ -5074,6 +5379,110 @@ async function deleteDoc(roomId: string, docId: string) {
       doc,
     );
     return { removed: true, id: doc.id };
+  });
+}
+
+// Permanently delete up to 200 archived documents as one atomic operation.
+// Content files are first renamed into a sibling staging directory, then the
+// document index is rewritten once, then the staged files are unlinked. Any
+// failure before the index commit rolls the staged files back to their
+// original paths and leaves the index untouched.
+async function bulkDeleteDocs(roomId: string, input: { ids?: unknown }) {
+  const rawIds = input?.ids;
+  if (!Array.isArray(rawIds) || rawIds.length < 1 || rawIds.length > BULK_DELETE_MAX) {
+    throw new HttpError(400, `ids must contain 1-${BULK_DELETE_MAX} unique document ids.`);
+  }
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const id of rawIds) {
+    if (typeof id !== 'string' || id.length === 0 || seen.has(id)) {
+      throw new HttpError(400, `ids must contain 1-${BULK_DELETE_MAX} unique document ids.`);
+    }
+    seen.add(id);
+    ids.push(id);
+  }
+  return withStore(async (store) => {
+    const room = findRoom(store, roomId);
+    if (!room) throw new HttpError(404, 'Room not found.');
+    const index = await readDocIndex(room.id);
+    await cleanupBulkDeleteStaging(room.id).catch((error) => {
+      console.warn(`Agent Rooms: could not clean bulk-delete staging files for ${room.id}:`, error);
+    });
+    const targets: Array<{ doc: Doc; originalPath: string }> = [];
+    for (const id of ids) {
+      const doc = index.docs.find((entry) => entry.id === id);
+      if (!doc || (doc.archivedAt ?? null) === null) {
+        throw new HttpError(400, 'all ids must exist and be archived; nothing was deleted.');
+      }
+      try {
+        const originalPath = docContentFile(room.id, doc);
+        const stat = await fs.stat(originalPath);
+        if (!stat.isFile()) throw new Error('document content is not a regular file');
+        const handle = await fs.open(originalPath, 'r');
+        await handle.close();
+        targets.push({ doc, originalPath });
+      } catch {
+        throw new HttpError(400, 'all ids must exist and be archived; nothing was deleted.');
+      }
+    }
+    let stagingDir: string | null = null;
+    const staged: Array<{ originalPath: string; stagedPath: string }> = [];
+    const rollbackStaged = async () => {
+      for (const entry of staged.slice().reverse()) {
+        try {
+          await fs.rename(entry.stagedPath, entry.originalPath);
+        } catch (rollbackError) {
+          console.warn('Agent Rooms: could not roll back a staged archived document:', rollbackError);
+        }
+      }
+      if (stagingDir) {
+        await fs.rm(stagingDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+    };
+    try {
+      stagingDir = path.join(
+        workspaceDir(room.id),
+        `${BULK_DELETE_STAGING_PREFIX}${process.pid}-${randomBytes(4).toString('hex')}`,
+      );
+      await fs.mkdir(stagingDir, { recursive: true });
+      for (const { doc, originalPath } of targets) {
+        const stagedPath = path.join(stagingDir, `${doc.id}.${doc.format === 'text' ? 'txt' : 'md'}`);
+        await fs.rename(originalPath, stagedPath);
+        staged.push({ originalPath, stagedPath });
+      }
+    } catch (error) {
+      await rollbackStaged();
+      console.warn('Agent Rooms: could not stage archived documents for deletion:', error);
+      throw new HttpError(500, BULK_DELETE_FAILED_MESSAGE);
+    }
+    const deleteIds = new Set(ids);
+    const nextIndex: DocIndex = {
+      v: 1,
+      docs: index.docs.filter((entry) => !deleteIds.has(entry.id)),
+    };
+    try {
+      await writeDocIndex(room.id, nextIndex);
+    } catch (error) {
+      await rollbackStaged();
+      console.warn('Agent Rooms: could not commit archived document deletion:', error);
+      throw new HttpError(500, BULK_DELETE_FAILED_MESSAGE);
+    }
+    // The index commit is authoritative. A failed unlink leaves only a
+    // staged file that the next cleanup pass removes; the response stays 200.
+    for (const entry of staged) {
+      try {
+        await fs.unlink(entry.stagedPath);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') continue;
+        console.warn('Agent Rooms: could not remove a staged archived document file:', error);
+      }
+    }
+    if (stagingDir) {
+      await fs.rm(stagingDir, { recursive: true, force: true }).catch((error) => {
+        console.warn('Agent Rooms: could not remove the bulk-delete staging directory:', error);
+      });
+    }
+    return { deleted: ids };
   });
 }
 
@@ -5146,6 +5555,7 @@ async function readTicketStore(roomId: string): Promise<TicketStore> {
         ))
         .map((ticket) => ({
           ...ticket,
+          dueAt: typeof ticket.dueAt === 'number' && isTicketDueAt(ticket.dueAt) ? ticket.dueAt : null,
           // A store written before 0.3.2 has no version. Event count is the
           // closest existing revision and keeps the first new update distinct.
           version: Math.max(1, Number(ticket.version) || ticket.events.length),
@@ -5214,6 +5624,31 @@ function cleanTicketComment(value: unknown): string {
     throw new HttpError(400, `A note is limited to ${MAX_TICKET_COMMENT} characters.`);
   }
   return comment;
+}
+
+function cleanTicketDueAt(value: unknown): number | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (!isTicketDueAt(value)) {
+    throw new HttpError(400, 'due must be a safe integer timestamp between 2000-01-01 and 2100-01-01.');
+  }
+  return value;
+}
+
+function padTicketTimePart(value: number, width = 2): string {
+  return String(value).padStart(width, '0');
+}
+
+// Format a due instant in the host's local timezone as
+// `YYYY-MM-DD HH:MM (UTC±HH:MM)` for ticket history events.
+function formatTicketDueAt(ts: number): string {
+  const date = new Date(ts);
+  const offsetMinutes = -date.getTimezoneOffset();
+  const sign = offsetMinutes >= 0 ? '+' : '-';
+  const absolute = Math.abs(offsetMinutes);
+  return `${padTicketTimePart(date.getFullYear(), 4)}-${padTicketTimePart(date.getMonth() + 1)}-${padTicketTimePart(date.getDate())} `
+    + `${padTicketTimePart(date.getHours())}:${padTicketTimePart(date.getMinutes())} `
+    + `(UTC${sign}${padTicketTimePart(Math.floor(absolute / 60))}:${padTicketTimePart(absolute % 60)})`;
 }
 
 function cleanTicketStatus(value: unknown): TicketStatus {
@@ -5289,6 +5724,7 @@ function ticketSummary(ticket: Ticket) {
     createdBy: publicActor(ticket.createdBy),
     createdAt: ticket.createdAt,
     updatedAt: ticket.updatedAt,
+    dueAt: ticket.dueAt ?? null,
     version: ticket.version,
     eventCount: ticket.events.length,
     lastEvent: ticket.events.length
@@ -5297,7 +5733,18 @@ function ticketSummary(ticket: Ticket) {
   };
 }
 
-function ticketDetail(ticket: Ticket) {
+function ticketBoundDocView(doc: Doc) {
+  return {
+    id: doc.id,
+    title: doc.title,
+    rev: doc.rev,
+    bytes: doc.bytes,
+    archivedAt: doc.archivedAt ?? null,
+    updatedAt: doc.updatedAt,
+  };
+}
+
+function ticketDetail(ticket: Ticket, docs?: Doc[]) {
   return {
     ...ticketSummary(ticket),
     description: ticket.description,
@@ -5305,6 +5752,14 @@ function ticketDetail(ticket: Ticket) {
       ...event,
       by: { kind: event.by.kind, handle: event.by.handle },
     })),
+    ...(docs
+      ? {
+        docs: docs
+          .filter((doc) => (doc.ticketId ?? null) === ticket.id)
+          .sort((a, b) => b.updatedAt - a.updatedAt)
+          .map(ticketBoundDocView),
+      }
+      : {}),
   };
 }
 
@@ -5376,12 +5831,13 @@ async function readTicket(roomId: string, ticketRef: string) {
   const ticketStore = await readTicketStore(room.id);
   const ticket = findTicket(ticketStore, ticketRef);
   if (!ticket) throw new HttpError(404, 'Ticket not found.');
-  return { roomId: room.id, ticket: ticketDetail(ticket) };
+  const docIndex = await readDocIndex(room.id);
+  return { roomId: room.id, ticket: ticketDetail(ticket, docIndex.docs) };
 }
 
 async function createTicket(
   roomId: string,
-  input: { title?: unknown; description?: unknown; priority?: unknown; assignee?: unknown },
+  input: { title?: unknown; description?: unknown; priority?: unknown; assignee?: unknown; dueAt?: unknown },
   actor: DocAuthor = PANEL_AUTHOR,
 ) {
   return withStore(async (store) => {
@@ -5395,6 +5851,7 @@ async function createTicket(
     const description = cleanTicketDescription(input.description);
     const priority = input.priority === undefined ? 'normal' : cleanTicketPriority(input.priority);
     const assignee = resolveTicketAssignee(room, input.assignee, actor) ?? null;
+    const dueAt = cleanTicketDueAt(input.dueAt) ?? null;
     const now = Date.now();
     const ticket: Ticket = {
       id: newId('t'),
@@ -5405,6 +5862,7 @@ async function createTicket(
       status: 'open',
       priority,
       assignee,
+      dueAt,
       createdBy: actor,
       createdAt: now,
       updatedAt: now,
@@ -5454,6 +5912,7 @@ async function updateTicket(
     priority?: unknown;
     assignee?: unknown;
     comment?: unknown;
+    dueAt?: unknown;
   },
   actor: DocAuthor = PANEL_AUTHOR,
 ) {
@@ -5463,11 +5922,18 @@ async function updateTicket(
     const ticketStore = await readTicketStore(room.id);
     const ticket = findTicket(ticketStore, ticketRef);
     if (!ticket) throw new HttpError(404, 'Ticket not found.');
+    const hasInput = input.title !== undefined || input.description !== undefined
+      || input.status !== undefined || input.priority !== undefined
+      || input.assignee !== undefined || input.comment !== undefined
+      || input.dueAt !== undefined;
+    if (!hasInput) throw new HttpError(400, 'No ticket change was provided.');
     const now = Date.now();
     const events: TicketEvent[] = [];
     let assignmentChanged = false;
     let nextAssignee: TicketAssignee | null = ticket.assignee;
+    let statusChanged = false;
     let statusChangedTo: 'blocked' | 'done' | null = null;
+    let dueChanged = false;
 
     if (input.title !== undefined) {
       const title = cleanTicketTitle(input.title);
@@ -5510,7 +5976,21 @@ async function updateTicket(
           text: `Status ${TICKET_STATUS_LABEL[ticket.status]} → ${TICKET_STATUS_LABEL[status]}.`,
         });
         ticket.status = status;
+        statusChanged = true;
         if (status === 'blocked' || status === 'done') statusChangedTo = status;
+      }
+    }
+    if (input.dueAt !== undefined) {
+      const dueAt = cleanTicketDueAt(input.dueAt) ?? null;
+      const previousDueAt = ticket.dueAt ?? null;
+      if (dueAt !== previousDueAt) {
+        let text: string;
+        if (previousDueAt === null) text = `Due set to ${formatTicketDueAt(dueAt!)}.`;
+        else if (dueAt === null) text = 'Due cleared.';
+        else text = `Due changed from ${formatTicketDueAt(previousDueAt)} to ${formatTicketDueAt(dueAt)}.`;
+        events.push({ ts: now, kind: 'due', by: actor, text });
+        ticket.dueAt = dueAt;
+        dueChanged = true;
       }
     }
     if (input.assignee !== undefined) {
@@ -5533,7 +6013,12 @@ async function updateTicket(
       const comment = cleanTicketComment(input.comment);
       events.push({ ts: now, kind: 'comment', by: actor, text: `Note: ${comment}` });
     }
-    if (!events.length) throw new HttpError(400, 'No ticket change was provided.');
+    if (!events.length) {
+      // I8 no-op: every provided field already matches the stored ticket.
+      // Leave updatedAt, version, history, messages and bound documents alone.
+      const docIndex = await readDocIndex(room.id);
+      return { room, ticket, assignmentChanged: false, systemWakes: [], docs: docIndex.docs };
+    }
     if (ticket.events.length + events.length > MAX_TICKET_EVENTS) {
       throw new HttpError(409, 'This ticket history is full. Create a new ticket for further work.');
     }
@@ -5542,15 +6027,41 @@ async function updateTicket(
     ticket.version += 1;
     await writeTicketStore(room.id, ticketStore);
 
+    // R8: a status change archives/restores every bound document in the same
+    // lock, idempotently and silently. Only the document index is written;
+    // no doc event, ticket event, or room message is added for the cascade.
+    const docIndex = await readDocIndex(room.id);
+    if (statusChanged) {
+      const terminal = isTerminalTicketStatus(ticket.status);
+      let docsChanged = false;
+      for (const doc of docIndex.docs) {
+        if ((doc.ticketId ?? null) !== ticket.id) continue;
+        if (terminal) {
+          if ((doc.archivedAt ?? null) === null) {
+            doc.archivedAt = now;
+            doc.updatedAt = now;
+            docsChanged = true;
+          }
+        } else if ((doc.archivedAt ?? null) !== null) {
+          doc.archivedAt = null;
+          doc.updatedAt = now;
+          docsChanged = true;
+        }
+      }
+      if (docsChanged) await writeDocIndex(room.id, docIndex);
+    }
+
     // Only a real hand-off and a move to blocked/done are decision events.
-    // Edits, priorities and ordinary comments stay silent, exactly as before.
+    // Edits, priorities, due times and ordinary comments stay silent, exactly
+    // as before; a PATCH that changes dueAt never triggers a system wake.
+    const allowWake = !dueChanged;
     const queued: { message: Message; event: SystemWakeEvent }[] = [];
     let wroteSpecific = false;
     const nextAssigneeMember = ticketMember(room, nextAssignee);
     if (assignmentChanged && nextAssignee && (!nextAssigneeMember || nextAssigneeMember.sessionId !== actor.sessionId)) {
       // Resolve the transient target from the room roster; persisted ticket
       // data contains only handles, never session ids.
-      const event: SystemWakeEvent | undefined = WAKE_AGENT_MODE === 'legacy' || actor.kind === 'user'
+      const event: SystemWakeEvent | undefined = allowWake && (WAKE_AGENT_MODE === 'legacy' || actor.kind === 'user')
         ? {
         id: `ticket:${ticket.id}:v${ticket.version}:assigned`,
         label: 'Ticket 指派',
@@ -5573,7 +6084,7 @@ async function updateTicket(
       const target = ticketMember(room, statusChangedTo === 'blocked' ? ticket.assignee : ticket.createdBy);
       if (target && target.sessionId !== actor.sessionId) {
         const label = statusChangedTo === 'blocked' ? 'Ticket blocked' : 'Ticket done';
-        const event: SystemWakeEvent | undefined = WAKE_AGENT_MODE === 'legacy' || actor.kind === 'user'
+        const event: SystemWakeEvent | undefined = allowWake && (WAKE_AGENT_MODE === 'legacy' || actor.kind === 'user')
           ? {
           id: `ticket:${ticket.id}:v${ticket.version}:${statusChangedTo}`,
           label,
@@ -5606,7 +6117,7 @@ async function updateTicket(
         forceFull: false,
         retryAt: budgetView().resetAt,
       });
-    return { room, ticket, assignmentChanged, systemWakes };
+    return { room, ticket, assignmentChanged, systemWakes, docs: docIndex.docs };
   });
 }
 
@@ -6746,9 +7257,14 @@ async function syncRoomDocs(roomId: string) {
   if (!room) throw new HttpError(404, 'Room not found.');
   if (room.remote !== true) throw new HttpError(403, 'This room is not shared to the remote Hub.');
   const index = await readDocIndex(room.id);
+  const ticketStore = await readTicketStore(room.id).catch(() => null);
+  const ticketNums = new Map((ticketStore?.tickets ?? []).map((ticket) => [ticket.id, ticket.num]));
   const docs = [];
   for (const doc of index.docs) {
-    docs.push({ ...docView(doc), content: await readDocContent(room.id, doc) });
+    docs.push({
+      ...docView(doc, doc.ticketId ? ticketNums.get(doc.ticketId) ?? null : null),
+      content: await readDocContent(room.id, doc),
+    });
   }
   return { roomId: room.id, docs };
 }
@@ -7228,6 +7744,21 @@ async function route(method: string, url: URL, body: string): Promise<JsonValue>
     throw new HttpError(404, 'Not found.');
   }
 
+  const bulkDeleteMatch = pathname.match(/^\/rooms\/([^/]+)\/docs\/bulk-delete$/);
+  if (bulkDeleteMatch) {
+    if (method !== 'POST') throw new HttpError(404, 'Not found.');
+    let roomId: string;
+    try {
+      roomId = decodeURIComponent(bulkDeleteMatch[1]!);
+    } catch {
+      throw new HttpError(400, 'The room id is not valid URL encoding.');
+    }
+    const input = parseJson<{ ids?: unknown }>(body);
+    const result = await bulkDeleteDocs(roomId, input);
+    void emit('rooms-changed', { at: Date.now() });
+    return result;
+  }
+
   const docsMatch = pathname.match(/^\/rooms\/([^/]+)\/docs(?:\/([^/]+))?$/);
   if (docsMatch) {
     let roomId: string;
@@ -7240,14 +7771,28 @@ async function route(method: string, url: URL, body: string): Promise<JsonValue>
     }
     if (!docId && method === 'GET') return listDocs(roomId);
     if (!docId && method === 'POST') {
-      const input = parseJson<{ title?: unknown; content?: unknown; summary?: unknown; format?: unknown }>(body);
+      const input = parseJson<{
+        title?: unknown;
+        content?: unknown;
+        summary?: unknown;
+        format?: unknown;
+        ticketId?: unknown;
+        archived?: unknown;
+      }>(body);
       const doc = await createDoc(roomId, input);
       void emit('rooms-changed', { at: Date.now() });
       return { doc };
     }
     if (docId && method === 'GET') return readDocDetail(roomId, docId);
     if (docId && method === 'PATCH') {
-      const input = parseJson<{ title?: unknown; content?: unknown; summary?: unknown; format?: unknown }>(body);
+      const input = parseJson<{
+        title?: unknown;
+        content?: unknown;
+        summary?: unknown;
+        format?: unknown;
+        ticketId?: unknown;
+        archived?: unknown;
+      }>(body);
       const doc = await updateDoc(roomId, docId, input);
       void emit('rooms-changed', { at: Date.now() });
       return { doc };
@@ -7272,11 +7817,17 @@ async function route(method: string, url: URL, body: string): Promise<JsonValue>
     }
     if (!ticketId && method === 'GET') return listTickets(roomId);
     if (!ticketId && method === 'POST') {
-      const input = parseJson<{ title?: unknown; description?: unknown; priority?: unknown; assignee?: unknown }>(body);
+      const input = parseJson<{
+        title?: unknown;
+        description?: unknown;
+        priority?: unknown;
+        assignee?: unknown;
+        dueAt?: unknown;
+      }>(body);
       const result = await createTicket(roomId, input, PANEL_AUTHOR);
       void emit('tickets-changed', { roomId: result.room.id, ticketId: result.ticket.id });
       return {
-        ticket: ticketDetail(result.ticket),
+        ticket: ticketDetail(result.ticket, []),
         systemWakes: result.systemWake ? [result.systemWake] : [],
       };
     }
@@ -7289,10 +7840,11 @@ async function route(method: string, url: URL, body: string): Promise<JsonValue>
         priority?: unknown;
         assignee?: unknown;
         comment?: unknown;
+        dueAt?: unknown;
       }>(body);
       const result = await updateTicket(roomId, ticketId, input, PANEL_AUTHOR);
       void emit('tickets-changed', { roomId: result.room.id, ticketId: result.ticket.id });
-      return { ticket: ticketDetail(result.ticket), systemWakes: result.systemWakes };
+      return { ticket: ticketDetail(result.ticket, result.docs), systemWakes: result.systemWakes };
     }
     throw new HttpError(404, 'Not found.');
   }
@@ -7554,6 +8106,9 @@ async function main(): Promise<void> {
   // listen, and /state reports loadCheck.status='pending' until it settles.
   void runPluginLoadCheck();
   await ensureDirs();
+  await sweepBulkDeleteStaging().catch((error) => {
+    console.warn('Agent Rooms: bulk-delete staging cleanup failed at startup:', error);
+  });
   await recoverAttachmentIndexes();
   await sweepOrphanedTemps();
   // Plan A1: publish this process's running version into the plugin's runtime

@@ -8,7 +8,9 @@
 // "inquiry-group".
 
 export const HUB_CAPABILITY_INQUIRY_GROUP = 'inquiry-group';
-export const HUB_CAPABILITIES = [HUB_CAPABILITY_INQUIRY_GROUP];
+// v0.5.2: ticket.create/ticket.update accept dueAt, and the Hub advertises it.
+export const HUB_CAPABILITY_TICKET_DUE = 'ticket-due';
+export const HUB_CAPABILITIES = [HUB_CAPABILITY_INQUIRY_GROUP, HUB_CAPABILITY_TICKET_DUE];
 
 export class HubCapabilityError extends Error {
   constructor(status, message, code) {
@@ -24,6 +26,13 @@ export function hubHealthSupportsInquiryGroup(value) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
   const capabilities = value.capabilities;
   return Array.isArray(capabilities) && capabilities.includes(HUB_CAPABILITY_INQUIRY_GROUP);
+}
+
+/** v0.5.2: /health advertises ticket-due when ticket create/update accept dueAt. */
+export function hubHealthSupportsTicketDue(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const capabilities = value.capabilities;
+  return Array.isArray(capabilities) && capabilities.includes(HUB_CAPABILITY_TICKET_DUE);
 }
 
 /**

@@ -630,6 +630,77 @@
   .doc-body .md-table-wrap:last-child,
   .doc-body .md-hr:last-child { margin-bottom: 0; }
 
+  /* v0.5.2 Hub read-only Docs scope/search and ticket due times (tokens only). */
+  .docs-filters { display: flex; flex-direction: column; gap: 8px; min-width: 0; margin-bottom: 8px; }
+  .docs-scope-group { display: flex; flex-wrap: wrap; gap: 6px; }
+  .docs-scope-btn {
+    min-height: 44px; min-width: 44px; padding: 8px 12px;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    border: 1px solid var(--line); border-radius: 9px; background: var(--panel); color: var(--muted);
+    font-size: 12.5px; font-weight: 650; touch-action: manipulation;
+  }
+  .docs-scope-btn[aria-pressed="true"] { border-color: var(--accent); background: var(--accent-soft); color: var(--accent-strong); }
+  .docs-scope-btn .n { font-variant-numeric: tabular-nums; font-weight: 700; }
+  .docs-search-field { display: flex; flex-direction: column; gap: 3px; font-size: 11px; color: var(--muted); }
+  .docs-search-field input {
+    width: 100%; min-width: 0; min-height: 44px; padding: 8px 10px;
+    border: 1px solid var(--line); border-radius: 9px; background: var(--panel); color: var(--text);
+    font-size: 12.5px;
+  }
+  .docs-scope-btn:disabled, .docs-search-field input:disabled { opacity: .55; cursor: not-allowed; }
+  .hub-docs-error {
+    display: flex; flex-wrap: wrap; align-items: center; gap: 8px;
+    padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px;
+    background: var(--danger-soft); color: var(--danger); font-size: 12.5px; overflow-wrap: anywhere;
+  }
+  .hub-docs-error button { min-height: 44px; min-width: 44px; }
+  .pill.ticket-ref, .pill.archived { background: var(--panel-2); color: var(--muted); letter-spacing: 0; text-transform: none; }
+  .doc-item .pills { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
+  .archived-banner {
+    padding: 8px 11px; margin-bottom: 10px; border: 1px solid var(--line); border-radius: 9px;
+    background: var(--panel-2); color: var(--muted); font-size: 12px; overflow-wrap: anywhere;
+  }
+  #doc-list .empty-pane, #doc-view .empty-pane, #tickets .empty-pane { overflow-wrap: anywhere; }
+  .ticket-top h3, .ticket p, .doc-item .title, .doc-item .meta { overflow-wrap: anywhere; }
+  .ticket-due-line { margin: 6px 0; font-size: 12px; color: var(--muted); display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .pill.overdue { background: var(--danger-soft); color: var(--danger); letter-spacing: 0; text-transform: none; }
+  .pill.due-soon { background: var(--warning-soft); color: var(--warning); letter-spacing: 0; text-transform: none; }
+  .ticket-due-controls { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .ticket-due-controls .field { min-width: 0; }
+  .ticket-due-controls .due-group-title { grid-column: 1 / -1; font-size: 11px; color: var(--muted); font-weight: 600; }
+  .ticket-due-controls .field select, .ticket-due-controls .field input,
+  .new-ticket input, .new-ticket select,
+  .ticket-grid .field select, .ticket-grid .field input,
+  .ticket-actions input, .ticket-actions button { min-height: 44px; }
+  .ticket-actions button { min-width: 44px; }
+  .new-ticket .row .ticket-due-controls { grid-column: 1 / -1; }
+  .ticket-due-error, .due-unsupported {
+    color: var(--danger); font-size: 12px; margin-top: 6px; overflow-wrap: anywhere;
+  }
+  .due-unsupported { color: var(--muted); background: var(--panel-2); border: 1px solid var(--line); border-radius: 9px; padding: 8px 10px; }
+  .ticket-save-error {
+    margin-top: 8px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 9px;
+    background: var(--danger-soft); color: var(--danger); font-size: 12px; overflow-wrap: anywhere;
+  }
+  .ticket-clear-due { min-height: 44px; min-width: 44px; padding: 6px 12px; font-size: 12px; }
+  .ticket-due-help { color: var(--muted); font-size: 11px; overflow-wrap: anywhere; margin: 0; }
+  .ticket-grid .ticket-due-help, .ticket-grid .ticket-due-error, .ticket-grid .ticket-save-error { grid-column: 1 / -1; }
+  .due-field-label { visibility: hidden; }
+  .ticket-due-error.hidden, .ticket-save-error.hidden, .ticket-due-help.hidden { display: none !important; }
+  .sr-only {
+    position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;
+    overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0;
+  }
+  .docs-scope-btn:focus-visible, .docs-search-field input:focus-visible,
+  .hub-docs-error button:focus-visible, .ticket-due-controls input:focus-visible,
+  .ticket-due-controls select:focus-visible, .ticket-clear-due:focus-visible,
+  .new-ticket input:focus-visible, .new-ticket select:focus-visible,
+  .ticket-grid select:focus-visible, .ticket-grid input:focus-visible,
+  .ticket-grid button:focus-visible,
+  .ticket-actions button:focus-visible, .ticket-actions input:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 2px;
+  }
+
   /* Room messages (.bubble) */
   .bubble { min-width: 0; max-width: 100%; }
   .bubble .md-p { margin: 0 0 var(--ar-msg-p-mb); }
@@ -1009,7 +1080,9 @@
     }
 
     .ticket-grid { grid-template-columns: 1fr; gap: 10px; }
+    .ticket-due-controls { grid-template-columns: 1fr; }
     .new-ticket .row { grid-template-columns: 1fr; gap: 10px; }
+    .docs-scope-btn { flex: 1 1 120px; }
     .gate { min-height: 70vh; }
 
     /* H4: Mobile docs reader doesn't eat 34vh with vertical list; horizontal strip */
@@ -1148,7 +1221,7 @@
           <div class="tabs" role="tablist" aria-label="Room views">
             <button class="tab active" data-tab="messages" role="tab">Messages <span class="n" id="tab-messages-n"></span></button>
             <button class="tab" data-tab="tickets" role="tab">Tickets <span class="n" id="tab-tickets-n"></span></button>
-            <button class="tab" data-tab="docs" role="tab">Docs <span class="n" id="tab-docs-n"></span></button>
+            <button class="tab" data-tab="docs" role="tab">Docs <span class="n" id="tab-docs-n">—</span></button>
           </div>
           <button id="reading-size-open" class="icon-btn reading-size-btn" type="button" aria-label="阅读字号" title="阅读字号" aria-haspopup="dialog" aria-expanded="false" aria-controls="reading-size-popover">Aa</button>
         </div>
@@ -1189,14 +1262,35 @@
             <div class="row">
               <select id="ticket-priority"><option value="normal">Normal priority</option><option value="low">Low</option><option value="high">High</option><option value="urgent">Urgent</option></select>
               <select id="ticket-assignee"><option value="">Unassigned</option><option value="you">You</option></select>
+              <div class="ticket-due-controls hidden" id="ticket-due-controls" role="group" aria-labelledby="ticket-due-group-label">
+                <span class="field due-group-title" id="ticket-due-group-label">截止（可选）</span>
+                <label class="field" for="ticket-due-date">截止日期<input id="ticket-due-date" type="date" min="2000-01-01" max="2099-12-31" aria-describedby="ticket-due-error" disabled></label>
+                <label class="field" for="ticket-due-hour">截止小时（本地时间）<select id="ticket-due-hour" aria-describedby="ticket-due-error" disabled></select></label>
+              </div>
             </div>
-            <div class="actions"><button class="secondary" id="cancel-ticket">Cancel</button><button class="primary" id="create-ticket">Create</button></div>
+            <div class="due-unsupported hidden" id="ticket-due-unsupported"></div>
+            <div class="ticket-due-error hidden" id="ticket-due-error" role="alert"></div>
+            <div class="ticket-save-error hidden" id="ticket-form-error" role="alert" tabindex="-1"></div>
+            <div class="actions"><button class="secondary" id="cancel-ticket" type="button">Cancel</button><button class="primary" id="create-ticket" type="button">Create</button></div>
           </div>
-          <div id="tickets"></div>
+          <div class="hub-docs-error hidden" id="hub-tickets-error" role="alert" tabindex="-1"></div>
+          <div id="tickets" aria-busy="true"></div>
         </section>
         <section class="pane hidden" id="pane-docs">
+          <div class="docs-filters" id="docs-filters">
+            <div class="docs-scope-group" role="group" aria-label="文档范围">
+              <button class="docs-scope-btn" id="hub-docs-scope-active" type="button" aria-pressed="true" disabled>全部活动 <span class="n">—</span></button>
+              <button class="docs-scope-btn" id="hub-docs-scope-archived" type="button" aria-pressed="false" disabled>已归档 <span class="n">—</span></button>
+            </div>
+            <div class="docs-search-field">
+              <label for="hub-doc-search">搜索文档标题</label>
+              <input id="hub-doc-search" type="search" placeholder="搜索文档标题…" aria-label="搜索文档标题" aria-describedby="hub-doc-search-help" disabled>
+            </div>
+            <span class="sr-only" id="hub-doc-search-help">仅按标题筛选当前范围。</span>
+          </div>
+          <div class="hub-docs-error hidden" id="hub-docs-error" role="alert" tabindex="-1"></div>
           <div class="doc-layout">
-            <div class="doc-list" id="doc-list"></div>
+            <div class="doc-list" id="doc-list" aria-busy="true"></div>
             <div class="doc-view" id="doc-view"><div class="empty-pane">Choose a document to read it. Documents are read-only from the remote console.</div></div>
           </div>
         </section>
@@ -1393,7 +1487,17 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
     busy: false,
     pollTimer: null,
     lastMessageId: '',
+    docsScope: 'active',
+    docSearch: '',
+    docsLoad: 'loading',
+    docsLoadError: '',
+    docOpenErrorId: '',
+    docOpenError: '',
+    ticketDueTouched: new Map(),
+    lastCommandError: '',
+    ticketSaveError: null,
     ticketsSig: '',
+    ticketUiSig: '',
     sidebarScrollTop: 0,
     newMessagesCount: 0,
   };
@@ -1905,6 +2009,17 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
     state.roomId = '';
     state.detail = null;
     state.doc = null;
+    state.docsScope = 'active';
+    state.docSearch = '';
+    state.docsLoad = 'loading';
+    state.docsLoadError = '';
+    state.docOpenErrorId = '';
+    state.docOpenError = '';
+    state.ticketDueTouched = new Map();
+    state.ticketSaveError = null;
+    state.lastCommandError = '';
+    const docSearchInput = $('#hub-doc-search');
+    if (docSearchInput) docSearchInput.value = '';
     state.lastMessageId = '';
     closeReadingSizePopover(false);
     hideNewMsgBadge();
@@ -1966,6 +2081,17 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
     $('#send').disabled = true;
     state.tab = 'messages';
     state.doc = null;
+    state.docsScope = 'active';
+    state.docSearch = '';
+    state.docsLoad = 'loading';
+    state.docsLoadError = '';
+    state.docOpenErrorId = '';
+    state.docOpenError = '';
+    state.ticketDueTouched = new Map();
+    state.ticketSaveError = null;
+    state.lastCommandError = '';
+    const docSearchReset = $('#hub-doc-search');
+    if (docSearchReset) docSearchReset.value = '';
     state.lastMessageId = '';
     $('#empty').classList.add('hidden');
     $('#room').classList.remove('hidden');
@@ -1989,6 +2115,8 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
       const detail = await api('/v1/admin/rooms/' + enc(nodeId) + '/' + enc(roomId));
       if (state.nodeId !== nodeId || state.roomId !== roomId) return;
       state.detail = detail;
+      state.docsLoad = 'loaded';
+      state.docsLoadError = '';
       if (detail && Array.isArray(detail.messages)) {
         markRoomAsRead(nodeId, roomId, detail.messages.length);
       }
@@ -1999,7 +2127,26 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
         }
       }
     } catch (error) {
+      if (state.nodeId !== nodeId || state.roomId !== roomId) return;
+      if (!state.detail) {
+        state.docsLoad = 'error';
+        state.docsLoadError = error?.message || '加载失败';
+      }
       if (showErrors) toast(error.message, 'error');
+      if (state.tab === 'docs') {
+        renderDocs();
+        if (showErrors && state.docsLoad === 'error') {
+          const block = $('#hub-docs-error');
+          if (block && !block.classList.contains('hidden')) block.focus();
+        }
+      }
+      if (state.tab === 'tickets') {
+        renderTickets();
+        if (showErrors && state.docsLoad === 'error') {
+          const block = $('#hub-tickets-error');
+          if (block && !block.classList.contains('hidden')) block.focus();
+        }
+      }
     }
   };
 
@@ -2029,6 +2176,8 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
       const nextLast = nextMessages[nextMessages.length - 1]?.id || '';
       const wasAtBottom = isAtBottom(80);
       state.detail = detail;
+      state.docsLoad = 'loaded';
+      state.docsLoadError = '';
       if (state.tab === 'messages' && previousLast !== nextLast) {
         const addedCount = Math.max(1, nextMessages.length - prevMessages.length);
         renderMessages();
@@ -2044,7 +2193,14 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
         renderHeader();
         renderSidebar();
       }
-      if (state.tab === 'tickets' && ticketsSignature(detail.tickets) !== state.ticketsSig) renderTickets();
+      if (state.tab === 'tickets') {
+        if (ticketsSignature(detail.tickets) !== state.ticketsSig
+          || ticketUiSignature() !== state.ticketUiSig) {
+          renderTickets();
+        } else {
+          refreshTicketDueLines();
+        }
+      }
       if (state.tab === 'docs') renderDocs();
     } catch {
       // A transient poll failure should not wipe the current page.
@@ -2205,7 +2361,7 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
     ).join('') || '<span class="side-hint">No agents in this room.</span>';
     $('#tab-messages-n').textContent = room.messageCount;
     $('#tab-tickets-n').textContent = room.ticketCount;
-    $('#tab-docs-n').textContent = room.docCount;
+    $('#tab-docs-n').textContent = state.detail ? String(docCountsOf().active) : '—';
     const roomPending = roomApprovalCount(room.nodeId, room.roomId);
     $('#room-approvals-badge').classList.toggle('hidden', roomPending === 0);
     $('#room-approvals-count').textContent = String(roomPending);
@@ -2357,17 +2513,246 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
 
   const statusOrder = { open: 0, doing: 1, blocked: 2, done: 3, cancelled: 4 };
   const priorityOrder = { urgent: 0, high: 1, normal: 2, low: 3 };
+  const DUE_MIN_NODE_VERSION = '0.5.2';
+  const DUE_MIN_AT = 946684800000;
+  const DUE_MAX_AT = 4102444800000;
+  const DUE_SOON_WINDOW_MS = 86_400_000;
+  const DUE_BUILD_ERRORS = {
+    missing: '该本地时间在夏令时切换时不存在，请选择其他小时。',
+    repeated: '该本地时间在夏令时切换时重复，请选择其他小时。',
+    range: '截止时间无效，请选择 2000–2100 年之间的日期与小时。',
+  };
+  const pad2 = (value) => String(value).padStart(2, '0');
+  const fmtDueShort = (ts) => {
+    const date = new Date(ts);
+    return pad2(date.getMonth() + 1) + '-' + pad2(date.getDate()) + ' ' + pad2(date.getHours()) + ':' + pad2(date.getMinutes());
+  };
+  const fmtDueFull = (ts) => {
+    const date = new Date(ts);
+    return date.getFullYear() + '-' + pad2(date.getMonth() + 1) + '-' + pad2(date.getDate()) + ' ' + pad2(date.getHours()) + ':' + pad2(date.getMinutes());
+  };
+  const parseDueSemver = (value) => {
+    const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$/.exec(String(value || '').trim());
+    if (!match) return null;
+    return { major: Number(match[1]), minor: Number(match[2]), patch: Number(match[3]), prerelease: Boolean(match[4]) };
+  };
+  const semverAtLeast = (version, required = DUE_MIN_NODE_VERSION) => {
+    const left = parseDueSemver(version);
+    const right = parseDueSemver(required);
+    if (!left || !right) return false;
+    if (left.major !== right.major) return left.major > right.major;
+    if (left.minor !== right.minor) return left.minor > right.minor;
+    if (left.patch !== right.patch) return left.patch > right.patch;
+    return !left.prerelease || right.prerelease;
+  };
+  const currentRoomNode = () => {
+    const room = currentRoom();
+    return nodeById(room?.nodeId || state.nodeId) || null;
+  };
+  const nodeVersionText = () => String(currentRoomNode()?.version || '').trim();
+  const nodeSupportsDue = () => {
+    const version = nodeVersionText();
+    return Boolean(version) && semverAtLeast(version, DUE_MIN_NODE_VERSION);
+  };
+  const dueUnsupportedText = () => '此节点版本（' + (nodeVersionText() || '未知') + '）低于 v0.5.2，暂不支持截止时间。升级节点后可用。';
+  const dueToLocalParts = (dueAt) => {
+    if (dueAt === null || dueAt === undefined) return { date: '', hour: 18 };
+    const value = Number(dueAt);
+    if (!Number.isFinite(value)) return { date: '', hour: 18 };
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return { date: '', hour: 18 };
+    return {
+      date: date.getFullYear() + '-' + pad2(date.getMonth() + 1) + '-' + pad2(date.getDate()),
+      hour: date.getHours(),
+    };
+  };
+  const hourOptionsHtml = (selected = 18) => Array.from({ length: 24 }, (_, hour) =>
+    '<option value="' + hour + '"' + (Number(selected) === hour ? ' selected' : '') + '>' + pad2(hour) + ':00</option>'
+  ).join('');
+  // Builds a local whole-hour deadline from the date and hour inputs. A
+  // nonexistent (spring-forward) or ambiguous (fall-back) local hour is rejected
+  // instead of silently rolling over to another hour.
+  const buildLocalDue = (dateValue, hourValue) => {
+    const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateValue || '').trim());
+    if (!match) return { ok: false, error: DUE_BUILD_ERRORS.range };
+    const hourText = typeof hourValue === 'number' ? String(hourValue) : String(hourValue ?? '').trim();
+    if (!/^\d{1,2}$/.test(hourText)) return { ok: false, error: DUE_BUILD_ERRORS.range };
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const hour = Number(hourText);
+    if (!Number.isInteger(hour) || hour < 0 || hour > 23) return { ok: false, error: DUE_BUILD_ERRORS.range };
+    if (year < 2000 || year > 2099 || month < 1 || month > 12 || day < 1 || day > 31) {
+      return { ok: false, error: DUE_BUILD_ERRORS.range };
+    }
+    const probe = new Date(year, month - 1, day);
+    if (probe.getFullYear() !== year || probe.getMonth() !== month - 1 || probe.getDate() !== day) {
+      return { ok: false, error: DUE_BUILD_ERRORS.range };
+    }
+    const local = new Date(year, month - 1, day, hour, 0, 0, 0);
+    if (local.getFullYear() !== year || local.getMonth() !== month - 1 || local.getDate() !== day
+      || local.getHours() !== hour || local.getMinutes() !== 0) {
+      return { ok: false, error: DUE_BUILD_ERRORS.missing };
+    }
+    const epoch = local.getTime();
+    const targetUtc = Date.UTC(year, month - 1, day, hour, 0, 0, 0);
+    const matches = [];
+    for (let offset = -840; offset <= 840; offset += 15) {
+      const candidate = targetUtc + offset * 60_000;
+      const test = new Date(candidate);
+      if (test.getFullYear() === year && test.getMonth() === month - 1 && test.getDate() === day
+        && test.getHours() === hour && test.getMinutes() === 0 && test.getTimezoneOffset() === offset) {
+        matches.push(candidate);
+      }
+    }
+    if (matches.length > 1) return { ok: false, error: DUE_BUILD_ERRORS.repeated };
+    if (!Number.isSafeInteger(epoch) || epoch < DUE_MIN_AT || epoch > DUE_MAX_AT) {
+      return { ok: false, error: DUE_BUILD_ERRORS.range };
+    }
+    return { ok: true, dueAt: epoch };
+  };
+  const ticketDueLineHtml = (ticket) => {
+    if (ticket.dueAt === null || ticket.dueAt === undefined) return '';
+    const dueAt = Number(ticket.dueAt);
+    if (!Number.isFinite(dueAt)) return '';
+    const active = !['done', 'cancelled'].includes(ticket.status);
+    const now = Date.now();
+    const clock = '截止 ' + fmtDueShort(dueAt);
+    if (active && now > dueAt) {
+      return '<div class="ticket-due-line overdue"><span class="pill overdue">已逾期</span> ' + esc(clock) + '</div>';
+    }
+    if (active && dueAt - now >= 0 && dueAt - now <= DUE_SOON_WINDOW_MS) {
+      return '<div class="ticket-due-line due-soon"><span class="pill due-soon">即将到期</span> ' + esc(clock) + '</div>';
+    }
+    return '<div class="ticket-due-line">' + esc(clock) + '</div>';
+  };
+  const ticketDueValue = (ticket) => (ticket.dueAt === null || ticket.dueAt === undefined ? null : Number(ticket.dueAt));
+  const refreshTicketDueLines = () => {
+    if (state.tab !== 'tickets' || !state.detail) return;
+    const tickets = Array.isArray(state.detail.tickets) ? state.detail.tickets : [];
+    document.querySelectorAll('#tickets .ticket').forEach((card) => {
+      const ticket = tickets.find((entry) => entry.id === card.dataset.ticket);
+      if (!ticket) return;
+      const line = card.querySelector('.ticket-due-line');
+      if (!line) return;
+      const dueAt = ticketDueValue(ticket);
+      if (dueAt === null || !Number.isFinite(dueAt)) {
+        line.remove();
+        return;
+      }
+      const active = !['done', 'cancelled'].includes(ticket.status);
+      const now = Date.now();
+      const clock = '截止 ' + fmtDueShort(dueAt);
+      const overdue = active && now > dueAt;
+      const dueSoon = active && !overdue && dueAt - now >= 0 && dueAt - now <= DUE_SOON_WINDOW_MS;
+      line.className = 'ticket-due-line' + (overdue ? ' overdue' : dueSoon ? ' due-soon' : '');
+      if (overdue || dueSoon) {
+        const pill = document.createElement('span');
+        pill.className = 'pill ' + (overdue ? 'overdue' : 'due-soon');
+        pill.textContent = overdue ? '已逾期' : '即将到期';
+        line.replaceChildren(pill, document.createTextNode(' ' + clock));
+      } else {
+        line.textContent = clock;
+      }
+    });
+  };
+  const ticketUiSignature = () => JSON.stringify([
+    nodeOffline(), nodeSupportsDue(), Boolean(state.ticketWrites), nodeVersionText(),
+  ]);
+
   const ticketsSignature = (tickets) => JSON.stringify((tickets || []).map((ticket) => [
     ticket.id, ticket.updatedAt, ticket.status, ticket.priority,
     ticket.assignee?.handle || '', ticket.title, (ticket.events || []).length,
+    ticket.dueAt ?? null,
   ]));
+
+  const setTicketFormError = (text = '') => {
+    const el = $('#ticket-form-error');
+    if (!el) return;
+    el.textContent = text;
+    el.classList.toggle('hidden', !text);
+  };
+  const setTicketDueError = (text = '', focusDate = false) => {
+    const el = $('#ticket-due-error');
+    const date = $('#ticket-due-date');
+    if (el) {
+      el.textContent = text;
+      el.classList.toggle('hidden', !text);
+    }
+    if (date) date.setAttribute('aria-invalid', text ? 'true' : 'false');
+    if (text && focusDate) date?.focus();
+  };
+  const renderNewTicketDueUi = () => {
+    const controls = $('#ticket-due-controls');
+    const unsupported = $('#ticket-due-unsupported');
+    const date = $('#ticket-due-date');
+    const hour = $('#ticket-due-hour');
+    if (!controls || !date || !hour) return;
+    const supportsDue = nodeSupportsDue();
+    const offline = nodeOffline();
+    controls.classList.toggle('hidden', !supportsDue);
+    if (unsupported) {
+      unsupported.classList.toggle('hidden', supportsDue);
+      unsupported.textContent = supportsDue ? '' : dueUnsupportedText();
+    }
+    if (hour.dataset.ready !== '1') {
+      hour.innerHTML = hourOptionsHtml(18);
+      hour.dataset.ready = '1';
+    }
+    if (!supportsDue) date.value = '';
+    const canEdit = supportsDue && !offline && Boolean(state.detail);
+    date.disabled = !canEdit;
+    hour.disabled = !canEdit || !date.value;
+  };
+  const validateNewTicketDueDraft = () => {
+    const dateInput = $('#ticket-due-date');
+    const hourInput = $('#ticket-due-hour');
+    setTicketFormError('');
+    if (!dateInput?.value) {
+      setTicketDueError('');
+      return;
+    }
+    const built = buildLocalDue(dateInput.value, hourInput?.value);
+    setTicketDueError(built.ok ? '' : built.error, !built.ok);
+  };
+  const renderTicketsLoadError = () => {
+    const block = $('#hub-tickets-error');
+    if (!block) return;
+    if (!state.detail && state.docsLoad === 'error') {
+      block.replaceChildren();
+      const text = document.createElement('span');
+      text.textContent = '工单加载失败：' + (state.docsLoadError || '请稍后重试。');
+      const retry = document.createElement('button');
+      retry.className = 'secondary';
+      retry.type = 'button';
+      retry.textContent = '重试';
+      retry.addEventListener('click', () => { void retryRoomDetail(); });
+      block.append(text, retry);
+      block.classList.remove('hidden');
+    } else {
+      block.replaceChildren();
+      block.classList.add('hidden');
+    }
+  };
 
   const renderTickets = () => {
     $('#new-ticket').classList.toggle('hidden', !state.ticketWrites);
     const badge = $('#tickets-readonly-badge');
     if (badge) badge.classList.toggle('hidden', state.ticketWrites);
     const host = $('#tickets');
-    const tickets = (state.detail?.tickets || []).slice().sort((a, b) => {
+    state.ticketUiSig = ticketUiSignature();
+    renderNewTicketDueUi();
+    renderTicketsLoadError();
+    if (!state.detail) {
+      state.ticketsSig = '';
+      const failed = state.docsLoad === 'error';
+      host.setAttribute('aria-busy', failed ? 'false' : 'true');
+      if (failed) host.replaceChildren();
+      else host.innerHTML = '<div class="empty-pane">正在加载…</div>';
+      return;
+    }
+    host.setAttribute('aria-busy', 'false');
+    const tickets = (state.detail.tickets || []).slice().sort((a, b) => {
       const active = Number(a.status === 'done' || a.status === 'cancelled') - Number(b.status === 'done' || b.status === 'cancelled');
       if (active) return active;
       const status = (statusOrder[a.status] || 0) - (statusOrder[b.status] || 0);
@@ -2380,36 +2765,119 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
     const assignees = (room?.members || []).map((member) => ({ value: member.handle, label: '@' + member.handle }));
     const options = (selected) => '<option value="">Unassigned</option><option value="you"' + (selected === 'you' ? ' selected' : '') + '>You</option>' +
       assignees.map((entry) => '<option value="' + esc(entry.value) + '"' + (selected === entry.value ? ' selected' : '') + '>' + esc(entry.label) + '</option>').join('');
+    state.ticketsSig = ticketsSignature(tickets);
     if (!tickets.length) {
-      state.ticketsSig = ticketsSignature(tickets);
       host.innerHTML = '<div class="empty-pane">No tickets yet. Tickets stay small: status, priority, assignee and a short history.</div>';
       return;
     }
-    state.ticketsSig = ticketsSignature(tickets);
+    const supportsDue = nodeSupportsDue();
+    const offline = nodeOffline();
+    const duePrompt = supportsDue ? '' : dueUnsupportedText();
     host.innerHTML = tickets.map((ticket) => {
       const events = (ticket.events || []).map((event) =>
         '<div class="event"><b>' + esc(event.kind) + '</b> · ' + esc(event.by?.handle || '') + ' — ' + esc(event.text) + '<time>' + fmtTime(event.ts) + '</time></div>'
       ).join('');
-      const offline = nodeOffline();
+      const idSuffix = esc(ticket.id);
+      const dueDateId = 'ticket-due-date-' + idSuffix;
+      const dueHourId = 'ticket-due-hour-' + idSuffix;
+      const dueClearId = 'ticket-due-clear-' + idSuffix;
+      const dueHelpId = 'ticket-due-help-' + idSuffix;
+      const dueErrorId = 'ticket-due-error-' + idSuffix;
+      const saveErrorId = 'ticket-error-' + idSuffix;
+      const parts = dueToLocalParts(ticket.dueAt);
+      const hasDue = ticket.dueAt !== null && ticket.dueAt !== undefined && Number.isFinite(Number(ticket.dueAt));
+      const dueMinutes = hasDue ? new Date(Number(ticket.dueAt)).getMinutes() : 0;
+      const helpText = hasDue && dueMinutes !== 0
+        ? '当前截止时间为 ' + fmtDueFull(Number(ticket.dueAt)) + '；修改日期或小时后按整点保存。'
+        : '';
+      const describedBy = esc(dueHelpId) + ' ' + esc(dueErrorId);
+      const dueFields = supportsDue
+        ? '<div class="field due-field"><label for="' + esc(dueDateId) + '">截止日期</label>' +
+            '<input id="' + esc(dueDateId) + '" type="date" data-due-date min="2000-01-01" max="2099-12-31" value="' + esc(parts.date) + '" aria-describedby="' + describedBy + '"' + (offline || !state.ticketWrites ? ' disabled' : '') + '>' +
+            '</div>' +
+          '<div class="field due-field"><label for="' + esc(dueHourId) + '">截止小时（本地时间）</label>' +
+            '<select id="' + esc(dueHourId) + '" data-due-hour aria-describedby="' + describedBy + '"' + (offline || !state.ticketWrites || !parts.date ? ' disabled' : '') + '>' + hourOptionsHtml(parts.hour) + '</select>' +
+            '</div>' +
+          '<div class="field due-field"><span class="field-label due-field-label" aria-hidden="true">&nbsp;</span>' +
+            '<button type="button" class="secondary ticket-clear-due' + (hasDue ? '' : ' hidden') + '" id="' + esc(dueClearId) + '" data-due-clear aria-label="清除截止时间" aria-describedby="' + describedBy + '"' + (offline || !state.ticketWrites ? ' disabled' : '') + '>清除</button>' +
+            '</div>' +
+          '<div class="ticket-due-help' + (helpText ? '' : ' hidden') + '" id="' + esc(dueHelpId) + '">' + esc(helpText) + '</div>' +
+          '<div class="ticket-due-error hidden" id="' + esc(dueErrorId) + '" role="alert"></div>'
+        : '';
+      const saveError = state.ticketSaveError && state.ticketSaveError.ticketId === ticket.id ? state.ticketSaveError.message : '';
       return '<article class="ticket" data-ticket="' + esc(ticket.id) + '">' +
         '<div class="ticket-top"><span class="num">#' + ticket.num + '</span><h3>' + esc(ticket.title) + '</h3>' +
         '<span class="pill ' + esc(ticket.status) + '">' + esc(ticket.status) + '</span><span class="pill ' + esc(ticket.priority) + '">' + esc(ticket.priority) + '</span>' +
         (!state.ticketWrites ? '<span class="pill readonly">只读</span>' : '') +
         '</div>' +
+        ticketDueLineHtml(ticket) +
         (ticket.description ? '<p>' + esc(ticket.description) + '</p>' : '') +
         '<div class="ticket-grid' + (state.ticketWrites ? '' : ' hidden') + '">' +
           '<label class="field">Status<select data-field="status"' + (offline ? ' disabled' : '') + '>' + ['open','doing','blocked','done','cancelled'].map((status) => '<option value="' + status + '"' + (ticket.status === status ? ' selected' : '') + '>' + status + '</option>').join('') + '</select></label>' +
           '<label class="field">Priority<select data-field="priority"' + (offline ? ' disabled' : '') + '>' + ['low','normal','high','urgent'].map((priority) => '<option value="' + priority + '"' + (ticket.priority === priority ? ' selected' : '') + '>' + priority + '</option>').join('') + '</select></label>' +
           '<label class="field">Assignee<select data-field="assignee"' + (offline ? ' disabled' : '') + '>' + options(ticket.assignee?.handle || '') + '</select></label>' +
+          dueFields +
+          '<div class="ticket-save-error' + (saveError ? '' : ' hidden') + '" id="' + esc(saveErrorId) + '" role="alert" tabindex="-1">' + esc(saveError) + '</div>' +
         '</div>' +
-        '<div class="ticket-actions' + (state.ticketWrites ? '' : ' hidden') + '"><input data-field="comment" maxlength="2000" placeholder="Add a note…"' + (offline ? ' disabled' : '') + '><button class="secondary" data-save' + (offline ? ' disabled' : '') + '>Save</button></div>' +
+        (!supportsDue && state.ticketWrites ? '<div class="due-unsupported">' + esc(duePrompt) + '</div>' : '') +
+        '<div class="ticket-actions' + (state.ticketWrites ? '' : ' hidden') + '"><input data-field="comment" maxlength="2000" placeholder="Add a note…"' + (offline ? ' disabled' : '') + '><button class="secondary" data-save type="button"' + (offline ? ' disabled' : '') + '>Save</button></div>' +
         '<details><summary>History (' + (ticket.events || []).length + ')</summary>' + events + '</details>' +
       '</article>';
     }).join('');
     host.querySelectorAll('.ticket').forEach((card) => {
       const ticket = tickets.find((entry) => entry.id === card.dataset.ticket);
       if (!ticket) return;
-      card.querySelector('[data-save]')?.addEventListener('click', () => saveTicket(ticket, card));
+      card.querySelector('[data-save]')?.addEventListener('click', () => { void saveTicket(ticket, card); });
+      const saveErrorEl = card.querySelector('.ticket-save-error');
+      const clearSaveError = () => {
+        if (state.ticketSaveError?.ticketId === ticket.id) state.ticketSaveError = null;
+        if (saveErrorEl) {
+          saveErrorEl.textContent = '';
+          saveErrorEl.classList.add('hidden');
+        }
+      };
+      card.querySelectorAll('[data-field]').forEach((input) => {
+        input.addEventListener('input', clearSaveError);
+        input.addEventListener('change', clearSaveError);
+      });
+      const dateInput = card.querySelector('[data-due-date]');
+      const hourInput = card.querySelector('[data-due-hour]');
+      const clearBtn = card.querySelector('[data-due-clear]');
+      const dueError = card.querySelector('.ticket-due-error');
+      const truthHasDue = ticketDueValue(ticket) !== null;
+      if (!dateInput || !hourInput) return;
+      const markTouched = () => {
+        state.ticketDueTouched.set(ticket.id, { touched: true });
+        clearSaveError();
+        if (dueError) {
+          dueError.textContent = '';
+          dueError.classList.add('hidden');
+        }
+        dateInput.setAttribute('aria-invalid', 'false');
+      };
+      const syncDueControls = () => {
+        hourInput.disabled = dateInput.disabled || !dateInput.value;
+        if (clearBtn) clearBtn.classList.toggle('hidden', !(dateInput.value || truthHasDue));
+      };
+      const validateDueDraft = () => {
+        if (!dateInput.value) {
+          setCardDueError(card, '');
+          return;
+        }
+        const built = buildLocalDue(dateInput.value, hourInput.value);
+        setCardDueError(card, built.ok ? '' : built.error);
+      };
+      dateInput.addEventListener('input', () => { markTouched(); syncDueControls(); validateDueDraft(); });
+      dateInput.addEventListener('change', () => { markTouched(); syncDueControls(); validateDueDraft(); });
+      hourInput.addEventListener('input', () => { markTouched(); validateDueDraft(); });
+      hourInput.addEventListener('change', () => { markTouched(); validateDueDraft(); });
+      clearBtn?.addEventListener('click', () => {
+        markTouched();
+        dateInput.value = '';
+        syncDueControls();
+        dateInput.focus();
+      });
+      syncDueControls();
     });
     if ($('#ticket-assignee').dataset.ready !== '1') {
       $('#ticket-assignee').innerHTML = options('');
@@ -2420,7 +2888,19 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
     }
   };
 
+  const setCardDueError = (card, text = '') => {
+    const el = card.querySelector('.ticket-due-error');
+    const date = card.querySelector('[data-due-date]');
+    if (el) {
+      el.textContent = text;
+      el.classList.toggle('hidden', !text);
+    }
+    if (date) date.setAttribute('aria-invalid', text ? 'true' : 'false');
+    if (text) date?.focus();
+  };
+
   const saveTicket = async (ticket, card) => {
+    if (state.busy) return;
     const value = (field) => card.querySelector('[data-field="' + field + '"]')?.value;
     const comment = String(value('comment') || '').trim();
     const payload = {
@@ -2430,26 +2910,109 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
       ...(comment ? { comment } : {}),
       expectedUpdatedAt: ticket.updatedAt,
     };
-    await runCommand('ticket.update', { ...payload, ticketId: ticket.id });
+    const saveButton = card.querySelector('[data-save]');
+    if (nodeOffline()) {
+      toast('This machine is offline. Try again when it reconnects.', 'error');
+      return;
+    }
+    const supportsDue = nodeSupportsDue();
+    const touched = state.ticketDueTouched.get(ticket.id)?.touched === true;
+    if (supportsDue && touched) {
+      const dateInput = card.querySelector('[data-due-date]');
+      const hourInput = card.querySelector('[data-due-hour]');
+      let nextDueAt = null;
+      if (dateInput?.value) {
+        const built = buildLocalDue(dateInput.value, hourInput?.value);
+        if (!built.ok) {
+          setCardDueError(card, built.error);
+          return;
+        }
+        nextDueAt = built.dueAt;
+      }
+      if (nextDueAt !== ticketDueValue(ticket)) payload.dueAt = nextDueAt;
+    }
+    const errorEl = card.querySelector('.ticket-save-error');
+    if (state.ticketSaveError?.ticketId === ticket.id) {
+      state.ticketSaveError = null;
+      if (errorEl) {
+        errorEl.textContent = '';
+        errorEl.classList.add('hidden');
+      }
+    }
+    if (saveButton) saveButton.disabled = true;
+    let final;
+    try {
+      final = await runCommand('ticket.update', { ...payload, ticketId: ticket.id });
+    } finally {
+      if (saveButton?.isConnected) saveButton.disabled = nodeOffline();
+    }
+    if (final?.status === 'succeeded') {
+      state.ticketDueTouched.delete(ticket.id);
+      if (state.ticketSaveError?.ticketId === ticket.id) state.ticketSaveError = null;
+      return;
+    }
+    if (!final && !state.lastCommandError) return;
+    const message = state.lastCommandError || final?.error || '保存工单失败，请稍后重试。';
+    state.ticketDueTouched.delete(ticket.id);
+    state.ticketSaveError = { ticketId: ticket.id, message };
+    await loadDetail(false);
+    if (state.detail) renderTickets();
+    const focusError = document.getElementById('ticket-error-' + ticket.id);
+    if (focusError) focusError.focus();
   };
 
   const createTicket = async () => {
+    if (state.busy) return;
+    setTicketFormError('');
     const title = $('#ticket-title').value.trim();
-    if (!title) { toast('Ticket title is required.', 'error'); return; }
+    if (!title) {
+      setTicketFormError('Ticket title is required.');
+      toast('Ticket title is required.', 'error');
+      $('#ticket-title').focus();
+      return;
+    }
     const description = $('#ticket-description').value.trim();
     const priority = $('#ticket-priority').value;
     const assignee = $('#ticket-assignee').value;
-    await runCommand('ticket.create', {
+    const payload = {
       title,
       ...(description ? { description } : {}),
       priority,
       ...(assignee ? { assignee } : {}),
-    });
-    $('#ticket-title').value = '';
-    $('#ticket-description').value = '';
-    $('#ticket-priority').value = 'normal';
-    $('#ticket-assignee').value = '';
-    $('#ticket-form').classList.add('hidden');
+    };
+    if (nodeSupportsDue() && !nodeOffline()) {
+      const dateInput = $('#ticket-due-date');
+      const hourInput = $('#ticket-due-hour');
+      if (dateInput?.value) {
+        const built = buildLocalDue(dateInput.value, hourInput?.value);
+        if (!built.ok) {
+          setTicketDueError(built.error, true);
+          return;
+        }
+        payload.dueAt = built.dueAt;
+      }
+    }
+    setTicketDueError('');
+    const final = await runCommand('ticket.create', payload);
+    if (final?.status === 'succeeded') {
+      $('#ticket-title').value = '';
+      $('#ticket-description').value = '';
+      $('#ticket-priority').value = 'normal';
+      $('#ticket-assignee').value = '';
+      const dateInput = $('#ticket-due-date');
+      if (dateInput) dateInput.value = '';
+      const hourInput = $('#ticket-due-hour');
+      if (hourInput) hourInput.value = '18';
+      setTicketDueError('');
+      setTicketFormError('');
+      renderNewTicketDueUi();
+      $('#ticket-form').classList.add('hidden');
+      return;
+    }
+    if (!final && !state.lastCommandError) return;
+    setTicketFormError(state.lastCommandError || final?.error || '创建工单失败，请稍后重试。');
+    const errorEl = document.getElementById('ticket-form-error');
+    if (errorEl) errorEl.focus();
   };
 
   const setCommandStatus = (text, kind = '') => {
@@ -2462,7 +3025,12 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
 
   const runCommand = async (type, payload) => {
     if (state.busy) return;
-    if (nodeOffline()) { toast('This machine is offline. Try again when it reconnects.', 'error'); return; }
+    if (nodeOffline()) {
+      state.lastCommandError = 'This machine is offline. Try again when it reconnects.';
+      toast(state.lastCommandError, 'error');
+      return;
+    }
+    state.lastCommandError = '';
     const nodeId = state.nodeId;
     const roomId = state.roomId;
     const signature = JSON.stringify([nodeId, roomId, type, payload]);
@@ -2499,10 +3067,12 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
            ? 'Delivery is not confirmed. Check this receipt before sending again; it expires after 60 seconds.'
           : 'The machine answered ' + final.status + '.');
         setCommandStatus(message, final.status === 'queued' ? '' : 'error');
+        state.lastCommandError = message;
         toast(message, final.status === 'queued' ? '' : 'error');
       }
       return final;
     } catch (error) {
+      state.lastCommandError = error?.message || 'The command failed.';
       setCommandStatus(error.message, 'error');
       toast(error.message, 'error');
     } finally {
@@ -2546,34 +3116,175 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
     }
   };
 
-  const renderDocs = () => {
-    const list = $('#doc-list');
+  const retryRoomDetail = async () => {
+    state.docsLoad = 'loading';
+    state.docsLoadError = '';
+    if (state.tab === 'docs') renderDocs();
+    if (state.tab === 'tickets') renderTickets();
+    await loadDetail(true);
+  };
+
+  const docCountsOf = () => {
+    const counts = state.detail?.docCounts;
+    if (state.detail && counts && typeof counts === 'object'
+      && counts.active !== undefined && counts.archived !== undefined
+      && Number.isFinite(Number(counts.active)) && Number.isFinite(Number(counts.archived))) {
+      const active = Number(counts.active);
+      const archived = Number(counts.archived);
+      return { active, archived, total: Number.isFinite(Number(counts.total)) ? Number(counts.total) : active + archived };
+    }
     const docs = state.detail?.docs || [];
-    if (!docs.length) {
-      list.innerHTML = '<div class="empty-pane">No documents in this room.</div>';
-      $('#doc-view').innerHTML = '<div class="empty-pane">Documents are shared only with this room and the Hub copy.</div>';
+    const archived = docs.filter((doc) => doc.archivedAt !== null && doc.archivedAt !== undefined).length;
+    return { active: docs.length - archived, archived, total: docs.length };
+  };
+
+  const docTicketNum = (doc) => {
+    if (typeof doc.ticketNum === 'number' && Number.isFinite(doc.ticketNum)) return doc.ticketNum;
+    if (doc.ticketId) {
+      const ticket = (state.detail?.tickets || []).find((entry) => entry.id === doc.ticketId);
+      if (ticket && typeof ticket.num === 'number' && Number.isFinite(ticket.num)) return ticket.num;
+    }
+    return null;
+  };
+
+  const renderDocsLoadError = () => {
+    const block = $('#hub-docs-error');
+    if (!block) return;
+    if (!state.detail && state.docsLoad === 'error') {
+      block.replaceChildren();
+      const text = document.createElement('span');
+      text.textContent = '文档加载失败：' + (state.docsLoadError || '请稍后重试。');
+      const retry = document.createElement('button');
+      retry.className = 'secondary';
+      retry.type = 'button';
+      retry.textContent = '重试';
+      retry.addEventListener('click', () => { void retryRoomDetail(); });
+      block.append(text, retry);
+      block.classList.remove('hidden');
+    } else if (state.detail && state.docOpenErrorId) {
+      block.replaceChildren();
+      const text = document.createElement('span');
+      text.textContent = '加载文档失败：' + (state.docOpenError || '请稍后重试。');
+      const retry = document.createElement('button');
+      retry.className = 'secondary';
+      retry.type = 'button';
+      retry.textContent = '重试';
+      retry.addEventListener('click', () => { void openDoc(state.docOpenErrorId); });
+      block.append(text, retry);
+      block.classList.remove('hidden');
+    } else {
+      block.replaceChildren();
+      block.classList.add('hidden');
+    }
+  };
+
+  const renderDocsFilters = () => {
+    const loaded = Boolean(state.detail);
+    const counts = docCountsOf();
+    const scope = state.docsScope === 'archived' ? 'archived' : 'active';
+    const activeBtn = $('#hub-docs-scope-active');
+    const archivedBtn = $('#hub-docs-scope-archived');
+    const activeCount = activeBtn?.querySelector('.n');
+    const archivedCount = archivedBtn?.querySelector('.n');
+    if (activeCount) activeCount.textContent = loaded ? String(counts.active) : '—';
+    if (archivedCount) archivedCount.textContent = loaded ? String(counts.archived) : '—';
+    if (activeBtn) {
+      activeBtn.setAttribute('aria-pressed', scope === 'active' ? 'true' : 'false');
+      activeBtn.disabled = !loaded;
+    }
+    if (archivedBtn) {
+      archivedBtn.setAttribute('aria-pressed', scope === 'archived' ? 'true' : 'false');
+      archivedBtn.disabled = !loaded;
+    }
+    const search = $('#hub-doc-search');
+    if (search) {
+      search.disabled = !loaded;
+      if (search.value !== state.docSearch) search.value = state.docSearch;
+    }
+  };
+
+  const renderDocs = () => {
+    renderDocsFilters();
+    renderDocsLoadError();
+    const list = $('#doc-list');
+    const docView = $('#doc-view');
+    if (!state.detail) {
+      const failed = state.docsLoad === 'error';
+      if (failed) {
+        list.setAttribute('aria-busy', 'false');
+        list.replaceChildren();
+        docView.replaceChildren();
+      } else {
+        list.setAttribute('aria-busy', 'true');
+        list.innerHTML = '<div class="empty-pane">正在加载…</div>';
+        docView.innerHTML = '<div class="empty-pane">正在加载…</div>';
+      }
       return;
     }
-    list.innerHTML = docs.map((doc) =>
-      '<button class="doc-item' + (state.doc?.id === doc.id ? ' active' : '') + '" data-doc="' + esc(doc.id) + '">' +
-      '<div class="title">' + esc(doc.title) + '</div>' +
-      '<div class="meta">rev ' + doc.rev + ' · ' + fmtBytes(doc.bytes) + ' · ' + fmtTime(doc.updatedAt) + '</div>' +
-      '</button>'
-    ).join('');
-    list.querySelectorAll('[data-doc]').forEach((button) => {
-      button.addEventListener('click', () => openDoc(button.dataset.doc));
-    });
-    if (state.doc) renderDoc(); else {
-      $('#doc-view').innerHTML = '<div class="empty-pane">Choose a document to read it. Documents are read-only from the remote console.</div>';
+    list.setAttribute('aria-busy', 'false');
+    const docs = Array.isArray(state.detail.docs) ? state.detail.docs : [];
+    const scope = state.docsScope === 'archived' ? 'archived' : 'active';
+    const query = state.docSearch.trim();
+    const scoped = docs.filter((doc) => (scope === 'archived'
+      ? doc.archivedAt !== null && doc.archivedAt !== undefined
+      : doc.archivedAt === null || doc.archivedAt === undefined));
+    const lowered = query.toLocaleLowerCase();
+    const filtered = query
+      ? scoped.filter((doc) => String(doc.title || '').toLocaleLowerCase().includes(lowered))
+      : scoped;
+    if (!filtered.length) {
+      const empty = document.createElement('div');
+      empty.className = 'empty-pane';
+      if (query) empty.textContent = '没有匹配“' + query + '”的文档。';
+      else if (scope === 'archived') empty.textContent = '还没有已归档的文档。';
+      else empty.textContent = 'No documents in this room.';
+      list.replaceChildren(empty);
+    } else {
+      list.innerHTML = filtered.map((doc) => {
+        const tags = [];
+        if (doc.ticketId !== null && doc.ticketId !== undefined && doc.ticketId !== '') {
+          const num = docTicketNum(doc);
+          tags.push('<span class="pill ticket-ref">' + (num !== null ? '#' + esc(String(num)) : '已绑定工单') + '</span>');
+        }
+        if (doc.archivedAt !== null && doc.archivedAt !== undefined) {
+          tags.push('<span class="pill archived">已归档</span>');
+        }
+        return '<button class="doc-item' + (state.doc?.id === doc.id ? ' active' : '') + '" type="button" data-doc="' + esc(doc.id) + '">' +
+          '<div class="title">' + esc(doc.title) + '</div>' +
+          '<div class="meta">rev ' + esc(String(doc.rev)) + ' · ' + esc(fmtBytes(Number(doc.bytes) || 0)) + ' · ' + esc(fmtTime(doc.updatedAt)) + '</div>' +
+          (tags.length ? '<div class="pills">' + tags.join('') + '</div>' : '') +
+          '</button>';
+      }).join('');
+      list.querySelectorAll('[data-doc]').forEach((button) => {
+        button.addEventListener('click', () => openDoc(button.dataset.doc));
+      });
+    }
+    if (state.doc) renderDoc();
+    else {
+      const hint = document.createElement('div');
+      hint.className = 'empty-pane';
+      hint.textContent = 'Choose a document to read it. Documents are read-only from the remote console.';
+      docView.replaceChildren(hint);
     }
   };
 
   const openDoc = async (docId) => {
+    const nodeId = state.nodeId;
+    const roomId = state.roomId;
     try {
-      const answer = await api('/v1/admin/rooms/' + enc(state.nodeId) + '/' + enc(state.roomId) + '/docs/' + enc(docId));
+      const answer = await api('/v1/admin/rooms/' + enc(nodeId) + '/' + enc(roomId) + '/docs/' + enc(docId));
+      if (state.nodeId !== nodeId || state.roomId !== roomId) return;
       state.doc = { ...answer.doc, content: answer.content };
+      state.docOpenErrorId = '';
+      state.docOpenError = '';
       renderDocs();
     } catch (error) {
+      if (state.nodeId !== nodeId || state.roomId !== roomId) return;
+      state.docOpenErrorId = docId;
+      state.docOpenError = error?.message || '加载失败';
+      renderDocs();
+      const block = document.getElementById('hub-docs-error');
+      if (block && !block.classList.contains('hidden')) block.focus();
       toast(error.message, 'error');
     }
   };
@@ -2582,15 +3293,28 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
     const doc = state.doc;
     if (!doc) return;
     const host = $('#doc-view');
+    const nodes = [];
+    const archived = doc.archivedAt !== null && doc.archivedAt !== undefined && Number.isFinite(Number(doc.archivedAt));
+    const boundTicket = doc.ticketId !== null && doc.ticketId !== undefined && doc.ticketId !== '';
+    const ticketNum = boundTicket ? docTicketNum(doc) : null;
+    if (archived) {
+      const banner = document.createElement('div');
+      banner.className = 'archived-banner';
+      banner.textContent = '已归档 · ' + fmtDueFull(Number(doc.archivedAt)) + '（只读）'
+        + (boundTicket ? (ticketNum !== null ? ' · 原工单 #' + ticketNum : ' · 原工单') : '');
+      nodes.push(banner);
+    }
     const title = document.createElement('h2');
     title.textContent = doc.title;
     const meta = document.createElement('div');
     meta.className = 'meta';
-    meta.textContent = 'rev ' + doc.rev + ' · ' + fmtBytes(doc.bytes) + ' · updated ' + fmtFull(doc.updatedAt) + ' by ' + (doc.updatedBy?.handle || '');
+    let metaText = 'rev ' + doc.rev + ' · ' + fmtBytes(Number(doc.bytes) || 0) + ' · updated ' + fmtFull(doc.updatedAt) + ' by ' + (doc.updatedBy?.handle || '');
+    if (boundTicket) metaText += ticketNum !== null ? ' · 所属工单 #' + ticketNum : ' · 所属工单';
+    meta.textContent = metaText;
     const body = document.createElement('div');
     body.className = 'doc-body';
     window.AgentRoomsMarkdown.renderMarkdown(body, doc.content || '', { mode: 'doc' });
-    host.replaceChildren(title, meta, body);
+    host.replaceChildren(...nodes, title, meta, body);
   };
 
   const approvalStatusLabel = (status) => ({
@@ -3477,8 +4201,16 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
     $('#pane-messages').classList.toggle('hidden', tab !== 'messages');
     $('#pane-tickets').classList.toggle('hidden', tab !== 'tickets');
     $('#pane-docs').classList.toggle('hidden', tab !== 'docs');
-    if (tab === 'tickets') renderTickets();
-    if (tab === 'docs') renderDocs();
+    if (tab === 'tickets') {
+      renderTickets();
+      const block = $('#hub-tickets-error');
+      if (state.docsLoad === 'error' && block && !block.classList.contains('hidden')) block.focus();
+    }
+    if (tab === 'docs') {
+      renderDocs();
+      const block = $('#hub-docs-error');
+      if (state.docsLoad === 'error' && block && !block.classList.contains('hidden')) block.focus();
+    }
   };
 
   const showAddNode = async () => {
@@ -3551,11 +4283,48 @@ var AgentRoomsMarkdown=(()=>{var A=Object.defineProperty;var R=Object.getOwnProp
   $('#back-to-rooms').addEventListener('click', backToRooms);
   document.querySelectorAll('.tab').forEach((button) => button.addEventListener('click', () => setTab(button.dataset.tab)));
   $('#new-ticket').addEventListener('click', () => {
-    $('#ticket-form').classList.toggle('hidden');
+    const form = $('#ticket-form');
+    const opening = form.classList.contains('hidden');
+    if (opening) {
+      setTicketDueError('');
+      setTicketFormError('');
+    }
+    renderNewTicketDueUi();
+    form.classList.toggle('hidden');
     $('#ticket-title').focus();
   });
-  $('#cancel-ticket').addEventListener('click', () => $('#ticket-form').classList.add('hidden'));
+  $('#cancel-ticket').addEventListener('click', () => {
+    setTicketDueError('');
+    setTicketFormError('');
+    $('#ticket-form').classList.add('hidden');
+  });
   $('#create-ticket').addEventListener('click', createTicket);
+  for (const selector of ['#ticket-title', '#ticket-description', '#ticket-priority', '#ticket-assignee']) {
+    const input = $(selector);
+    input?.addEventListener('input', () => setTicketFormError(''));
+    input?.addEventListener('change', () => setTicketFormError(''));
+  }
+  $('#ticket-due-date')?.addEventListener('input', () => {
+    renderNewTicketDueUi();
+    validateNewTicketDueDraft();
+  });
+  $('#ticket-due-date')?.addEventListener('change', () => {
+    renderNewTicketDueUi();
+    validateNewTicketDueDraft();
+  });
+  $('#ticket-due-hour')?.addEventListener('change', validateNewTicketDueDraft);
+  $('#hub-docs-scope-active')?.addEventListener('click', () => {
+    state.docsScope = 'active';
+    renderDocs();
+  });
+  $('#hub-docs-scope-archived')?.addEventListener('click', () => {
+    state.docsScope = 'archived';
+    renderDocs();
+  });
+  $('#hub-doc-search')?.addEventListener('input', (event) => {
+    state.docSearch = event.target.value || '';
+    renderDocs();
+  });
   $('#new-msg-pill')?.addEventListener('click', () => { scrollToBottom(true); });
   $('#approvals-open').addEventListener('click', () => { void openApprovals(state.approvalsScope, true); });
   $('#room-approvals-badge').addEventListener('click', () => {

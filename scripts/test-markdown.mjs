@@ -690,7 +690,7 @@ test('Hub docs reader is DOM-built with the shared renderer and no raw pre block
   const end = hubHtml.indexOf('\n  };', start);
   const body = hubHtml.slice(start, end);
   assert.ok(body.includes("window.AgentRoomsMarkdown.renderMarkdown(body, doc.content || '', { mode: 'doc' })"));
-  assert.ok(body.includes('host.replaceChildren(title, meta, body)'));
+  assert.match(body, /host\.replaceChildren\([^)]*title[^)]*meta[^)]*body[^)]*\)/);
   assert.equal(body.includes('innerHTML'), false);
   assert.equal(body.includes('esc(doc.content'), false);
 });

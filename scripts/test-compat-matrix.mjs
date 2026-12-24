@@ -2,11 +2,11 @@
 // #53 four-quadrant Hub compatibility matrix.
 //
 // Materializes the real 0.3.10 Hub and node bundles from git commit 61ac988 and
-// runs all four combinations against the built 0.5.1 artifacts:
+// runs all four combinations against the built 0.5.2 artifacts:
 //
-//   new node (0.5.1) x new Hub (0.5.1)
-//   new node (0.5.1) x old Hub (0.3.10)
-//   old node (0.3.10) x new Hub (0.5.1)
+//   new node (0.5.2) x new Hub (0.5.2)
+//   new node (0.5.2) x old Hub (0.3.10)
+//   old node (0.3.10) x new Hub (0.5.2)
 //   old node (0.3.10) x old Hub (0.3.10)
 //
 // On new node x old Hub it also proves:
@@ -29,7 +29,7 @@ import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-// 0.5.1: the current build version comes from package.json; the old side
+// 0.5.2: the current build version comes from package.json; the old side
 // stays pinned to the 0.3.10 commit.
 const REPO_VERSION = JSON.parse(await fs.readFile(path.join(ROOT, 'package.json'), 'utf8')).version;
 const OLD_COMMIT = '61ac988';
@@ -360,7 +360,7 @@ const main = async () => {
     const nn = await makePair('new-new', 'new', 'new');
     await check('new node x new Hub: /health advertises inquiry-group and a shared group syncs', async () => {
       assert.equal(nn.hubHealth.data.version, REPO_VERSION);
-      assert.deepEqual(nn.hubHealth.data.capabilities, ['inquiry-group']);
+      assert.deepEqual(nn.hubHealth.data.capabilities, ['inquiry-group', 'ticket-due']);
       assert.equal(await nn.nodeVersionOnHub(), REPO_VERSION);
       matrix.push({
         quadrant: `new node ${REPO_VERSION} x new Hub ${REPO_VERSION}`,
@@ -561,7 +561,7 @@ const main = async () => {
     const on = await makePair('old-new', 'new', 'old');
     await check(`old node 0.3.10 x new Hub ${REPO_VERSION}: room, message and legacy approval still sync`, async () => {
       assert.equal(on.hubHealth.data.version, REPO_VERSION);
-      assert.deepEqual(on.hubHealth.data.capabilities, ['inquiry-group']);
+      assert.deepEqual(on.hubHealth.data.capabilities, ['inquiry-group', 'ticket-due']);
       assert.equal(await on.nodeVersionOnHub(), '0.3.10');
       const { roomId, nodeId } = await setupSharedRoom(on);
       const approval = await approve(on, roomId, 'Compat old node approval on new Hub');
