@@ -2963,6 +2963,92 @@ await check('v0.5.2: room_doc_write enforces combination, type, create and ticke
   }
 });
 
+await check('v0.5.2 plugin D2: archived unbound doc keeps archivedAt on ticket:null/none content+metadata updates; real unbind still restores', async () => {
+  const room = v052RoomId;
+  const created = await call('room_doc_write', {
+    room, title: 'v052 D2 archived doc', content: 'archived d2 body',
+  }, SESSION.backend);
+  assert.ok(created.includes('Stored "v052 D2 archived doc"'), created);
+  let index = await v052ReadDocIndex(room);
+  let doc = index.docs.find((entry) => entry.title === 'v052 D2 archived doc');
+  assert.ok(doc);
+  assert.equal(doc.ticketId, null);
+  assert.equal(doc.archivedAt, null);
+
+  const archivedResp = await call('room_doc_write', { room, doc: doc.id, archived: true }, SESSION.backend);
+  assert.ok(archivedResp.includes('metadata only'), archivedResp);
+  index = await v052ReadDocIndex(room);
+  doc = index.docs.find((entry) => entry.id === doc.id);
+  assert.ok(Number.isSafeInteger(doc.archivedAt), 'fixture doc must be manually archived');
+  const archivedAt = doc.archivedAt;
+  assert.equal(doc.ticketId, null);
+
+  // Content edit carrying ticket:null must keep archivedAt bit-for-bit and bump rev.
+  const messagesBeforeEdit = (await readRoomFile(room)).messages.length;
+  const editNull = await call('room_doc_write', {
+    room, doc: doc.id, content: 'edited archived d2 body', ticket: null,
+  }, SESSION.backend);
+  assert.ok(editNull.includes('revision 2'), editNull);
+  assert.ok(!editNull.includes('metadata only'), editNull);
+  assert.ok(editNull.includes(`Archived: ${new Date(archivedAt).toLocaleString()}`), editNull);
+  index = await v052ReadDocIndex(room);
+  doc = index.docs.find((entry) => entry.id === doc.id);
+  assert.equal(doc.archivedAt, archivedAt, 'ticket:null content edit must preserve archivedAt');
+  assert.equal(doc.ticketId, null);
+  assert.equal(doc.rev, 2);
+  assert.equal((await readRoomFile(room)).messages.length, messagesBeforeEdit + 1);
+
+  // Same-value ticket:null on the already-unbound doc is a no-op for archive state.
+  const rawBeforeNoop = await fs.readFile(v052DocIndexFile(room), 'utf8');
+  const noopNull = await call('room_doc_write', { room, doc: doc.id, ticket: null }, SESSION.backend);
+  assert.ok(noopNull.includes('metadata only, revision 2'), noopNull);
+  assert.ok(noopNull.includes(`Archived: ${new Date(archivedAt).toLocaleString()}`), noopNull);
+  index = await v052ReadDocIndex(room);
+  doc = index.docs.find((entry) => entry.id === doc.id);
+  assert.equal(doc.archivedAt, archivedAt, 'same ticket:null must not clear archivedAt');
+  assert.equal(await fs.readFile(v052DocIndexFile(room), 'utf8'), rawBeforeNoop, 'same ticket:null must be a raw-byte no-op');
+
+  // ticket:'none' on the already-unbound doc likewise must not clear archivedAt.
+  const noneResp = await call('room_doc_write', { room, doc: doc.id, ticket: 'none' }, SESSION.backend);
+  assert.ok(noneResp.includes('metadata only, revision 2'), noneResp);
+  index = await v052ReadDocIndex(room);
+  doc = index.docs.find((entry) => entry.id === doc.id);
+  assert.equal(doc.archivedAt, archivedAt, 'ticket:none on unbound archived doc must not clear archivedAt');
+  assert.equal(doc.ticketId, null);
+
+  // Content edit with ticket:'none' keeps archivedAt too.
+  const editNone = await call('room_doc_write', {
+    room, doc: doc.id, content: 'edited archived d2 body 2', ticket: 'none',
+  }, SESSION.backend);
+  assert.ok(editNone.includes('revision 3'), editNone);
+  assert.ok(editNone.includes(`Archived: ${new Date(archivedAt).toLocaleString()}`), editNone);
+  index = await v052ReadDocIndex(room);
+  doc = index.docs.find((entry) => entry.id === doc.id);
+  assert.equal(doc.archivedAt, archivedAt, 'ticket:none content edit must preserve archivedAt');
+  assert.equal(doc.rev, 3);
+
+  // Real unbind of a ticket-bound archived doc still restores active (existing cascade semantics).
+  const tickets = await v052ReadTickets(room);
+  const doneTicket = tickets.tickets.find((ticket) => ticket.title === 'v052 doc done');
+  assert.ok(doneTicket, 'v052 doc done ticket fixture must exist');
+  const boundCreate = await call('room_doc_write', {
+    room, title: 'v052 D2 bound archived', content: 'bound body', ticket: doneTicket.id,
+  }, SESSION.backend);
+  assert.ok(boundCreate.includes(`Ticket: #${doneTicket.num}`), boundCreate);
+  index = await v052ReadDocIndex(room);
+  let bound = index.docs.find((entry) => entry.title === 'v052 D2 bound archived');
+  assert.ok(Number.isSafeInteger(bound.archivedAt), 'binding to done must archive');
+  const boundArchivedAt = bound.archivedAt;
+  const realUnbind = await call('room_doc_write', { room, doc: bound.id, ticket: null }, SESSION.backend);
+  assert.ok(realUnbind.includes('Ticket: unbound'), realUnbind);
+  assert.ok(realUnbind.includes('\nArchived: no\n'), realUnbind);
+  index = await v052ReadDocIndex(room);
+  bound = index.docs.find((entry) => entry.id === bound.id);
+  assert.equal(bound.ticketId, null);
+  assert.equal(bound.archivedAt, null, 'real unbind of a bound doc must still restore active');
+  assert.notEqual(boundArchivedAt, null);
+});
+
 await check('v0.5.2: content edits bump rev, preserve archivedAt, keep the standard output, and append a doc event', async () => {
   const room = v052RoomId;
   let index = await v052ReadDocIndex(room);

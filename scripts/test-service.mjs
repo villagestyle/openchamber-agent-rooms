@@ -2008,6 +2008,79 @@ const main = async () => {
     created.v052ManualDocId = unboundManual.id;
   });
 
+  await check('0.5.2 D2: archived unbound content edit with ticketId:null preserves archivedAt bit-for-bit', async () => {
+    const doc = await createV052Doc({ title: 'D2 archived edit', content: 'original archived body' });
+    const archive = await api('PATCH', `/rooms/${created.v052RoomId}/docs/${doc.id}`, {
+      body: { archived: true },
+    });
+    assertStatus(archive, 200);
+    const archivedAt = archive.json.doc.archivedAt;
+    assert.ok(Number.isFinite(archivedAt), 'fixture must be archived with a numeric timestamp');
+    const indexFile = path.join(dataDir, 'workspace', created.v052RoomId, 'index.json');
+    const rawBefore = await fs.readFile(indexFile, 'utf8');
+    const indexBefore = JSON.parse(rawBefore).docs.find((entry) => entry.id === doc.id);
+    assert.equal(indexBefore.archivedAt, archivedAt, 'raw index fixture must contain the exact archivedAt');
+
+    const messagesBeforeEdit = await messageCount();
+    const edited = await api('PATCH', `/rooms/${created.v052RoomId}/docs/${doc.id}`, {
+      body: { title: doc.title, content: 'edited archived doc', ticketId: null },
+    });
+    assertStatus(edited, 200);
+    assert.equal(edited.json.doc.ticketId, null);
+    assert.equal(edited.json.doc.archivedAt, archivedAt, 'content edit with ticketId:null must preserve archivedAt bit-for-bit');
+    assert.equal(edited.json.doc.rev, doc.rev + 1, 'content edit must bump rev');
+    assert.ok(edited.json.doc.updatedAt > archive.json.doc.updatedAt, 'content edit must update updatedAt');
+    assert.equal(edited.json.doc.summary, 'edited archived doc');
+    const rawAfter = JSON.parse(await fs.readFile(indexFile, 'utf8')).docs.find((entry) => entry.id === doc.id);
+    assert.equal(rawAfter.archivedAt, archivedAt, 'raw index must keep the original archivedAt');
+    assert.equal(rawAfter.rev, doc.rev + 1);
+    const detail = await api('GET', `/rooms/${created.v052RoomId}/docs/${doc.id}`);
+    assertStatus(detail, 200);
+    assert.equal(detail.json.content, 'edited archived doc');
+    assert.equal(detail.json.doc.archivedAt, archivedAt);
+    assert.equal(await messageCount(), messagesBeforeEdit + 1, 'content edit keeps its normal room message');
+
+    const rawBeforeNoop = await fs.readFile(indexFile, 'utf8');
+    const messagesBeforeNoop = await messageCount();
+    const sameNull = await api('PATCH', `/rooms/${created.v052RoomId}/docs/${doc.id}`, {
+      body: { ticketId: null },
+    });
+    assertStatus(sameNull, 200);
+    assert.equal(sameNull.json.doc.ticketId, null);
+    assert.equal(sameNull.json.doc.archivedAt, archivedAt, 'same-value ticketId:null must not clear archivedAt');
+    assert.equal(sameNull.json.doc.updatedAt, edited.json.doc.updatedAt, 'same-value ticketId:null is a no-op');
+    assert.equal(sameNull.json.doc.rev, edited.json.doc.rev);
+    assert.equal(await fs.readFile(indexFile, 'utf8'), rawBeforeNoop, 'same-value ticketId:null leaves raw index bytes unchanged');
+    assert.equal(await messageCount(), messagesBeforeNoop, 'same-value ticketId:null adds no room message');
+
+    // Real unbind from a terminal ticket still restores active.
+    const terminal = await createV052Ticket({ title: 'D2 terminal ticket' });
+    const done = await patchV052Ticket(terminal.ticket.id, { status: 'done' });
+    assert.equal(done.ticket.status, 'done');
+    const bound = await createV052Doc({
+      title: 'D2 bound terminal',
+      content: 'bound body',
+      ticketId: terminal.ticket.id,
+    });
+    assert.ok(Number.isFinite(bound.archivedAt), 'binding to a terminal ticket must archive');
+    const boundArchivedAt = bound.archivedAt;
+    const realUnbind = await api('PATCH', `/rooms/${created.v052RoomId}/docs/${bound.id}`, {
+      body: { ticketId: null },
+    });
+    assertStatus(realUnbind, 200);
+    assert.equal(realUnbind.json.doc.ticketId, null);
+    assert.equal(realUnbind.json.doc.archivedAt, null, 'real unbind must still restore active');
+    assert.notEqual(boundArchivedAt, null);
+    assert.equal(realUnbind.json.doc.rev, bound.rev, 'metadata-only real unbind keeps rev');
+
+    // Archived document list/counts still include the edited archived doc.
+    const list = await api('GET', `/rooms/${created.v052RoomId}/docs`);
+    assertStatus(list, 200);
+    const listed = list.json.docs.find((entry) => entry.id === doc.id);
+    assert.ok(listed && listed.archivedAt === archivedAt);
+    assert.ok(list.json.counts.archived >= 1);
+  });
+
   await check('0.5.2: 1000 limit message includes archived documents', async () => {
     const workspace = path.join(dataDir, 'workspace', created.v052RoomId);
     const indexPath = path.join(workspace, 'index.json');

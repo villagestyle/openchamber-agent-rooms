@@ -2245,5 +2245,38 @@ test('v0.5.2 main.ts wiring: remote Docs read-only filters/counts and Tickets du
   has('if (remoteTicketDetail?.id === ticket.id) {\n      renderRemoteTickets();\n      if (!succeeded) {');
 });
 
+test('D1 ticket editor server 400: persistent near-field alert, focus and recovery contract', () => {
+  const main = readFileSync(path.join(ROOT, 'panel', 'main.ts'), 'utf8');
+  const editorStart = main.indexOf('async function createTicketFromEditor(): Promise<void> {');
+  const editorCreate = main.slice(
+    editorStart,
+    main.indexOf('function remoteErrorMessage(', editorStart),
+  );
+  assert.ok(editorCreate.length > 0, 'createTicketFromEditor source must be present');
+  const catchAt = editorCreate.indexOf('} catch (error) {');
+  assert.ok(catchAt >= 0, 'createTicketFromEditor must have a failure catch path');
+  const catchBlock = editorCreate.slice(catchAt);
+  assert.match(catchBlock, /ticketEditorStatusEl\.textContent = errorMessage\(error\);/, 'existing status banner remains');
+  assert.match(
+    catchBlock,
+    /showTicketEditorDueError\([^)]*\);\s*ticketEditorDueDateEl\.focus\(\);/,
+    'server 400 catch must show the persistent near-field role=alert and focus the due date',
+  );
+  assert.ok(
+    catchBlock.indexOf('showTicketEditorDueError') < catchBlock.indexOf('toastError'),
+    'near-field error must not be toast-only',
+  );
+  assert.match(
+    catchBlock,
+    /creatingTicket = false;\s+ticketEditorSaveBtn\.disabled = false;/,
+    'in-progress recovery must still re-enable save after failure',
+  );
+  const detailDue = main.slice(
+    main.indexOf('async function flushTicketDue(): Promise<void> {'),
+    main.indexOf('async function applyTicketChange('),
+  );
+  assert.match(detailDue, /showTicketDueError\(text\);[\s\S]*?ticketDueDraft = ticketDueServer;[\s\S]*?openTicket\(ticketId, \{ keepDueError: true, focusDue: true \}\);/);
+});
+
 console.log(`\n${passed} passed, ${failed} failed.`);
 if (failed > 0) process.exit(1);

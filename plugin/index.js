@@ -3496,9 +3496,10 @@ const tools = [
         let nextArchivedAt = existing.archivedAt ?? null;
         if (hasTicket) {
           if (ticketUnbind) {
-            // Unbinding restores the document to active; a same-request
-            // archived flag then acts on the now-unbound document.
-            nextArchivedAt = hasArchived && input.archived ? now : null;
+            // Only a real unbind (doc still bound to a ticket) restores the
+            // document to active; repeating ticket:null/none on an already
+            // unbound archived document preserves archivedAt (product D2p).
+            nextArchivedAt = existing.ticketId != null ? (hasArchived && input.archived ? now : null) : existing.archivedAt ?? null;
           } else {
             nextArchivedAt = isActiveTicket(boundTicket) ? null : (existing.archivedAt ?? now);
           }

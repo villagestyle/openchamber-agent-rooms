@@ -10808,6 +10808,10 @@ async function createTicketFromEditor(): Promise<void> {
     await openTicket(answer.ticket.id);
   } catch (error) {
     ticketEditorStatusEl.textContent = errorMessage(error);
+    if (dueAt !== undefined) {
+      showTicketEditorDueError(ticketEditorStatusEl.textContent);
+      ticketEditorDueDateEl.focus();
+    }
     toastError(error);
   } finally {
     creatingTicket = false;

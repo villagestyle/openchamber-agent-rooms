@@ -7306,7 +7306,7 @@ async function updateDoc(roomId, docId, input) {
     if (ticketIdProvided) {
       if (input.ticketId === null) {
         nextTicketId = null;
-        nextArchivedAt = null;
+        if (currentTicketId !== null) nextArchivedAt = null;
       } else {
         const ticket = ticketStore && ticketRefRaw ? ticketForDocRef(ticketStore, ticketRefRaw) : null;
         if (!ticket || !ticketRefRaw) throw docTicketMissingError(room, ticketRefRaw ?? "");

@@ -5290,7 +5290,10 @@ async function updateDoc(
     if (ticketIdProvided) {
       if (input.ticketId === null) {
         nextTicketId = null;
-        nextArchivedAt = null;
+        // Only a real unbind restores an archived unbound document to active.
+        // Repeating ticketId:null on an unbound document is a no-op and must
+        // preserve archivedAt (including content edits that echo ticketId:null).
+        if (currentTicketId !== null) nextArchivedAt = null;
       } else {
         const ticket = ticketStore && ticketRefRaw ? ticketForDocRef(ticketStore, ticketRefRaw) : null;
         if (!ticket || !ticketRefRaw) throw docTicketMissingError(room, ticketRefRaw ?? '');
