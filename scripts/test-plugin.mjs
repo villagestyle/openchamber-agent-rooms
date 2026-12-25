@@ -3049,6 +3049,88 @@ await check('v0.5.2 plugin D2: archived unbound doc keeps archivedAt on ticket:n
   assert.notEqual(boundArchivedAt, null);
 });
 
+await check('v0.5.2 plugin D2p: ticket:null/none plus explicit archived keeps explicit archive semantics on unbound docs', async () => {
+  const room = v052RoomId;
+  const created = await call('room_doc_write', {
+    room, title: 'v052 D2p explicit archive', content: 'd2p body',
+  }, SESSION.backend);
+  assert.ok(created.includes('Stored "v052 D2p explicit archive"'), created);
+  let index = await v052ReadDocIndex(room);
+  let doc = index.docs.find((entry) => entry.title === 'v052 D2p explicit archive');
+  assert.ok(doc);
+  assert.equal(doc.ticketId, null);
+  assert.equal(doc.archivedAt, null);
+
+  // Unbound active doc + {ticket:null, archived:true}: the explicit bool must archive it.
+  const comboArchive = await call('room_doc_write', {
+    room, doc: doc.id, ticket: null, archived: true,
+  }, SESSION.backend);
+  assert.ok(comboArchive.includes('metadata only, revision 1'), comboArchive);
+  assert.ok(!comboArchive.includes('\nArchived: no\n'), comboArchive);
+  index = await v052ReadDocIndex(room);
+  doc = index.docs.find((entry) => entry.id === doc.id);
+  assert.ok(Number.isSafeInteger(doc.archivedAt), 'ticket:null + archived:true must archive an unbound active doc');
+  const firstArchivedAt = doc.archivedAt;
+
+  // Repeating that same combo keeps the first archivedAt and stays a raw-byte no-op.
+  const rawBeforeReplay = await fs.readFile(v052DocIndexFile(room), 'utf8');
+  const comboReplay = await call('room_doc_write', {
+    room, doc: doc.id, ticket: null, archived: true,
+  }, SESSION.backend);
+  assert.ok(comboReplay.includes('metadata only, revision 1'), comboReplay);
+  index = await v052ReadDocIndex(room);
+  doc = index.docs.find((entry) => entry.id === doc.id);
+  assert.equal(doc.archivedAt, firstArchivedAt, 'replayed explicit archive must keep the first archivedAt');
+  assert.equal(await fs.readFile(v052DocIndexFile(room), 'utf8'), rawBeforeReplay, 'replayed explicit archive must be a raw-byte no-op');
+
+  // Unbound archived doc + {ticket:'none', archived:false}: the explicit bool must restore it to active.
+  const comboRestore = await call('room_doc_write', {
+    room, doc: doc.id, ticket: 'none', archived: false,
+  }, SESSION.backend);
+  assert.ok(comboRestore.includes('metadata only, revision 1'), comboRestore);
+  assert.ok(comboRestore.includes('\nArchived: no\n'), comboRestore);
+  index = await v052ReadDocIndex(room);
+  doc = index.docs.find((entry) => entry.id === doc.id);
+  assert.equal(doc.archivedAt, null, 'ticket:none + archived:false must restore an unbound archived doc');
+  assert.equal(doc.ticketId, null);
+
+  // Once active again, a bare ticket:null repeat still leaves it active.
+  const bare = await call('room_doc_write', { room, doc: doc.id, ticket: null }, SESSION.backend);
+  assert.ok(bare.includes('metadata only, revision 1'), bare);
+  assert.ok(bare.includes('\nArchived: no\n'), bare);
+  index = await v052ReadDocIndex(room);
+  doc = index.docs.find((entry) => entry.id === doc.id);
+  assert.equal(doc.archivedAt, null);
+
+  // A real unbind (doc still bound) keeps the old same-request archived handling.
+  const tickets = await v052ReadTickets(room);
+  const doneTicket = tickets.tickets.find((ticket) => ticket.title === 'v052 doc done');
+  assert.ok(doneTicket, 'v052 doc done ticket fixture must exist');
+  const boundCreate = await call('room_doc_write', {
+    room, title: 'v052 D2p bound combo', content: 'bound combo body', ticket: doneTicket.id,
+  }, SESSION.backend);
+  assert.ok(boundCreate.includes(`Ticket: #${doneTicket.num}`), boundCreate);
+  index = await v052ReadDocIndex(room);
+  let bound = index.docs.find((entry) => entry.title === 'v052 D2p bound combo');
+  assert.ok(Number.isSafeInteger(bound.archivedAt), 'binding to done must archive');
+  const unbindKeepArchived = await call('room_doc_write', {
+    room, doc: bound.id, ticket: null, archived: true,
+  }, SESSION.backend);
+  assert.ok(unbindKeepArchived.includes('Ticket: unbound'), unbindKeepArchived);
+  index = await v052ReadDocIndex(room);
+  bound = index.docs.find((entry) => entry.id === bound.id);
+  assert.equal(bound.ticketId, null);
+  assert.ok(Number.isSafeInteger(bound.archivedAt), 'real unbind with archived:true must stay archived');
+  const unbindRestore = await call('room_doc_write', {
+    room, doc: bound.id, ticket: 'none', archived: false,
+  }, SESSION.backend);
+  assert.ok(unbindRestore.includes('Ticket: unbound'), unbindRestore);
+  assert.ok(unbindRestore.includes('\nArchived: no\n'), unbindRestore);
+  index = await v052ReadDocIndex(room);
+  bound = index.docs.find((entry) => entry.id === bound.id);
+  assert.equal(bound.archivedAt, null, 'explicit archived:false must restore an archived unbound doc');
+});
+
 await check('v0.5.2: content edits bump rev, preserve archivedAt, keep the standard output, and append a doc event', async () => {
   const room = v052RoomId;
   let index = await v052ReadDocIndex(room);
