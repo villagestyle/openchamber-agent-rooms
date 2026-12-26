@@ -1,9 +1,9 @@
 // service/main.ts
 import http2 from "node:http";
 import { spawn } from "node:child_process";
-import { promises as fs7, readFileSync } from "node:fs";
-import os from "node:os";
-import path7 from "node:path";
+import { promises as fs8, readFileSync } from "node:fs";
+import os2 from "node:os";
+import path8 from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes as randomBytes6, timingSafeEqual } from "node:crypto";
 
@@ -673,18 +673,18 @@ var SEMANTIC_FIELDS = /* @__PURE__ */ new Set([
 function redactIdentifier(value) {
   return value.replace(/(^|[^A-Za-z0-9_])ses_([A-Za-z0-9]+)(?![A-Za-z0-9_])/g, "$1private_$2");
 }
-function externalSessionPayload(value, field = "", path8 = "") {
+function externalSessionPayload(value, field = "", path9 = "") {
   if (typeof value === "string") return SEMANTIC_FIELDS.has(field) ? redactIdentifier(value) : redactSessionIdText(value);
-  if (Array.isArray(value)) return value.map((entry) => externalSessionPayload(entry, field, `${path8}[]`));
+  if (Array.isArray(value)) return value.map((entry) => externalSessionPayload(entry, field, `${path9}[]`));
   if (!value || typeof value !== "object") return value;
   const result = {};
   for (const [key, child] of Object.entries(value)) {
     if (containsSessionIdText(key)) continue;
     if (/sessionid/i.test(key)) {
-      if (key === "sessionId" && child === null && /(?:^|\.)(?:approval|approvals\[\])\.assignee$/.test(path8)) result[key] = null;
+      if (key === "sessionId" && child === null && /(?:^|\.)(?:approval|approvals\[\])\.assignee$/.test(path9)) result[key] = null;
       continue;
     }
-    result[key] = externalSessionPayload(child, key, path8 ? `${path8}.${key}` : key);
+    result[key] = externalSessionPayload(child, key, path9 ? `${path9}.${key}` : key);
   }
   return result;
 }
@@ -2827,9 +2827,169 @@ function attachmentStore(dataDir) {
   return store;
 }
 
-// service/hub-capabilities.ts
+// service/doc-export.ts
 import { promises as fs5 } from "node:fs";
+import os from "node:os";
 import path5 from "node:path";
+
+// shared/doc-export.ts
+function docExportFilename(title) {
+  let name = title.trim().replace(/[\\/:*?"<>|\x00-\x1f\x7f]/g, "_").replace(/_+/g, "_").replace(/\s+/gu, " ").replace(/\.{2,}/g, ".").replace(/^[ .]+|[ .]+$/g, "");
+  name = Array.from(name).slice(0, 80).join("").replace(/[ .]+$/g, "");
+  if (/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i.test(name.split(".")[0])) name = `_${name}`;
+  if (!name) name = "\u672A\u547D\u540D";
+  return /\.md$/i.test(name) ? name : `${name}.md`;
+}
+
+// service/doc-export.ts
+var DEFAULT_DOC_EXPORT_MAX_ATTEMPTS = 100;
+var UNAVAILABLE_MESSAGE = "\u65E0\u6CD5\u5199\u5165\u4E0B\u8F7D\u6587\u4EF6\u5939\u3002";
+var SYMLINK_MESSAGE = "\u65E0\u6CD5\u5199\u5165\u4E0B\u8F7D\u6587\u4EF6\u5939\uFF1A\u4E0B\u8F7D\u76EE\u5F55\u4E0D\u80FD\u662F\u7B26\u53F7\u94FE\u63A5\u3002";
+var NOT_DIRECTORY_MESSAGE = "\u65E0\u6CD5\u5199\u5165\u4E0B\u8F7D\u6587\u4EF6\u5939\uFF1A\u4E0B\u8F7D\u76EE\u5F55\u4E0D\u53EF\u7528\u3002";
+var BUSY_NAME_MESSAGE = "\u65E0\u6CD5\u5199\u5165\u4E0B\u8F7D\u6587\u4EF6\u5939\uFF1A\u540C\u540D\u6587\u4EF6\u8FC7\u591A\u3002";
+var DocExportError = class extends Error {
+  status;
+  constructor(status, message) {
+    super(message);
+    this.name = "DocExportError";
+    this.status = status;
+  }
+};
+function defaultDocExportDownloadsDir() {
+  return path5.join(os.homedir(), "Downloads");
+}
+function assertSafeDocExportName(fileName) {
+  if (typeof fileName !== "string" || !fileName || fileName === "." || fileName === ".." || /[\\/:*?"<>|\x00-\x1f\x7f]/.test(fileName) || fileName.includes("..") || path5.posix.basename(fileName) !== fileName || path5.win32.basename(fileName) !== fileName || !/\.md$/i.test(fileName)) {
+    throw new DocExportError(400, "\u5BFC\u51FA\u6587\u4EF6\u540D\u4E0D\u5408\u6CD5\u3002");
+  }
+  const base = fileName.split(".")[0] ?? "";
+  if (/^(?:CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])$/i.test(base)) {
+    throw new DocExportError(400, "\u5BFC\u51FA\u6587\u4EF6\u540D\u4E0D\u5408\u6CD5\u3002");
+  }
+}
+function resolveDocExportTarget(downloadsDir, fileName) {
+  assertSafeDocExportName(fileName);
+  const dir = path5.resolve(downloadsDir);
+  const target = path5.resolve(dir, fileName);
+  if (path5.dirname(target) !== dir || path5.basename(target) !== fileName) {
+    throw new DocExportError(400, "\u5BFC\u51FA\u6587\u4EF6\u540D\u4E0D\u5408\u6CD5\u3002");
+  }
+  return target;
+}
+function docExportCollisionName(fileName, attempt) {
+  if (!Number.isInteger(attempt) || attempt <= 0) return fileName;
+  const match = /\.md$/i.exec(fileName);
+  const suffix = match ? match[0] : ".md";
+  const base = match ? fileName.slice(0, -suffix.length) : fileName;
+  return `${base} (${attempt})${suffix}`;
+}
+function validateInput(input) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    throw new DocExportError(400, "\u8BF7\u6C42\u4F53\u5FC5\u987B\u662F JSON \u5BF9\u8C61\u3002");
+  }
+  const { title, content } = input;
+  if (typeof content !== "string") throw new DocExportError(400, "\u6587\u6863\u5185\u5BB9\u5FC5\u987B\u662F\u6587\u672C\u3002");
+  if (title !== void 0 && typeof title !== "string") throw new DocExportError(400, "\u6587\u6863\u6807\u9898\u5FC5\u987B\u662F\u6587\u672C\u3002");
+  return { title: title ?? "", content };
+}
+async function ensureDownloadsDir(rawDir) {
+  if (typeof rawDir !== "string" || !rawDir.trim()) throw new DocExportError(500, NOT_DIRECTORY_MESSAGE);
+  const downloadsDir = path5.resolve(rawDir);
+  let exists = true;
+  try {
+    const info2 = await fs5.lstat(downloadsDir);
+    if (info2.isSymbolicLink()) throw new DocExportError(500, SYMLINK_MESSAGE);
+    if (!info2.isDirectory()) throw new DocExportError(500, NOT_DIRECTORY_MESSAGE);
+  } catch (error) {
+    if (error instanceof DocExportError) throw error;
+    if (error.code === "ENOENT") exists = false;
+    else throw new DocExportError(500, UNAVAILABLE_MESSAGE);
+  }
+  if (!exists) {
+    try {
+      await fs5.mkdir(downloadsDir, { recursive: true });
+    } catch {
+      throw new DocExportError(500, UNAVAILABLE_MESSAGE);
+    }
+  }
+  let info;
+  try {
+    info = await fs5.lstat(downloadsDir);
+  } catch {
+    throw new DocExportError(500, UNAVAILABLE_MESSAGE);
+  }
+  if (info.isSymbolicLink()) throw new DocExportError(500, SYMLINK_MESSAGE);
+  if (!info.isDirectory()) throw new DocExportError(500, NOT_DIRECTORY_MESSAGE);
+  try {
+    return { downloadsDir, realDir: await fs5.realpath(downloadsDir) };
+  } catch {
+    throw new DocExportError(500, UNAVAILABLE_MESSAGE);
+  }
+}
+async function removeCreatedFile(target, identity) {
+  try {
+    if (identity) {
+      const current = await fs5.lstat(target, { bigint: true });
+      if (current.isSymbolicLink() || !current.isFile() || current.dev !== identity.dev || current.ino !== identity.ino) {
+        return;
+      }
+    }
+    await fs5.unlink(target);
+  } catch {
+  }
+}
+async function saveDocExport(input, options = {}) {
+  const { title, content } = validateInput(input);
+  const maxAttempts = options.maxAttempts ?? DEFAULT_DOC_EXPORT_MAX_ATTEMPTS;
+  if (!Number.isInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 1e4) {
+    throw new DocExportError(500, UNAVAILABLE_MESSAGE);
+  }
+  const bytes = Buffer.from(content, "utf8");
+  const written = docExportFilename(title);
+  const rawDir = options.downloadsDir ?? defaultDocExportDownloadsDir();
+  const { downloadsDir, realDir } = await ensureDownloadsDir(rawDir);
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+    const fileName = docExportCollisionName(written, attempt);
+    const target = resolveDocExportTarget(downloadsDir, fileName);
+    if (path5.dirname(target) !== downloadsDir) throw new DocExportError(500, UNAVAILABLE_MESSAGE);
+    let handle;
+    let created = false;
+    let identity;
+    try {
+      handle = await fs5.open(target, "wx");
+      created = true;
+      const opened = await handle.stat({ bigint: true });
+      identity = { dev: opened.dev, ino: opened.ino };
+      if (options.writeBytes) await options.writeBytes(handle, bytes);
+      else await handle.writeFile(bytes);
+      await handle.close();
+      handle = void 0;
+      const realTarget = await fs5.realpath(target);
+      const realDirNow = await fs5.realpath(downloadsDir);
+      const after = await fs5.lstat(target, { bigint: true });
+      if (after.isSymbolicLink() || !after.isFile() || after.dev !== identity.dev || after.ino !== identity.ino || path5.dirname(realTarget) !== realDir || realDirNow !== realDir) {
+        throw new DocExportError(500, NOT_DIRECTORY_MESSAGE);
+      }
+      return { fileName, path: target };
+    } catch (error) {
+      if (handle) {
+        try {
+          await handle.close();
+        } catch {
+        }
+      }
+      if (created) await removeCreatedFile(target, identity);
+      if (error instanceof DocExportError) throw error;
+      if (!created && error?.code === "EEXIST") continue;
+      throw new DocExportError(500, UNAVAILABLE_MESSAGE);
+    }
+  }
+  throw new DocExportError(409, BUSY_NAME_MESSAGE);
+}
+
+// service/hub-capabilities.ts
+import { promises as fs6 } from "node:fs";
+import path6 from "node:path";
 var CONFIG_FILE2 = "hub.json";
 var PROBE_TIMEOUT_MS = 5e3;
 function parseProxy(raw) {
@@ -2846,7 +3006,7 @@ function parseProxy(raw) {
 async function assertHubSupportsInquiryGroup(dataDir, timeoutMs = PROBE_TIMEOUT_MS) {
   let raw;
   try {
-    raw = JSON.parse(await fs5.readFile(path5.join(dataDir, CONFIG_FILE2), "utf8"));
+    raw = JSON.parse(await fs6.readFile(path6.join(dataDir, CONFIG_FILE2), "utf8"));
   } catch (error) {
     const code = error?.code;
     throw new HubCapabilityError(
@@ -3008,8 +3168,8 @@ function findLatestStatusLine(messages, member) {
 // service/hub-admin.ts
 import { execFile } from "node:child_process";
 import { randomBytes as randomBytes5 } from "node:crypto";
-import { promises as fs6 } from "node:fs";
-import path6 from "node:path";
+import { promises as fs7 } from "node:fs";
+import path7 from "node:path";
 var ADMIN_CONFIG_FILE = "hub-admin.json";
 var ADMIN_TIMEOUT_MS = 1e4;
 var MAX_TOKEN = 1024;
@@ -3032,7 +3192,7 @@ function resetProbe() {
   lastError = "";
 }
 function configFile(dataDir) {
-  return path6.join(dataDir, ADMIN_CONFIG_FILE);
+  return path7.join(dataDir, ADMIN_CONFIG_FILE);
 }
 function cleanName(value, url) {
   const text = typeof value === "string" ? value.trim() : "";
@@ -3110,7 +3270,7 @@ function transportError(error) {
 async function proxyFromNodeConfig(dataDir) {
   let raw = null;
   try {
-    raw = JSON.parse(await fs6.readFile(path6.join(dataDir, "hub.json"), "utf8"));
+    raw = JSON.parse(await fs7.readFile(path7.join(dataDir, "hub.json"), "utf8"));
   } catch {
     return void 0;
   }
@@ -3204,7 +3364,7 @@ function markFailure(error) {
 }
 async function readConfig(dataDir) {
   try {
-    const raw = JSON.parse(await fs6.readFile(configFile(dataDir), "utf8"));
+    const raw = JSON.parse(await fs7.readFile(configFile(dataDir), "utf8"));
     if (!raw || typeof raw.url !== "string" || typeof raw.token !== "string" || !raw.token) return null;
     return {
       v: 1,
@@ -3227,10 +3387,10 @@ function winAcl(file) {
 async function writeConfig(dataDir, config) {
   const file = configFile(dataDir);
   const tmp = `${file}.${process.pid}.${randomBytes5(4).toString("hex")}.tmp`;
-  await fs6.mkdir(path6.dirname(file), { recursive: true });
-  await fs6.writeFile(tmp, JSON.stringify(config), { encoding: "utf8", mode: 384 });
-  await fs6.rename(tmp, file);
-  if (process.platform !== "win32") await fs6.chmod(file, 384);
+  await fs7.mkdir(path7.dirname(file), { recursive: true });
+  await fs7.writeFile(tmp, JSON.stringify(config), { encoding: "utf8", mode: 384 });
+  await fs7.rename(tmp, file);
+  if (process.platform !== "win32") await fs7.chmod(file, 384);
   else winAcl(file);
 }
 async function requireConfig(dataDir) {
@@ -3304,7 +3464,7 @@ async function hubAdminConnect(dataDir, input, replace = false) {
   return { ...await hubAdminStatus(dataDir), nodeCount };
 }
 async function hubAdminDisconnect(dataDir) {
-  await fs6.rm(configFile(dataDir), { force: true });
+  await fs7.rm(configFile(dataDir), { force: true });
   resetProbe();
   return { ok: true };
 }
@@ -3375,19 +3535,19 @@ function hubAdminRevoke(dataDir, nodeId) {
 
 // service/main.ts
 var VERSION = 1;
-var SERVICE_VERSION = "0.5.3";
-var DATA_DIR = process.env.OPENCHAMBER_AGENT_ROOMS_DIR?.trim() || path7.join(os.homedir(), ".openchamber-agent-rooms");
-var ROOMS_FILE = path7.join(DATA_DIR, "rooms.json");
-var MESSAGES_DIR = path7.join(DATA_DIR, "messages");
-var WORKSPACE_DIR = path7.join(DATA_DIR, "workspace");
-var WAKE_FILE = path7.join(DATA_DIR, "wake-state.json");
-var CONFIG_FILE3 = path7.join(DATA_DIR, "config.json");
-var LOCK_DIR = path7.join(DATA_DIR, "rooms.lock");
+var SERVICE_VERSION = "0.5.4";
+var DATA_DIR = process.env.OPENCHAMBER_AGENT_ROOMS_DIR?.trim() || path8.join(os2.homedir(), ".openchamber-agent-rooms");
+var ROOMS_FILE = path8.join(DATA_DIR, "rooms.json");
+var MESSAGES_DIR = path8.join(DATA_DIR, "messages");
+var WORKSPACE_DIR = path8.join(DATA_DIR, "workspace");
+var WAKE_FILE = path8.join(DATA_DIR, "wake-state.json");
+var CONFIG_FILE3 = path8.join(DATA_DIR, "config.json");
+var LOCK_DIR = path8.join(DATA_DIR, "rooms.lock");
 var files = attachmentStore(DATA_DIR);
-var EXTENSION_ROOT = path7.resolve(path7.dirname(fileURLToPath(import.meta.url)), "..");
-var EXTENSION_PACKAGE_FILE = path7.join(EXTENSION_ROOT, "package.json");
-var PLUGIN_ENTRY_FILE = path7.join(EXTENSION_ROOT, "plugin", "index.js");
-var PLUGIN_STATUS_FILE = path7.join(DATA_DIR, PLUGIN_STATUS_RELATIVE_PATH);
+var EXTENSION_ROOT = path8.resolve(path8.dirname(fileURLToPath(import.meta.url)), "..");
+var EXTENSION_PACKAGE_FILE = path8.join(EXTENSION_ROOT, "package.json");
+var PLUGIN_ENTRY_FILE = path8.join(EXTENSION_ROOT, "plugin", "index.js");
+var PLUGIN_STATUS_FILE = path8.join(DATA_DIR, PLUGIN_STATUS_RELATIVE_PATH);
 var SERVICE_STARTED_AT = Date.now();
 var PLUGIN_LOAD_CHECK_TIMEOUT_MS = 5e3;
 var LOAD_CHECK_TEMP_PREFIX = "agent-rooms-loadcheck-";
@@ -3460,7 +3620,7 @@ async function readLeadLabel(dir, id) {
   for (const suffix of [".md", ".entry.md"]) {
     let raw;
     try {
-      raw = await fs7.readFile(path7.join(dir, `${id}${suffix}`), "utf8");
+      raw = await fs8.readFile(path8.join(dir, `${id}${suffix}`), "utf8");
     } catch {
       continue;
     }
@@ -3660,7 +3820,7 @@ var MAX_DOC_TITLE = 120;
 var MAX_DOC_SUMMARY = 240;
 var MAX_DOC_REFS = 8;
 var DOC_ID_RE = /^d_[a-z0-9_]+$/;
-var TICKETS_DIR = path7.join(DATA_DIR, "tickets");
+var TICKETS_DIR = path8.join(DATA_DIR, "tickets");
 var MAX_TICKETS_PER_ROOM = 500;
 var MAX_TICKET_TITLE2 = 160;
 var MAX_TICKET_DESCRIPTION2 = 2e4;
@@ -3669,7 +3829,7 @@ var MAX_TICKET_EVENTS = 500;
 var TICKET_ID_RE = /^t_[a-z0-9_]+$/;
 var TICKET_STATUSES = ["open", "doing", "blocked", "done", "cancelled"];
 var TICKET_PRIORITIES = ["low", "normal", "high", "urgent"];
-var APPROVALS_DIR = path7.join(DATA_DIR, "approvals");
+var APPROVALS_DIR = path8.join(DATA_DIR, "approvals");
 var MAX_APPROVALS_PER_ROOM = 500;
 var APPROVAL_KINDS = ["approval", "inquiry", INQUIRY_GROUP_KIND];
 var APPROVAL_STATUSES = ["pending", "approved", "denied", "answered", "expired", "cancelled"];
@@ -3744,11 +3904,11 @@ var defaultWakeState = () => ({
   quotaNotices: {}
 });
 async function ensureDirs() {
-  await fs7.mkdir(MESSAGES_DIR, { recursive: true });
-  await fs7.mkdir(path7.join(DATA_DIR, "attachments"), { recursive: true, mode: 448 });
+  await fs8.mkdir(MESSAGES_DIR, { recursive: true });
+  await fs8.mkdir(path8.join(DATA_DIR, "attachments"), { recursive: true, mode: 448 });
 }
 async function sweepOrphanedTemps() {
-  for (const dir of [DATA_DIR, path7.join(DATA_DIR, "runtime")]) {
+  for (const dir of [DATA_DIR, path8.join(DATA_DIR, "runtime")]) {
     try {
       const result = await sweepOrphanedWriteTemps(dir);
       if (result.removed.length > 0) {
@@ -3770,7 +3930,7 @@ function rememberRoomIds(store) {
 }
 async function readStore() {
   try {
-    const raw = await fs7.readFile(ROOMS_FILE, "utf8");
+    const raw = await fs8.readFile(ROOMS_FILE, "utf8");
     const parsed = JSON.parse(raw);
     if (!parsed || parsed.v !== VERSION || !Array.isArray(parsed.rooms)) {
       knownRoomIds = [];
@@ -3797,14 +3957,14 @@ async function acquireLock() {
   const started = Date.now();
   for (; ; ) {
     try {
-      await fs7.mkdir(LOCK_DIR);
+      await fs8.mkdir(LOCK_DIR);
       return;
     } catch (error) {
       if (error?.code !== "EEXIST") throw error;
       try {
-        const stat = await fs7.stat(LOCK_DIR);
+        const stat = await fs8.stat(LOCK_DIR);
         if (Date.now() - stat.mtimeMs > 5e3) {
-          await fs7.rm(LOCK_DIR, { recursive: true, force: true });
+          await fs8.rm(LOCK_DIR, { recursive: true, force: true });
           continue;
         }
       } catch {
@@ -3815,7 +3975,7 @@ async function acquireLock() {
   }
 }
 async function releaseLock() {
-  await fs7.rm(LOCK_DIR, { recursive: true, force: true }).catch(() => void 0);
+  await fs8.rm(LOCK_DIR, { recursive: true, force: true }).catch(() => void 0);
 }
 async function withStore(mutate) {
   await acquireLock();
@@ -3834,17 +3994,17 @@ function findRoom(store, ref) {
   return store.rooms.find((room) => room.id === ref || normalize(room.name) === needle || slugify(room.name) === needle) ?? null;
 }
 function workspaceDir(roomId) {
-  return path7.join(WORKSPACE_DIR, roomId);
+  return path8.join(WORKSPACE_DIR, roomId);
 }
 function docIndexFile(roomId) {
-  return path7.join(workspaceDir(roomId), "index.json");
+  return path8.join(workspaceDir(roomId), "index.json");
 }
 function emptyDocIndex() {
   return { v: 1, docs: [] };
 }
 async function readDocIndex(roomId) {
   try {
-    const raw = await fs7.readFile(docIndexFile(roomId), "utf8");
+    const raw = await fs8.readFile(docIndexFile(roomId), "utf8");
     const parsed = JSON.parse(raw);
     if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.docs)) return emptyDocIndex();
     return {
@@ -3862,7 +4022,7 @@ async function readDocIndex(roomId) {
 }
 async function writeDocIndex(roomId, index) {
   const dir = workspaceDir(roomId);
-  await fs7.mkdir(dir, { recursive: true });
+  await fs8.mkdir(dir, { recursive: true });
   const target = docIndexFile(roomId);
   const safeIndex = {
     ...index,
@@ -3881,7 +4041,7 @@ async function cleanupBulkDeleteStaging(roomId) {
   const dir = workspaceDir(roomId);
   let entries;
   try {
-    entries = await fs7.readdir(dir, { withFileTypes: true });
+    entries = await fs8.readdir(dir, { withFileTypes: true });
   } catch (error) {
     if (error?.code === "ENOENT") return;
     throw error;
@@ -3889,13 +4049,13 @@ async function cleanupBulkDeleteStaging(roomId) {
   for (const entry of entries) {
     const name = typeof entry === "string" ? entry : entry.name;
     if (!name.startsWith(BULK_DELETE_STAGING_PREFIX)) continue;
-    await fs7.rm(path7.join(dir, name), { recursive: true, force: true });
+    await fs8.rm(path8.join(dir, name), { recursive: true, force: true });
   }
 }
 async function sweepBulkDeleteStaging() {
   let rooms;
   try {
-    rooms = await fs7.readdir(WORKSPACE_DIR);
+    rooms = await fs8.readdir(WORKSPACE_DIR);
   } catch (error) {
     if (error?.code === "ENOENT") return;
     throw error;
@@ -3911,11 +4071,11 @@ async function sweepBulkDeleteStaging() {
 }
 function docContentFile(roomId, doc) {
   if (!DOC_ID_RE.test(doc.id)) throw new HttpError(400, "The document id is not valid.");
-  return path7.join(workspaceDir(roomId), `${doc.id}.${doc.format === "text" ? "txt" : "md"}`);
+  return path8.join(workspaceDir(roomId), `${doc.id}.${doc.format === "text" ? "txt" : "md"}`);
 }
 async function readDocContent(roomId, doc) {
   try {
-    return await fs7.readFile(docContentFile(roomId, doc), "utf8");
+    return await fs8.readFile(docContentFile(roomId, doc), "utf8");
   } catch (error) {
     if (error?.code === "ENOENT") return "";
     throw error;
@@ -3924,12 +4084,12 @@ async function readDocContent(roomId, doc) {
 async function writeDocContent(roomId, doc, content) {
   assertNoSessionIdText2(content, "Document content");
   const dir = workspaceDir(roomId);
-  await fs7.mkdir(dir, { recursive: true });
+  await fs8.mkdir(dir, { recursive: true });
   const target = docContentFile(roomId, doc);
   await atomicWriteFile(target, content);
 }
 async function removeDocContent(roomId, doc) {
-  await fs7.rm(docContentFile(roomId, doc), { force: true }).catch(() => void 0);
+  await fs8.rm(docContentFile(roomId, doc), { force: true }).catch(() => void 0);
 }
 function findDoc(index, ref) {
   const needle = normalize(ref);
@@ -4035,12 +4195,12 @@ function leadsCandidates() {
   if (LEADS_DIR_OVERRIDE) return [LEADS_DIR_OVERRIDE];
   const candidates = [];
   if (SERVICE_DATA_DIR) {
-    candidates.push(path7.join(path7.resolve(SERVICE_DATA_DIR, "..", ".."), "leads"));
+    candidates.push(path8.join(path8.resolve(SERVICE_DATA_DIR, "..", ".."), "leads"));
   }
-  const configHome = process.env.XDG_CONFIG_HOME?.trim() || path7.join(os.homedir(), ".config");
-  candidates.push(path7.join(configHome, "openchamber", "leads"));
-  if (process.env.APPDATA) candidates.push(path7.join(process.env.APPDATA, "OpenChamber", "leads"));
-  candidates.push(path7.join(os.homedir(), "Library", "Application Support", "openchamber", "leads"));
+  const configHome = process.env.XDG_CONFIG_HOME?.trim() || path8.join(os2.homedir(), ".config");
+  candidates.push(path8.join(configHome, "openchamber", "leads"));
+  if (process.env.APPDATA) candidates.push(path8.join(process.env.APPDATA, "OpenChamber", "leads"));
+  candidates.push(path8.join(os2.homedir(), "Library", "Application Support", "openchamber", "leads"));
   return [...new Set(candidates)];
 }
 var leadCache = {
@@ -4054,7 +4214,7 @@ async function leadSnapshot() {
   let dir = null;
   for (const candidate of leadsCandidates()) {
     try {
-      const stat = await fs7.stat(candidate);
+      const stat = await fs8.stat(candidate);
       if (stat.isDirectory()) {
         dir = candidate;
         break;
@@ -4066,7 +4226,7 @@ async function leadSnapshot() {
   const entries = [];
   if (dir) {
     try {
-      ids = (await fs7.readdir(dir)).filter((name) => name.endsWith(".md")).map((name) => name.endsWith(".entry.md") ? name.slice(0, -".entry.md".length) : name.slice(0, -".md".length)).filter((id) => LEAD_ID_RE.test(id)).sort();
+      ids = (await fs8.readdir(dir)).filter((name) => name.endsWith(".md")).map((name) => name.endsWith(".entry.md") ? name.slice(0, -".entry.md".length) : name.slice(0, -".md".length)).filter((id) => LEAD_ID_RE.test(id)).sort();
       for (const id of [...new Set(ids)].sort()) {
         let label = "";
         try {
@@ -4096,7 +4256,7 @@ function uniqueHandle(room, desired, sessionId) {
   return candidate;
 }
 function roomFile(roomId) {
-  return path7.join(MESSAGES_DIR, `${roomId}.jsonl`);
+  return path8.join(MESSAGES_DIR, `${roomId}.jsonl`);
 }
 var LOCAL_SESSION_ID_PATHS = /* @__PURE__ */ new Set([
   "rooms[].members[].sessionId",
@@ -4111,19 +4271,19 @@ var LOCAL_SESSION_ID_PATHS = /* @__PURE__ */ new Set([
 ]);
 function redactApiPayload(value, allowLocalAddressing = false) {
   if (!allowLocalAddressing) return externalSessionPayload(value);
-  const visit = (entry, path8) => {
+  const visit = (entry, path9) => {
     if (typeof entry === "string") {
-      const allowed = allowLocalAddressing && LOCAL_SESSION_ID_PATHS.has(path8);
+      const allowed = allowLocalAddressing && LOCAL_SESSION_ID_PATHS.has(path9);
       return allowed && /^ses_[A-Za-z0-9]+$/.test(entry) ? entry : redactSessionIdText(entry);
     }
     if (Array.isArray(entry)) {
-      const arrayPath = `${path8}[]`;
+      const arrayPath = `${path9}[]`;
       return entry.map((child) => visit(child, arrayPath));
     }
     if (!entry || typeof entry !== "object") return entry;
     const result = {};
     for (const [key, child] of Object.entries(entry)) {
-      const childPath = path8 ? `${path8}.${key}` : key;
+      const childPath = path9 ? `${path9}.${key}` : key;
       const allowed = allowLocalAddressing && LOCAL_SESSION_ID_PATHS.has(childPath);
       if (/sessionid/i.test(key) && !allowed || containsSessionIdText(key)) continue;
       result[key] = visit(child, childPath);
@@ -4197,7 +4357,7 @@ function stripMessageAuthorSessionId(message) {
 async function migrateMessageAuthorSessionIds() {
   let files2;
   try {
-    files2 = await fs7.readdir(MESSAGES_DIR);
+    files2 = await fs8.readdir(MESSAGES_DIR);
   } catch (error) {
     if (error?.code === "ENOENT") return 0;
     throw error;
@@ -4208,7 +4368,7 @@ async function migrateMessageAuthorSessionIds() {
     const roomId = name.slice(0, -".jsonl".length);
     await withMessageFileLock2(roomId, async () => {
       const target = roomFile(roomId);
-      const raw = await fs7.readFile(target, "utf8");
+      const raw = await fs8.readFile(target, "utf8");
       const lines = raw.split("\n");
       let changed = false;
       const next = lines.map((line) => {
@@ -4249,20 +4409,20 @@ async function migrateLegacyActorMetadata() {
   const migrateFiles = async (directory, pattern, migrate, key) => {
     let names;
     try {
-      names = await fs7.readdir(directory);
+      names = await fs8.readdir(directory);
     } catch (error) {
       if (error?.code === "ENOENT") return;
       throw error;
     }
     for (const name of names) {
       if (!pattern.test(name)) continue;
-      const target = path7.join(directory, name);
-      const raw = await fs7.readFile(target, "utf8");
+      const target = path8.join(directory, name);
+      const raw = await fs8.readFile(target, "utf8");
       let parsed;
       try {
         parsed = JSON.parse(raw);
       } catch (error) {
-        throw new Error(`Could not migrate legacy metadata in ${path7.basename(directory)}/${name}: invalid JSON`, { cause: error });
+        throw new Error(`Could not migrate legacy metadata in ${path8.basename(directory)}/${name}: invalid JSON`, { cause: error });
       }
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
       if (migrate(parsed, name)) {
@@ -4273,7 +4433,7 @@ async function migrateLegacyActorMetadata() {
   };
   let workspaceRooms = [];
   try {
-    workspaceRooms = await fs7.readdir(WORKSPACE_DIR);
+    workspaceRooms = await fs8.readdir(WORKSPACE_DIR);
   } catch (error) {
     if (error?.code !== "ENOENT") throw error;
   }
@@ -4282,7 +4442,7 @@ async function migrateLegacyActorMetadata() {
     const target = docIndexFile(roomId);
     let raw;
     try {
-      raw = await fs7.readFile(target, "utf8");
+      raw = await fs8.readFile(target, "utf8");
     } catch (error) {
       if (error?.code === "ENOENT") continue;
       throw error;
@@ -4419,13 +4579,13 @@ async function appendMessage(roomId, message) {
     const safe = stripMessageAuthorSessionId(message).message;
     assertNoSessionIdText2(safe.text, "Message text");
     redactPersistedTextRecord(safe);
-    await fs7.appendFile(roomFile(roomId), `${JSON.stringify(safe)}
+    await fs8.appendFile(roomFile(roomId), `${JSON.stringify(safe)}
 `, "utf8");
   });
 }
 async function readMessages(roomId) {
   try {
-    const raw = await fs7.readFile(roomFile(roomId), "utf8");
+    const raw = await fs8.readFile(roomFile(roomId), "utf8");
     const messages = [];
     for (const line of raw.split("\n")) {
       if (!line.trim()) continue;
@@ -4580,7 +4740,7 @@ function readQuotaNotices(value) {
 }
 async function loadWakeState() {
   try {
-    const raw = await fs7.readFile(WAKE_FILE, "utf8");
+    const raw = await fs8.readFile(WAKE_FILE, "utf8");
     const parsed = JSON.parse(raw);
     if (!parsed || parsed.v !== VERSION) return;
     const saved = parsed.budget ?? { windowStart: Date.now(), agent: 0, human: 0, force: 0 };
@@ -5996,7 +6156,7 @@ var ATTACHMENT_PROMPT_HEADER = "\u56FE\u7247\u9644\u4EF6\uFF08\u7528\u6587\u4EF6
 var MAX_PROMPT_ATTACHMENTS = 8;
 var MAX_ATTACHMENT_LINE_CHARS = 180;
 function attachmentPromptLine(ref, roomId) {
-  const absolutePath = path7.join(DATA_DIR, "attachments", roomId, `${ref.id}.${ref.ext}`);
+  const absolutePath = path8.join(DATA_DIR, "attachments", roomId, `${ref.id}.${ref.ext}`);
   const full = `[\u56FE\u7247] ${absolutePath} (${ref.mime}, ${ref.width}\xD7${ref.height}, ${ref.bytes} B)`;
   if (full.length <= MAX_ATTACHMENT_LINE_CHARS) return full;
   const short = `[\u56FE\u7247] ${absolutePath}`;
@@ -6792,7 +6952,7 @@ async function scan() {
   try {
     let roomsChanged = false;
     try {
-      const stat = await fs7.stat(ROOMS_FILE);
+      const stat = await fs8.stat(ROOMS_FILE);
       if (stat.mtimeMs !== storeMtime) {
         storeMtime = stat.mtimeMs;
         roomsChanged = true;
@@ -6846,9 +7006,13 @@ async function scan() {
     scanning = false;
   }
 }
-var json = (res, status, body, localAddressing = false) => {
+var json = (res, status, body, localAddressing = false, preserveDocExportPath = false) => {
   res.writeHead(status, { "Content-Type": "application/json; charset=utf-8" });
-  res.end(JSON.stringify(localAddressing ? redactLocalStatePayload(body) : redactApiPayload(body)));
+  let payload = localAddressing ? redactLocalStatePayload(body) : redactApiPayload(body);
+  if (preserveDocExportPath && body && typeof body === "object" && !Array.isArray(body) && body.ok === true && typeof body.fileName === "string" && typeof body.path === "string") {
+    payload = { ...payload, fileName: body.fileName, path: body.path };
+  }
+  res.end(JSON.stringify(payload));
 };
 var MAX_BODY_CHARS = 1e6;
 var readBody = (req) => new Promise((resolve, reject) => {
@@ -6925,7 +7089,7 @@ function roomView(room, last, messageCount) {
 }
 async function readExtensionPackageVersionRaw() {
   try {
-    const raw = await fs7.readFile(EXTENSION_PACKAGE_FILE, "utf8");
+    const raw = await fs8.readFile(EXTENSION_PACKAGE_FILE, "utf8");
     const parsed = JSON.parse(raw);
     return parsed && typeof parsed === "object" ? parsed.version ?? null : null;
   } catch {
@@ -6934,7 +7098,7 @@ async function readExtensionPackageVersionRaw() {
 }
 async function readPluginStatusRaw() {
   try {
-    const raw = await fs7.readFile(PLUGIN_STATUS_FILE, "utf8");
+    const raw = await fs8.readFile(PLUGIN_STATUS_FILE, "utf8");
     return JSON.parse(raw);
   } catch {
     return null;
@@ -6971,12 +7135,12 @@ async function writeServiceStatus() {
   try {
     let existing = null;
     try {
-      existing = JSON.parse(await fs7.readFile(PLUGIN_STATUS_FILE, "utf8"));
+      existing = JSON.parse(await fs8.readFile(PLUGIN_STATUS_FILE, "utf8"));
     } catch {
       existing = null;
     }
     const payload = JSON.stringify(mergeServiceStatus(existing, Date.now()), null, 2);
-    await fs7.mkdir(path7.dirname(PLUGIN_STATUS_FILE), { recursive: true });
+    await fs8.mkdir(path8.dirname(PLUGIN_STATUS_FILE), { recursive: true });
     await atomicWriteFile(PLUGIN_STATUS_FILE, payload);
   } catch {
   }
@@ -6997,14 +7161,14 @@ async function systemStatusAnswer() {
 async function sweepStaleLoadCheckDirs() {
   try {
     const now = Date.now();
-    const entries = await fs7.readdir(os.tmpdir(), { withFileTypes: true });
+    const entries = await fs8.readdir(os2.tmpdir(), { withFileTypes: true });
     for (const entry of entries) {
       if (!entry.isDirectory() || !entry.name.startsWith(LOAD_CHECK_TEMP_PREFIX)) continue;
-      const dir = path7.join(os.tmpdir(), entry.name);
+      const dir = path8.join(os2.tmpdir(), entry.name);
       try {
-        const stat = await fs7.stat(dir);
+        const stat = await fs8.stat(dir);
         if (now - stat.mtimeMs <= LOAD_CHECK_STALE_MS) continue;
-        await fs7.rm(dir, { recursive: true, force: true });
+        await fs8.rm(dir, { recursive: true, force: true });
       } catch {
       }
     }
@@ -7018,18 +7182,18 @@ function runPluginLoadCheck() {
     let childCode = null;
     await sweepStaleLoadCheckDirs();
     try {
-      const dir = await fs7.mkdtemp(path7.join(os.tmpdir(), LOAD_CHECK_TEMP_PREFIX));
+      const dir = await fs8.mkdtemp(path8.join(os2.tmpdir(), LOAD_CHECK_TEMP_PREFIX));
       tempDir = dir;
-      const tempHome = path7.join(dir, "home");
-      const tempAppData = path7.join(dir, "appdata");
-      const tempLocalAppData = path7.join(dir, "localappdata");
-      const tempXdgConfig = path7.join(dir, "xdg-config");
-      const tempXdgData = path7.join(dir, "xdg-data");
-      const tempXdgCache = path7.join(dir, "xdg-cache");
-      const tempTmp = path7.join(dir, "tmp");
-      const tempData = path7.join(dir, "data");
-      const tempLeads = path7.join(dir, "leads");
-      const tempServiceData = path7.join(dir, "service-data");
+      const tempHome = path8.join(dir, "home");
+      const tempAppData = path8.join(dir, "appdata");
+      const tempLocalAppData = path8.join(dir, "localappdata");
+      const tempXdgConfig = path8.join(dir, "xdg-config");
+      const tempXdgData = path8.join(dir, "xdg-data");
+      const tempXdgCache = path8.join(dir, "xdg-cache");
+      const tempTmp = path8.join(dir, "tmp");
+      const tempData = path8.join(dir, "data");
+      const tempLeads = path8.join(dir, "leads");
+      const tempServiceData = path8.join(dir, "service-data");
       await Promise.all([
         tempHome,
         tempAppData,
@@ -7041,7 +7205,7 @@ function runPluginLoadCheck() {
         tempData,
         tempLeads,
         tempServiceData
-      ].map((entry) => fs7.mkdir(entry, { recursive: true })));
+      ].map((entry) => fs8.mkdir(entry, { recursive: true })));
       const childEnv = {
         HOME: tempHome,
         USERPROFILE: tempHome,
@@ -7090,7 +7254,7 @@ function runPluginLoadCheck() {
     if (tempDir) {
       for (let attempt = 0; attempt < 4; attempt += 1) {
         try {
-          await fs7.rm(tempDir, { recursive: true, force: true });
+          await fs8.rm(tempDir, { recursive: true, force: true });
           break;
         } catch {
           await sleep3(50);
@@ -7417,9 +7581,9 @@ async function bulkDeleteDocs(roomId, input) {
       }
       try {
         const originalPath = docContentFile(room.id, doc);
-        const stat = await fs7.stat(originalPath);
+        const stat = await fs8.stat(originalPath);
         if (!stat.isFile()) throw new Error("document content is not a regular file");
-        const handle = await fs7.open(originalPath, "r");
+        const handle = await fs8.open(originalPath, "r");
         await handle.close();
         targets.push({ doc, originalPath });
       } catch {
@@ -7431,24 +7595,24 @@ async function bulkDeleteDocs(roomId, input) {
     const rollbackStaged = async () => {
       for (const entry of staged.slice().reverse()) {
         try {
-          await fs7.rename(entry.stagedPath, entry.originalPath);
+          await fs8.rename(entry.stagedPath, entry.originalPath);
         } catch (rollbackError) {
           console.warn("Agent Rooms: could not roll back a staged archived document:", rollbackError);
         }
       }
       if (stagingDir) {
-        await fs7.rm(stagingDir, { recursive: true, force: true }).catch(() => void 0);
+        await fs8.rm(stagingDir, { recursive: true, force: true }).catch(() => void 0);
       }
     };
     try {
-      stagingDir = path7.join(
+      stagingDir = path8.join(
         workspaceDir(room.id),
         `${BULK_DELETE_STAGING_PREFIX}${process.pid}-${randomBytes6(4).toString("hex")}`
       );
-      await fs7.mkdir(stagingDir, { recursive: true });
+      await fs8.mkdir(stagingDir, { recursive: true });
       for (const { doc, originalPath } of targets) {
-        const stagedPath = path7.join(stagingDir, `${doc.id}.${doc.format === "text" ? "txt" : "md"}`);
-        await fs7.rename(originalPath, stagedPath);
+        const stagedPath = path8.join(stagingDir, `${doc.id}.${doc.format === "text" ? "txt" : "md"}`);
+        await fs8.rename(originalPath, stagedPath);
         staged.push({ originalPath, stagedPath });
       }
     } catch (error) {
@@ -7470,14 +7634,14 @@ async function bulkDeleteDocs(roomId, input) {
     }
     for (const entry of staged) {
       try {
-        await fs7.unlink(entry.stagedPath);
+        await fs8.unlink(entry.stagedPath);
       } catch (error) {
         if (error?.code === "ENOENT") continue;
         console.warn("Agent Rooms: could not remove a staged archived document file:", error);
       }
     }
     if (stagingDir) {
-      await fs7.rm(stagingDir, { recursive: true, force: true }).catch((error) => {
+      await fs8.rm(stagingDir, { recursive: true, force: true }).catch((error) => {
         console.warn("Agent Rooms: could not remove the bulk-delete staging directory:", error);
       });
     }
@@ -7512,14 +7676,14 @@ var TICKET_PRIORITY_WEIGHT = {
 };
 function ticketFile(roomId) {
   if (!/^r_[a-z0-9_]+$/.test(roomId)) throw new HttpError(400, "The room id is not valid.");
-  return path7.join(TICKETS_DIR, `${roomId}.json`);
+  return path8.join(TICKETS_DIR, `${roomId}.json`);
 }
 function emptyTicketStore() {
   return { v: 1, next: 1, tickets: [] };
 }
 async function readTicketStore(roomId) {
   try {
-    const raw = await fs7.readFile(ticketFile(roomId), "utf8");
+    const raw = await fs8.readFile(ticketFile(roomId), "utf8");
     const parsed = JSON.parse(raw);
     if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.tickets)) return emptyTicketStore();
     return {
@@ -7539,7 +7703,7 @@ async function readTicketStore(roomId) {
   }
 }
 async function writeTicketStore(roomId, store) {
-  await fs7.mkdir(TICKETS_DIR, { recursive: true });
+  await fs8.mkdir(TICKETS_DIR, { recursive: true });
   const target = ticketFile(roomId);
   const safeStore = {
     ...store,
@@ -7993,7 +8157,7 @@ async function updateTicket(roomId, ticketRef, input, actor = PANEL_AUTHOR) {
 }
 function approvalFile(roomId) {
   if (!/^r_[a-z0-9_]+$/.test(roomId)) throw new HttpError(400, "The room id is not valid.");
-  return path7.join(APPROVALS_DIR, `${roomId}.json`);
+  return path8.join(APPROVALS_DIR, `${roomId}.json`);
 }
 function emptyApprovalStore() {
   return { v: 1, approvals: [] };
@@ -8003,7 +8167,7 @@ function validApprovalOption(value) {
 }
 async function readApprovalStore(roomId) {
   try {
-    const raw = await fs7.readFile(approvalFile(roomId), "utf8");
+    const raw = await fs8.readFile(approvalFile(roomId), "utf8");
     const parsed = JSON.parse(raw);
     if (!parsed || parsed.v !== 1 || !Array.isArray(parsed.approvals)) return emptyApprovalStore();
     return {
@@ -8016,7 +8180,7 @@ async function readApprovalStore(roomId) {
   }
 }
 async function writeApprovalStore(roomId, store) {
-  await fs7.mkdir(APPROVALS_DIR, { recursive: true });
+  await fs8.mkdir(APPROVALS_DIR, { recursive: true });
   const target = approvalFile(roomId);
   await atomicWriteFile(target, JSON.stringify(store, null, 2));
 }
@@ -8643,7 +8807,7 @@ async function readApproval(roomId, approvalRef) {
 async function expireApprovals() {
   let files2;
   try {
-    files2 = await fs7.readdir(APPROVALS_DIR);
+    files2 = await fs8.readdir(APPROVALS_DIR);
   } catch (error) {
     if (error?.code === "ENOENT") return 0;
     throw error;
@@ -9181,6 +9345,20 @@ async function route(method, url, body) {
   const pathname = url.pathname;
   if (pathname === "/state" && method === "GET") return stateAnswer();
   if (pathname === "/quota" && method === "GET") return quotaAnswer(url);
+  if (pathname === "/docs/export" && method === "POST") {
+    const input = parseJson(body);
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      throw new HttpError(400, "\u8BF7\u6C42\u4F53\u5FC5\u987B\u662F JSON \u5BF9\u8C61\u3002");
+    }
+    const { title, content } = input;
+    try {
+      const saved = await saveDocExport({ title, content });
+      return { ok: true, fileName: saved.fileName, path: saved.path };
+    } catch (error) {
+      if (error instanceof DocExportError) throw new HttpError(error.status, error.message);
+      throw new HttpError(500, "\u65E0\u6CD5\u5199\u5165\u4E0B\u8F7D\u6587\u4EF6\u5939\u3002");
+    }
+  }
   if (pathname === "/hub/admin/status" && method === "GET") return hubRoute(hubAdminStatus(DATA_DIR));
   if (pathname === "/hub/admin/test" && method === "POST") {
     const input = parseJson(body);
@@ -9573,7 +9751,7 @@ async function serveAttachmentRaw(res, match) {
       await recoverAttachmentOnDemand(room.id);
       file = await attachmentRoute(files.rawFile(room.id, fileId));
     }
-    const data = await fs7.readFile(file.path);
+    const data = await fs8.readFile(file.path);
     res.writeHead(200, {
       "Content-Type": file.mime,
       "Content-Length": String(data.length),
@@ -9610,7 +9788,8 @@ var server = http2.createServer((req, res) => {
     const method = req.method ?? "GET";
     const localAddressing = method === "GET" && url.pathname === "/state" || method === "POST" && url.pathname === "/rooms" || method === "PATCH" && /^\/rooms\/[^/]+$/.test(url.pathname) || method === "POST" && /^\/rooms\/[^/]+\/(join|leave|wake)$/.test(url.pathname);
     const status = method === "POST" && /^\/rooms\/[^/]+\/attachments$/.test(url.pathname) ? 201 : 200;
-    json(res, status, answer, localAddressing);
+    const preserveDocExportPath = method === "POST" && url.pathname === "/docs/export" && answer?.ok === true;
+    json(res, status, answer, localAddressing, preserveDocExportPath);
   }).catch((error) => {
     const status = error instanceof HttpError ? error.status : 500;
     const message = error instanceof Error ? error.message : String(error);

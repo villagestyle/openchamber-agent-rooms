@@ -900,13 +900,13 @@ async function runPluginTests() {
     expectAppended(callsOf(futureBlock)[0].content, TEXT.h2PluginStale('0.4.2', REPO_VERSION), baseList.content);
 
     // (a4) plugin stale + service running newer than installed (ahead:
-    // 0.5.4 > 0.5.3) -> no service-stale half, form (a) only.
+    // 0.5.5 > 0.5.4) -> no service-stale half, form (a) only.
     const aheadBlockStore = await makeStore('h2-plugin-ahead-block');
     const aheadBlock = runPlugin({
       pluginPath: path.join(extStale, 'plugin', 'index.js'),
       extDir: extStale,
       storeDir: aheadBlockStore,
-      statusBefore: serviceFile(serviceBlock('0.5.4')),
+      statusBefore: serviceFile(serviceBlock('0.5.5')),
       ops: [{ op: 'call', name: 'room_list', input: {}, sessionID: LEAD_SESSION }],
     });
     expectAppended(callsOf(aheadBlock)[0].content, TEXT.h2PluginStale('0.4.2', REPO_VERSION), baseList.content);
@@ -1699,7 +1699,7 @@ async function runServiceTests() {
       assert.deepEqual(system.diagnostics, ['AR_PLUGIN_STALE']);
 
       // Plugin ahead -> silent + diagnostic only.
-      await writePluginStatusFile(dataDir, nowStatus({ runtimeVersion: '0.5.4' }));
+      await writePluginStatusFile(dataDir, nowStatus({ runtimeVersion: '0.5.5' }));
       system = await readSystem(service);
       assert.equal(system.notice, null);
       assert.equal(system.plugin.status, 'ahead');
