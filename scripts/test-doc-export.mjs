@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { stripTypeScriptTypes } from 'node:module';
+import { transform } from 'esbuild';
 import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -125,7 +125,7 @@ function makeElement() {
     replaceChildren() {}, setAttribute() {}, removeAttribute() {}, addEventListener() {},
   };
 }
-function lifecycleFixture() {
+async function lifecycleFixture() {
   const source = read('panel/main.ts');
   const segment = (start, end) => source.slice(source.indexOf(start), source.indexOf(end, source.indexOf(start)));
   const functions = [segment('function closeDoc(): void {', 'function ticketSelectOptionLabel('), segment('async function openDoc(', 'async function openEditor(')].join('\n');
@@ -139,7 +139,8 @@ function lifecycleFixture() {
   for (const name of ['closeReadingSizePopover','resetDocRelationState','renderDocActionsError','resetDeleteConfirm','renderDocDetailAux','renderDocBody','loadDocRelationTickets','toastError']) context[name] = () => {};
   for (const name of ['docAuthorLabel','formatBytes','formatWhen']) context[name] = String;
   vm.createContext(context);
-  vm.runInContext(stripTypeScriptTypes(`let currentDoc: any=null;let currentDocContent: any=null;let docToken=0;let docActionSaving=false;let docActionError='';${functions}\nglobalThis.api={openDoc,closeDoc,exportCurrentDoc,get:()=>({currentDoc,currentDocContent})};`), context);
+  const runnable = await transform(`let currentDoc: any=null;let currentDocContent: any=null;let docToken=0;let docActionSaving=false;let docActionError='';${functions}\nglobalThis.api={openDoc,closeDoc,exportCurrentDoc,get:()=>({currentDoc,currentDocContent})};`, { loader: 'ts', target: 'node20' });
+  vm.runInContext(runnable.code, context);
   return context;
 }
 const doc = (id, format = 'markdown') => ({ id, format, title: id, author: {}, updatedBy: {}, rev: 1, bytes: 0 });
@@ -149,7 +150,7 @@ async function load(c, id, content, format = 'markdown') {
   await p;
 }
 await test('AC-01/04 lifecycle executes actual open/close code: stale requests cannot restore old/closed content', async () => {
-  const c = lifecycleFixture();
+  const c = await lifecycleFixture();
   const first = c.api.openDoc('old');
   assert.ok(c.docExportBtn.classList.contains('hidden'));
   const next = c.api.openDoc('new');
@@ -170,7 +171,7 @@ await test('AC-01/04 lifecycle executes actual open/close code: stale requests c
   assert.ok(c.docExportBtn.classList.contains('hidden'));
 });
 await test('AC-01/05 format gating, invalid content, empty content and response id checks', async () => {
-  const c = lifecycleFixture();
+  const c = await lifecycleFixture();
   for (const format of ['text', 'html', null]) { await load(c, 'format', 'body', format); assert.ok(c.docExportBtn.classList.contains('hidden')); }
   for (const content of [undefined, null, 123, {}]) {
     await load(c, 'invalid', content);
@@ -189,7 +190,7 @@ await test('AC-01/05 format gating, invalid content, empty content and response 
   assert.ok(c.docExportBtn.classList.contains('hidden'));
 });
 await test('AC-04/05 failure mutually excludes success, retry succeeds without closing, state mutation or scrolling', async () => {
-  const c = lifecycleFixture();
+  const c = await lifecycleFixture();
   await load(c, 'body', '\ufeff中文😀\r\n');
   const before = c.api.get().currentDoc;
   c.api.exportCurrentDoc();
