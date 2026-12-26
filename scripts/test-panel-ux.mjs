@@ -1861,7 +1861,7 @@ test('v0.5.2 panel CSS: 44px hit areas, focus rings, token-only new styles and S
     '#doc-bulk-select-all:focus-visible', '#doc-bulk-delete:focus-visible', '#doc-bulk-clear:focus-visible',
     '#doc-bulk-cancel:focus-visible', '#doc-bulk-confirm-btn:focus-visible', '#doc-bulk-confirm-error:focus',
     '.doc-select:focus-visible', '#doc-ticket-chip:focus-visible', '#doc-ticket-select:focus-visible',
-    '#doc-relation-retry:focus-visible', '#doc-archive-toggle:focus-visible', '#doc-actions-error:focus',
+    '#doc-relation-retry:focus-visible', '#doc-archive-toggle:focus-visible', '#doc-export:focus-visible', '#doc-actions-error:focus',
     '#doc-editor-ticket:focus-visible', '#doc-editor-ticket-retry:focus-visible', '#doc-editor-ticket-error:focus',
     '#ticket-bind-open:focus-visible', '#ticket-docs-retry:focus-visible', '#ticket-bind-doc:focus-visible',
     '#ticket-bind-doc-filter:focus-visible', '#ticket-bind-confirm:focus-visible', '#ticket-bind-cancel:focus-visible',
@@ -1889,6 +1889,7 @@ test('v0.5.2 panel CSS: 44px hit areas, focus rings, token-only new styles and S
   const allowed = [
     '--oc-bg', '--oc-border', '--oc-elevated', '--oc-error', '--oc-fg', '--oc-focus',
     '--oc-hover', '--oc-muted', '--oc-primary', '--oc-primary-text', '--oc-radius',
+    '--oc-success-text', '--oc-success',
   ];
   assert.deepEqual([...tokens].filter((token) => !allowed.includes(token)), []);
   assert.match(css, /\.hidden\s*\{\s*display:\s*none/);

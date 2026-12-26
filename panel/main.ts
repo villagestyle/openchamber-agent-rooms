@@ -116,6 +116,7 @@ import {
   type UploadedRef,
 } from './attachments-client';
 import './styles.css';
+import { downloadMarkdownDoc } from './doc-export';
 import {
   leadAutoHandle,
   leadSessionMatchesQuery,
@@ -635,6 +636,9 @@ const docViewContentEl = $<HTMLDivElement>('#doc-content');
 const docCloseBtn = $<HTMLButtonElement>('#doc-close');
 const docDeleteBtn = $<HTMLButtonElement>('#doc-delete');
 const docEditBtn = $<HTMLButtonElement>('#doc-edit');
+const docExportBtn = $<HTMLButtonElement>('#doc-export');
+const docExportStatusEl = $<HTMLSpanElement>('#doc-export-status');
+const docExportErrorEl = $<HTMLSpanElement>('#doc-export-error');
 const docFlagsEl = $<HTMLDivElement>('#doc-flags');
 const docTicketSelectEl = $<HTMLSelectElement>('#doc-ticket-select');
 const docRelationHintEl = $<HTMLParagraphElement>('#doc-relation-hint');
@@ -835,6 +839,7 @@ let docIndex: Doc[] = [];
 let docIndexFor: string | null = null;
 let docIndexLoading: Promise<void> | null = null;
 let currentDoc: Doc | null = null;
+let currentDocContent: { docId: string; roomId: string; content: unknown } | null = null;
 let editorDoc: Doc | null = null;
 let savingDoc = false;
 let deleteArmed = false;
@@ -9039,6 +9044,7 @@ function closeDoc(): void {
   closeReadingSizePopover(false);
   docToken += 1;
   currentDoc = null;
+  resetDocExport();
   resetDocRelationState();
   docActionSaving = false;
   docActionError = '';
@@ -9057,6 +9063,41 @@ function closeDoc(): void {
   docActionsErrorEl.classList.add('hidden');
   docOverlayEl.classList.add('hidden');
   resetDeleteConfirm();
+}
+
+function clearDocExportFeedback(): void {
+  docExportStatusEl.textContent = '';
+  docExportStatusEl.classList.add('hidden');
+  docExportErrorEl.textContent = '';
+  docExportErrorEl.classList.add('hidden');
+}
+
+function resetDocExport(): void {
+  currentDocContent = null;
+  docExportBtn.classList.add('hidden');
+  clearDocExportFeedback();
+}
+
+function exportCurrentDoc(): void {
+  clearDocExportFeedback();
+  const doc = currentDoc;
+  if (!doc || docOverlayEl.classList.contains('hidden') || docExportBtn.classList.contains('hidden')
+    || (doc.format !== undefined && doc.format !== 'markdown')) return;
+  const loaded = currentDocContent;
+  if (!loaded || loaded.docId !== doc.id || loaded.roomId !== selectedRoom()?.id
+    || typeof loaded.content !== 'string') {
+    docExportErrorEl.textContent = '导出失败：文档内容不可用';
+    docExportErrorEl.classList.remove('hidden');
+    return;
+  }
+  try {
+    downloadMarkdownDoc(doc.title, loaded.content);
+    docExportStatusEl.textContent = '已开始下载 .md';
+    docExportStatusEl.classList.remove('hidden');
+  } catch {
+    docExportErrorEl.textContent = '导出失败：无法开始下载，请重试';
+    docExportErrorEl.classList.remove('hidden');
+  }
 }
 
 function ticketSelectOptionLabel(ticket: TicketSummary): string {
@@ -9364,6 +9405,7 @@ async function openDoc(docId: string, options: { keepActionError?: boolean } = {
   closeReadingSizePopover(false);
   const token = ++docToken;
   currentDoc = null;
+  resetDocExport();
   resetDocRelationState();
   if (!options.keepActionError) {
     docActionSaving = false;
@@ -9393,16 +9435,21 @@ async function openDoc(docId: string, options: { keepActionError?: boolean } = {
       'GET',
       `/rooms/${encodeURIComponent(room.id)}/docs/${encodeURIComponent(docId)}`,
     );
-    if (token !== docToken) return;
+    if (token !== docToken || docOverlayEl.classList.contains('hidden')) return;
+    if (answer.doc.id !== docId) throw new Error('Document response does not match the requested document.');
     docViewContentEl.removeAttribute('aria-busy');
     currentDoc = answer.doc;
     docTitleEl.textContent = answer.doc.title;
     docMetaEl.textContent = `${docAuthorLabel(answer.doc.author)} · rev ${answer.doc.rev} · ${formatBytes(answer.doc.bytes)} · updated ${formatWhen(answer.doc.updatedAt)} by ${docAuthorLabel(answer.doc.updatedBy)}`;
     renderDocDetailAux();
-    renderDocBody(docViewContentEl, answer.content);
+    renderDocBody(docViewContentEl, typeof answer.content === 'string' ? answer.content : '');
+    currentDocContent = { docId: answer.doc.id, roomId: room.id, content: answer.content };
+    docExportBtn.classList.toggle('hidden', answer.doc.format !== undefined && answer.doc.format !== 'markdown');
     void loadDocRelationTickets(answer.doc.id);
   } catch (error) {
     if (token !== docToken) return;
+    currentDoc = null;
+    resetDocExport();
     docViewContentEl.removeAttribute('aria-busy');
     const block = document.createElement('div');
     block.setAttribute('role', 'alert');
@@ -13190,6 +13237,7 @@ docOverlayEl.addEventListener('click', (event) => {
 docEditBtn.addEventListener('click', () => {
   if (currentDoc) void openEditor(currentDoc);
 });
+docExportBtn.addEventListener('click', exportCurrentDoc);
 docDeleteBtn.addEventListener('click', () => { void deleteOpenDoc(); });
 docTicketSelectEl.addEventListener('change', () => { void changeDocTicket(); });
 docRelationRetryBtn.addEventListener('click', retryDocRelationTickets);

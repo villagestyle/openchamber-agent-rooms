@@ -6080,6 +6080,7 @@ textarea::placeholder,
 #doc-ticket-select:focus-visible,
 #doc-relation-retry:focus-visible,
 #doc-archive-toggle:focus-visible,
+#doc-export:focus-visible,
 #doc-actions-error:focus,
 #doc-editor-ticket:focus-visible,
 #doc-editor-ticket-retry:focus-visible,
@@ -6180,6 +6181,24 @@ textarea::placeholder,
 #doc-actions-error {
   flex: 1 1 100%;
   margin: 0;
+}
+
+.doc-export-feedback {
+  flex: 1 1 100%;
+  min-width: 0;
+  height: 18px;
+  min-height: 18px;
+  line-height: 18px;
+  font-size: 0.6875rem;
+  overflow-wrap: anywhere;
+}
+
+#doc-export-status {
+  color: var(--oc-success-text, var(--oc-success));
+}
+
+#doc-export-error {
+  color: var(--oc-error);
 }
 
 #doc-editor-ticket {
