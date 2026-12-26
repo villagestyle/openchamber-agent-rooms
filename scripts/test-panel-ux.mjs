@@ -2279,5 +2279,26 @@ test('D1 ticket editor server 400: persistent near-field alert, focus and recove
   assert.match(detailDue, /showTicketDueError\(text\);[\s\S]*?ticketDueDraft = ticketDueServer;[\s\S]*?openTicket\(ticketId, \{ keepDueError: true, focusDue: true \}\);/);
 });
 
+test('Markdown service export: fixed path feedback, busy state, toast and no focus/scroll side effects', () => {
+  const main = readFileSync(path.join(ROOT, 'panel', 'main.ts'), 'utf8');
+  const css = readFileSync(path.join(ROOT, 'panel', 'styles.css'), 'utf8');
+  const html = readFileSync(path.join(ROOT, 'panel', 'index.html'), 'utf8');
+  const from = main.indexOf('async function exportCurrentDoc(): Promise<void> {');
+  const handler = main.slice(from, main.indexOf('function ticketSelectOptionLabel(', from));
+  assert.ok(from > 0 && handler.length > 500);
+  assert.match(handler, /if \(docExportInFlight\) return;/);
+  assert.match(handler, /setAttribute\('aria-busy', 'true'\)/);
+  assert.match(handler, /seq !== docExportSeq/);
+  assert.match(handler, /showDocExportSuccess\(answer\.path\)/);
+  assert.match(handler, /notifyDocExportToast\(docExportSuccessToast\(answer\.path\)\)/);
+  assert.match(handler, /notifyDocExportToast\(docExportErrorToast\(message\)\)/);
+  assert.doesNotMatch(handler, /\.focus\(|scrollTop\s*=|\.disabled\s*=|renderDocBody|clipboard|createObjectURL/);
+  const slot = css.match(/\.doc-export-feedback\s*\{[^}]*\}/s)?.[0] ?? '';
+  for (const rule of ['height: 36px', 'min-height: 36px', 'max-height: 36px', 'overflow-y: auto', 'overflow-wrap: anywhere']) assert.ok(slot.includes(rule), rule);
+  assert.match(html, /id="doc-export-status"[^>]*role="status"[^>]*aria-live="polite"[^>]*aria-atomic="true"/);
+  assert.match(html, /id="doc-export-error"[^>]*role="alert"[^>]*aria-atomic="true"/);
+  assert.equal(main.includes('已开始下载 .md'), false);
+});
+
 console.log(`\n${passed} passed, ${failed} failed.`);
 if (failed > 0) process.exit(1);

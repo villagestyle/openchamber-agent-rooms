@@ -116,7 +116,17 @@ import {
   type UploadedRef,
 } from './attachments-client';
 import './styles.css';
-import { downloadMarkdownDoc } from './doc-export';
+import {
+  DOC_EXPORT_CONTENT_UNAVAILABLE,
+  DOC_EXPORT_PATH,
+  docExportErrorToast,
+  docExportFailureFromError,
+  docExportFailureText,
+  docExportSuccessText,
+  docExportSuccessToast,
+  isDocExportResult,
+  type DocExportToast,
+} from './doc-export';
 import {
   leadAutoHandle,
   leadSessionMatchesQuery,
@@ -637,6 +647,7 @@ const docCloseBtn = $<HTMLButtonElement>('#doc-close');
 const docDeleteBtn = $<HTMLButtonElement>('#doc-delete');
 const docEditBtn = $<HTMLButtonElement>('#doc-edit');
 const docExportBtn = $<HTMLButtonElement>('#doc-export');
+const docExportFeedbackEl = $<HTMLDivElement>('#doc-export-feedback');
 const docExportStatusEl = $<HTMLSpanElement>('#doc-export-status');
 const docExportErrorEl = $<HTMLSpanElement>('#doc-export-error');
 const docFlagsEl = $<HTMLDivElement>('#doc-flags');
@@ -840,6 +851,8 @@ let docIndexFor: string | null = null;
 let docIndexLoading: Promise<void> | null = null;
 let currentDoc: Doc | null = null;
 let currentDocContent: { docId: string; roomId: string; content: unknown } | null = null;
+let docExportInFlight = false;
+let docExportSeq = 0;
 let editorDoc: Doc | null = null;
 let savingDoc = false;
 let deleteArmed = false;
@@ -9073,30 +9086,85 @@ function clearDocExportFeedback(): void {
 }
 
 function resetDocExport(): void {
+  docExportSeq += 1;
+  docExportInFlight = false;
   currentDocContent = null;
   docExportBtn.classList.add('hidden');
+  docExportBtn.removeAttribute('aria-busy');
+  docExportFeedbackEl.removeAttribute('aria-busy');
   clearDocExportFeedback();
 }
 
-function exportCurrentDoc(): void {
-  clearDocExportFeedback();
+function showDocExportSuccess(path: string): void {
+  docExportErrorEl.textContent = '';
+  docExportErrorEl.classList.add('hidden');
+  docExportStatusEl.textContent = docExportSuccessText(path);
+  docExportStatusEl.classList.remove('hidden');
+}
+
+function showDocExportFailure(message: string): void {
+  docExportStatusEl.textContent = '';
+  docExportStatusEl.classList.add('hidden');
+  docExportErrorEl.textContent = message;
+  docExportErrorEl.classList.remove('hidden');
+}
+
+function notifyDocExportToast(toast: DocExportToast): void {
+  try {
+    const pending: unknown = host.toast(toast);
+    if (pending && typeof (pending as Promise<unknown>).catch === 'function') {
+      void (pending as Promise<unknown>).catch(() => undefined);
+    }
+  } catch {
+    // A toast failure never changes the inline export result.
+  }
+}
+
+async function exportCurrentDoc(): Promise<void> {
+  if (docExportInFlight) return;
   const doc = currentDoc;
-  if (!doc || docOverlayEl.classList.contains('hidden') || docExportBtn.classList.contains('hidden')
+  const room = selectedRoom();
+  if (!doc || !room || docOverlayEl.classList.contains('hidden') || docExportBtn.classList.contains('hidden')
     || (doc.format !== undefined && doc.format !== 'markdown')) return;
+  clearDocExportFeedback();
   const loaded = currentDocContent;
-  if (!loaded || loaded.docId !== doc.id || loaded.roomId !== selectedRoom()?.id
+  if (!loaded || loaded.docId !== doc.id || loaded.roomId !== room.id
     || typeof loaded.content !== 'string') {
-    docExportErrorEl.textContent = '导出失败：文档内容不可用';
-    docExportErrorEl.classList.remove('hidden');
+    const message = DOC_EXPORT_CONTENT_UNAVAILABLE;
+    showDocExportFailure(message);
+    notifyDocExportToast(docExportErrorToast(message));
     return;
   }
+  const seq = docExportSeq;
+  docExportInFlight = true;
+  docExportBtn.setAttribute('aria-busy', 'true');
+  docExportFeedbackEl.setAttribute('aria-busy', 'true');
   try {
-    downloadMarkdownDoc(doc.title, loaded.content);
-    docExportStatusEl.textContent = '已开始下载 .md';
-    docExportStatusEl.classList.remove('hidden');
-  } catch {
-    docExportErrorEl.textContent = '导出失败：无法开始下载，请重试';
-    docExportErrorEl.classList.remove('hidden');
+    const answer = await service<unknown>('POST', DOC_EXPORT_PATH, {
+      title: doc.title,
+      content: loaded.content,
+    });
+    if (seq !== docExportSeq) return;
+    if (!isDocExportResult(answer)) {
+      const message = docExportFailureText('invalid-response');
+      showDocExportFailure(message);
+      notifyDocExportToast(docExportErrorToast(message));
+      return;
+    }
+    showDocExportSuccess(answer.path);
+    notifyDocExportToast(docExportSuccessToast(answer.path));
+  } catch (error) {
+    if (seq !== docExportSeq) return;
+    const failure = docExportFailureFromError(error);
+    const message = docExportFailureText(failure.kind, failure.status);
+    showDocExportFailure(message);
+    notifyDocExportToast(docExportErrorToast(message));
+  } finally {
+    if (seq === docExportSeq) {
+      docExportInFlight = false;
+      docExportBtn.removeAttribute('aria-busy');
+      docExportFeedbackEl.removeAttribute('aria-busy');
+    }
   }
 }
 
@@ -13237,7 +13305,7 @@ docOverlayEl.addEventListener('click', (event) => {
 docEditBtn.addEventListener('click', () => {
   if (currentDoc) void openEditor(currentDoc);
 });
-docExportBtn.addEventListener('click', exportCurrentDoc);
+docExportBtn.addEventListener('click', () => { void exportCurrentDoc(); });
 docDeleteBtn.addEventListener('click', () => { void deleteOpenDoc(); });
 docTicketSelectEl.addEventListener('change', () => { void changeDocTicket(); });
 docRelationRetryBtn.addEventListener('click', retryDocRelationTickets);

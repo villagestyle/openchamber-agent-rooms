@@ -58,6 +58,7 @@ import {
 } from '../shared/approval-protocol.ts';
 import { startRemote } from './remote.ts';
 import { attachmentStore, AttachmentError, type AttachmentRef } from './attachments.ts';
+import { DocExportError, saveDocExport } from './doc-export.ts';
 import { assertHubSupportsInquiryGroup, HubCapabilityError } from './hub-capabilities.ts';
 import { findLatestStatusLine } from '../panel/status.ts';
 import { sanitizeLeaderStatusLabel, sanitizeLeaderStatusText } from '../shared/leader-status.ts';
@@ -4734,9 +4735,17 @@ async function scan(): Promise<void> {
 // ---------------------------------------------------------------------------
 // HTTP
 
-const json = (res: http.ServerResponse, status: number, body: JsonValue, localAddressing = false): void => {
+const json = (res: http.ServerResponse, status: number, body: JsonValue, localAddressing = false, preserveDocExportPath = false): void => {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
-  res.end(JSON.stringify(localAddressing ? redactLocalStatePayload(body) : redactApiPayload(body)));
+  // This exact endpoint's successful payload contains only service-generated filename/path.
+  // Preserve those values verbatim so they still identify the file on disk; all other API
+  // responses, including every error response, keep the existing global session redaction.
+  let payload = localAddressing ? redactLocalStatePayload(body) : redactApiPayload(body);
+  if (preserveDocExportPath && body && typeof body === 'object' && !Array.isArray(body)
+    && body.ok === true && typeof body.fileName === 'string' && typeof body.path === 'string') {
+    payload = { ...(payload as Record<string, unknown>), fileName: body.fileName, path: body.path };
+  }
+  res.end(JSON.stringify(payload));
 };
 
 const MAX_BODY_CHARS = 1_000_000;
@@ -7529,6 +7538,24 @@ async function route(method: string, url: URL, body: string): Promise<JsonValue>
   if (pathname === '/state' && method === 'GET') return stateAnswer();
   if (pathname === '/quota' && method === 'GET') return quotaAnswer(url);
 
+  // Markdown export: write the request's `content` bytes into the user's
+  // Downloads folder. The filename is always re-sanitized here; the client
+  // never supplies a path, and the body is never logged.
+  if (pathname === '/docs/export' && method === 'POST') {
+    const input = parseJson<unknown>(body);
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new HttpError(400, '请求体必须是 JSON 对象。');
+    }
+    const { title, content } = input as { title?: unknown; content?: unknown };
+    try {
+      const saved = await saveDocExport({ title, content });
+      return { ok: true, fileName: saved.fileName, path: saved.path };
+    } catch (error) {
+      if (error instanceof DocExportError) throw new HttpError(error.status, error.message);
+      throw new HttpError(500, '无法写入下载文件夹。');
+    }
+  }
+
   // Remote Hub administration. The panel only ever sees these loopback routes;
   // the admin token stays in hub-admin.json and is added by this service.
   if (pathname === '/hub/admin/status' && method === 'GET') return hubRoute(hubAdminStatus(DATA_DIR));
@@ -8053,7 +8080,9 @@ const server = http.createServer((req, res) => {
         || (method === 'POST' && /^\/rooms\/[^/]+\/(join|leave|wake)$/.test(url.pathname));
       // Creating a draft attachment is the only 201: the file id is new.
       const status = method === 'POST' && /^\/rooms\/[^/]+\/attachments$/.test(url.pathname) ? 201 : 200;
-      json(res, status, answer, localAddressing);
+      const preserveDocExportPath = method === 'POST' && url.pathname === '/docs/export'
+        && (answer as { ok?: unknown } | null)?.ok === true;
+      json(res, status, answer, localAddressing, preserveDocExportPath);
     })
     .catch((error) => {
       const status = error instanceof HttpError ? error.status : 500;
