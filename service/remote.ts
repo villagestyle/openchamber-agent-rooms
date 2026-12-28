@@ -20,6 +20,13 @@ import { randomBytes } from 'node:crypto';
 import { externalSessionPayload } from '../shared/session-id-text.js';
 import { hubUrl } from '../shared/vpn.ts';
 import { parseHubProxy, proxyRequest, type HubProxy } from './hub-proxy.ts';
+import {
+  createServiceLogger,
+  safeErrorFields,
+  safeFailureReason,
+  type LogFields,
+  type ServiceLogger,
+} from './redacted-log.ts';
 
 import {
   MAX_SYNC_EVENTS_PER_BATCH,
@@ -187,6 +194,17 @@ export type RemoteOptions = {
   localUrl: string;
   localToken: string;
   version: string;
+  logger?: ServiceLogger;
+  /** Test-only timing overrides; production uses the module defaults. */
+  timing?: {
+    syncMs?: number;
+    runtimeMs?: number;
+    heartbeatMs?: number;
+    configRetryMs?: number;
+    commandRetryMs?: number;
+    maxBackoffMs?: number;
+    commandPollWaitSeconds?: number;
+  };
 };
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -228,6 +246,25 @@ function syncEventRoomId(event: SyncEvent): string {
   if (event.type === 'room.upsert') return event.room.roomId;
   const roomId = (event as { roomId?: unknown }).roomId;
   return typeof roomId === 'string' ? roomId : '';
+}
+
+function hubRouteTemplate(pathname: string): string {
+  const clean = pathname.split(/[?#]/, 1)[0] ?? '';
+  if (['/v1/nodes/register', '/v1/node/sync', '/v1/node/heartbeat', '/v1/node/commands'].includes(clean)) return clean;
+  if (/^\/v1\/node\/commands\/[^/]+\/ack$/.test(clean)) return '/v1/node/commands/:id/ack';
+  if (/^\/v1\/node\/commands\/[^/]+\/result$/.test(clean)) return '/v1/node/commands/:id/result';
+  return '/other';
+}
+
+function localRouteTemplate(pathname: string): string {
+  const clean = pathname.split(/[?#]/, 1)[0] ?? '';
+  if (clean === '/state') return clean;
+  const syncRoom = /^\/sync\/rooms\/[^/]+\/(runtime|quota|leader-status|messages|docs|tickets|approvals|message)$/.exec(clean);
+  if (syncRoom) return `/sync/rooms/:id/${syncRoom[1]}`;
+  if (/^\/rooms\/[^/]+\/tickets$/.test(clean)) return '/rooms/:id/tickets';
+  if (/^\/rooms\/[^/]+\/tickets\/[^/]+$/.test(clean)) return '/rooms/:id/tickets/:id';
+  if (/^\/rooms\/[^/]+\/approvals\/[^/]+\/decide$/.test(clean)) return '/rooms/:id/approvals/:id/decide';
+  return '/other';
 }
 
 function normalizeUrl(value: unknown): string {
@@ -308,6 +345,14 @@ class RemoteStop extends Error {}
 export async function startRemote(options: RemoteOptions): Promise<{ stop: () => void }> {
   const configFile = path.join(options.dataDir, CONFIG_FILE);
   const stateFile = path.join(options.dataDir, STATE_FILE);
+  const logger = options.logger ?? createServiceLogger({ dataDir: options.dataDir });
+  const syncIntervalMs = options.timing?.syncMs ?? SYNC_INTERVAL_MS;
+  const runtimeIntervalMs = options.timing?.runtimeMs ?? RUNTIME_INTERVAL_MS;
+  const heartbeatIntervalMs = options.timing?.heartbeatMs ?? HEARTBEAT_INTERVAL_MS;
+  const configRetryMs = options.timing?.configRetryMs ?? CONFIG_RETRY_MS;
+  const commandRetryMs = options.timing?.commandRetryMs ?? 5_000;
+  const maxBackoffMs = options.timing?.maxBackoffMs ?? 30_000;
+  const commandPollWaitSeconds = options.timing?.commandPollWaitSeconds ?? COMMAND_POLL_WAIT_SECONDS;
   let stopped = false;
   let state: HubState | null = null;
   let stateLoadedFrom = '';
@@ -317,6 +362,38 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
   let lastRuntime: Record<string, Record<string, string>> = {};
   let syncing = false;
   let credentialTask: Promise<HubState> | null = null;
+
+  const stage = async <T>(
+    phase: string,
+    run: () => Promise<T>,
+    countOf?: (value: T) => LogFields,
+  ): Promise<T> => {
+    const started = Date.now();
+    logger.log('debug', 'sync.stage_start', { phase });
+    try {
+      const value = await run();
+      logger.log('info', 'sync.stage_end', {
+        phase,
+        outcome: 'ok',
+        durationMs: Date.now() - started,
+        ...(countOf ? countOf(value) : {}),
+      });
+      return value;
+    } catch (error) {
+      logger.log('error', 'sync.stage_end', {
+        phase,
+        outcome: 'error',
+        durationMs: Date.now() - started,
+        ...safeErrorFields(error),
+        reason: safeFailureReason(error, 'sync_error'),
+      });
+      throw error;
+    }
+  };
+
+  const logStageSkipped = (phase: string, count = 0): void => {
+    logger.log('debug', 'sync.stage_end', { phase, outcome: 'skipped', durationMs: 0, count });
+  };
 
   const notice = (message: string) => {
     if (message === lastNotice) return;
@@ -357,10 +434,33 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
   };
 
   const persist = (): Promise<void> => {
-    if (!state) return Promise.resolve();
+    if (!state) {
+      logger.log('debug', 'state.save', { store: 'hub', outcome: 'skipped', reason: 'no_state', durationMs: 0 });
+      return Promise.resolve();
+    }
     const snapshot = JSON.stringify(state);
     saveChain = saveChain
-      .then(() => atomicWrite(stateFile, snapshot))
+      .then(async () => {
+        const started = Date.now();
+        try {
+          await atomicWrite(stateFile, snapshot);
+          logger.log('info', 'state.save', {
+            store: 'hub',
+            outcome: 'ok',
+            durationMs: Date.now() - started,
+            bytes: snapshot.length,
+          });
+        } catch (error) {
+          logger.log('error', 'state.save', {
+            store: 'hub',
+            outcome: 'error',
+            durationMs: Date.now() - started,
+            ...safeErrorFields(error),
+            reason: safeFailureReason(error, 'persist_error'),
+          });
+          throw error;
+        }
+      })
       .catch((error) => {
         console.warn('Agent Rooms Hub: could not save hub-state.json:', error);
       });
@@ -378,9 +478,36 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
   };
 
   const loadState = async (config: HubConfig): Promise<HubState> => {
-    if (stateLoadedFrom === config.url && state) return state;
-    const saved = await readJson<HubState>(stateFile).catch(() => null);
+    if (stateLoadedFrom === config.url && state) {
+      logger.log('debug', 'state.load', { store: 'hub', outcome: 'cached', durationMs: 0 });
+      return state;
+    }
+    const started = Date.now();
+    let saved: HubState | null = null;
+    let failure: unknown = null;
+    try {
+      saved = await readJson<HubState>(stateFile);
+    } catch (error) {
+      failure = error;
+    }
+    if (failure) {
+      logger.log('error', 'state.load', {
+        store: 'hub',
+        outcome: 'error',
+        durationMs: Date.now() - started,
+        ...safeErrorFields(failure),
+        reason: safeFailureReason(failure, 'state_error'),
+      });
+    }
     if (saved && saved.v === 1 && saved.hubUrl === config.url && typeof saved.nodeSecret === 'string') {
+      if (!failure) {
+        logger.log('info', 'state.load', {
+          store: 'hub',
+          outcome: 'ok',
+          durationMs: Date.now() - started,
+          count: Array.isArray(saved.pending) ? saved.pending.length : 0,
+        });
+      }
       state = {
         v: 1,
         hubUrl: saved.hubUrl,
@@ -394,6 +521,13 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
         executed: Array.isArray(saved.executed) ? saved.executed.filter((id) => typeof id === 'string') : [],
       };
     } else {
+      if (!failure) {
+        logger.log('info', 'state.load', {
+          store: 'hub',
+          outcome: saved ? 'invalid' : 'missing',
+          durationMs: Date.now() - started,
+        });
+      }
       state = emptyState(config.url, config.name);
     }
     stateLoadedFrom = config.url;
@@ -408,74 +542,158 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
     body?: unknown,
     timeoutMs = 20_000,
     secret = state?.nodeSecret ?? '',
+    captureStatus?: { status?: number },
   ): Promise<any> => {
-    const headers: Record<string, string> = { accept: 'application/json' };
-    if (secret) headers.authorization = `Bearer ${secret}`;
-    let payload: string | undefined;
-    if (body !== undefined) {
-      headers['content-type'] = 'application/json; charset=utf-8';
-      payload = JSON.stringify(externalSessionPayload(body));
-    }
-    const target = `${config.url}${pathname}`;
-    const signal = AbortSignal.timeout(timeoutMs);
-    let status: number;
-    let text: string;
-    if (config.proxy) {
-      const answer = await proxyRequest(new URL(target), {
-        method, headers, body: payload, signal, timeoutMs,
-      }, config.proxy);
-      status = answer.status;
-      text = answer.body;
-    } else {
-      const response = await fetch(target, {
-        method,
-        headers,
-        body: payload,
-        redirect: 'error',
-        signal,
-      });
-      status = response.status;
-      text = await response.text();
-    }
-    let data: any = null;
+    const route = hubRouteTemplate(pathname);
+    const started = Date.now();
+    let status: number | null = null;
+    let logged = false;
     try {
-      data = text ? JSON.parse(text) : null;
-    } catch {
-      data = null;
-    }
-    if (status < 200 || status >= 300) {
-      const error = new Error(data?.error || `Hub answered ${status}.`);
-      (error as { status?: number }).status = status;
+      const headers: Record<string, string> = { accept: 'application/json' };
+      if (secret) headers.authorization = `Bearer ${secret}`;
+      let payload: string | undefined;
+      if (body !== undefined) {
+        headers['content-type'] = 'application/json; charset=utf-8';
+        payload = JSON.stringify(externalSessionPayload(body));
+      }
+      const target = `${config.url}${pathname}`;
+      const signal = AbortSignal.timeout(timeoutMs);
+      let text: string;
+      if (config.proxy) {
+        const answer = await proxyRequest(new URL(target), {
+          method, headers, body: payload, signal, timeoutMs,
+        }, config.proxy);
+        status = answer.status;
+        text = answer.body;
+      } else {
+        const response = await fetch(target, {
+          method,
+          headers,
+          body: payload,
+          redirect: 'error',
+          signal,
+        });
+        status = response.status;
+        text = await response.text();
+      }
+      if (captureStatus) captureStatus.status = status;
+      let data: any = null;
+      try {
+        data = text ? JSON.parse(text) : null;
+      } catch {
+        data = null;
+      }
+      if (status < 200 || status >= 300) {
+        const error = new Error(data?.error || `Hub answered ${status}.`);
+        (error as { status?: number }).status = status;
+        logged = true;
+        logger.log('warn', 'http.request', {
+          target: 'hub',
+          method,
+          route,
+          status,
+          durationMs: Date.now() - started,
+          timeout: false,
+          ...safeErrorFields(error),
+          reason: safeFailureReason(error, 'http_error'),
+        });
+        throw error;
+      }
+      logged = true;
+      logger.log('info', 'http.request', {
+        target: 'hub',
+        method,
+        route,
+        status,
+        durationMs: Date.now() - started,
+        timeout: false,
+      });
+      return data;
+    } catch (error) {
+      if (!logged) {
+        logger.log('warn', 'http.request', {
+          target: 'hub',
+          method,
+          route,
+          ...(status !== null ? { status } : {}),
+          durationMs: Date.now() - started,
+          ...safeErrorFields(error),
+          reason: safeFailureReason(error, 'hub_error'),
+        });
+      }
       throw error;
     }
-    return data;
   };
 
   const local = async (method: 'GET' | 'POST' | 'PATCH', pathname: string, body?: unknown): Promise<any> => {
-    const headers: Record<string, string> = {
-      authorization: `Bearer ${options.localToken}`,
-      accept: 'application/json',
-    };
-    let payload: string | undefined;
-    if (body !== undefined) {
-      headers['content-type'] = 'application/json; charset=utf-8';
-      payload = JSON.stringify(body);
-    }
-    const response = await fetch(`${options.localUrl}${pathname}`, {
-      method,
-      headers,
-      body: payload,
-      signal: AbortSignal.timeout(30_000),
-    });
-    const text = await response.text();
-    let data: any = null;
+    const route = localRouteTemplate(pathname);
+    const started = Date.now();
+    let status: number | null = null;
+    let logged = false;
     try {
-      data = text ? JSON.parse(text) : null;
-    } catch {
-      data = null;
+      const headers: Record<string, string> = {
+        authorization: `Bearer ${options.localToken}`,
+        accept: 'application/json',
+      };
+      let payload: string | undefined;
+      if (body !== undefined) {
+        headers['content-type'] = 'application/json; charset=utf-8';
+        payload = JSON.stringify(body);
+      }
+      const response = await fetch(`${options.localUrl}${pathname}`, {
+        method,
+        headers,
+        body: payload,
+        signal: AbortSignal.timeout(30_000),
+      });
+      status = response.status;
+      const text = await response.text();
+      let data: any = null;
+      try {
+        data = text ? JSON.parse(text) : null;
+      } catch {
+        data = null;
+      }
+      if (!response.ok) {
+        const error = new Error(data?.error || `The rooms service answered ${response.status}.`);
+        (error as { status?: number }).status = response.status;
+        logged = true;
+        logger.log('warn', 'http.request', {
+          target: 'local',
+          method,
+          route,
+          status: response.status,
+          durationMs: Date.now() - started,
+          timeout: false,
+          ...safeErrorFields(error),
+          reason: safeFailureReason(error, 'http_error'),
+        });
+        throw error;
+      }
+      logged = true;
+      logger.log('debug', 'http.request', {
+        target: 'local',
+        method,
+        route,
+        status: response.status,
+        durationMs: Date.now() - started,
+        timeout: false,
+      });
+      return data;
+    } catch (error) {
+      if (!logged) {
+        logger.log('warn', 'http.request', {
+          target: 'local',
+          method,
+          route,
+          ...(status !== null ? { status } : {}),
+          durationMs: Date.now() - started,
+          ...safeErrorFields(error),
+          reason: safeFailureReason(error, 'local_error'),
+        });
+      }
+      throw error;
     }
-    if (!response.ok) throw new Error(data?.error || `The rooms service answered ${response.status}.`);
-    return data;
   };
 
   const register = async (config: HubConfig, current: HubState): Promise<void> => {
@@ -569,19 +787,31 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
       if (current.unsyncable.length > MAX_UNSYNCABLE_EVENTS) {
         current.unsyncable.splice(0, current.unsyncable.length - MAX_UNSYNCABLE_EVENTS);
       }
+      logger.log('warn', 'sync.event_rejected', {
+        outcome: 'isolated',
+        status: 400,
+        count: 1,
+        rejected: 1,
+        reason: 'http_400_isolated',
+      });
       console.warn(`Agent Rooms Hub: Hub rejected sync event ${rejected.eventId} (${rejected.event.type}${syncEventRoomId(rejected.event) ? ` in ${syncEventRoomId(rejected.event)}` : ''}) with HTTP 400; marked it unsyncable and continuing. ${error instanceof Error ? error.message : String(error)}`);
       await persist();
     }
   };
 
-  const flush = async (config: HubConfig, current: HubState): Promise<void> => {
+  const flush = async (config: HubConfig, current: HubState): Promise<{ batches: number; events: number }> => {
+    let batches = 0;
+    let events = 0;
     while (current.pending.length) {
       const batch = current.pending.slice(0, MAX_SYNC_EVENTS_PER_BATCH);
+      batches += 1;
+      events += batch.length;
       await flushBatch(config, current, batch);
       if (batch.every((event) => current.pending.includes(event))) {
         throw new Error('The Hub neither accepted nor isolated any event in the sync batch.');
       }
     }
+    return { batches, events };
   };
 
   const roomSnapshot = (
@@ -676,8 +906,9 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
     }
   };
 
-  const syncText = async (current: HubState, room: LocalRoom, known: KnownRoom): Promise<void> => {
+  const syncText = async (current: HubState, room: LocalRoom, known: KnownRoom): Promise<number> => {
     let after = known.cursor;
+    let count = 0;
     for (;;) {
       const page = await local(
         'GET',
@@ -697,17 +928,20 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
           ...(message.notice === true ? { notice: true } : {}),
         };
         enqueue(current, { type: 'message.append', roomId: room.id, message: view });
+        count += 1;
       }
       if (messages.length) known.cursor = page.lastId || messages[messages.length - 1]!.id;
       if (!page.remaining || !messages.length) break;
       after = known.cursor;
     }
+    return count;
   };
 
-  const syncDocs = async (current: HubState, room: LocalRoom, known: KnownRoom): Promise<void> => {
+  const syncDocs = async (current: HubState, room: LocalRoom, known: KnownRoom): Promise<number> => {
     const answer = await local('GET', `/sync/rooms/${encodeURIComponent(room.id)}/docs`);
     const docs = (Array.isArray(answer?.docs) ? answer.docs : []) as LocalDoc[];
     const seen = new Set<string>();
+    let count = 0;
     for (const doc of docs) {
       seen.add(doc.id);
       const ticketId = doc.ticketId ?? null;
@@ -731,18 +965,22 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
       };
       enqueue(current, { type: 'doc.upsert', roomId: room.id, doc: snapshot });
       known.docRevs[doc.id] = version;
+      count += 1;
     }
     for (const docId of Object.keys(known.docRevs)) {
       if (seen.has(docId)) continue;
       enqueue(current, { type: 'doc.delete', roomId: room.id, docId });
       delete known.docRevs[docId];
+      count += 1;
     }
+    return count;
   };
 
-  const syncTickets = async (current: HubState, room: LocalRoom, known: KnownRoom): Promise<void> => {
+  const syncTickets = async (current: HubState, room: LocalRoom, known: KnownRoom): Promise<number> => {
     const answer = await local('GET', `/sync/rooms/${encodeURIComponent(room.id)}/tickets`);
     const tickets = (Array.isArray(answer?.tickets) ? answer.tickets : []) as LocalTicket[];
     const seen = new Set<string>();
+    let count = 0;
     for (const ticket of tickets) {
       seen.add(ticket.id);
       const version = [
@@ -775,24 +1013,29 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
       };
       enqueue(current, { type: 'ticket.upsert', roomId: room.id, ticket: view });
       known.ticketVersions[ticket.id] = version;
+      count += 1;
     }
     for (const ticketId of Object.keys(known.ticketVersions)) {
       if (seen.has(ticketId)) continue;
       enqueue(current, { type: 'ticket.delete', roomId: room.id, ticketId });
       delete known.ticketVersions[ticketId];
+      count += 1;
     }
+    return count;
   };
 
-  const syncApprovals = async (current: HubState, room: LocalRoom, known: KnownRoom): Promise<void> => {
+  const syncApprovals = async (current: HubState, room: LocalRoom, known: KnownRoom): Promise<number> => {
     const answer = await local('GET', `/sync/rooms/${encodeURIComponent(room.id)}/approvals`);
     const approvals = (Array.isArray(answer?.approvals) ? answer.approvals : []) as ApprovalView[];
     const seen = new Set<string>();
+    let count = 0;
     for (const approval of approvals) {
       seen.add(approval.id);
       const version = `${approval.version}:${approval.updatedAt}`;
       if (known.approvalVersions[approval.id] === version) continue;
       enqueue(current, { type: 'approval.upsert', roomId: room.id, approval });
       known.approvalVersions[approval.id] = version;
+      count += 1;
     }
     for (const approvalId of Object.keys(known.approvalVersions)) {
       if (seen.has(approvalId)) continue;
@@ -800,15 +1043,36 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
       // tracking it; the Hub keeps the last synced copy for its history.
       delete known.approvalVersions[approvalId];
     }
+    return count;
   };
 
   const syncCycle = async (config: HubConfig): Promise<void> => {
-    if (syncing) return;
+    if (syncing) {
+      logger.log('debug', 'sync.cycle_skip', { outcome: 'busy', reason: 'busy' });
+      return;
+    }
     syncing = true;
+    const started = Date.now();
+    let sharedCount = 0;
+    let pendingCount = 0;
+    logger.log('debug', 'sync.cycle_start', {});
     try {
-      const current = await ensureCredentials(config);
-      const localState = await local('GET', '/state') as LocalState;
-      const rooms = (Array.isArray(localState.rooms) ? localState.rooms : []).filter((room) => room.remote === true);
+      const current = await stage(
+        'ensure_credentials',
+        () => ensureCredentials(config),
+        (value) => ({ pending: value.pending.length }),
+      );
+      const localState = await stage(
+        'local_state',
+        async () => await local('GET', '/state') as LocalState,
+        (value) => ({ count: Array.isArray(value.rooms) ? value.rooms.length : 0 }),
+      );
+      const rooms = await stage(
+        'room_scan',
+        async () => (Array.isArray(localState.rooms) ? localState.rooms : []).filter((room) => room.remote === true),
+        (value) => ({ sharedRooms: value.length }),
+      );
+      sharedCount = rooms.length;
       const shared = new Set(rooms.map((room) => room.id));
 
       // Do not drain previously queued room content after local consent was withdrawn.
@@ -824,11 +1088,22 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
 
       for (const room of rooms) {
         const runtime = lastRuntime[room.id] ?? {};
-        const quota = await quotaOf(room.id);
+        const quota = await stage(
+          'room_quota',
+          () => quotaOf(room.id),
+          (value) => ({ count: value ? 1 : 0 }),
+        );
         // Leader work-status (status line) is an opt-in exposure guarded by the
         // existing shareRuntime flag; the default stays off and older nodes
         // simply omit the field.
-        const leaderStatus = config.shareRuntime === true ? await leaderStatusOf(room.id) : undefined;
+        let leaderStatus: LeaderStatusView | undefined;
+        if (config.shareRuntime === true) {
+          leaderStatus = await stage(
+            'room_leader_status',
+            () => leaderStatusOf(room.id),
+            (value) => ({ count: value ? 1 : 0 }),
+          );
+        }
         const snapshot = roomSnapshot(room, runtime, quota, leaderStatus);
         const fingerprint = fingerprintOf(snapshot);
         let known = current.rooms[room.id];
@@ -848,31 +1123,86 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
         if (known.fingerprint !== fingerprint) {
           enqueue(current, { type: 'room.upsert', room: snapshot });
           known.fingerprint = fingerprint;
+          logger.log('debug', 'sync.stage_end', { phase: 'room_upsert', outcome: 'ok', durationMs: 0, count: 1 });
+        } else {
+          logStageSkipped('room_upsert');
         }
 
-        await syncText(current, room, known);
+        await stage(
+          'sync_text',
+          () => syncText(current, room, known),
+          (count) => ({ count }),
+        );
 
         const docsVersion = `${room.docCount}:${room.docUpdatedAt ?? 0}`;
         if (known.docsVersion !== docsVersion) {
-          await syncDocs(current, room, known);
+          await stage(
+            'sync_docs',
+            () => syncDocs(current, room, known),
+            (count) => ({ count }),
+          );
           known.docsVersion = docsVersion;
+        } else {
+          logStageSkipped('sync_docs');
         }
 
         const ticketsVersion = `${room.ticketTotal ?? room.ticketCount}:${room.ticketUpdatedAt ?? 0}`;
         if (known.ticketsVersion !== ticketsVersion) {
-          await syncTickets(current, room, known);
+          await stage(
+            'sync_tickets',
+            () => syncTickets(current, room, known),
+            (count) => ({ count }),
+          );
           known.ticketsVersion = ticketsVersion;
+        } else {
+          logStageSkipped('sync_tickets');
         }
 
         const approvalsVersion = `${room.approvalCount ?? 0}:${room.approvalUpdatedAt ?? 0}`;
         if (known.approvalsVersion !== approvalsVersion) {
-          await syncApprovals(current, room, known);
+          await stage(
+            'sync_approvals',
+            () => syncApprovals(current, room, known),
+            (count) => ({ count }),
+          );
           known.approvalsVersion = approvalsVersion;
+        } else {
+          logStageSkipped('sync_approvals');
         }
       }
 
-      await persist();
-      await flush(config, current);
+      await stage(
+        'persist',
+        async () => { await persist(); return true; },
+        () => ({ count: 1 }),
+      );
+      pendingCount = current.pending.length;
+      await stage(
+        'flush',
+        () => flush(config, current),
+        (result) => ({
+          batches: result.batches,
+          events: result.events,
+          pending: current.pending.length,
+        }),
+      );
+      pendingCount = current.pending.length;
+      logger.log('info', 'sync.cycle_end', {
+        outcome: 'ok',
+        durationMs: Date.now() - started,
+        sharedRooms: sharedCount,
+        pending: pendingCount,
+      });
+    } catch (error) {
+      logger.log('error', 'sync.cycle_end', {
+        outcome: 'error',
+        durationMs: Date.now() - started,
+        sharedRooms: sharedCount,
+        pending: pendingCount,
+        ...safeErrorFields(error),
+        reason: safeFailureReason(error, 'sync_error'),
+      });
+      throw error;
     } finally {
       syncing = false;
     }
@@ -1089,14 +1419,14 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
       try {
         const config = await loadConfig();
         if (!config) {
-          await sleep(CONFIG_RETRY_MS);
+          await sleep(configRetryMs);
           continue;
         }
         await ensureCredentials(config);
         const answer = await request(
           config,
           'GET',
-          `/v1/node/commands?wait=${COMMAND_POLL_WAIT_SECONDS}`,
+          `/v1/node/commands?wait=${commandPollWaitSeconds}`,
           undefined,
           30_000,
         );
@@ -1121,23 +1451,40 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
         } else {
           notice(`Agent Rooms Hub: ${error instanceof Error ? error.message : String(error)}`);
         }
-        await sleep(5_000);
+        await sleep(commandRetryMs);
       }
     }
   };
 
   const syncLoop = async (): Promise<void> => {
+    logger.log('info', 'sync.loop_start', { loop: 'sync' });
+    let iteration = 0;
     while (!stopped) {
-      let delay = SYNC_INTERVAL_MS;
+      iteration += 1;
+      const roundStarted = Date.now();
+      let delay = syncIntervalMs;
+      let outcome = 'ok';
+      let reason = 'interval';
+      let errorFields: LogFields = {};
+      logger.log('debug', 'sync.round_start', { loop: 'sync', iteration });
       try {
         const config = await loadConfig();
         if (!config) {
-          await sleep(CONFIG_RETRY_MS);
-          continue;
+          delay = configRetryMs;
+          outcome = 'skipped';
+          reason = 'no_config';
+          logger.log('debug', 'sync.cycle_skip', { outcome: 'skipped', reason: 'no_config' });
+        } else {
+          await syncCycle(config);
         }
-        await syncCycle(config);
       } catch (error) {
-        if (stopped) return;
+        if (stopped) {
+          logger.log('info', 'sync.loop_stop', { loop: 'sync', reason: 'stopped' });
+          return;
+        }
+        outcome = 'error';
+        reason = safeFailureReason(error, 'sync_error');
+        errorFields = safeErrorFields(error);
         if (error instanceof RemoteStop) {
           notice(error.message);
         } else if ((error as { status?: number }).status === 401) {
@@ -1154,10 +1501,21 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
         } else {
           notice(`Agent Rooms Hub: ${error instanceof Error ? error.message : String(error)}`);
         }
-        delay = Math.min(30_000, SYNC_INTERVAL_MS * 3);
+        delay = Math.min(maxBackoffMs, syncIntervalMs * 3);
       }
+      logger.log(outcome === 'error' ? 'warn' : 'info', 'sync.round_end', {
+        loop: 'sync',
+        iteration,
+        outcome,
+        durationMs: Date.now() - roundStarted,
+        delayMs: delay,
+        reason,
+        ...errorFields,
+      });
+      logger.log('debug', 'sync.retry_wait', { loop: 'sync', iteration, delayMs: delay, reason });
       await sleep(delay);
     }
+    logger.log('info', 'sync.loop_stop', { loop: 'sync', reason: 'stopped' });
   };
 
   const runtimeLoop = async (): Promise<void> => {
@@ -1168,21 +1526,48 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
       } catch {
         // Runtime is best-effort; the room snapshot still carries the last state.
       }
-      await sleep(RUNTIME_INTERVAL_MS);
+      await sleep(runtimeIntervalMs);
     }
   };
 
   const heartbeatLoop = async (): Promise<void> => {
+    logger.log('info', 'heartbeat.loop_start', { loop: 'heartbeat' });
+    let iteration = 0;
     while (!stopped) {
+      iteration += 1;
+      const roundStarted = Date.now();
+      let outcome = 'ok';
+      let reason = 'interval';
+      let status: number | undefined;
+      let errorFields: LogFields = {};
       try {
         const config = await loadConfig();
         if (config) {
           const current = await ensureCredentials(config);
-          await request(config, 'POST', '/v1/node/heartbeat', { version: options.version });
+          const statusCapture: { status?: number } = {};
+          await request(
+            config,
+            'POST',
+            '/v1/node/heartbeat',
+            { version: options.version },
+            20_000,
+            state?.nodeSecret ?? '',
+            statusCapture,
+          );
+          status = statusCapture.status;
           if (current.nodeSecret) notice(`Agent Rooms Hub: connected to ${config.url} as ${current.name}.`);
+        } else {
+          outcome = 'skipped';
+          reason = 'no_config';
         }
       } catch (error) {
-        if (stopped) return;
+        if (stopped) {
+          logger.log('info', 'heartbeat.loop_stop', { loop: 'heartbeat', reason: 'stopped' });
+          return;
+        }
+        outcome = 'error';
+        reason = safeFailureReason(error, 'hub_error');
+        errorFields = safeErrorFields(error);
         if (error instanceof RemoteStop) {
           notice(error.message);
         } else if ((error as { status?: number }).status === 401) {
@@ -1198,14 +1583,33 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
           notice(`Agent Rooms Hub: heartbeat failed (${error instanceof Error ? error.message : String(error)}).`);
         }
       }
-      await sleep(HEARTBEAT_INTERVAL_MS);
+      logger.log(outcome === 'error' ? 'warn' : 'info', 'heartbeat.round_end', {
+        loop: 'heartbeat',
+        iteration,
+        outcome,
+        durationMs: Date.now() - roundStarted,
+        reason,
+        ...(status !== undefined ? { status } : {}),
+        ...errorFields,
+      });
+      await sleep(heartbeatIntervalMs);
     }
+    logger.log('info', 'heartbeat.loop_stop', { loop: 'heartbeat', reason: 'stopped' });
   };
 
   const firstConfig = await loadConfig().catch(() => null);
   if (!firstConfig) {
     console.log(`Agent Rooms Hub: remote sync is off. Add ${configFile} to connect this machine.`);
   }
+  logger.log('info', 'service.start', {
+    version: options.version,
+    role: 'local-service',
+    hubConfigured: Boolean(firstConfig),
+    shareRuntime: firstConfig?.shareRuntime === true,
+    allowPrivateHttp: firstConfig?.allowPrivateHttp === true,
+    enableTicketWrites: firstConfig?.enableTicketWrites === true,
+    proxyConfigured: Boolean(firstConfig?.proxy),
+  });
 
   void syncLoop();
   // Runtime/session status is not part of the approved remote data scope.
@@ -1216,7 +1620,13 @@ export async function startRemote(options: RemoteOptions): Promise<{ stop: () =>
 
   return {
     stop: () => {
+      if (stopped) return;
       stopped = true;
+      logger.log('info', 'service.stop', {
+        version: options.version,
+        role: 'local-service',
+        reason: 'stopped',
+      });
     },
   };
 }

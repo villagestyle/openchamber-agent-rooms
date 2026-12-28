@@ -38,6 +38,7 @@
     "test:check-guest": "node scripts/test-check-guest.mjs",
     "test:plugin": "node scripts/test-plugin.mjs",
     "test:service": "node scripts/test-service.mjs",
+    "test:redacted-logs": "node scripts/test-redacted-log.mjs",
     "test:message-lock": "node scripts/test-message-lock.mjs",
     "test:atomic-write": "node scripts/test-atomic-write.mjs",
     "test:approvals": "node scripts/test-approvals.mjs",

@@ -3,7 +3,7 @@ import http2 from "node:http";
 import { spawn } from "node:child_process";
 import { promises as fs8, readFileSync } from "node:fs";
 import os2 from "node:os";
-import path8 from "node:path";
+import path9 from "node:path";
 import { fileURLToPath } from "node:url";
 import { randomBytes as randomBytes6, timingSafeEqual } from "node:crypto";
 
@@ -673,18 +673,18 @@ var SEMANTIC_FIELDS = /* @__PURE__ */ new Set([
 function redactIdentifier(value) {
   return value.replace(/(^|[^A-Za-z0-9_])ses_([A-Za-z0-9]+)(?![A-Za-z0-9_])/g, "$1private_$2");
 }
-function externalSessionPayload(value, field = "", path9 = "") {
+function externalSessionPayload(value, field = "", path10 = "") {
   if (typeof value === "string") return SEMANTIC_FIELDS.has(field) ? redactIdentifier(value) : redactSessionIdText(value);
-  if (Array.isArray(value)) return value.map((entry) => externalSessionPayload(entry, field, `${path9}[]`));
+  if (Array.isArray(value)) return value.map((entry) => externalSessionPayload(entry, field, `${path10}[]`));
   if (!value || typeof value !== "object") return value;
   const result = {};
   for (const [key, child] of Object.entries(value)) {
     if (containsSessionIdText(key)) continue;
     if (/sessionid/i.test(key)) {
-      if (key === "sessionId" && child === null && /(?:^|\.)(?:approval|approvals\[\])\.assignee$/.test(path9)) result[key] = null;
+      if (key === "sessionId" && child === null && /(?:^|\.)(?:approval|approvals\[\])\.assignee$/.test(path10)) result[key] = null;
       continue;
     }
-    result[key] = externalSessionPayload(child, key, path9 ? `${path9}.${key}` : key);
+    result[key] = externalSessionPayload(child, key, path10 ? `${path10}.${key}` : key);
   }
   return result;
 }
@@ -922,7 +922,7 @@ function isApprovalDecidePayload(value) {
 
 // service/remote.ts
 import { promises as fs3 } from "node:fs";
-import path3 from "node:path";
+import path4 from "node:path";
 import { randomBytes as randomBytes3 } from "node:crypto";
 
 // shared/vpn.ts
@@ -1232,6 +1232,401 @@ function proxyRequest(url, init, proxy) {
   });
 }
 
+// service/redacted-log.ts
+import {
+  appendFileSync,
+  mkdirSync,
+  renameSync,
+  rmSync,
+  statSync
+} from "node:fs";
+import path3 from "node:path";
+var LOG_ENV = "OPENCHAMBER_AGENT_ROOMS_LOG";
+var LOG_DIR_NAME = "logs";
+var LOG_FILE_NAME = "service.log";
+var LOG_MAX_BYTES = 2 * 1024 * 1024;
+var LOG_ROTATED_FILES = 2;
+var LOG_FAILURE_THROTTLE_MS = 6e4;
+var LOG_LINE_MAX_BYTES = 4096;
+var LEVELS = /* @__PURE__ */ new Set(["debug", "info", "warn", "error"]);
+var EVENTS = /* @__PURE__ */ new Set([
+  "service.start",
+  "service.stop",
+  "service.start_failed",
+  "service.signal",
+  "sync.loop_start",
+  "sync.loop_stop",
+  "sync.round_start",
+  "sync.round_end",
+  "sync.retry_wait",
+  "sync.cycle_start",
+  "sync.cycle_skip",
+  "sync.cycle_end",
+  "sync.stage_start",
+  "sync.stage_end",
+  "sync.event_rejected",
+  "http.request",
+  "heartbeat.loop_start",
+  "heartbeat.loop_stop",
+  "heartbeat.round_end",
+  "state.load",
+  "state.save",
+  "hub.config_error"
+]);
+var STRING_FIELDS = {
+  version: /* @__PURE__ */ new Set(),
+  role: /* @__PURE__ */ new Set(["local-service"]),
+  loop: /* @__PURE__ */ new Set(["sync", "heartbeat", "command", "runtime"]),
+  outcome: /* @__PURE__ */ new Set([
+    "ok",
+    "error",
+    "skipped",
+    "busy",
+    "cached",
+    "missing",
+    "invalid",
+    "isolated",
+    "rejected",
+    "disabled",
+    "stopped",
+    "timeout"
+  ]),
+  reason: /* @__PURE__ */ new Set([
+    "interval",
+    "no_config",
+    "stopped",
+    "remote_stop",
+    "auth_rejected",
+    "connect_refused",
+    "http_error",
+    "http_400",
+    "http_400_isolated",
+    "http_status",
+    "network_error",
+    "timeout",
+    "aborted",
+    "dns_failed",
+    "permission_denied",
+    "disk_full",
+    "invalid_json",
+    "sync_error",
+    "persist_error",
+    "state_error",
+    "start_error",
+    "local_error",
+    "hub_error",
+    "error",
+    "busy",
+    "no_state",
+    "store_missing",
+    "store_invalid",
+    "loop_complete",
+    "signal"
+  ]),
+  phase: /* @__PURE__ */ new Set([
+    "ensure_credentials",
+    "local_state",
+    "room_scan",
+    "room_quota",
+    "room_leader_status",
+    "room_upsert",
+    "sync_text",
+    "sync_docs",
+    "sync_tickets",
+    "sync_approvals",
+    "persist",
+    "flush"
+  ]),
+  store: /* @__PURE__ */ new Set(["hub", "rooms", "wake"]),
+  target: /* @__PURE__ */ new Set(["hub", "local"]),
+  method: /* @__PURE__ */ new Set(["GET", "POST", "PATCH"]),
+  route: /* @__PURE__ */ new Set([
+    "/other",
+    "/v1/nodes/register",
+    "/v1/node/sync",
+    "/v1/node/heartbeat",
+    "/v1/node/commands",
+    "/v1/node/commands/:id/ack",
+    "/v1/node/commands/:id/result",
+    "/state",
+    "/sync/rooms/:id/runtime",
+    "/sync/rooms/:id/quota",
+    "/sync/rooms/:id/leader-status",
+    "/sync/rooms/:id/messages",
+    "/sync/rooms/:id/docs",
+    "/sync/rooms/:id/tickets",
+    "/sync/rooms/:id/approvals",
+    "/sync/rooms/:id/message",
+    "/rooms/:id/tickets",
+    "/rooms/:id/tickets/:id",
+    "/rooms/:id/approvals/:id/decide"
+  ]),
+  errorName: /* @__PURE__ */ new Set([
+    "Error",
+    "TypeError",
+    "RangeError",
+    "SyntaxError",
+    "AbortError",
+    "TimeoutError",
+    "RemoteStop",
+    "UnknownError"
+  ]),
+  errorCode: /* @__PURE__ */ new Set([
+    "ECONNREFUSED",
+    "ECONNRESET",
+    "ENOTFOUND",
+    "ETIMEDOUT",
+    "EAI_AGAIN",
+    "EPIPE",
+    "EHOSTUNREACH",
+    "ENETUNREACH",
+    "EACCES",
+    "EPERM",
+    "EROFS",
+    "ENOSPC",
+    "EMFILE",
+    "ENFILE",
+    "EIO",
+    "EBUSY",
+    "EEXIST",
+    "ENOENT",
+    "ENOTDIR",
+    "EISDIR",
+    "ABORT_ERR",
+    "UND_ERR_CONNECT_TIMEOUT",
+    "UND_ERR_HEADERS_TIMEOUT",
+    "UND_ERR_BODY_TIMEOUT",
+    "UND_ERR_SOCKET",
+    "UND_ERR_CLOSED",
+    "ERR_TLS_CERT_ALTNAME_INVALID",
+    "CERT_HAS_EXPIRED",
+    "DEPTH_ZERO_SELF_SIGNED_CERT",
+    "SELF_SIGNED_CERT_IN_CHAIN",
+    "ERR"
+  ])
+};
+var NUMBER_FIELDS = /* @__PURE__ */ new Set([
+  "iteration",
+  "durationMs",
+  "delayMs",
+  "rooms",
+  "sharedRooms",
+  "pending",
+  "count",
+  "batches",
+  "events",
+  "enqueued",
+  "bytes",
+  "status",
+  "errorStatus",
+  "messages",
+  "docs",
+  "tickets",
+  "approvals",
+  "rejected"
+]);
+var BOOLEAN_FIELDS = /* @__PURE__ */ new Set([
+  "hubConfigured",
+  "shareRuntime",
+  "enableTicketWrites",
+  "allowPrivateHttp",
+  "proxyConfigured",
+  "timeout"
+]);
+var SAFE_CODES = STRING_FIELDS.errorCode;
+var KNOWN_CODES = new Set([...SAFE_CODES].filter((code) => code !== "ERR"));
+var VERSION_RE = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
+function isServiceLogEnabled(env = process.env) {
+  const raw = String(env[LOG_ENV] ?? "").trim().toLowerCase();
+  return !["0", "false", "off", "no", "disabled"].includes(raw);
+}
+function localIsoTimestamp(ms) {
+  const date = new Date(ms);
+  const offsetMinutes = -date.getTimezoneOffset();
+  const sign = offsetMinutes >= 0 ? "+" : "-";
+  const abs = Math.abs(offsetMinutes);
+  const local = new Date(ms + offsetMinutes * 6e4);
+  const base = local.toISOString().replace(/\.\d{3}Z$/, "");
+  const millis = String(local.getUTCMilliseconds()).padStart(3, "0");
+  return `${base}.${millis}${sign}${String(Math.floor(abs / 60)).padStart(2, "0")}:${String(abs % 60).padStart(2, "0")}`;
+}
+function errorCodeOf(error) {
+  const record = error && typeof error === "object" ? error : null;
+  const direct = record?.code;
+  if (typeof direct === "string" && KNOWN_CODES.has(direct)) return direct;
+  const cause = record?.cause;
+  if (cause && typeof cause === "object") {
+    const causeCode = cause.code;
+    if (typeof causeCode === "string" && KNOWN_CODES.has(causeCode)) return causeCode;
+  }
+  return null;
+}
+function errorStatusOf(error) {
+  const status = error && typeof error === "object" ? error.status : void 0;
+  return typeof status === "number" && Number.isInteger(status) && status >= 100 && status <= 599 ? status : null;
+}
+function errorNameOf(error, timeout) {
+  if (timeout) return "TimeoutError";
+  const name = error && typeof error === "object" && typeof error.name === "string" ? error.name : "";
+  if (name === "RemoteStop") return "RemoteStop";
+  if (STRING_FIELDS.errorName.has(name)) return name;
+  return name ? "UnknownError" : "Error";
+}
+function safeErrorFields(error) {
+  const name = error && typeof error === "object" && typeof error.name === "string" ? error.name : "";
+  const message = error && typeof error === "object" && typeof error.message === "string" ? error.message : "";
+  const code = errorCodeOf(error);
+  const status = errorStatusOf(error);
+  const timeout = name === "TimeoutError" || name === "AbortError" || code === "ETIMEDOUT" || code === "ABORT_ERR" || code === "UND_ERR_CONNECT_TIMEOUT" || code === "UND_ERR_HEADERS_TIMEOUT" || code === "UND_ERR_BODY_TIMEOUT" || /timeout|timed out|aborted/i.test(message);
+  return {
+    errorName: errorNameOf(error, timeout),
+    ...code ? { errorCode: code } : {},
+    ...status !== null ? { errorStatus: status } : {},
+    timeout
+  };
+}
+function safeFailureReason(error, fallback = "error") {
+  const fields = safeErrorFields(error);
+  const status = typeof fields.errorStatus === "number" ? fields.errorStatus : null;
+  const code = typeof fields.errorCode === "string" ? fields.errorCode : "";
+  const name = fields.errorName;
+  if (name === "RemoteStop") return "remote_stop";
+  if (status === 401) return "auth_rejected";
+  if (status === 400) return "http_400";
+  if (status !== null) return "http_status";
+  if (fields.timeout === true) return "timeout";
+  if (code === "ECONNREFUSED") return "connect_refused";
+  if (code === "ENOTFOUND" || code === "EAI_AGAIN") return "dns_failed";
+  if (code === "EACCES" || code === "EPERM" || code === "EROFS") return "permission_denied";
+  if (code === "ENOSPC") return "disk_full";
+  if (name === "SyntaxError") return "invalid_json";
+  if (name === "TypeError") return "network_error";
+  const known = STRING_FIELDS.reason;
+  return known.has(fallback) && fallback !== "error" ? fallback : "error";
+}
+function safeStringValue(key, value) {
+  if (key === "version") return VERSION_RE.test(value) ? value : null;
+  if (key === "errorCode") return SAFE_CODES.has(value) ? value : "ERR";
+  const allowed = STRING_FIELDS[key];
+  return allowed?.has(value) ? value : null;
+}
+function sanitizeFields(fields) {
+  const clean = {};
+  if (!fields || typeof fields !== "object") return clean;
+  for (const [key, value] of Object.entries(fields)) {
+    if (BOOLEAN_FIELDS.has(key)) {
+      if (typeof value === "boolean") clean[key] = value;
+      continue;
+    }
+    if (NUMBER_FIELDS.has(key)) {
+      if (typeof value === "number" && Number.isFinite(value)) {
+        clean[key] = Math.max(-1, Math.min(2e9, Math.round(value)));
+      }
+      continue;
+    }
+    if (Object.hasOwn(STRING_FIELDS, key)) {
+      if (typeof value !== "string") continue;
+      const safe = safeStringValue(key, value);
+      if (safe !== null) clean[key] = safe;
+    }
+  }
+  return clean;
+}
+function createServiceLogger(options = {}) {
+  const env = options.env ?? process.env;
+  const baseDir = options.dataDir?.trim() || env.OPENCHAMBER_AGENT_ROOMS_DIR?.trim() || path3.join(process.env.USERPROFILE || process.env.HOME || ".", ".openchamber-agent-rooms");
+  const logDir = options.logDir ?? path3.join(baseDir, LOG_DIR_NAME);
+  const file = options.file ?? LOG_FILE_NAME;
+  const logPath = path3.join(logDir, file);
+  const enabled = options.enabled ?? isServiceLogEnabled(env);
+  const maxBytes = Math.max(1, Math.floor(options.maxBytes ?? LOG_MAX_BYTES));
+  const rotatedFiles = Math.max(0, Math.min(4, Math.floor(options.rotatedFiles ?? LOG_ROTATED_FILES)));
+  const now = options.now ?? (() => Date.now());
+  const consoleWarn = options.consoleWarn ?? ((message) => console.warn(message));
+  const fsOps = {
+    appendFileSync,
+    mkdirSync,
+    renameSync,
+    rmSync,
+    statSync,
+    ...options.fsOps ?? {}
+  };
+  let lastFailureReportAt = -Infinity;
+  const reportFailure = (error) => {
+    try {
+      const current = now();
+      if (current - lastFailureReportAt < LOG_FAILURE_THROTTLE_MS) return;
+      lastFailureReportAt = current;
+      const code = errorCodeOf(error) ?? "ERR";
+      consoleWarn(`Agent Rooms log: write failed (${code}); continuing without file logging until the next retry.`);
+    } catch {
+    }
+  };
+  const removeQuietly = (target) => {
+    try {
+      fsOps.rmSync(target, { force: true });
+    } catch (error) {
+      if (errorCodeOf(error) !== "ENOENT") throw error;
+    }
+  };
+  const rotate = () => {
+    if (rotatedFiles === 0) {
+      removeQuietly(logPath);
+      return;
+    }
+    removeQuietly(`${logPath}.${rotatedFiles}`);
+    for (let index = rotatedFiles - 1; index >= 1; index -= 1) {
+      const source = `${logPath}.${index}`;
+      const target = `${logPath}.${index + 1}`;
+      try {
+        fsOps.renameSync(source, target);
+      } catch (error) {
+        if (errorCodeOf(error) !== "ENOENT") throw error;
+      }
+    }
+    try {
+      fsOps.renameSync(logPath, `${logPath}.1`);
+    } catch (error) {
+      if (errorCodeOf(error) !== "ENOENT") throw error;
+    }
+  };
+  const writeLine = (line) => {
+    const bytes = Buffer.byteLength(line, "utf8");
+    fsOps.mkdirSync(logDir, { recursive: true, mode: 448 });
+    let currentSize = 0;
+    try {
+      currentSize = fsOps.statSync(logPath).size;
+    } catch (error) {
+      if (errorCodeOf(error) !== "ENOENT") throw error;
+    }
+    if (currentSize > 0 && currentSize + bytes > maxBytes) rotate();
+    fsOps.appendFileSync(logPath, line, { encoding: "utf8", mode: 384 });
+  };
+  return {
+    logPath,
+    enabled: () => enabled,
+    log: (level, event, fields) => {
+      if (!enabled) return;
+      try {
+        const safeLevel = LEVELS.has(level) ? level : "info";
+        const safeEvent = EVENTS.has(event) ? event : "log.invalid";
+        const record = {
+          ts: localIsoTimestamp(now()),
+          level: safeLevel,
+          event: safeEvent,
+          ...sanitizeFields(fields)
+        };
+        const line = `${JSON.stringify(record)}
+`;
+        if (Buffer.byteLength(line, "utf8") > LOG_LINE_MAX_BYTES) return;
+        writeLine(line);
+      } catch (error) {
+        reportFailure(error);
+      }
+    }
+  };
+}
+
 // shared/leader-status.ts
 var LEADER_STATUS_LABEL_MAX = 40;
 var LEADER_STATUS_TEXT_MAX = 120;
@@ -1438,6 +1833,23 @@ function syncEventRoomId(event) {
   const roomId = event.roomId;
   return typeof roomId === "string" ? roomId : "";
 }
+function hubRouteTemplate(pathname) {
+  const clean = pathname.split(/[?#]/, 1)[0] ?? "";
+  if (["/v1/nodes/register", "/v1/node/sync", "/v1/node/heartbeat", "/v1/node/commands"].includes(clean)) return clean;
+  if (/^\/v1\/node\/commands\/[^/]+\/ack$/.test(clean)) return "/v1/node/commands/:id/ack";
+  if (/^\/v1\/node\/commands\/[^/]+\/result$/.test(clean)) return "/v1/node/commands/:id/result";
+  return "/other";
+}
+function localRouteTemplate(pathname) {
+  const clean = pathname.split(/[?#]/, 1)[0] ?? "";
+  if (clean === "/state") return clean;
+  const syncRoom = /^\/sync\/rooms\/[^/]+\/(runtime|quota|leader-status|messages|docs|tickets|approvals|message)$/.exec(clean);
+  if (syncRoom) return `/sync/rooms/:id/${syncRoom[1]}`;
+  if (/^\/rooms\/[^/]+\/tickets$/.test(clean)) return "/rooms/:id/tickets";
+  if (/^\/rooms\/[^/]+\/tickets\/[^/]+$/.test(clean)) return "/rooms/:id/tickets/:id";
+  if (/^\/rooms\/[^/]+\/approvals\/[^/]+\/decide$/.test(clean)) return "/rooms/:id/approvals/:id/decide";
+  return "/other";
+}
 function normalizeUrl(value) {
   return String(value ?? "").trim().replace(/\/+$/, "");
 }
@@ -1485,7 +1897,7 @@ async function readJson(file) {
     const code = error?.code;
     if (code === "ENOENT") return null;
     if (error instanceof SyntaxError) {
-      console.warn(`Agent Rooms Hub: ${path3.basename(file)} is not valid JSON; ignoring it.`);
+      console.warn(`Agent Rooms Hub: ${path4.basename(file)} is not valid JSON; ignoring it.`);
       return null;
     }
     throw error;
@@ -1493,15 +1905,23 @@ async function readJson(file) {
 }
 async function atomicWrite(file, value) {
   const tmp = `${file}.${process.pid}.${randomBytes3(4).toString("hex")}.tmp`;
-  await fs3.mkdir(path3.dirname(file), { recursive: true });
+  await fs3.mkdir(path4.dirname(file), { recursive: true });
   await fs3.writeFile(tmp, value, { encoding: "utf8", mode: 384 });
   await fs3.rename(tmp, file);
 }
 var RemoteStop = class extends Error {
 };
 async function startRemote(options) {
-  const configFile2 = path3.join(options.dataDir, CONFIG_FILE);
-  const stateFile = path3.join(options.dataDir, STATE_FILE);
+  const configFile2 = path4.join(options.dataDir, CONFIG_FILE);
+  const stateFile = path4.join(options.dataDir, STATE_FILE);
+  const logger = options.logger ?? createServiceLogger({ dataDir: options.dataDir });
+  const syncIntervalMs = options.timing?.syncMs ?? SYNC_INTERVAL_MS;
+  const runtimeIntervalMs = options.timing?.runtimeMs ?? RUNTIME_INTERVAL_MS;
+  const heartbeatIntervalMs = options.timing?.heartbeatMs ?? HEARTBEAT_INTERVAL_MS;
+  const configRetryMs = options.timing?.configRetryMs ?? CONFIG_RETRY_MS;
+  const commandRetryMs = options.timing?.commandRetryMs ?? 5e3;
+  const maxBackoffMs = options.timing?.maxBackoffMs ?? 3e4;
+  const commandPollWaitSeconds = options.timing?.commandPollWaitSeconds ?? COMMAND_POLL_WAIT_SECONDS;
   let stopped = false;
   let state = null;
   let stateLoadedFrom = "";
@@ -1511,6 +1931,32 @@ async function startRemote(options) {
   let lastRuntime = {};
   let syncing = false;
   let credentialTask = null;
+  const stage = async (phase, run, countOf) => {
+    const started = Date.now();
+    logger.log("debug", "sync.stage_start", { phase });
+    try {
+      const value = await run();
+      logger.log("info", "sync.stage_end", {
+        phase,
+        outcome: "ok",
+        durationMs: Date.now() - started,
+        ...countOf ? countOf(value) : {}
+      });
+      return value;
+    } catch (error) {
+      logger.log("error", "sync.stage_end", {
+        phase,
+        outcome: "error",
+        durationMs: Date.now() - started,
+        ...safeErrorFields(error),
+        reason: safeFailureReason(error, "sync_error")
+      });
+      throw error;
+    }
+  };
+  const logStageSkipped = (phase, count = 0) => {
+    logger.log("debug", "sync.stage_end", { phase, outcome: "skipped", durationMs: 0, count });
+  };
   const notice = (message) => {
     if (message === lastNotice) return;
     lastNotice = message;
@@ -1556,9 +2002,32 @@ async function startRemote(options) {
     };
   };
   const persist = () => {
-    if (!state) return Promise.resolve();
+    if (!state) {
+      logger.log("debug", "state.save", { store: "hub", outcome: "skipped", reason: "no_state", durationMs: 0 });
+      return Promise.resolve();
+    }
     const snapshot = JSON.stringify(state);
-    saveChain2 = saveChain2.then(() => atomicWrite(stateFile, snapshot)).catch((error) => {
+    saveChain2 = saveChain2.then(async () => {
+      const started = Date.now();
+      try {
+        await atomicWrite(stateFile, snapshot);
+        logger.log("info", "state.save", {
+          store: "hub",
+          outcome: "ok",
+          durationMs: Date.now() - started,
+          bytes: snapshot.length
+        });
+      } catch (error) {
+        logger.log("error", "state.save", {
+          store: "hub",
+          outcome: "error",
+          durationMs: Date.now() - started,
+          ...safeErrorFields(error),
+          reason: safeFailureReason(error, "persist_error")
+        });
+        throw error;
+      }
+    }).catch((error) => {
       console.warn("Agent Rooms Hub: could not save hub-state.json:", error);
     });
     return saveChain2;
@@ -1573,9 +2042,36 @@ async function startRemote(options) {
     return state;
   };
   const loadState = async (config) => {
-    if (stateLoadedFrom === config.url && state) return state;
-    const saved = await readJson(stateFile).catch(() => null);
+    if (stateLoadedFrom === config.url && state) {
+      logger.log("debug", "state.load", { store: "hub", outcome: "cached", durationMs: 0 });
+      return state;
+    }
+    const started = Date.now();
+    let saved = null;
+    let failure = null;
+    try {
+      saved = await readJson(stateFile);
+    } catch (error) {
+      failure = error;
+    }
+    if (failure) {
+      logger.log("error", "state.load", {
+        store: "hub",
+        outcome: "error",
+        durationMs: Date.now() - started,
+        ...safeErrorFields(failure),
+        reason: safeFailureReason(failure, "state_error")
+      });
+    }
     if (saved && saved.v === 1 && saved.hubUrl === config.url && typeof saved.nodeSecret === "string") {
+      if (!failure) {
+        logger.log("info", "state.load", {
+          store: "hub",
+          outcome: "ok",
+          durationMs: Date.now() - started,
+          count: Array.isArray(saved.pending) ? saved.pending.length : 0
+        });
+      }
       state = {
         v: 1,
         hubUrl: saved.hubUrl,
@@ -1589,83 +2085,173 @@ async function startRemote(options) {
         executed: Array.isArray(saved.executed) ? saved.executed.filter((id) => typeof id === "string") : []
       };
     } else {
+      if (!failure) {
+        logger.log("info", "state.load", {
+          store: "hub",
+          outcome: saved ? "invalid" : "missing",
+          durationMs: Date.now() - started
+        });
+      }
       state = emptyState(config.url, config.name);
     }
     stateLoadedFrom = config.url;
     lastRuntime = {};
     return state;
   };
-  const request = async (config, method, pathname, body, timeoutMs = 2e4, secret = state?.nodeSecret ?? "") => {
-    const headers = { accept: "application/json" };
-    if (secret) headers.authorization = `Bearer ${secret}`;
-    let payload;
-    if (body !== void 0) {
-      headers["content-type"] = "application/json; charset=utf-8";
-      payload = JSON.stringify(externalSessionPayload(body));
-    }
-    const target = `${config.url}${pathname}`;
-    const signal = AbortSignal.timeout(timeoutMs);
-    let status;
-    let text;
-    if (config.proxy) {
-      const answer = await proxyRequest(new URL(target), {
-        method,
-        headers,
-        body: payload,
-        signal,
-        timeoutMs
-      }, config.proxy);
-      status = answer.status;
-      text = answer.body;
-    } else {
-      const response = await fetch(target, {
-        method,
-        headers,
-        body: payload,
-        redirect: "error",
-        signal
-      });
-      status = response.status;
-      text = await response.text();
-    }
-    let data = null;
+  const request = async (config, method, pathname, body, timeoutMs = 2e4, secret = state?.nodeSecret ?? "", captureStatus) => {
+    const route2 = hubRouteTemplate(pathname);
+    const started = Date.now();
+    let status = null;
+    let logged = false;
     try {
-      data = text ? JSON.parse(text) : null;
-    } catch {
-      data = null;
-    }
-    if (status < 200 || status >= 300) {
-      const error = new Error(data?.error || `Hub answered ${status}.`);
-      error.status = status;
+      const headers = { accept: "application/json" };
+      if (secret) headers.authorization = `Bearer ${secret}`;
+      let payload;
+      if (body !== void 0) {
+        headers["content-type"] = "application/json; charset=utf-8";
+        payload = JSON.stringify(externalSessionPayload(body));
+      }
+      const target = `${config.url}${pathname}`;
+      const signal = AbortSignal.timeout(timeoutMs);
+      let text;
+      if (config.proxy) {
+        const answer = await proxyRequest(new URL(target), {
+          method,
+          headers,
+          body: payload,
+          signal,
+          timeoutMs
+        }, config.proxy);
+        status = answer.status;
+        text = answer.body;
+      } else {
+        const response = await fetch(target, {
+          method,
+          headers,
+          body: payload,
+          redirect: "error",
+          signal
+        });
+        status = response.status;
+        text = await response.text();
+      }
+      if (captureStatus) captureStatus.status = status;
+      let data = null;
+      try {
+        data = text ? JSON.parse(text) : null;
+      } catch {
+        data = null;
+      }
+      if (status < 200 || status >= 300) {
+        const error = new Error(data?.error || `Hub answered ${status}.`);
+        error.status = status;
+        logged = true;
+        logger.log("warn", "http.request", {
+          target: "hub",
+          method,
+          route: route2,
+          status,
+          durationMs: Date.now() - started,
+          timeout: false,
+          ...safeErrorFields(error),
+          reason: safeFailureReason(error, "http_error")
+        });
+        throw error;
+      }
+      logged = true;
+      logger.log("info", "http.request", {
+        target: "hub",
+        method,
+        route: route2,
+        status,
+        durationMs: Date.now() - started,
+        timeout: false
+      });
+      return data;
+    } catch (error) {
+      if (!logged) {
+        logger.log("warn", "http.request", {
+          target: "hub",
+          method,
+          route: route2,
+          ...status !== null ? { status } : {},
+          durationMs: Date.now() - started,
+          ...safeErrorFields(error),
+          reason: safeFailureReason(error, "hub_error")
+        });
+      }
       throw error;
     }
-    return data;
   };
   const local = async (method, pathname, body) => {
-    const headers = {
-      authorization: `Bearer ${options.localToken}`,
-      accept: "application/json"
-    };
-    let payload;
-    if (body !== void 0) {
-      headers["content-type"] = "application/json; charset=utf-8";
-      payload = JSON.stringify(body);
-    }
-    const response = await fetch(`${options.localUrl}${pathname}`, {
-      method,
-      headers,
-      body: payload,
-      signal: AbortSignal.timeout(3e4)
-    });
-    const text = await response.text();
-    let data = null;
+    const route2 = localRouteTemplate(pathname);
+    const started = Date.now();
+    let status = null;
+    let logged = false;
     try {
-      data = text ? JSON.parse(text) : null;
-    } catch {
-      data = null;
+      const headers = {
+        authorization: `Bearer ${options.localToken}`,
+        accept: "application/json"
+      };
+      let payload;
+      if (body !== void 0) {
+        headers["content-type"] = "application/json; charset=utf-8";
+        payload = JSON.stringify(body);
+      }
+      const response = await fetch(`${options.localUrl}${pathname}`, {
+        method,
+        headers,
+        body: payload,
+        signal: AbortSignal.timeout(3e4)
+      });
+      status = response.status;
+      const text = await response.text();
+      let data = null;
+      try {
+        data = text ? JSON.parse(text) : null;
+      } catch {
+        data = null;
+      }
+      if (!response.ok) {
+        const error = new Error(data?.error || `The rooms service answered ${response.status}.`);
+        error.status = response.status;
+        logged = true;
+        logger.log("warn", "http.request", {
+          target: "local",
+          method,
+          route: route2,
+          status: response.status,
+          durationMs: Date.now() - started,
+          timeout: false,
+          ...safeErrorFields(error),
+          reason: safeFailureReason(error, "http_error")
+        });
+        throw error;
+      }
+      logged = true;
+      logger.log("debug", "http.request", {
+        target: "local",
+        method,
+        route: route2,
+        status: response.status,
+        durationMs: Date.now() - started,
+        timeout: false
+      });
+      return data;
+    } catch (error) {
+      if (!logged) {
+        logger.log("warn", "http.request", {
+          target: "local",
+          method,
+          route: route2,
+          ...status !== null ? { status } : {},
+          durationMs: Date.now() - started,
+          ...safeErrorFields(error),
+          reason: safeFailureReason(error, "local_error")
+        });
+      }
+      throw error;
     }
-    if (!response.ok) throw new Error(data?.error || `The rooms service answered ${response.status}.`);
-    return data;
   };
   const register = async (config, current) => {
     if (!config.registrationToken) {
@@ -1749,18 +2335,30 @@ async function startRemote(options) {
       if (current.unsyncable.length > MAX_UNSYNCABLE_EVENTS) {
         current.unsyncable.splice(0, current.unsyncable.length - MAX_UNSYNCABLE_EVENTS);
       }
+      logger.log("warn", "sync.event_rejected", {
+        outcome: "isolated",
+        status: 400,
+        count: 1,
+        rejected: 1,
+        reason: "http_400_isolated"
+      });
       console.warn(`Agent Rooms Hub: Hub rejected sync event ${rejected.eventId} (${rejected.event.type}${syncEventRoomId(rejected.event) ? ` in ${syncEventRoomId(rejected.event)}` : ""}) with HTTP 400; marked it unsyncable and continuing. ${error instanceof Error ? error.message : String(error)}`);
       await persist();
     }
   };
   const flush = async (config, current) => {
+    let batches = 0;
+    let events = 0;
     while (current.pending.length) {
       const batch = current.pending.slice(0, MAX_SYNC_EVENTS_PER_BATCH);
+      batches += 1;
+      events += batch.length;
       await flushBatch(config, current, batch);
       if (batch.every((event) => current.pending.includes(event))) {
         throw new Error("The Hub neither accepted nor isolated any event in the sync batch.");
       }
     }
+    return { batches, events };
   };
   const roomSnapshot = (room, runtime, quota, leaderStatus) => {
     const members = room.members.map((member) => ({
@@ -1841,6 +2439,7 @@ async function startRemote(options) {
   };
   const syncText = async (current, room, known) => {
     let after = known.cursor;
+    let count = 0;
     for (; ; ) {
       const page = await local(
         "GET",
@@ -1860,16 +2459,19 @@ async function startRemote(options) {
           ...message.notice === true ? { notice: true } : {}
         };
         enqueue(current, { type: "message.append", roomId: room.id, message: view });
+        count += 1;
       }
       if (messages.length) known.cursor = page.lastId || messages[messages.length - 1].id;
       if (!page.remaining || !messages.length) break;
       after = known.cursor;
     }
+    return count;
   };
   const syncDocs = async (current, room, known) => {
     const answer = await local("GET", `/sync/rooms/${encodeURIComponent(room.id)}/docs`);
     const docs = Array.isArray(answer?.docs) ? answer.docs : [];
     const seen = /* @__PURE__ */ new Set();
+    let count = 0;
     for (const doc of docs) {
       seen.add(doc.id);
       const ticketId = doc.ticketId ?? null;
@@ -1893,17 +2495,21 @@ async function startRemote(options) {
       };
       enqueue(current, { type: "doc.upsert", roomId: room.id, doc: snapshot });
       known.docRevs[doc.id] = version;
+      count += 1;
     }
     for (const docId of Object.keys(known.docRevs)) {
       if (seen.has(docId)) continue;
       enqueue(current, { type: "doc.delete", roomId: room.id, docId });
       delete known.docRevs[docId];
+      count += 1;
     }
+    return count;
   };
   const syncTickets = async (current, room, known) => {
     const answer = await local("GET", `/sync/rooms/${encodeURIComponent(room.id)}/tickets`);
     const tickets = Array.isArray(answer?.tickets) ? answer.tickets : [];
     const seen = /* @__PURE__ */ new Set();
+    let count = 0;
     for (const ticket of tickets) {
       seen.add(ticket.id);
       const version = [
@@ -1936,36 +2542,62 @@ async function startRemote(options) {
       };
       enqueue(current, { type: "ticket.upsert", roomId: room.id, ticket: view });
       known.ticketVersions[ticket.id] = version;
+      count += 1;
     }
     for (const ticketId of Object.keys(known.ticketVersions)) {
       if (seen.has(ticketId)) continue;
       enqueue(current, { type: "ticket.delete", roomId: room.id, ticketId });
       delete known.ticketVersions[ticketId];
+      count += 1;
     }
+    return count;
   };
   const syncApprovals = async (current, room, known) => {
     const answer = await local("GET", `/sync/rooms/${encodeURIComponent(room.id)}/approvals`);
     const approvals = Array.isArray(answer?.approvals) ? answer.approvals : [];
     const seen = /* @__PURE__ */ new Set();
+    let count = 0;
     for (const approval of approvals) {
       seen.add(approval.id);
       const version = `${approval.version}:${approval.updatedAt}`;
       if (known.approvalVersions[approval.id] === version) continue;
       enqueue(current, { type: "approval.upsert", roomId: room.id, approval });
       known.approvalVersions[approval.id] = version;
+      count += 1;
     }
     for (const approvalId of Object.keys(known.approvalVersions)) {
       if (seen.has(approvalId)) continue;
       delete known.approvalVersions[approvalId];
     }
+    return count;
   };
   const syncCycle = async (config) => {
-    if (syncing) return;
+    if (syncing) {
+      logger.log("debug", "sync.cycle_skip", { outcome: "busy", reason: "busy" });
+      return;
+    }
     syncing = true;
+    const started = Date.now();
+    let sharedCount = 0;
+    let pendingCount = 0;
+    logger.log("debug", "sync.cycle_start", {});
     try {
-      const current = await ensureCredentials(config);
-      const localState = await local("GET", "/state");
-      const rooms = (Array.isArray(localState.rooms) ? localState.rooms : []).filter((room) => room.remote === true);
+      const current = await stage(
+        "ensure_credentials",
+        () => ensureCredentials(config),
+        (value) => ({ pending: value.pending.length })
+      );
+      const localState = await stage(
+        "local_state",
+        async () => await local("GET", "/state"),
+        (value) => ({ count: Array.isArray(value.rooms) ? value.rooms.length : 0 })
+      );
+      const rooms = await stage(
+        "room_scan",
+        async () => (Array.isArray(localState.rooms) ? localState.rooms : []).filter((room) => room.remote === true),
+        (value) => ({ sharedRooms: value.length })
+      );
+      sharedCount = rooms.length;
       const shared = new Set(rooms.map((room) => room.id));
       current.pending = current.pending.filter(({ event }) => event.type === "room.delete" || event.type === "room.pause" || shared.has(event.type === "room.upsert" ? event.room.roomId : event.roomId));
       for (const roomId of Object.keys(current.rooms)) {
@@ -1976,8 +2608,19 @@ async function startRemote(options) {
       }
       for (const room of rooms) {
         const runtime = lastRuntime[room.id] ?? {};
-        const quota = await quotaOf(room.id);
-        const leaderStatus = config.shareRuntime === true ? await leaderStatusOf(room.id) : void 0;
+        const quota = await stage(
+          "room_quota",
+          () => quotaOf(room.id),
+          (value) => ({ count: value ? 1 : 0 })
+        );
+        let leaderStatus;
+        if (config.shareRuntime === true) {
+          leaderStatus = await stage(
+            "room_leader_status",
+            () => leaderStatusOf(room.id),
+            (value) => ({ count: value ? 1 : 0 })
+          );
+        }
         const snapshot = roomSnapshot(room, runtime, quota, leaderStatus);
         const fingerprint = fingerprintOf(snapshot);
         let known = current.rooms[room.id];
@@ -1997,26 +2640,84 @@ async function startRemote(options) {
         if (known.fingerprint !== fingerprint) {
           enqueue(current, { type: "room.upsert", room: snapshot });
           known.fingerprint = fingerprint;
+          logger.log("debug", "sync.stage_end", { phase: "room_upsert", outcome: "ok", durationMs: 0, count: 1 });
+        } else {
+          logStageSkipped("room_upsert");
         }
-        await syncText(current, room, known);
+        await stage(
+          "sync_text",
+          () => syncText(current, room, known),
+          (count) => ({ count })
+        );
         const docsVersion = `${room.docCount}:${room.docUpdatedAt ?? 0}`;
         if (known.docsVersion !== docsVersion) {
-          await syncDocs(current, room, known);
+          await stage(
+            "sync_docs",
+            () => syncDocs(current, room, known),
+            (count) => ({ count })
+          );
           known.docsVersion = docsVersion;
+        } else {
+          logStageSkipped("sync_docs");
         }
         const ticketsVersion = `${room.ticketTotal ?? room.ticketCount}:${room.ticketUpdatedAt ?? 0}`;
         if (known.ticketsVersion !== ticketsVersion) {
-          await syncTickets(current, room, known);
+          await stage(
+            "sync_tickets",
+            () => syncTickets(current, room, known),
+            (count) => ({ count })
+          );
           known.ticketsVersion = ticketsVersion;
+        } else {
+          logStageSkipped("sync_tickets");
         }
         const approvalsVersion = `${room.approvalCount ?? 0}:${room.approvalUpdatedAt ?? 0}`;
         if (known.approvalsVersion !== approvalsVersion) {
-          await syncApprovals(current, room, known);
+          await stage(
+            "sync_approvals",
+            () => syncApprovals(current, room, known),
+            (count) => ({ count })
+          );
           known.approvalsVersion = approvalsVersion;
+        } else {
+          logStageSkipped("sync_approvals");
         }
       }
-      await persist();
-      await flush(config, current);
+      await stage(
+        "persist",
+        async () => {
+          await persist();
+          return true;
+        },
+        () => ({ count: 1 })
+      );
+      pendingCount = current.pending.length;
+      await stage(
+        "flush",
+        () => flush(config, current),
+        (result) => ({
+          batches: result.batches,
+          events: result.events,
+          pending: current.pending.length
+        })
+      );
+      pendingCount = current.pending.length;
+      logger.log("info", "sync.cycle_end", {
+        outcome: "ok",
+        durationMs: Date.now() - started,
+        sharedRooms: sharedCount,
+        pending: pendingCount
+      });
+    } catch (error) {
+      logger.log("error", "sync.cycle_end", {
+        outcome: "error",
+        durationMs: Date.now() - started,
+        sharedRooms: sharedCount,
+        pending: pendingCount,
+        ...safeErrorFields(error),
+        reason: safeFailureReason(error, "sync_error")
+      });
+      throw error;
     } finally {
       syncing = false;
     }
@@ -2210,14 +2911,14 @@ async function startRemote(options) {
       try {
         const config = await loadConfig();
         if (!config) {
-          await sleep2(CONFIG_RETRY_MS);
+          await sleep2(configRetryMs);
           continue;
         }
         await ensureCredentials(config);
         const answer = await request(
           config,
           "GET",
-          `/v1/node/commands?wait=${COMMAND_POLL_WAIT_SECONDS}`,
+          `/v1/node/commands?wait=${commandPollWaitSeconds}`,
           void 0,
           3e4
         );
@@ -2242,22 +2943,39 @@ async function startRemote(options) {
         } else {
           notice(`Agent Rooms Hub: ${error instanceof Error ? error.message : String(error)}`);
         }
-        await sleep2(5e3);
+        await sleep2(commandRetryMs);
       }
     }
   };
   const syncLoop = async () => {
+    logger.log("info", "sync.loop_start", { loop: "sync" });
+    let iteration = 0;
     while (!stopped) {
-      let delay = SYNC_INTERVAL_MS;
+      iteration += 1;
+      const roundStarted = Date.now();
+      let delay = syncIntervalMs;
+      let outcome = "ok";
+      let reason = "interval";
+      let errorFields = {};
+      logger.log("debug", "sync.round_start", { loop: "sync", iteration });
       try {
         const config = await loadConfig();
         if (!config) {
-          await sleep2(CONFIG_RETRY_MS);
-          continue;
+          delay = configRetryMs;
+          outcome = "skipped";
+          reason = "no_config";
+          logger.log("debug", "sync.cycle_skip", { outcome: "skipped", reason: "no_config" });
+        } else {
+          await syncCycle(config);
         }
-        await syncCycle(config);
       } catch (error) {
-        if (stopped) return;
+        if (stopped) {
+          logger.log("info", "sync.loop_stop", { loop: "sync", reason: "stopped" });
+          return;
+        }
+        outcome = "error";
+        reason = safeFailureReason(error, "sync_error");
+        errorFields = safeErrorFields(error);
         if (error instanceof RemoteStop) {
           notice(error.message);
         } else if (error.status === 401) {
@@ -2274,10 +2992,21 @@ async function startRemote(options) {
         } else {
           notice(`Agent Rooms Hub: ${error instanceof Error ? error.message : String(error)}`);
         }
-        delay = Math.min(3e4, SYNC_INTERVAL_MS * 3);
+        delay = Math.min(maxBackoffMs, syncIntervalMs * 3);
       }
+      logger.log(outcome === "error" ? "warn" : "info", "sync.round_end", {
+        loop: "sync",
+        iteration,
+        outcome,
+        durationMs: Date.now() - roundStarted,
+        delayMs: delay,
+        reason,
+        ...errorFields
+      });
+      logger.log("debug", "sync.retry_wait", { loop: "sync", iteration, delayMs: delay, reason });
       await sleep2(delay);
     }
+    logger.log("info", "sync.loop_stop", { loop: "sync", reason: "stopped" });
   };
   const runtimeLoop = async () => {
     while (!stopped) {
@@ -2286,20 +3015,47 @@ async function startRemote(options) {
         if (config) await runtimeCycle(config);
       } catch {
       }
-      await sleep2(RUNTIME_INTERVAL_MS);
+      await sleep2(runtimeIntervalMs);
     }
   };
   const heartbeatLoop = async () => {
+    logger.log("info", "heartbeat.loop_start", { loop: "heartbeat" });
+    let iteration = 0;
     while (!stopped) {
+      iteration += 1;
+      const roundStarted = Date.now();
+      let outcome = "ok";
+      let reason = "interval";
+      let status;
+      let errorFields = {};
       try {
         const config = await loadConfig();
         if (config) {
           const current = await ensureCredentials(config);
-          await request(config, "POST", "/v1/node/heartbeat", { version: options.version });
+          const statusCapture = {};
+          await request(
+            config,
+            "POST",
+            "/v1/node/heartbeat",
+            { version: options.version },
+            2e4,
+            state?.nodeSecret ?? "",
+            statusCapture
+          );
+          status = statusCapture.status;
           if (current.nodeSecret) notice(`Agent Rooms Hub: connected to ${config.url} as ${current.name}.`);
+        } else {
+          outcome = "skipped";
+          reason = "no_config";
         }
       } catch (error) {
-        if (stopped) return;
+        if (stopped) {
+          logger.log("info", "heartbeat.loop_stop", { loop: "heartbeat", reason: "stopped" });
+          return;
+        }
+        outcome = "error";
+        reason = safeFailureReason(error, "hub_error");
+        errorFields = safeErrorFields(error);
         if (error instanceof RemoteStop) {
           notice(error.message);
         } else if (error.status === 401) {
@@ -2315,26 +3071,51 @@ async function startRemote(options) {
           notice(`Agent Rooms Hub: heartbeat failed (${error instanceof Error ? error.message : String(error)}).`);
         }
       }
-      await sleep2(HEARTBEAT_INTERVAL_MS);
+      logger.log(outcome === "error" ? "warn" : "info", "heartbeat.round_end", {
+        loop: "heartbeat",
+        iteration,
+        outcome,
+        durationMs: Date.now() - roundStarted,
+        reason,
+        ...status !== void 0 ? { status } : {},
+        ...errorFields
+      });
+      await sleep2(heartbeatIntervalMs);
     }
+    logger.log("info", "heartbeat.loop_stop", { loop: "heartbeat", reason: "stopped" });
   };
   const firstConfig = await loadConfig().catch(() => null);
   if (!firstConfig) {
     console.log(`Agent Rooms Hub: remote sync is off. Add ${configFile2} to connect this machine.`);
   }
+  logger.log("info", "service.start", {
+    version: options.version,
+    role: "local-service",
+    hubConfigured: Boolean(firstConfig),
+    shareRuntime: firstConfig?.shareRuntime === true,
+    allowPrivateHttp: firstConfig?.allowPrivateHttp === true,
+    enableTicketWrites: firstConfig?.enableTicketWrites === true,
+    proxyConfigured: Boolean(firstConfig?.proxy)
+  });
   void syncLoop();
   void heartbeatLoop();
   void commandLoop();
   return {
     stop: () => {
+      if (stopped) return;
       stopped = true;
+      logger.log("info", "service.stop", {
+        version: options.version,
+        role: "local-service",
+        reason: "stopped"
+      });
     }
   };
 }
 
 // service/attachments.ts
 import { promises as fs4 } from "node:fs";
-import path4 from "node:path";
+import path5 from "node:path";
 import { createHash, randomBytes as randomBytes4 } from "node:crypto";
 
 // service/image-meta.ts
@@ -2499,7 +3280,7 @@ function attachmentStore(dataDir) {
     if (typeof roomId !== "string" || !/^r_[a-z0-9_]+$/.test(roomId)) {
       fail(400, "AR_ATTACHMENT_INVALID_REQUEST", "Invalid room id.");
     }
-    return path4.join(dataDir, "attachments", roomId);
+    return path5.join(dataDir, "attachments", roomId);
   };
   const assertId = (id) => {
     if (typeof id !== "string" || !FILE_ID.test(id)) {
@@ -2509,12 +3290,12 @@ function attachmentStore(dataDir) {
   };
   const resolvePath = (roomId, file) => {
     const dir = directory(roomId);
-    return file.received === file.bytes && file.ext ? path4.join(dir, `${file.id}.${file.ext}`) : path4.join(dir, `${file.id}.part`);
+    return file.received === file.bytes && file.ext ? path5.join(dir, `${file.id}.${file.ext}`) : path5.join(dir, `${file.id}.part`);
   };
   const readIndex = async (roomId) => {
     let index;
     try {
-      index = JSON.parse(await fs4.readFile(path4.join(directory(roomId), "index.json"), "utf8"));
+      index = JSON.parse(await fs4.readFile(path5.join(directory(roomId), "index.json"), "utf8"));
     } catch (error) {
       if (error.code === "ENOENT") return { v: 1, files: [] };
       throw error;
@@ -2527,9 +3308,9 @@ function attachmentStore(dataDir) {
   const writeIndex = async (roomId, index) => {
     const dir = directory(roomId);
     await fs4.mkdir(dir, { recursive: true, mode: 448 });
-    const temp = path4.join(dir, "index.json.tmp");
+    const temp = path5.join(dir, "index.json.tmp");
     await fs4.writeFile(temp, JSON.stringify(index), { mode: 384 });
-    await fs4.rename(temp, path4.join(dir, "index.json"));
+    await fs4.rename(temp, path5.join(dir, "index.json"));
   };
   const ref = (file) => ({
     id: file.id,
@@ -2567,13 +3348,13 @@ function attachmentStore(dataDir) {
   };
   const removeArtifacts = async (roomId, id) => {
     const dir = directory(roomId);
-    await fs4.rm(path4.join(dir, `${id}.part`), { force: true });
-    for (const ext of IMAGE_EXTS) await fs4.rm(path4.join(dir, `${id}.${ext}`), { force: true });
+    await fs4.rm(path5.join(dir, `${id}.part`), { force: true });
+    for (const ext of IMAGE_EXTS) await fs4.rm(path5.join(dir, `${id}.${ext}`), { force: true });
   };
   const adoptCompleted = async (roomId, file) => {
     const dir = directory(roomId);
     for (const ext of IMAGE_EXTS) {
-      const candidate = path4.join(dir, `${file.id}.${ext}`);
+      const candidate = path5.join(dir, `${file.id}.${ext}`);
       const stats = await fs4.stat(candidate).then((value) => value, () => null);
       if (!stats || !stats.isFile() || stats.size !== file.bytes) continue;
       const handle = await fs4.open(candidate, "r");
@@ -2747,7 +3528,7 @@ function attachmentStore(dataDir) {
           fail(422, "AR_ATTACHMENT_CHECKSUM", "The file checksum did not match; the upload was reset. Send again to retry.");
         }
         if (meta) {
-          await fs4.rename(partPath, path4.join(directory(roomId), `${file.id}.${meta.ext}`));
+          await fs4.rename(partPath, path5.join(directory(roomId), `${file.id}.${meta.ext}`));
           file.mime = meta.mime;
           file.ext = meta.ext;
           file.width = meta.width;
@@ -2830,7 +3611,7 @@ function attachmentStore(dataDir) {
 // service/doc-export.ts
 import { promises as fs5 } from "node:fs";
 import os from "node:os";
-import path5 from "node:path";
+import path6 from "node:path";
 
 // shared/doc-export.ts
 function docExportFilename(title) {
@@ -2856,10 +3637,10 @@ var DocExportError = class extends Error {
   }
 };
 function defaultDocExportDownloadsDir() {
-  return path5.join(os.homedir(), "Downloads");
+  return path6.join(os.homedir(), "Downloads");
 }
 function assertSafeDocExportName(fileName) {
-  if (typeof fileName !== "string" || !fileName || fileName === "." || fileName === ".." || /[\\/:*?"<>|\x00-\x1f\x7f]/.test(fileName) || fileName.includes("..") || path5.posix.basename(fileName) !== fileName || path5.win32.basename(fileName) !== fileName || !/\.md$/i.test(fileName)) {
+  if (typeof fileName !== "string" || !fileName || fileName === "." || fileName === ".." || /[\\/:*?"<>|\x00-\x1f\x7f]/.test(fileName) || fileName.includes("..") || path6.posix.basename(fileName) !== fileName || path6.win32.basename(fileName) !== fileName || !/\.md$/i.test(fileName)) {
     throw new DocExportError(400, "\u5BFC\u51FA\u6587\u4EF6\u540D\u4E0D\u5408\u6CD5\u3002");
   }
   const base = fileName.split(".")[0] ?? "";
@@ -2869,9 +3650,9 @@ function assertSafeDocExportName(fileName) {
 }
 function resolveDocExportTarget(downloadsDir, fileName) {
   assertSafeDocExportName(fileName);
-  const dir = path5.resolve(downloadsDir);
-  const target = path5.resolve(dir, fileName);
-  if (path5.dirname(target) !== dir || path5.basename(target) !== fileName) {
+  const dir = path6.resolve(downloadsDir);
+  const target = path6.resolve(dir, fileName);
+  if (path6.dirname(target) !== dir || path6.basename(target) !== fileName) {
     throw new DocExportError(400, "\u5BFC\u51FA\u6587\u4EF6\u540D\u4E0D\u5408\u6CD5\u3002");
   }
   return target;
@@ -2894,7 +3675,7 @@ function validateInput(input) {
 }
 async function ensureDownloadsDir(rawDir) {
   if (typeof rawDir !== "string" || !rawDir.trim()) throw new DocExportError(500, NOT_DIRECTORY_MESSAGE);
-  const downloadsDir = path5.resolve(rawDir);
+  const downloadsDir = path6.resolve(rawDir);
   let exists = true;
   try {
     const info2 = await fs5.lstat(downloadsDir);
@@ -2951,7 +3732,7 @@ async function saveDocExport(input, options = {}) {
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     const fileName = docExportCollisionName(written, attempt);
     const target = resolveDocExportTarget(downloadsDir, fileName);
-    if (path5.dirname(target) !== downloadsDir) throw new DocExportError(500, UNAVAILABLE_MESSAGE);
+    if (path6.dirname(target) !== downloadsDir) throw new DocExportError(500, UNAVAILABLE_MESSAGE);
     let handle;
     let created = false;
     let identity;
@@ -2967,7 +3748,7 @@ async function saveDocExport(input, options = {}) {
       const realTarget = await fs5.realpath(target);
       const realDirNow = await fs5.realpath(downloadsDir);
       const after = await fs5.lstat(target, { bigint: true });
-      if (after.isSymbolicLink() || !after.isFile() || after.dev !== identity.dev || after.ino !== identity.ino || path5.dirname(realTarget) !== realDir || realDirNow !== realDir) {
+      if (after.isSymbolicLink() || !after.isFile() || after.dev !== identity.dev || after.ino !== identity.ino || path6.dirname(realTarget) !== realDir || realDirNow !== realDir) {
         throw new DocExportError(500, NOT_DIRECTORY_MESSAGE);
       }
       return { fileName, path: target };
@@ -2989,7 +3770,7 @@ async function saveDocExport(input, options = {}) {
 
 // service/hub-capabilities.ts
 import { promises as fs6 } from "node:fs";
-import path6 from "node:path";
+import path7 from "node:path";
 var CONFIG_FILE2 = "hub.json";
 var PROBE_TIMEOUT_MS = 5e3;
 function parseProxy(raw) {
@@ -3006,7 +3787,7 @@ function parseProxy(raw) {
 async function assertHubSupportsInquiryGroup(dataDir, timeoutMs = PROBE_TIMEOUT_MS) {
   let raw;
   try {
-    raw = JSON.parse(await fs6.readFile(path6.join(dataDir, CONFIG_FILE2), "utf8"));
+    raw = JSON.parse(await fs6.readFile(path7.join(dataDir, CONFIG_FILE2), "utf8"));
   } catch (error) {
     const code = error?.code;
     throw new HubCapabilityError(
@@ -3169,7 +3950,7 @@ function findLatestStatusLine(messages, member) {
 import { execFile } from "node:child_process";
 import { randomBytes as randomBytes5 } from "node:crypto";
 import { promises as fs7 } from "node:fs";
-import path7 from "node:path";
+import path8 from "node:path";
 var ADMIN_CONFIG_FILE = "hub-admin.json";
 var ADMIN_TIMEOUT_MS = 1e4;
 var MAX_TOKEN = 1024;
@@ -3192,7 +3973,7 @@ function resetProbe() {
   lastError = "";
 }
 function configFile(dataDir) {
-  return path7.join(dataDir, ADMIN_CONFIG_FILE);
+  return path8.join(dataDir, ADMIN_CONFIG_FILE);
 }
 function cleanName(value, url) {
   const text = typeof value === "string" ? value.trim() : "";
@@ -3270,7 +4051,7 @@ function transportError(error) {
 async function proxyFromNodeConfig(dataDir) {
   let raw = null;
   try {
-    raw = JSON.parse(await fs7.readFile(path7.join(dataDir, "hub.json"), "utf8"));
+    raw = JSON.parse(await fs7.readFile(path8.join(dataDir, "hub.json"), "utf8"));
   } catch {
     return void 0;
   }
@@ -3387,7 +4168,7 @@ function winAcl(file) {
 async function writeConfig(dataDir, config) {
   const file = configFile(dataDir);
   const tmp = `${file}.${process.pid}.${randomBytes5(4).toString("hex")}.tmp`;
-  await fs7.mkdir(path7.dirname(file), { recursive: true });
+  await fs7.mkdir(path8.dirname(file), { recursive: true });
   await fs7.writeFile(tmp, JSON.stringify(config), { encoding: "utf8", mode: 384 });
   await fs7.rename(tmp, file);
   if (process.platform !== "win32") await fs7.chmod(file, 384);
@@ -3536,18 +4317,19 @@ function hubAdminRevoke(dataDir, nodeId) {
 // service/main.ts
 var VERSION = 1;
 var SERVICE_VERSION = "0.5.4";
-var DATA_DIR = process.env.OPENCHAMBER_AGENT_ROOMS_DIR?.trim() || path8.join(os2.homedir(), ".openchamber-agent-rooms");
-var ROOMS_FILE = path8.join(DATA_DIR, "rooms.json");
-var MESSAGES_DIR = path8.join(DATA_DIR, "messages");
-var WORKSPACE_DIR = path8.join(DATA_DIR, "workspace");
-var WAKE_FILE = path8.join(DATA_DIR, "wake-state.json");
-var CONFIG_FILE3 = path8.join(DATA_DIR, "config.json");
-var LOCK_DIR = path8.join(DATA_DIR, "rooms.lock");
+var DATA_DIR = process.env.OPENCHAMBER_AGENT_ROOMS_DIR?.trim() || path9.join(os2.homedir(), ".openchamber-agent-rooms");
+var ROOMS_FILE = path9.join(DATA_DIR, "rooms.json");
+var MESSAGES_DIR = path9.join(DATA_DIR, "messages");
+var WORKSPACE_DIR = path9.join(DATA_DIR, "workspace");
+var WAKE_FILE = path9.join(DATA_DIR, "wake-state.json");
+var CONFIG_FILE3 = path9.join(DATA_DIR, "config.json");
+var LOCK_DIR = path9.join(DATA_DIR, "rooms.lock");
+var serviceLog = createServiceLogger({ dataDir: DATA_DIR });
 var files = attachmentStore(DATA_DIR);
-var EXTENSION_ROOT = path8.resolve(path8.dirname(fileURLToPath(import.meta.url)), "..");
-var EXTENSION_PACKAGE_FILE = path8.join(EXTENSION_ROOT, "package.json");
-var PLUGIN_ENTRY_FILE = path8.join(EXTENSION_ROOT, "plugin", "index.js");
-var PLUGIN_STATUS_FILE = path8.join(DATA_DIR, PLUGIN_STATUS_RELATIVE_PATH);
+var EXTENSION_ROOT = path9.resolve(path9.dirname(fileURLToPath(import.meta.url)), "..");
+var EXTENSION_PACKAGE_FILE = path9.join(EXTENSION_ROOT, "package.json");
+var PLUGIN_ENTRY_FILE = path9.join(EXTENSION_ROOT, "plugin", "index.js");
+var PLUGIN_STATUS_FILE = path9.join(DATA_DIR, PLUGIN_STATUS_RELATIVE_PATH);
 var SERVICE_STARTED_AT = Date.now();
 var PLUGIN_LOAD_CHECK_TIMEOUT_MS = 5e3;
 var LOAD_CHECK_TEMP_PREFIX = "agent-rooms-loadcheck-";
@@ -3620,7 +4402,7 @@ async function readLeadLabel(dir, id) {
   for (const suffix of [".md", ".entry.md"]) {
     let raw;
     try {
-      raw = await fs8.readFile(path8.join(dir, `${id}${suffix}`), "utf8");
+      raw = await fs8.readFile(path9.join(dir, `${id}${suffix}`), "utf8");
     } catch {
       continue;
     }
@@ -3820,7 +4602,7 @@ var MAX_DOC_TITLE = 120;
 var MAX_DOC_SUMMARY = 240;
 var MAX_DOC_REFS = 8;
 var DOC_ID_RE = /^d_[a-z0-9_]+$/;
-var TICKETS_DIR = path8.join(DATA_DIR, "tickets");
+var TICKETS_DIR = path9.join(DATA_DIR, "tickets");
 var MAX_TICKETS_PER_ROOM = 500;
 var MAX_TICKET_TITLE2 = 160;
 var MAX_TICKET_DESCRIPTION2 = 2e4;
@@ -3829,7 +4611,7 @@ var MAX_TICKET_EVENTS = 500;
 var TICKET_ID_RE = /^t_[a-z0-9_]+$/;
 var TICKET_STATUSES = ["open", "doing", "blocked", "done", "cancelled"];
 var TICKET_PRIORITIES = ["low", "normal", "high", "urgent"];
-var APPROVALS_DIR = path8.join(DATA_DIR, "approvals");
+var APPROVALS_DIR = path9.join(DATA_DIR, "approvals");
 var MAX_APPROVALS_PER_ROOM = 500;
 var APPROVAL_KINDS = ["approval", "inquiry", INQUIRY_GROUP_KIND];
 var APPROVAL_STATUSES = ["pending", "approved", "denied", "answered", "expired", "cancelled"];
@@ -3905,10 +4687,10 @@ var defaultWakeState = () => ({
 });
 async function ensureDirs() {
   await fs8.mkdir(MESSAGES_DIR, { recursive: true });
-  await fs8.mkdir(path8.join(DATA_DIR, "attachments"), { recursive: true, mode: 448 });
+  await fs8.mkdir(path9.join(DATA_DIR, "attachments"), { recursive: true, mode: 448 });
 }
 async function sweepOrphanedTemps() {
-  for (const dir of [DATA_DIR, path8.join(DATA_DIR, "runtime")]) {
+  for (const dir of [DATA_DIR, path9.join(DATA_DIR, "runtime")]) {
     try {
       const result = await sweepOrphanedWriteTemps(dir);
       if (result.removed.length > 0) {
@@ -3929,28 +4711,84 @@ function rememberRoomIds(store) {
   if (changed) knownRoomIds = next;
 }
 async function readStore() {
+  const started = Date.now();
   try {
     const raw = await fs8.readFile(ROOMS_FILE, "utf8");
-    const parsed = JSON.parse(raw);
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (error) {
+      serviceLog.log("warn", "state.load", {
+        store: "rooms",
+        outcome: "invalid",
+        durationMs: Date.now() - started,
+        ...safeErrorFields(error),
+        reason: safeFailureReason(error, "state_error")
+      });
+      throw error;
+    }
     if (!parsed || parsed.v !== VERSION || !Array.isArray(parsed.rooms)) {
       knownRoomIds = [];
+      serviceLog.log("warn", "state.load", {
+        store: "rooms",
+        outcome: "invalid",
+        durationMs: Date.now() - started,
+        reason: "state_error"
+      });
       return emptyStore();
     }
     rememberRoomIds(parsed);
+    serviceLog.log("debug", "state.load", {
+      store: "rooms",
+      outcome: "ok",
+      durationMs: Date.now() - started,
+      count: parsed.rooms.length
+    });
     return parsed;
   } catch (error) {
     if (error?.code === "ENOENT") {
       knownRoomIds = [];
+      serviceLog.log("debug", "state.load", {
+        store: "rooms",
+        outcome: "missing",
+        durationMs: Date.now() - started
+      });
       return emptyStore();
     }
+    serviceLog.log("error", "state.load", {
+      store: "rooms",
+      outcome: "error",
+      durationMs: Date.now() - started,
+      ...safeErrorFields(error),
+      reason: safeFailureReason(error, "state_error")
+    });
     throw error;
   }
 }
 async function writeStore(store) {
-  await ensureDirs();
-  await atomicWriteFile(ROOMS_FILE, JSON.stringify(store, null, 2));
-  rememberRoomIds(store);
-  scheduleSave();
+  const started = Date.now();
+  try {
+    await ensureDirs();
+    const payload = JSON.stringify(store, null, 2);
+    await atomicWriteFile(ROOMS_FILE, payload);
+    rememberRoomIds(store);
+    scheduleSave();
+    serviceLog.log("info", "state.save", {
+      store: "rooms",
+      outcome: "ok",
+      durationMs: Date.now() - started,
+      bytes: payload.length
+    });
+  } catch (error) {
+    serviceLog.log("error", "state.save", {
+      store: "rooms",
+      outcome: "error",
+      durationMs: Date.now() - started,
+      ...safeErrorFields(error),
+      reason: safeFailureReason(error, "state_error")
+    });
+    throw error;
+  }
 }
 async function acquireLock() {
   await ensureDirs();
@@ -3994,10 +4832,10 @@ function findRoom(store, ref) {
   return store.rooms.find((room) => room.id === ref || normalize(room.name) === needle || slugify(room.name) === needle) ?? null;
 }
 function workspaceDir(roomId) {
-  return path8.join(WORKSPACE_DIR, roomId);
+  return path9.join(WORKSPACE_DIR, roomId);
 }
 function docIndexFile(roomId) {
-  return path8.join(workspaceDir(roomId), "index.json");
+  return path9.join(workspaceDir(roomId), "index.json");
 }
 function emptyDocIndex() {
   return { v: 1, docs: [] };
@@ -4049,7 +4887,7 @@ async function cleanupBulkDeleteStaging(roomId) {
   for (const entry of entries) {
     const name = typeof entry === "string" ? entry : entry.name;
     if (!name.startsWith(BULK_DELETE_STAGING_PREFIX)) continue;
-    await fs8.rm(path8.join(dir, name), { recursive: true, force: true });
+    await fs8.rm(path9.join(dir, name), { recursive: true, force: true });
   }
 }
 async function sweepBulkDeleteStaging() {
@@ -4071,7 +4909,7 @@ async function sweepBulkDeleteStaging() {
 }
 function docContentFile(roomId, doc) {
   if (!DOC_ID_RE.test(doc.id)) throw new HttpError(400, "The document id is not valid.");
-  return path8.join(workspaceDir(roomId), `${doc.id}.${doc.format === "text" ? "txt" : "md"}`);
+  return path9.join(workspaceDir(roomId), `${doc.id}.${doc.format === "text" ? "txt" : "md"}`);
 }
 async function readDocContent(roomId, doc) {
   try {
@@ -4195,12 +5033,12 @@ function leadsCandidates() {
   if (LEADS_DIR_OVERRIDE) return [LEADS_DIR_OVERRIDE];
   const candidates = [];
   if (SERVICE_DATA_DIR) {
-    candidates.push(path8.join(path8.resolve(SERVICE_DATA_DIR, "..", ".."), "leads"));
+    candidates.push(path9.join(path9.resolve(SERVICE_DATA_DIR, "..", ".."), "leads"));
   }
-  const configHome = process.env.XDG_CONFIG_HOME?.trim() || path8.join(os2.homedir(), ".config");
-  candidates.push(path8.join(configHome, "openchamber", "leads"));
-  if (process.env.APPDATA) candidates.push(path8.join(process.env.APPDATA, "OpenChamber", "leads"));
-  candidates.push(path8.join(os2.homedir(), "Library", "Application Support", "openchamber", "leads"));
+  const configHome = process.env.XDG_CONFIG_HOME?.trim() || path9.join(os2.homedir(), ".config");
+  candidates.push(path9.join(configHome, "openchamber", "leads"));
+  if (process.env.APPDATA) candidates.push(path9.join(process.env.APPDATA, "OpenChamber", "leads"));
+  candidates.push(path9.join(os2.homedir(), "Library", "Application Support", "openchamber", "leads"));
   return [...new Set(candidates)];
 }
 var leadCache = {
@@ -4256,7 +5094,7 @@ function uniqueHandle(room, desired, sessionId) {
   return candidate;
 }
 function roomFile(roomId) {
-  return path8.join(MESSAGES_DIR, `${roomId}.jsonl`);
+  return path9.join(MESSAGES_DIR, `${roomId}.jsonl`);
 }
 var LOCAL_SESSION_ID_PATHS = /* @__PURE__ */ new Set([
   "rooms[].members[].sessionId",
@@ -4271,19 +5109,19 @@ var LOCAL_SESSION_ID_PATHS = /* @__PURE__ */ new Set([
 ]);
 function redactApiPayload(value, allowLocalAddressing = false) {
   if (!allowLocalAddressing) return externalSessionPayload(value);
-  const visit = (entry, path9) => {
+  const visit = (entry, path10) => {
     if (typeof entry === "string") {
-      const allowed = allowLocalAddressing && LOCAL_SESSION_ID_PATHS.has(path9);
+      const allowed = allowLocalAddressing && LOCAL_SESSION_ID_PATHS.has(path10);
       return allowed && /^ses_[A-Za-z0-9]+$/.test(entry) ? entry : redactSessionIdText(entry);
     }
     if (Array.isArray(entry)) {
-      const arrayPath = `${path9}[]`;
+      const arrayPath = `${path10}[]`;
       return entry.map((child) => visit(child, arrayPath));
     }
     if (!entry || typeof entry !== "object") return entry;
     const result = {};
     for (const [key, child] of Object.entries(entry)) {
-      const childPath = path9 ? `${path9}.${key}` : key;
+      const childPath = path10 ? `${path10}.${key}` : key;
       const allowed = allowLocalAddressing && LOCAL_SESSION_ID_PATHS.has(childPath);
       if (/sessionid/i.test(key) && !allowed || containsSessionIdText(key)) continue;
       result[key] = visit(child, childPath);
@@ -4416,13 +5254,13 @@ async function migrateLegacyActorMetadata() {
     }
     for (const name of names) {
       if (!pattern.test(name)) continue;
-      const target = path8.join(directory, name);
+      const target = path9.join(directory, name);
       const raw = await fs8.readFile(target, "utf8");
       let parsed;
       try {
         parsed = JSON.parse(raw);
       } catch (error) {
-        throw new Error(`Could not migrate legacy metadata in ${path8.basename(directory)}/${name}: invalid JSON`, { cause: error });
+        throw new Error(`Could not migrate legacy metadata in ${path9.basename(directory)}/${name}: invalid JSON`, { cause: error });
       }
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
       if (migrate(parsed, name)) {
@@ -6156,7 +6994,7 @@ var ATTACHMENT_PROMPT_HEADER = "\u56FE\u7247\u9644\u4EF6\uFF08\u7528\u6587\u4EF6
 var MAX_PROMPT_ATTACHMENTS = 8;
 var MAX_ATTACHMENT_LINE_CHARS = 180;
 function attachmentPromptLine(ref, roomId) {
-  const absolutePath = path8.join(DATA_DIR, "attachments", roomId, `${ref.id}.${ref.ext}`);
+  const absolutePath = path9.join(DATA_DIR, "attachments", roomId, `${ref.id}.${ref.ext}`);
   const full = `[\u56FE\u7247] ${absolutePath} (${ref.mime}, ${ref.width}\xD7${ref.height}, ${ref.bytes} B)`;
   if (full.length <= MAX_ATTACHMENT_LINE_CHARS) return full;
   const short = `[\u56FE\u7247] ${absolutePath}`;
@@ -7140,7 +7978,7 @@ async function writeServiceStatus() {
       existing = null;
     }
     const payload = JSON.stringify(mergeServiceStatus(existing, Date.now()), null, 2);
-    await fs8.mkdir(path8.dirname(PLUGIN_STATUS_FILE), { recursive: true });
+    await fs8.mkdir(path9.dirname(PLUGIN_STATUS_FILE), { recursive: true });
     await atomicWriteFile(PLUGIN_STATUS_FILE, payload);
   } catch {
   }
@@ -7164,7 +8002,7 @@ async function sweepStaleLoadCheckDirs() {
     const entries = await fs8.readdir(os2.tmpdir(), { withFileTypes: true });
     for (const entry of entries) {
       if (!entry.isDirectory() || !entry.name.startsWith(LOAD_CHECK_TEMP_PREFIX)) continue;
-      const dir = path8.join(os2.tmpdir(), entry.name);
+      const dir = path9.join(os2.tmpdir(), entry.name);
       try {
         const stat = await fs8.stat(dir);
         if (now - stat.mtimeMs <= LOAD_CHECK_STALE_MS) continue;
@@ -7182,18 +8020,18 @@ function runPluginLoadCheck() {
     let childCode = null;
     await sweepStaleLoadCheckDirs();
     try {
-      const dir = await fs8.mkdtemp(path8.join(os2.tmpdir(), LOAD_CHECK_TEMP_PREFIX));
+      const dir = await fs8.mkdtemp(path9.join(os2.tmpdir(), LOAD_CHECK_TEMP_PREFIX));
       tempDir = dir;
-      const tempHome = path8.join(dir, "home");
-      const tempAppData = path8.join(dir, "appdata");
-      const tempLocalAppData = path8.join(dir, "localappdata");
-      const tempXdgConfig = path8.join(dir, "xdg-config");
-      const tempXdgData = path8.join(dir, "xdg-data");
-      const tempXdgCache = path8.join(dir, "xdg-cache");
-      const tempTmp = path8.join(dir, "tmp");
-      const tempData = path8.join(dir, "data");
-      const tempLeads = path8.join(dir, "leads");
-      const tempServiceData = path8.join(dir, "service-data");
+      const tempHome = path9.join(dir, "home");
+      const tempAppData = path9.join(dir, "appdata");
+      const tempLocalAppData = path9.join(dir, "localappdata");
+      const tempXdgConfig = path9.join(dir, "xdg-config");
+      const tempXdgData = path9.join(dir, "xdg-data");
+      const tempXdgCache = path9.join(dir, "xdg-cache");
+      const tempTmp = path9.join(dir, "tmp");
+      const tempData = path9.join(dir, "data");
+      const tempLeads = path9.join(dir, "leads");
+      const tempServiceData = path9.join(dir, "service-data");
       await Promise.all([
         tempHome,
         tempAppData,
@@ -7605,13 +8443,13 @@ async function bulkDeleteDocs(roomId, input) {
       }
     };
     try {
-      stagingDir = path8.join(
+      stagingDir = path9.join(
         workspaceDir(room.id),
         `${BULK_DELETE_STAGING_PREFIX}${process.pid}-${randomBytes6(4).toString("hex")}`
       );
       await fs8.mkdir(stagingDir, { recursive: true });
       for (const { doc, originalPath } of targets) {
-        const stagedPath = path8.join(stagingDir, `${doc.id}.${doc.format === "text" ? "txt" : "md"}`);
+        const stagedPath = path9.join(stagingDir, `${doc.id}.${doc.format === "text" ? "txt" : "md"}`);
         await fs8.rename(originalPath, stagedPath);
         staged.push({ originalPath, stagedPath });
       }
@@ -7676,7 +8514,7 @@ var TICKET_PRIORITY_WEIGHT = {
 };
 function ticketFile(roomId) {
   if (!/^r_[a-z0-9_]+$/.test(roomId)) throw new HttpError(400, "The room id is not valid.");
-  return path8.join(TICKETS_DIR, `${roomId}.json`);
+  return path9.join(TICKETS_DIR, `${roomId}.json`);
 }
 function emptyTicketStore() {
   return { v: 1, next: 1, tickets: [] };
@@ -8157,7 +8995,7 @@ async function updateTicket(roomId, ticketRef, input, actor = PANEL_AUTHOR) {
 }
 function approvalFile(roomId) {
   if (!/^r_[a-z0-9_]+$/.test(roomId)) throw new HttpError(400, "The room id is not valid.");
-  return path8.join(APPROVALS_DIR, `${roomId}.json`);
+  return path9.join(APPROVALS_DIR, `${roomId}.json`);
 }
 function emptyApprovalStore() {
   return { v: 1, approvals: [] };
@@ -9823,6 +10661,7 @@ async function recoverAttachmentIndexes() {
 async function recoverAttachmentOnDemand(roomId) {
   await files.recover(roomId, await readMessages(roomId));
 }
+var stopRemote = null;
 async function main() {
   void runPluginLoadCheck();
   await ensureDirs();
@@ -9849,7 +10688,10 @@ async function main() {
     dataDir: DATA_DIR,
     localUrl: `http://127.0.0.1:${port}`,
     localToken: token,
-    version: SERVICE_VERSION
+    version: SERVICE_VERSION,
+    logger: serviceLog
+  }).then((handle) => {
+    stopRemote = handle.stop;
   }).catch((error) => {
     console.warn("Agent Rooms Hub: remote client stopped:", error);
   });
@@ -9872,10 +10714,26 @@ async function main() {
 }
 for (const signal of ["SIGTERM", "SIGINT"]) {
   process.on(signal, () => {
+    if (stopRemote) {
+      stopRemote();
+    } else {
+      serviceLog.log("info", "service.stop", {
+        version: SERVICE_VERSION,
+        role: "local-service",
+        reason: "signal"
+      });
+    }
     void flushWakeState().finally(() => process.exit(0));
   });
 }
 void main().catch((error) => {
+  serviceLog.log("error", "service.start_failed", {
+    version: SERVICE_VERSION,
+    role: "local-service",
+    outcome: "error",
+    ...safeErrorFields(error),
+    reason: safeFailureReason(error, "start_error")
+  });
   console.error("Agent Rooms service failed to start:", error);
   process.exit(1);
 });

@@ -57,6 +57,7 @@ import {
   type InquiryQuestionKind,
 } from '../shared/approval-protocol.ts';
 import { startRemote } from './remote.ts';
+import { createServiceLogger, safeErrorFields, safeFailureReason } from './redacted-log.ts';
 import { attachmentStore, AttachmentError, type AttachmentRef } from './attachments.ts';
 import { DocExportError, saveDocExport } from './doc-export.ts';
 import { assertHubSupportsInquiryGroup, HubCapabilityError } from './hub-capabilities.ts';
@@ -94,6 +95,7 @@ const WORKSPACE_DIR = path.join(DATA_DIR, 'workspace');
 const WAKE_FILE = path.join(DATA_DIR, 'wake-state.json');
 const CONFIG_FILE = path.join(DATA_DIR, 'config.json');
 const LOCK_DIR = path.join(DATA_DIR, 'rooms.lock');
+const serviceLog = createServiceLogger({ dataDir: DATA_DIR });
 // Attachment bytes and their index live under <dataDir>/attachments/<roomId>.
 // Every call is disk IO, so it stays outside withStore (see postAsUser).
 const files = attachmentStore(DATA_DIR);
@@ -915,29 +917,85 @@ function rememberRoomIds(store: Store): void {
 }
 
 async function readStore(): Promise<Store> {
+  const started = Date.now();
   try {
     const raw = await fs.readFile(ROOMS_FILE, 'utf8');
-    const parsed = JSON.parse(raw) as Store;
+    let parsed: Store;
+    try {
+      parsed = JSON.parse(raw) as Store;
+    } catch (error) {
+      serviceLog.log('warn', 'state.load', {
+        store: 'rooms',
+        outcome: 'invalid',
+        durationMs: Date.now() - started,
+        ...safeErrorFields(error),
+        reason: safeFailureReason(error, 'state_error'),
+      });
+      throw error;
+    }
     if (!parsed || parsed.v !== VERSION || !Array.isArray(parsed.rooms)) {
       knownRoomIds = [];
+      serviceLog.log('warn', 'state.load', {
+        store: 'rooms',
+        outcome: 'invalid',
+        durationMs: Date.now() - started,
+        reason: 'state_error',
+      });
       return emptyStore();
     }
     rememberRoomIds(parsed);
+    serviceLog.log('debug', 'state.load', {
+      store: 'rooms',
+      outcome: 'ok',
+      durationMs: Date.now() - started,
+      count: parsed.rooms.length,
+    });
     return parsed;
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
       knownRoomIds = [];
+      serviceLog.log('debug', 'state.load', {
+        store: 'rooms',
+        outcome: 'missing',
+        durationMs: Date.now() - started,
+      });
       return emptyStore();
     }
+    serviceLog.log('error', 'state.load', {
+      store: 'rooms',
+      outcome: 'error',
+      durationMs: Date.now() - started,
+      ...safeErrorFields(error),
+      reason: safeFailureReason(error, 'state_error'),
+    });
     throw error;
   }
 }
 
 async function writeStore(store: Store): Promise<void> {
-  await ensureDirs();
-  await atomicWriteFile(ROOMS_FILE, JSON.stringify(store, null, 2));
-  rememberRoomIds(store);
-  scheduleSave();
+  const started = Date.now();
+  try {
+    await ensureDirs();
+    const payload = JSON.stringify(store, null, 2);
+    await atomicWriteFile(ROOMS_FILE, payload);
+    rememberRoomIds(store);
+    scheduleSave();
+    serviceLog.log('info', 'state.save', {
+      store: 'rooms',
+      outcome: 'ok',
+      durationMs: Date.now() - started,
+      bytes: payload.length,
+    });
+  } catch (error) {
+    serviceLog.log('error', 'state.save', {
+      store: 'rooms',
+      outcome: 'error',
+      durationMs: Date.now() - started,
+      ...safeErrorFields(error),
+      reason: safeFailureReason(error, 'state_error'),
+    });
+    throw error;
+  }
 }
 
 async function acquireLock(): Promise<void> {
@@ -8133,6 +8191,8 @@ async function recoverAttachmentOnDemand(roomId: string): Promise<void> {
   await files.recover(roomId, await readMessages(roomId));
 }
 
+let stopRemote: (() => void) | null = null;
+
 async function main(): Promise<void> {
   // Start the plugin import self-check first: it is asynchronous, never blocks
   // listen, and /state reports loadCheck.status='pending' until it settles.
@@ -8166,6 +8226,9 @@ async function main(): Promise<void> {
     localUrl: `http://127.0.0.1:${port}`,
     localToken: token,
     version: SERVICE_VERSION,
+    logger: serviceLog,
+  }).then((handle) => {
+    stopRemote = handle.stop;
   }).catch((error) => {
     console.warn('Agent Rooms Hub: remote client stopped:', error);
   });
@@ -8185,11 +8248,27 @@ async function main(): Promise<void> {
 
 for (const signal of ['SIGTERM', 'SIGINT'] as const) {
   process.on(signal, () => {
+    if (stopRemote) {
+      stopRemote();
+    } else {
+      serviceLog.log('info', 'service.stop', {
+        version: SERVICE_VERSION,
+        role: 'local-service',
+        reason: 'signal',
+      });
+    }
     void flushWakeState().finally(() => process.exit(0));
   });
 }
 
 void main().catch((error) => {
+  serviceLog.log('error', 'service.start_failed', {
+    version: SERVICE_VERSION,
+    role: 'local-service',
+    outcome: 'error',
+    ...safeErrorFields(error),
+    reason: safeFailureReason(error, 'start_error'),
+  });
   console.error('Agent Rooms service failed to start:', error);
   process.exit(1);
 });
