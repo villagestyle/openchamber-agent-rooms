@@ -7347,7 +7347,7 @@ async function syncRoomTickets(roomId: string) {
   const ticketStore = await readTicketStore(room.id);
   return {
     roomId: room.id,
-    tickets: ticketStore.tickets.map(ticketDetail),
+    tickets: ticketStore.tickets.map((ticket) => ticketDetail(ticket)),
   };
 }
 

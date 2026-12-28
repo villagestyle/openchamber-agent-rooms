@@ -189,6 +189,8 @@ const main = async () => {
     await local('PATCH', `/rooms/${roomId}`, { remote: true });
     await local('POST', `/rooms/${roomId}/docs`, { title: 'Remote spec', content: '# Spec\n\nDetails.', format: 'markdown' });
     await local('POST', `/rooms/${roomId}/tickets`, { title: 'Remote ticket', priority: 'high' });
+    await local('POST', `/rooms/${roomId}/tickets`, { title: 'Remote ticket two', priority: 'normal' });
+    await local('POST', `/rooms/${roomId}/tickets`, { title: 'Remote ticket three', priority: 'low' });
     const invited = await local('POST', `/rooms/${roomId}/join`, { sessionId: 'ses_remote_test', handle: 'alpha' });
     assert.equal(invited.status, 200, invited.text);
 
@@ -248,6 +250,38 @@ const main = async () => {
       assert.equal(detail.data.messages.find((message) => message.text === 'private hello').notice, undefined);
       assert.ok(detail.data.docs.some((doc) => doc.title === 'Remote spec'));
       assert.ok(detail.data.tickets.some((ticket) => ticket.title === 'Remote ticket'));
+    });
+
+    await check('#79: a multi-ticket room crosses sync_tickets, stores every ticket and persists the cycle', async () => {
+      const expected = [
+        { title: 'Remote ticket', priority: 'high', status: 'open' },
+        { title: 'Remote ticket two', priority: 'normal', status: 'open' },
+        { title: 'Remote ticket three', priority: 'low', status: 'open' },
+      ];
+      const tickets = await waitFor('all three tickets synced to the Hub', async () => {
+        const answer = await admin('GET', `/v1/admin/rooms/${nodeId}/${roomId}`);
+        const synced = Array.isArray(answer.data?.tickets) ? answer.data.tickets : [];
+        return expected.every((want) => synced.some((ticket) => ticket.title === want.title)) ? synced : null;
+      });
+      assert.equal(tickets.length, 3);
+      for (const want of expected) {
+        const ticket = tickets.find((entry) => entry.title === want.title);
+        assert.ok(ticket, `missing synced ticket ${want.title}`);
+        assert.equal(ticket.status, want.status);
+        assert.equal(ticket.priority, want.priority);
+        assert.equal(ticket.description, '');
+        assert.equal(typeof ticket.id, 'string');
+        assert.ok(ticket.num > 0);
+      }
+      const saved = JSON.parse(await fs.readFile(path.join(dataDir, 'hub-state.json'), 'utf8'));
+      const known = saved.rooms?.[roomId];
+      assert.ok(known, 'hub-state.json must persist the synced room');
+      assert.deepEqual(
+        Object.keys(known.ticketVersions ?? {}).sort(),
+        tickets.map((ticket) => ticket.id).sort(),
+        'sync_tickets must record every ticket version before persist',
+      );
+      assert.ok(typeof known.ticketsVersion === 'string' && known.ticketsVersion.length > 0);
     });
 
     await check('H1 notices sync as read-only soft notices and detail truncation carries counts', async () => {

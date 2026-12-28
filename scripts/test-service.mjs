@@ -1649,6 +1649,130 @@ const main = async () => {
       }
     });
 
+    await check('#79: sync tickets returns every ticket in a multi-ticket room without passing the array index as docs', async () => {
+      const ticketSyncDir = await fs.mkdtemp(path.join(os.tmpdir(), 'agent-rooms-sync-tickets-'));
+      const now = Date.now();
+      const base = now - 60_000;
+      const makeRoom = (id, remote) => ({
+        id,
+        name: `Fixture ${id}`,
+        createdAt: base,
+        createdBy: 'ses_lead',
+        owner: 'alpha',
+        leadSessionId: 'ses_lead',
+        notify: 'mentions',
+        remote,
+        members: [{ sessionId: 'ses_lead', handle: 'alpha', joinedAt: base + 1, lastReadAt: base + 1 }],
+      });
+      const ticketFixtures = [
+        {
+          id: 't_multi_one', roomId: 'r_tickets_multi', num: 1, title: 'First ticket', description: 'First description',
+          status: 'open', priority: 'low', assignee: null, createdBy: { kind: 'user', handle: 'you' },
+          createdAt: base, updatedAt: base + 1, version: 1,
+          events: [{ ts: base, kind: 'created', by: { kind: 'user', handle: 'you' }, text: 'Created first.' }],
+        },
+        {
+          id: 't_multi_two', roomId: 'r_tickets_multi', num: 2, title: 'Second ticket', description: 'Second description',
+          status: 'doing', priority: 'normal', assignee: { handle: 'alpha' }, createdBy: { kind: 'agent', handle: 'alpha' },
+          createdAt: base, updatedAt: base + 2, version: 2,
+          events: [
+            { ts: base, kind: 'created', by: { kind: 'agent', handle: 'alpha' }, text: 'Created second.' },
+            { ts: base + 2, kind: 'status', by: { kind: 'agent', handle: 'alpha' }, text: 'Status open -> doing.' },
+          ],
+        },
+        {
+          id: 't_multi_three', roomId: 'r_tickets_multi', num: 3, title: 'Third ticket', description: 'Third description',
+          status: 'blocked', priority: 'urgent', assignee: null, createdBy: { kind: 'user', handle: 'you' },
+          createdAt: base, updatedAt: base + 3, version: 3,
+          events: [
+            { ts: base, kind: 'created', by: { kind: 'user', handle: 'you' }, text: 'Created third.' },
+            { ts: base + 3, kind: 'status', by: { kind: 'user', handle: 'you' }, text: 'Status open -> blocked.' },
+          ],
+        },
+      ];
+      const tempHost = startDummyHost();
+      let tempService = null;
+      try {
+        const tempHostPort = await listen(tempHost.server);
+        await fs.mkdir(path.join(ticketSyncDir, 'messages'), { recursive: true });
+        await fs.writeFile(
+          path.join(ticketSyncDir, 'rooms.json'),
+          JSON.stringify({
+            v: 1,
+            rooms: [
+              makeRoom('r_tickets_multi', true),
+              makeRoom('r_tickets_empty', true),
+              makeRoom('r_tickets_private', false),
+            ],
+          }, null, 2),
+          'utf8',
+        );
+        await fs.mkdir(path.join(ticketSyncDir, 'tickets'), { recursive: true });
+        await fs.writeFile(
+          path.join(ticketSyncDir, 'tickets', 'r_tickets_multi.json'),
+          JSON.stringify({ v: 1, next: 4, tickets: ticketFixtures }, null, 2),
+          'utf8',
+        );
+        await fs.writeFile(
+          path.join(ticketSyncDir, 'tickets', 'r_tickets_private.json'),
+          JSON.stringify({ v: 1, next: 2, tickets: [ticketFixtures[0]] }, null, 2),
+          'utf8',
+        );
+        const port = await freePort();
+        const started = startService({ port, callbackUrl: `http://127.0.0.1:${tempHostPort}`, dataDir: ticketSyncDir });
+        tempService = started;
+        const client = createClient(`http://127.0.0.1:${port}`);
+        await waitForHealth(client, started);
+
+        const response = await client('GET', '/sync/rooms/r_tickets_multi/tickets');
+        assertStatus(response, 200);
+        assert.equal(response.json?.roomId, 'r_tickets_multi');
+        const tickets = response.json?.tickets;
+        assert.ok(Array.isArray(tickets), 'sync tickets response must contain a tickets array');
+        assert.equal(tickets.length, 3, 'all three tickets must be returned');
+        assert.deepEqual(tickets.map((ticket) => ticket.id), ticketFixtures.map((ticket) => ticket.id));
+        for (const fixture of ticketFixtures) {
+          const actual = tickets.find((ticket) => ticket.id === fixture.id);
+          assert.ok(actual, `ticket ${fixture.id} missing from sync response`);
+          assert.equal(actual.roomId, fixture.roomId);
+          assert.equal(actual.num, fixture.num);
+          assert.equal(actual.title, fixture.title);
+          assert.equal(actual.status, fixture.status);
+          assert.equal(actual.priority, fixture.priority);
+          assert.equal(actual.description, fixture.description);
+          assert.deepEqual(actual.assignee, fixture.assignee);
+          assert.equal(actual.dueAt, null);
+          assert.equal(actual.version, fixture.version);
+          assert.equal(actual.eventCount, fixture.events.length);
+          assert.equal(actual.events.length, fixture.events.length);
+          assert.equal(actual.events[0].text, fixture.events[0].text);
+          assert.deepEqual(actual.events.map((event) => ({ kind: event.by.kind, handle: event.by.handle })), fixture.events.map((event) => event.by));
+          assert.deepEqual(actual.lastEvent.by, fixture.events[fixture.events.length - 1].by);
+          assert.equal(actual.lastEvent.kind, fixture.events[fixture.events.length - 1].kind);
+          assert.equal(actual.createdBy.kind, fixture.createdBy.kind);
+          assert.equal(actual.createdBy.handle, fixture.createdBy.handle);
+          assert.equal('sessionId' in actual.createdBy, false);
+          assert.equal(actual.assignee?.sessionId, undefined);
+          assert.equal(actual.events.some((event) => 'sessionId' in event.by), false);
+          assert.equal('docs' in actual, false, 'sync ticket detail must not add a docs field');
+        }
+        assert.equal(JSON.stringify(response.json).includes('"docs"'), false, 'sync tickets payload must not contain a docs key');
+
+        const empty = await client('GET', '/sync/rooms/r_tickets_empty/tickets');
+        assertStatus(empty, 200);
+        assert.deepEqual(empty.json, { roomId: 'r_tickets_empty', tickets: [] });
+        assertStatus(await client('GET', '/sync/rooms/r_tickets_private/tickets'), 403);
+        assertStatus(await client('GET', '/sync/rooms/r_tickets_missing/tickets'), 404);
+        assertStatus(await client('GET', '/sync/rooms/r_tickets_multi/tickets', { auth: false }), 401);
+        assertStatus(await client('POST', '/sync/rooms/r_tickets_multi/tickets', { body: {} }), 404);
+      } finally {
+        await stopChild(tempService?.child);
+        tempService = null;
+        await closeServer(tempHost.server).catch(() => undefined);
+        await fs.rm(ticketSyncDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+    });
+
     const MIN_DUE_AT = 946684800000;
   const MAX_DUE_AT = 4102444800000;
   const DUE_RANGE_ERROR = 'due must be a safe integer timestamp between 2000-01-01 and 2100-01-01.';
