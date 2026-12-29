@@ -97,19 +97,19 @@
           </div>
         </div>
 
-        <div id="view-tickets" class="view-pane hidden">
+        <div id="view-tickets" class="view-pane hidden" lang="zh-CN">
           <div class="tickets-toolbar">
             <div class="ticket-filters">
-              <select id="ticket-filter" class="search ticket-filter" aria-label="Filter tickets by status">
-                <option value="active">Active</option>
-                <option value="all">All</option>
-                <option value="open">Open</option>
-                <option value="doing">In progress</option>
-                <option value="blocked">Blocked</option>
-                <option value="done">Done</option>
-                <option value="cancelled">Cancelled</option>
+              <select id="ticket-filter" class="search ticket-filter" aria-label="按状态筛选工单">
+                <option value="active">活动</option>
+                <option value="all">全部</option>
+                <option value="open">待处理</option>
+                <option value="doing">进行中</option>
+                <option value="blocked">已阻塞</option>
+                <option value="done">已完成</option>
+                <option value="cancelled">已取消</option>
               </select>
-              <select id="ticket-assignee-filter" class="search ticket-filter" aria-label="Filter tickets by assignee" title="Filter tickets by assignee"></select>
+              <select id="ticket-assignee-filter" class="search ticket-filter" aria-label="按负责人筛选工单" title="按负责人筛选工单"></select>
               <label class="ticket-filter-label" for="ticket-due-filter">截止</label>
               <select id="ticket-due-filter" class="search ticket-filter" aria-label="按截止筛选" aria-describedby="ticket-due-filter-help">
                 <option value="any">全部截止</option>
@@ -120,8 +120,8 @@
               <span id="ticket-due-filter-help" class="sr-only">按截止时间筛选，不隐藏无截止工单。</span>
             </div>
             <div class="toolbar-actions">
-              <button id="refresh-tickets" class="icon-btn" type="button" title="Refresh tickets" aria-label="Refresh tickets">&#8635;</button>
-              <button id="new-ticket" class="primary" type="button">New ticket</button>
+              <button id="refresh-tickets" class="icon-btn" type="button" title="刷新工单" aria-label="刷新工单">&#8635;</button>
+              <button id="new-ticket" class="primary" type="button">新建工单</button>
             </div>
           </div>
           <div id="ticket-list" class="ticket-list"></div>
@@ -348,35 +348,35 @@
         </div>
       </div>
 
-      <div id="ticket-overlay" class="overlay hidden" role="dialog" aria-modal="true" aria-label="Ticket">
+      <div id="ticket-overlay" class="overlay hidden" role="dialog" aria-modal="true" aria-label="工单详情" lang="zh-CN">
         <div class="overlay-head">
-          <strong id="ticket-title">Ticket</strong>
-          <button id="ticket-close" class="icon-btn" type="button" aria-label="Close">&times;</button>
+          <strong id="ticket-title">工单</strong>
+          <button id="ticket-close" class="icon-btn" type="button" aria-label="关闭工单详情">&times;</button>
         </div>
         <div id="ticket-body" class="ticket-body">
           <div id="ticket-meta" class="ticket-meta"></div>
           <div class="ticket-controls">
             <label class="ticket-field">
-              <span>Status</span>
+              <span>状态</span>
               <select id="ticket-status" class="search">
-                <option value="open">Open</option>
-                <option value="doing">In progress</option>
-                <option value="blocked">Blocked</option>
-                <option value="done">Done</option>
-                <option value="cancelled">Cancelled</option>
+                <option value="open">待处理</option>
+                <option value="doing">进行中</option>
+                <option value="blocked">已阻塞</option>
+                <option value="done">已完成</option>
+                <option value="cancelled">已取消</option>
               </select>
             </label>
             <label class="ticket-field">
-              <span>Priority</span>
+              <span>优先级</span>
               <select id="ticket-priority" class="search">
-                <option value="urgent">Urgent</option>
-                <option value="high">High</option>
-                <option value="normal">Normal</option>
-                <option value="low">Low</option>
+                <option value="urgent">紧急</option>
+                <option value="high">高</option>
+                <option value="normal">普通</option>
+                <option value="low">低</option>
               </select>
             </label>
             <label class="ticket-field ticket-field-wide">
-              <span>Assignee</span>
+              <span>负责人</span>
               <select id="ticket-assignee" class="search"></select>
             </label>
             <div id="ticket-due-group" class="ticket-field ticket-field-wide ticket-due-field" role="group" aria-labelledby="ticket-due-label" aria-describedby="ticket-due-help ticket-due-error">
@@ -428,33 +428,33 @@
             <div id="ticket-docs-list" class="ticket-docs-list"></div>
           </div>
           <div class="ticket-note">
-            <textarea id="ticket-note-input" rows="2" placeholder="Add a note to the ticket history..." maxlength="2000"></textarea>
-            <button id="ticket-note-add" class="secondary" type="button">Add note</button>
+            <textarea id="ticket-note-input" rows="2" placeholder="给工单历史添加备注…" aria-label="添加备注" maxlength="2000"></textarea>
+            <button id="ticket-note-add" class="secondary" type="button">添加备注</button>
           </div>
-          <div class="section-label">History</div>
+          <div class="section-label">历史</div>
           <div id="ticket-history" class="ticket-history"></div>
         </div>
       </div>
 
-      <div id="ticket-editor" class="overlay hidden" role="dialog" aria-modal="true" aria-label="New ticket">
+      <div id="ticket-editor" class="overlay hidden" role="dialog" aria-modal="true" aria-label="新建工单" lang="zh-CN">
         <div class="overlay-head">
-          <strong>New ticket</strong>
-          <button id="ticket-editor-close" class="icon-btn" type="button" aria-label="Close">&times;</button>
+          <strong>新建工单</strong>
+          <button id="ticket-editor-close" class="icon-btn" type="button" aria-label="关闭新建工单">&times;</button>
         </div>
-        <input id="ticket-editor-title" class="search" placeholder="Short task title" maxlength="160" autocomplete="off">
-        <textarea id="ticket-editor-description" class="doc-textarea" placeholder="What needs to be done? Markdown is supported." maxlength="20000"></textarea>
+        <input id="ticket-editor-title" class="search" placeholder="简短任务标题" aria-label="标题" maxlength="160" autocomplete="off">
+        <textarea id="ticket-editor-description" class="doc-textarea" placeholder="需要完成什么？支持 Markdown。" aria-label="描述" maxlength="20000"></textarea>
         <div class="ticket-controls">
           <label class="ticket-field">
-            <span>Priority</span>
+            <span>优先级</span>
             <select id="ticket-editor-priority" class="search">
-              <option value="normal">Normal</option>
-              <option value="high">High</option>
-              <option value="urgent">Urgent</option>
-              <option value="low">Low</option>
+              <option value="normal" selected>普通</option>
+              <option value="high">高</option>
+              <option value="urgent">紧急</option>
+              <option value="low">低</option>
             </select>
           </label>
           <label class="ticket-field ticket-field-wide">
-            <span>Assignee</span>
+            <span>负责人</span>
             <select id="ticket-editor-assignee" class="search"></select>
           </label>
           <div id="ticket-editor-due-group" class="ticket-field ticket-field-wide ticket-due-field" role="group" aria-labelledby="ticket-editor-due-label" aria-describedby="ticket-editor-due-error">
@@ -480,8 +480,8 @@
           </div>
         </div>
         <div class="send-row">
-          <span id="ticket-editor-status" class="hint">Assigning to an agent wakes it once.</span>
-          <button id="ticket-editor-save" class="primary" type="button">Create</button>
+          <span id="ticket-editor-status" class="hint">指派给 Agent 会唤醒它一次；指派给我（用户）不会唤醒。</span>
+          <button id="ticket-editor-save" class="primary" type="button">创建</button>
         </div>
       </div>
 

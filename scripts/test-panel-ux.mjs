@@ -3,6 +3,8 @@ import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import vm from 'node:vm';
+import { transformSync } from 'esbuild';
 
 import {
   attachMemberStripPan,
@@ -2298,6 +2300,624 @@ test('Markdown service export: fixed path feedback, busy state, toast and no foc
   assert.match(html, /id="doc-export-status"[^>]*role="status"[^>]*aria-live="polite"[^>]*aria-atomic="true"/);
   assert.match(html, /id="doc-export-error"[^>]*role="alert"[^>]*aria-atomic="true"/);
   assert.equal(main.includes('已开始下载 .md'), false);
+});
+
+// ---------------------------------------------------------------------------
+// v0.5.5 ticket P0: assignee truth, due five states, Chinese chrome and layout
+// ---------------------------------------------------------------------------
+
+class TicketFakeText {
+  constructor(text) {
+    this.nodeType = 3;
+    this.textContent = text;
+  }
+}
+
+class TicketFakeElement {
+  constructor(tag) {
+    this.tagName = tag;
+    this.nodeType = 1;
+    this.className = '';
+    this.dataset = {};
+    this.children = [];
+    this.ownText = '';
+  }
+
+  append(...nodes) {
+    for (const node of nodes) this.children.push(node);
+  }
+
+  replaceChildren(...nodes) {
+    this.children = [...nodes];
+    this.ownText = '';
+  }
+
+  set textContent(value) {
+    this.ownText = String(value);
+    this.children = [];
+  }
+
+  get textContent() {
+    if (!this.children.length) return this.ownText;
+    return this.children.map((child) => child.textContent).join('');
+  }
+}
+
+class TicketFakeOption {
+  constructor(text, value) {
+    this.text = text;
+    this.value = value ?? text;
+  }
+}
+
+class TicketFakeSelect {
+  constructor() {
+    this.options = [];
+    this.value = '';
+  }
+
+  replaceChildren(...nodes) {
+    this.options = nodes;
+  }
+}
+
+const loadTicketHelpers = (room = { members: [] }, titles = {}) => {
+  const main = readFileSync(path.join(ROOT, 'panel', 'main.ts'), 'utf8');
+  const start = main.indexOf('const TICKET_STATUS_LABEL: Record<TicketStatus, string> = {');
+  const end = main.indexOf('function renderTicketBadge(): void {', start);
+  assert.ok(start > 0 && end > start, 'ticket helper slice must be present');
+  const summaryStart = main.indexOf('function ticketSummaryItem(label: string, value: Node): HTMLDivElement {');
+  const summaryEnd = main.indexOf('function renderTicketDetail(', summaryStart);
+  assert.ok(summaryStart > 0 && summaryEnd > summaryStart, 'ticketSummaryItem slice must be present');
+  const source = `
+let ticketAssigneeFilter = '';
+let ticketFilter = 'active';
+let ticketDueFilter = 'any';
+let ticketsLoading = false;
+const ticketAssigneeFilterEl = new FakeSelect();
+const ticketEditorAssigneeEl = new FakeSelect();
+${transformSync(main.slice(start, end), { loader: 'ts' }).code}
+${transformSync(main.slice(summaryStart, summaryEnd), { loader: 'ts' }).code}
+globalThis.__ticketApi = {
+  TICKET_STATUS_LABEL, TICKET_PRIORITY_LABEL, USER_ASSIGNEE_VALUE,
+  assigneeIsUser, assigneeLabel, isActiveTicket, ticketCreatorLabel, ticketActorLabel,
+  fillAssigneeSelect, fillEditorAssignees, ticketChip, renderTicketAssigneeFilter,
+  matchesTicketFilter, matchesTicketAssigneeFilter, matchesTicketDueFilter, ticketDueElement,
+  ticketSummaryItem,
+  get filter() { return ticketAssigneeFilter; },
+  setFilter(value) { ticketAssigneeFilter = value; },
+  filterEl: ticketAssigneeFilterEl,
+  editorAssigneeEl: ticketEditorAssigneeEl,
+};
+`;
+  const sandbox = {
+    FakeSelect: TicketFakeSelect,
+    Option: TicketFakeOption,
+    document: {
+      createElement: (tag) => new TicketFakeElement(tag),
+      createTextNode: (text) => new TicketFakeText(text),
+    },
+    handleTag: (handle) => `@${handle}`,
+    selectedRoom: () => room,
+    sessionTitle: (sessionId) => titles[sessionId] ?? '',
+    formatDueAt,
+    deriveDueState,
+    console,
+  };
+  const context = vm.createContext(sandbox);
+  new vm.Script(source, { filename: 'ticket-helpers.js' }).runInContext(context);
+  return context.__ticketApi;
+};
+
+test('v0.5.5 ticket P0: assignee truth U1-U4 across label, detail/editor select and filter paths', () => {
+  const room = {
+    members: [
+      { handle: 'dev', sessionId: 's-dev' },
+      { handle: 'ui', sessionId: 's-ui' },
+    ],
+  };
+  const api = loadTicketHelpers(room, { 's-dev': '开发' });
+
+  // U1: user本人 handle='you'
+  assert.equal(api.assigneeIsUser({ handle: 'you' }), true);
+  assert.equal(api.assigneeLabel({ handle: 'you' }), '我（用户）');
+  const selUser = new TicketFakeSelect();
+  api.fillAssigneeSelect(selUser, { handle: 'you' });
+  assert.equal(selUser.value, 'you');
+  assert.ok(selUser.options.some((option) => option.value === 'you' && option.text === '我（用户）'));
+
+  // U2: ordinary agent { handle: 'dev' } (no sessionId) is never treated as the user
+  assert.equal(api.assigneeIsUser({ handle: 'dev' }), false);
+  assert.equal(api.assigneeLabel({ handle: 'dev' }), '@dev');
+  assert.equal(api.assigneeLabel({ handle: 'ui' }), '@ui');
+  const selDev = new TicketFakeSelect();
+  api.fillAssigneeSelect(selDev, { handle: 'dev' });
+  assert.equal(selDev.value, 'dev');
+  assert.ok(selDev.options.some((option) => option.value === 'dev' && option.text === '开发（@dev）'));
+
+  // U3: unassigned null
+  assert.equal(api.assigneeIsUser(null), false);
+  assert.equal(api.assigneeLabel(null), '未指派');
+  const selNone = new TicketFakeSelect();
+  api.fillAssigneeSelect(selNone, null);
+  assert.equal(selNone.value, '');
+  assert.ok(selNone.options.some((option) => option.value === '' && option.text === '未指派'));
+
+  // U4: member who left the room keeps the handle (never falls back to unassigned/user)
+  assert.equal(api.assigneeIsUser({ handle: 'oldbot' }), false);
+  assert.equal(api.assigneeLabel({ handle: 'oldbot' }), '@oldbot（已不在房间）');
+  const selOld = new TicketFakeSelect();
+  api.fillAssigneeSelect(selOld, { handle: 'oldbot' });
+  assert.equal(selOld.value, 'oldbot');
+  const oldOption = selOld.options.find((option) => option.value === 'oldbot');
+  assert.ok(oldOption, 'off-room assignee option must keep value=handle');
+  assert.equal(oldOption.text, '@oldbot（已不在房间）');
+
+  // New-ticket editor assignee options: Chinese, no off-room option, reset to unassigned.
+  api.fillEditorAssignees();
+  assert.deepEqual(api.editorAssigneeEl.options.map((option) => [option.text, option.value]), [
+    ['未指派', ''],
+    ['我（用户）', 'you'],
+    ['开发（@dev）', 'dev'],
+    ['@ui', 'ui'],
+  ]);
+  assert.equal(api.editorAssigneeEl.value, '');
+
+  // Assignee filter options and values (member:handle, never sessionId).
+  api.renderTicketAssigneeFilter();
+  assert.deepEqual(api.filterEl.options.map((option) => [option.text, option.value]), [
+    ['所有人', ''],
+    ['我（用户）', 'you'],
+    ['开发（@dev）', 'member:dev'],
+    ['@ui', 'member:ui'],
+    ['未指派', 'none'],
+  ]);
+
+  const ticket = (assignee) => ({ assignee });
+  api.setFilter('you');
+  assert.equal(api.matchesTicketAssigneeFilter(ticket({ handle: 'you' })), true);
+  assert.equal(api.matchesTicketAssigneeFilter(ticket({ handle: 'dev' })), false);
+  assert.equal(api.matchesTicketAssigneeFilter(ticket(null)), false);
+  api.setFilter('member:dev');
+  assert.equal(api.matchesTicketAssigneeFilter(ticket({ handle: 'dev' })), true);
+  assert.equal(api.matchesTicketAssigneeFilter(ticket({ handle: 'you' })), false);
+  assert.equal(api.matchesTicketAssigneeFilter(ticket(null)), false);
+  api.setFilter('none');
+  assert.equal(api.matchesTicketAssigneeFilter(ticket(null)), true);
+  assert.equal(api.matchesTicketAssigneeFilter(ticket({ handle: 'dev' })), false);
+  api.setFilter('member:oldbot');
+  assert.equal(api.matchesTicketAssigneeFilter(ticket({ handle: 'oldbot' })), true);
+  api.setFilter('');
+  assert.equal(api.matchesTicketAssigneeFilter(ticket(null)), true);
+
+  // Stale member filter resets to 所有人 when the member is no longer in the room.
+  api.setFilter('member:oldbot');
+  api.renderTicketAssigneeFilter();
+  assert.equal(api.filter, '');
+  assert.equal(api.filterEl.value, '');
+
+  // Creator / actor labels are local to tickets (unknown/user/agent).
+  assert.equal(api.ticketCreatorLabel(undefined), '未知');
+  assert.equal(api.ticketCreatorLabel({ kind: 'user', handle: 'you' }), '我（用户）');
+  assert.equal(api.ticketCreatorLabel({ kind: 'agent', handle: 'dev' }), '@dev');
+  assert.equal(api.ticketActorLabel(undefined), '未知');
+  assert.equal(api.ticketActorLabel({ kind: 'user', handle: 'you' }), '我（用户）');
+  assert.equal(api.ticketActorLabel({ kind: 'agent', handle: 'ui' }), '@ui');
+});
+
+test('v0.5.5 ticket P0: ticketDueElement five states in list/detail and summary item DOM', () => {
+  const api = loadTicketHelpers({ members: [] }, {});
+  const dueAt = new Date(2026, 11, 27, 18, 0, 0, 0).getTime();
+
+  // none: explicit 无截止, never null, for every status
+  for (const status of ['open', 'doing', 'done', 'cancelled']) {
+    const el = api.ticketDueElement({ status, dueAt: null }, 'none');
+    assert.equal(el.className, 'ticket-due');
+    assert.equal(el.dataset.due, 'none');
+    assert.equal(el.textContent, '无截止');
+    assert.equal(el.children.length, 0);
+  }
+
+  // scheduled: muted-style plain text, no badge, short/full formats differ
+  const scheduled = api.ticketDueElement({ status: 'open', dueAt }, 'scheduled');
+  assert.equal(scheduled.dataset.due, 'scheduled');
+  assert.equal(scheduled.textContent, '截止 12-27 18:00');
+  assert.equal(scheduled.children.some((child) => child.className === 'ticket-due-badge'), false);
+  const scheduledFull = api.ticketDueElement({ status: 'open', dueAt }, 'scheduled', true);
+  assert.equal(scheduledFull.textContent, '截止 2026-12-27 18:00');
+
+  // soon: badge with data-due before the text
+  const soon = api.ticketDueElement({ status: 'doing', dueAt }, 'soon');
+  assert.equal(soon.dataset.due, 'soon');
+  assert.equal(soon.children[0].className, 'ticket-due-badge');
+  assert.equal(soon.children[0].dataset.due, 'soon');
+  assert.equal(soon.children[0].textContent, '即将到期');
+  assert.equal(soon.textContent, '即将到期截止 12-27 18:00');
+  const soonFull = api.ticketDueElement({ status: 'doing', dueAt }, 'soon', true);
+  assert.equal(soonFull.textContent, '即将到期截止 2026-12-27 18:00');
+
+  // overdue: badge with data-due before the text
+  const overdue = api.ticketDueElement({ status: 'blocked', dueAt }, 'overdue');
+  assert.equal(overdue.dataset.due, 'overdue');
+  assert.equal(overdue.children[0].className, 'ticket-due-badge');
+  assert.equal(overdue.children[0].dataset.due, 'overdue');
+  assert.equal(overdue.children[0].textContent, '已逾期');
+  assert.equal(overdue.textContent, '已逾期截止 12-27 18:00');
+
+  // terminal: keeps the time, never a badge or overdue/soon wording
+  for (const status of ['done', 'cancelled']) {
+    const terminal = api.ticketDueElement({ status, dueAt }, 'terminal', true);
+    assert.equal(terminal.dataset.due, 'terminal');
+    assert.equal(terminal.children.length, 1);
+    assert.equal(terminal.textContent, '截止 2026-12-27 18:00');
+    assert.equal(terminal.textContent.includes('已逾期'), false);
+    assert.equal(terminal.textContent.includes('即将到期'), false);
+  }
+
+  // Summary item DOM: <div class="ticket-summary-item"><dt>…</dt><dd>…</dd></div>
+  const value = new TicketFakeElement('span');
+  value.textContent = '已阻塞';
+  const item = api.ticketSummaryItem('状态', value);
+  assert.equal(item.tagName, 'div');
+  assert.equal(item.className, 'ticket-summary-item');
+  assert.equal(item.children.length, 2);
+  assert.equal(item.children[0].tagName, 'dt');
+  assert.equal(item.children[0].textContent, '状态');
+  assert.equal(item.children[1].tagName, 'dd');
+  assert.equal(item.children[1].children[0], value);
+});
+
+test('v0.5.5 ticket P0: main.ts source contract for assignee, due, summary, copy and boundaries', () => {
+  const main = readFileSync(path.join(ROOT, 'panel', 'main.ts'), 'utf8');
+  const sliceBetween = (startMarker, endMarker) => {
+    const start = main.indexOf(startMarker);
+    assert.ok(start >= 0, `missing ${startMarker}`);
+    const end = main.indexOf(endMarker, start + startMarker.length);
+    assert.ok(end > start, `missing ${endMarker} after ${startMarker}`);
+    return main.slice(start, end);
+  };
+  const has = (needle, label = needle) => assert.ok(main.includes(needle), `missing main.ts snippet: ${label}`);
+
+  // D1: TicketSummary.assignee narrowed; unique handle === 'you' judgement.
+  assert.match(main, /\n  assignee: \{ handle: string \} \| null;\r?\n/);
+  const assigneeIsUserSrc = sliceBetween('function assigneeIsUser(', 'function assigneeLabel(');
+  assert.match(assigneeIsUserSrc, /return assignee !== null && assignee\.handle === 'you';/);
+  assert.doesNotMatch(assigneeIsUserSrc, /sessionId|!\s*assignee\b/);
+  const assigneeLabelSrc = sliceBetween('function assigneeLabel(', 'function isActiveTicket(');
+  assert.ok(assigneeLabelSrc.includes("if (!assignee) return '未指派';"));
+  assert.ok(assigneeLabelSrc.includes("if (assigneeIsUser(assignee)) return '我（用户）';"));
+  assert.ok(assigneeLabelSrc.includes("member.handle === assignee.handle"));
+  assert.ok(assigneeLabelSrc.includes('（已不在房间）'));
+  assert.doesNotMatch(assigneeLabelSrc, /sessionId/);
+
+  // D3: select/filter values never carry sessionId (except sessionTitle(member.sessionId) label lookup).
+  const noTitleSessionId = (source, label) => {
+    const stripped = source.replace(/sessionTitle\(member\.sessionId\)/g, 'sessionTitle(member)');
+    assert.equal(stripped.includes('sessionId'), false, `${label} must not use sessionId for option values/filtering`);
+  };
+  const fillAssigneeSrc = sliceBetween('function fillAssigneeSelect(', 'function fillEditorAssignees(');
+  noTitleSessionId(fillAssigneeSrc, 'fillAssigneeSelect');
+  assert.ok(fillAssigneeSrc.includes("new Option('未指派', '')"));
+  assert.ok(fillAssigneeSrc.includes("new Option('我（用户）', USER_ASSIGNEE_VALUE)"));
+  assert.ok(fillAssigneeSrc.includes('`${handleTag(current.handle)}（已不在房间）`, current.handle'));
+  assert.doesNotMatch(fillAssigneeSrc, /current\.sessionId/);
+  assert.match(fillAssigneeSrc, /:\s*assigneeIsUser\(current\)\s*\?\s*USER_ASSIGNEE_VALUE\s*:\s*current\.handle;/);
+  const fillEditorSrc = sliceBetween('function fillEditorAssignees(', 'function setNonDueTicketControlsEnabled(');
+  noTitleSessionId(fillEditorSrc, 'fillEditorAssignees');
+  assert.ok(fillEditorSrc.includes('`${title}（${handleTag(member.handle)}）`'));
+  const filterRenderSrc = sliceBetween('function renderTicketAssigneeFilter(', 'function matchesTicketFilter(');
+  noTitleSessionId(filterRenderSrc, 'renderTicketAssigneeFilter');
+  assert.ok(filterRenderSrc.includes("new Option('所有人', '')"));
+  assert.ok(filterRenderSrc.includes("new Option('我（用户）', USER_ASSIGNEE_VALUE)"));
+  assert.ok(filterRenderSrc.includes("`member:${member.handle}`"));
+  assert.ok(filterRenderSrc.includes("new Option('未指派', 'none')"));
+  const filterMatchSrc = sliceBetween('function matchesTicketAssigneeFilter(', 'function matchesTicketDueFilter(');
+  assert.equal(filterMatchSrc.includes('sessionId'), false, 'matchesTicketAssigneeFilter must not read sessionId');
+  assert.ok(filterMatchSrc.includes("ticketAssigneeFilter.startsWith('member:')"));
+  assert.ok(filterMatchSrc.includes('ticket.assignee?.handle === handle'));
+
+  // D4/D5: due element always returns a span, explicit none, badge data-due, terminal without badge.
+  const dueSrc = sliceBetween('function ticketDueElement(', 'function renderTicketBadge(');
+  assert.ok(dueSrc.includes('function ticketDueElement(ticket: TicketSummary, dueState: DueState, full = false): HTMLSpanElement {'));
+  assert.equal(dueSrc.includes('| null'), false);
+  assert.ok(dueSrc.includes("due.textContent = '无截止';"));
+  assert.ok(dueSrc.includes('badge.dataset.due = dueState;'));
+  assert.ok(dueSrc.includes('badge.textContent = dueState === \'overdue\' ? \'已逾期\' : \'即将到期\';'));
+  assert.ok(dueSrc.includes('formatDueAt(ticket.dueAt, full)'));
+  assert.doesNotMatch(dueSrc, /terminal.*badge|badge.*terminal/);
+
+  // D8: detail summary built with createElement/text nodes, 7 items in exact order, no innerHTML.
+  const summarySrc = sliceBetween('function ticketSummaryItem(', 'function renderTicketDetail(');
+  assert.ok(summarySrc.includes("item.className = 'ticket-summary-item';"));
+  assert.ok(summarySrc.includes("const dt = document.createElement('dt');"));
+  assert.ok(summarySrc.includes("const dd = document.createElement('dd');"));
+  assert.ok(summarySrc.includes('dt.textContent = label;'));
+  assert.equal(summarySrc.includes('innerHTML'), false);
+  const detailSrc = sliceBetween('function renderTicketDetail(', 'async function openTicket(');
+  assert.ok(detailSrc.includes('const now = Date.now();'));
+  assert.ok(detailSrc.includes('const dueState = deriveDueState(ticket.dueAt, ticket.status, now);'));
+  assert.ok(detailSrc.includes("summary.className = 'ticket-summary';"));
+  assert.match(
+    detailSrc,
+    /ticketSummaryItem\('状态'[\s\S]*ticketSummaryItem\('优先级'[\s\S]*ticketSummaryItem\('负责人'[\s\S]*ticketSummaryItem\('截止'[\s\S]*ticketSummaryItem\('创建者'[\s\S]*ticketSummaryItem\('创建时间'[\s\S]*ticketSummaryItem\('更新时间'/,
+  );
+  assert.ok(detailSrc.includes('ticketDueElement(ticket, dueState, true)'));
+  assert.ok(detailSrc.includes('ticketCreatorLabel(ticket.createdBy)'));
+  assert.ok(detailSrc.includes('ticketMetaEl.replaceChildren(summary);'));
+  for (const bad of ['opened by', ' priority ·', 'assigned to', 'updated ${', 'docAuthorLabel', 'formatWhen', 'innerHTML']) {
+    assert.equal(detailSrc.includes(bad), false, `renderTicketDetail must not contain ${bad}`);
+  }
+  assert.equal(main.includes('innerHTML'), false, 'panel rendering must use textContent');
+
+  // D6/D7: local copy, full-width colon, formatDueAt for ticket timestamps, event.text untouched.
+  const listSrc = sliceBetween('function renderTicketList(', 'async function loadTickets(');
+  assert.ok(listSrc.includes('assignee.textContent = `负责人：${assigneeLabel(ticket.assignee)}`;'));
+  assert.ok(listSrc.includes('when.textContent = `更新 ${formatDueAt(ticket.updatedAt, false)}`;'));
+  assert.ok(listSrc.includes('sub.append(assignee, due, when);'));
+  assert.ok(listSrc.includes('? `${ticketActorLabel(ticket.lastEvent.by)}：${ticket.lastEvent.text}`'));
+  for (const bad of ['assigned to', 'unassigned', 'formatWhen', 'No tickets yet', 'No active tickets', 'No matching tickets', 'priority ·', 'opened by']) {
+    assert.equal(listSrc.includes(bad), false, `renderTicketList must not contain ${bad}`);
+  }
+  for (const copy of ['没有匹配的工单', '还没有工单', '没有活动工单', '点击“新建工单”创建需要负责人和历史的工单；Agent 也可用 room_ticket_create 与 room_ticket_update 创建和更新同一批工单。', '所有工单都已完成或已取消。将状态筛选切换到“全部”查看历史记录。', '没有工单符合当前筛选。调整状态或负责人筛选查看更多工单。']) {
+    assert.ok(listSrc.includes(copy), `missing list copy: ${copy}`);
+  }
+  const historySrc = sliceBetween('function renderTicketHistory(', 'function hideTicketDueError(');
+  assert.ok(historySrc.includes("empty.textContent = '暂无历史记录。';"));
+  assert.ok(historySrc.includes('`${ticketActorLabel(event.by)} · ${formatDueAt(event.ts)}`'));
+  assert.ok(historySrc.includes('`仅显示最近 ${shown.length} 条，共 ${events.length} 条事件。`'));
+  assert.ok(historySrc.includes('text.textContent = event.text;'));
+  assert.ok(historySrc.includes('events.length > 100 ? events.slice(-100) : events'));
+  assert.equal(historySrc.includes('formatWhen'), false);
+  const openSrc = sliceBetween('async function openTicket(', 'function closeTicket(');
+  assert.ok(openSrc.includes("ticketTitleEl.textContent = '工单';"));
+  assert.ok(openSrc.includes("ticketDescriptionEl.textContent = '正在加载…';"));
+  assert.equal(openSrc.includes("ticketTitleEl.textContent = 'Ticket'"), false);
+  const noteSrc = sliceBetween('async function addTicketNote(', 'function hideTicketEditorDueError(');
+  assert.ok(noteSrc.includes("'已为工单添加备注。'"));
+  const editorSrc = sliceBetween('function openTicketEditor(', '// Remote Hub (P2)');
+  assert.ok(editorSrc.includes("ticketEditorStatusEl.textContent = '指派给 Agent 会唤醒它一次；指派给我（用户）不会唤醒。';"));
+  assert.ok(editorSrc.includes("ticketEditorStatusEl.textContent = '正在创建…';"));
+  assert.ok(editorSrc.includes('message: `已创建 #${answer.ticket.num}「${answer.ticket.title}」${assignee ? `，负责人：${assigneeLabel(assignee)}` : \'\'}。`'));
+  for (const bad of ['Creating…', 'Created #', 'Assigning to an agent', 'for ${assigneeLabel']) {
+    assert.equal(editorSrc.includes(bad), false, `ticket editor must not contain ${bad}`);
+  }
+  assert.ok(detailSrc.includes("empty.textContent = '暂无描述。';"));
+  assert.equal(detailSrc.includes('No description.'), false);
+
+  // D10/D11: no aria-live added inside local ticket code; chat signal card / remote hub untouched.
+  const ticketRegion = sliceBetween('// Room tickets', '// Remote Hub (P2)');
+  assert.equal(ticketRegion.includes('aria-live'), false, 'P0 must not add aria-live');
+  assert.ok(main.includes('function parseTicketSignal('));
+  assert.ok(main.includes('function ticketEventNode('));
+  assert.ok(ticketRegion.includes("new Option('未指派', '')") || ticketRegion.includes('未指派'));
+});
+
+test('v0.5.5 panel HTML: ticket P0 Chinese copy, aria labels, zh-CN roots and untouched shell', () => {
+  const html = readFileSync(path.join(ROOT, 'panel', 'index.html'), 'utf8');
+  const tag = (id) => {
+    const match = html.match(new RegExp(`<[^>]*\\bid="${id}"[^>]*>`));
+    assert.ok(match, `missing element #${id}`);
+    return match[0];
+  };
+  const sliceBetween = (startMarker, endMarker) => {
+    const start = html.indexOf(startMarker);
+    assert.ok(start >= 0, `missing ${startMarker}`);
+    const end = html.indexOf(endMarker, start + startMarker.length);
+    assert.ok(end > start, `missing ${endMarker} after ${startMarker}`);
+    return html.slice(start, end);
+  };
+
+  // D11: shared shell stays English; only the three local ticket roots get lang=zh-CN.
+  assert.ok(html.includes('<html lang="en">'));
+  assert.ok(html.includes('<button id="tab-tickets" class="view-tab" type="button" role="tab" aria-selected="false" aria-controls="view-tickets">Tickets <span id="tickets-count" class="view-count"></span></button>'));
+  assert.match(tag('view-tickets'), /lang="zh-CN"/);
+  for (const [id, label] of [['ticket-overlay', '工单详情'], ['ticket-editor', '新建工单']]) {
+    const node = tag(id);
+    assert.match(node, /role="dialog"/);
+    assert.match(node, /aria-modal="true"/);
+    assert.match(node, new RegExp(`aria-label="${label}"`));
+    assert.match(node, /lang="zh-CN"/);
+  }
+
+  // Toolbar copy, options and aria labels.
+  assert.match(tag('ticket-filter'), /aria-label="按状态筛选工单"/);
+  const statusFilter = sliceBetween('id="ticket-filter"', '</select>');
+  for (const [value, text] of [['active', '活动'], ['all', '全部'], ['open', '待处理'], ['doing', '进行中'], ['blocked', '已阻塞'], ['done', '已完成'], ['cancelled', '已取消']]) {
+    assert.ok(statusFilter.includes(`<option value="${value}">${text}</option>`), `missing status filter option ${value}=${text}`);
+  }
+  assert.match(tag('ticket-assignee-filter'), /aria-label="按负责人筛选工单"/);
+  assert.match(tag('ticket-assignee-filter'), /title="按负责人筛选工单"/);
+  assert.match(tag('refresh-tickets'), /title="刷新工单"/);
+  assert.match(tag('refresh-tickets'), /aria-label="刷新工单"/);
+  assert.ok(html.includes('>新建工单</button>'));
+
+  // Detail overlay copy, labels, options and note/history chrome.
+  assert.ok(html.includes('<strong id="ticket-title">工单</strong>'));
+  assert.match(tag('ticket-close'), /aria-label="关闭工单详情"/);
+  assert.ok(html.includes('<span>状态</span>'));
+  assert.ok(html.includes('<span>优先级</span>'));
+  assert.ok(html.includes('<span>负责人</span>'));
+  const detailStatus = sliceBetween('id="ticket-status"', '</select>');
+  for (const [value, text] of [['open', '待处理'], ['doing', '进行中'], ['blocked', '已阻塞'], ['done', '已完成'], ['cancelled', '已取消']]) {
+    assert.ok(detailStatus.includes(`<option value="${value}">${text}</option>`), `missing detail status option ${value}=${text}`);
+  }
+  const detailPriority = sliceBetween('id="ticket-priority"', '</select>');
+  for (const [value, text] of [['urgent', '紧急'], ['high', '高'], ['normal', '普通'], ['low', '低']]) {
+    assert.ok(detailPriority.includes(`<option value="${value}">${text}</option>`), `missing detail priority option ${value}=${text}`);
+  }
+  const noteInput = tag('ticket-note-input');
+  assert.match(noteInput, /aria-label="添加备注"/);
+  assert.match(noteInput, /="给工单历史添加备注…"/);
+  assert.ok(html.includes('>添加备注</button>'));
+  assert.ok(html.includes('<div class="section-label">历史</div>'));
+
+  // New-ticket editor copy, labels, placeholders, options and busy/initial hints.
+  assert.ok(html.includes('<strong>新建工单</strong>'));
+  assert.match(tag('ticket-editor-close'), /aria-label="关闭新建工单"/);
+  assert.match(tag('ticket-editor-title'), /aria-label="标题"/);
+  assert.match(tag('ticket-editor-title'), /="简短任务标题"/);
+  assert.match(tag('ticket-editor-description'), /aria-label="描述"/);
+  assert.match(tag('ticket-editor-description'), /="需要完成什么？支持 Markdown。"/);
+  assert.ok(html.includes('<option value="normal" selected>普通</option>'));
+  const editorPriority = sliceBetween('id="ticket-editor-priority"', '</select>');
+  for (const [value, text] of [['normal', '普通'], ['high', '高'], ['urgent', '紧急'], ['low', '低']]) {
+    assert.ok(editorPriority.includes(`>${text}</option>`) && editorPriority.includes(`value="${value}"`), `missing editor priority ${value}=${text}`);
+  }
+  assert.ok(html.includes('<span id="ticket-editor-status" class="hint">指派给 Agent 会唤醒它一次；指派给我（用户）不会唤醒。</span>'));
+  assert.ok(html.includes('>创建</button>'));
+
+  // No English ticket chrome left in the local ticket blocks; no aria-live added.
+  const ticketsView = sliceBetween('id="view-tickets"', 'id="view-docs"');
+  for (const bad of ['Active', 'In progress', 'Refresh tickets', 'New ticket', 'Filter tickets by', 'aria-label="Filter']) {
+    assert.equal(ticketsView.includes(bad), false, `tickets view still contains ${bad}`);
+  }
+  const ticketOverlay = sliceBetween('id="ticket-overlay"', 'id="doc-bulk-confirm"');
+  for (const bad of ['>Status<', '>Priority<', '>Assignee<', '>Open<', '>In progress<', '>Blocked<', '>Urgent<', '>High<', '>Normal<', '>Low<', 'aria-label="Ticket"', 'aria-label="Close"', 'Add a note', 'Add note', '>History<', 'aria-label="New ticket"', 'Short task title', 'What needs to be done', '>Create<', 'Assigning to an agent', 'New ticket']) {
+    assert.equal(ticketOverlay.includes(bad), false, `ticket overlay/editor still contains ${bad}`);
+  }
+  assert.equal(ticketsView.includes('aria-live'), false, 'ticket list view must not add aria-live');
+  assert.equal(ticketOverlay.includes('aria-live'), false, 'ticket overlays must not add aria-live');
+  assert.ok(ticketOverlay.includes('<span id="ticket-due-label" class="field-label">截止</span>'));
+  assert.ok(ticketOverlay.includes('关联文档 <span id="ticket-docs-count">(—)</span>'));
+});
+
+test('v0.5.5 panel CSS: ticket P0 title clamp, summary grid, due non-color cues, responsive and 44px/focus', () => {
+  const css = readFileSync(path.join(ROOT, 'panel', 'styles.css'), 'utf8');
+  const start = css.indexOf('/* v0.5.2 shared helpers');
+  assert.ok(start > 0, 'missing v0.5.2 CSS section');
+  const clean = css.slice(start).replace(/\/\*[\s\S]*?\*\//g, '');
+  const rules = [...clean.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((match) => ({
+    selectors: match[1].split(',').map((part) => part.trim().replace(/\s+/g, ' ')),
+    body: match[2],
+  }));
+  const blocksFor = (selector) => rules.filter((rule) => rule.selectors.includes(selector));
+  const expectBody = (selector, pattern) => {
+    const blocks = blocksFor(selector);
+    assert.ok(blocks.length, `missing CSS rule for ${selector}`);
+    assert.ok(blocks.some((rule) => pattern.test(rule.body)), `${selector} missing ${pattern}`);
+  };
+  const expect44 = (selector) => {
+    const blocks = blocksFor(selector);
+    assert.ok(blocks.length, `missing CSS rule for ${selector}`);
+    assert.ok(
+      blocks.some((rule) => /min-height:\s*44px/.test(rule.body) && /min-width:\s*44px/.test(rule.body)),
+      `${selector} must have min-height and min-width 44px`,
+    );
+  };
+
+  // List row: two-line title, status chip pinned right, head top-aligned.
+  expectBody('.ticket-row-head', /align-items:\s*flex-start/);
+  expectBody('.ticket-row-head .ticket-chip[data-kind="status"]', /margin-left:\s*auto/);
+  expectBody('.ticket-title', /display:\s*-webkit-box/);
+  expectBody('.ticket-title', /-webkit-line-clamp:\s*2/);
+  expectBody('.ticket-title', /white-space:\s*normal/);
+  expectBody('.ticket-title', /overflow-wrap:\s*anywhere/);
+
+  // Detail title wraps fully; only the two ticket overlays top-align their head.
+  expectBody('#ticket-title', /white-space:\s*normal/);
+  expectBody('#ticket-title', /overflow-wrap:\s*anywhere/);
+  expectBody('#ticket-overlay .overlay-head', /align-items:\s*flex-start/);
+  expectBody('#ticket-editor .overlay-head', /align-items:\s*flex-start/);
+
+  // Summary dl grid: 4 columns default, card style, dt/dd typography.
+  expectBody('.ticket-summary', /display:\s*grid/);
+  expectBody('.ticket-summary', /grid-template-columns:\s*repeat\(4,\s*minmax\(0,\s*1fr\)\)/);
+  expectBody('.ticket-summary', /gap:\s*8px/);
+  expectBody('.ticket-summary-item', /border:\s*1px solid var\(--oc-border\)/);
+  expectBody('.ticket-summary-item', /border-radius:\s*8px/);
+  expectBody('.ticket-summary-item', /padding:\s*10px 12px/);
+  expectBody('.ticket-summary-item', /background:\s*color-mix\(in oklab,\s*var\(--oc-fg\)\s*3%,\s*transparent\)/);
+  expectBody('.ticket-summary dt', /color:\s*var\(--oc-muted\)/);
+  expectBody('.ticket-summary dt', /font-size:\s*0\.6875rem/);
+  expectBody('.ticket-summary dt', /font-weight:\s*600/);
+  expectBody('.ticket-summary dd', /color:\s*var\(--oc-fg\)/);
+  expectBody('.ticket-summary dd', /font-size:\s*0\.75rem/);
+  expectBody('.ticket-summary dd', /overflow-wrap:\s*anywhere/);
+  expectBody('.ticket-summary .ticket-due', /flex-wrap:\s*wrap/);
+  expectBody('.ticket-summary .ticket-due', /white-space:\s*normal/);
+
+  // Due none + non-color badge cues (shape/border/weight/symbol) kept alongside existing colors.
+  expectBody('.ticket-due[data-due="none"]', /color:\s*var\(--oc-muted\)/);
+  expectBody('.ticket-due-badge', /background:\s*var\(--oc-bg\)/);
+  expectBody('.ticket-due-badge[data-due="overdue"]', /color:\s*var\(--oc-error\)/);
+  expectBody('.ticket-due-badge[data-due="soon"]', /color:\s*var\(--oc-primary-text\)/);
+  expectBody('.ticket-due[data-due="overdue"]', /color:\s*var\(--oc-error\)/);
+  expectBody('.ticket-due[data-due="soon"]', /color:\s*var\(--oc-primary-text\)/);
+  expectBody('.ticket-due[data-due="scheduled"]', /color:\s*var\(--oc-muted\)/);
+  expectBody('.ticket-due-badge[data-due="overdue"]', /border-style:\s*solid/);
+  expectBody('.ticket-due-badge[data-due="overdue"]', /border-radius:\s*4px/);
+  expectBody('.ticket-due-badge[data-due="overdue"]', /font-weight:\s*700/);
+  expectBody('.ticket-due-badge[data-due="overdue"]::before', /content:\s*"◆"/);
+  expectBody('.ticket-due-badge[data-due="soon"]', /border-style:\s*dashed/);
+  expectBody('.ticket-due-badge[data-due="soon"]', /border-radius:\s*999px/);
+  expectBody('.ticket-due-badge[data-due="soon"]', /font-weight:\s*600/);
+  expectBody('.ticket-due-badge[data-due="soon"]::before', /content:\s*"▲"/);
+
+  // Responsive P0 media blocks (all occurrences in the P0 section).
+  const p0Start = css.indexOf('/* v0.5.5 ticket P0:');
+  assert.ok(p0Start > 0, 'missing v0.5.5 ticket P0 CSS section');
+  const p0 = css.slice(p0Start);
+  const mediaBlocks = (query) => {
+    const results = [];
+    let from = 0;
+    while (true) {
+      const idx = p0.indexOf(query, from);
+      if (idx < 0) break;
+      const open = p0.indexOf('{', idx);
+      let depth = 0;
+      let i = open;
+      for (; i < p0.length; i += 1) {
+        if (p0[i] === '{') depth += 1;
+        else if (p0[i] === '}') {
+          depth -= 1;
+          if (depth === 0) break;
+        }
+      }
+      assert.ok(i < p0.length, `unclosed ${query}`);
+      results.push(p0.slice(open + 1, i));
+      from = i + 1;
+    }
+    return results;
+  };
+  const expectMedia = (query, pattern) => {
+    const blocks = mediaBlocks(query);
+    assert.ok(blocks.length, `missing media ${query}`);
+    assert.ok(blocks.some((block) => pattern.test(block)), `${query} missing ${pattern}`);
+  };
+  expectMedia('@media (max-width: 610px)', /\.ticket-summary\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
+  expectMedia('@media (max-width: 610px)', /\.tickets-toolbar\s*\{[^}]*flex-direction:\s*column[^}]*align-items:\s*stretch/);
+  expectMedia('@media (max-width: 610px)', /\.tickets-toolbar \.ticket-filters\s*\{[^}]*display:\s*grid[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+  expectMedia('@media (max-width: 610px)', /\.ticket-filter-label\s*\{[^}]*display:\s*none/);
+  expectMedia('@media (max-width: 610px)', /#refresh-tickets\s*\{[^}]*width:\s*44px[^}]*height:\s*44px/);
+  expectMedia('@media (max-width: 610px)', /#new-ticket\s*\{[^}]*min-height:\s*44px/);
+  expectMedia('@media (max-width: 610px)', /#ticket-note-input\s*\{[^}]*flex:\s*1 1 100%/);
+  expectMedia('@media (max-width: 610px)', /\.ticket-row \.ticket-due\s*\{[^}]*flex-wrap:\s*wrap[^}]*white-space:\s*normal/s);
+  expectMedia('@media (max-width: 610px)', /#ticket-editor \.send-row\s*\{[^}]*flex-wrap:\s*wrap/);
+  expectMedia('@media (max-width: 479px)', /\.ticket-summary\s*\{[^}]*grid-template-columns:\s*minmax\(0,\s*1fr\)/);
+  expectMedia('@media (min-width: 480px) and (max-width: 610px)', /\.tickets-toolbar \.ticket-filters\s*\{[^}]*grid-template-columns:\s*repeat\(2,\s*minmax\(0,\s*1fr\)\)/);
+  expectMedia('@media (min-width: 480px) and (max-width: 610px)', /#ticket-due-filter\s*\{[^}]*grid-column:\s*1 \/ -1/);
+
+  // 44px targets and focus-visible rings added by P0.
+  for (const selector of [
+    '#refresh-tickets', '#new-ticket', '#ticket-close', '#ticket-editor-close', '#ticket-note-add',
+    '#ticket-docs-retry', '#ticket-status', '#ticket-priority', '#ticket-assignee',
+    '#ticket-editor-title', '#ticket-editor-description', '#ticket-editor-priority',
+    '#ticket-editor-assignee', '#ticket-editor-save', '#ticket-note-input', '.ticket-row',
+    '.ticket-list .secondary', '#ticket-description .secondary',
+  ]) expect44(selector);
+  for (const selector of [
+    '#refresh-tickets:focus-visible', '#new-ticket:focus-visible', '#ticket-close:focus-visible',
+    '#ticket-editor-close:focus-visible', '#ticket-note-add:focus-visible', '#ticket-note-input:focus-visible',
+    '#ticket-docs-retry:focus-visible', '#ticket-status:focus-visible', '#ticket-priority:focus-visible',
+    '#ticket-assignee:focus-visible', '#ticket-editor-title:focus-visible',
+    '#ticket-editor-description:focus-visible', '#ticket-editor-priority:focus-visible',
+    '#ticket-editor-assignee:focus-visible', '#ticket-editor-save:focus-visible',
+    '.ticket-row:focus-visible', '.ticket-list .secondary:focus-visible',
+    '#ticket-description .secondary:focus-visible',
+  ]) {
+    expectBody(selector, /outline:\s*2px solid var\(--oc-focus, var\(--oc-primary\)\)/);
+    expectBody(selector, /outline-offset:\s*2px/);
+  }
 });
 
 console.log(`\n${passed} passed, ${failed} failed.`);

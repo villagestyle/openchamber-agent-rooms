@@ -249,7 +249,7 @@ type TicketSummary = {
   title: string;
   status: TicketStatus;
   priority: TicketPriority;
-  assignee: { sessionId?: string | null; handle: string } | null;
+  assignee: { handle: string } | null;
   dueAt?: number | null;
   createdBy: DocAuthor;
   createdAt: number;
@@ -9666,76 +9666,79 @@ async function deleteOpenDoc(): Promise<void> {
 // room_ticket_update.
 
 const TICKET_STATUS_LABEL: Record<TicketStatus, string> = {
-  open: 'Open',
-  doing: 'In progress',
-  blocked: 'Blocked',
-  done: 'Done',
-  cancelled: 'Cancelled',
+  open: '待处理',
+  doing: '进行中',
+  blocked: '已阻塞',
+  done: '已完成',
+  cancelled: '已取消',
 };
 
 const TICKET_PRIORITY_LABEL: Record<TicketPriority, string> = {
-  low: 'Low',
-  normal: 'Normal',
-  high: 'High',
-  urgent: 'Urgent',
+  low: '低',
+  normal: '普通',
+  high: '高',
+  urgent: '紧急',
 };
 
 const USER_ASSIGNEE_VALUE = 'you';
 
 function assigneeIsUser(assignee: TicketSummary['assignee']): boolean {
-  return assignee !== null && (assignee.handle === 'you' || !assignee.sessionId);
+  return assignee !== null && assignee.handle === 'you';
 }
 
 function assigneeLabel(assignee: TicketSummary['assignee']): string {
-  if (!assignee) return 'unassigned';
-  return assigneeIsUser(assignee) ? 'you' : handleTag(assignee.handle);
+  if (!assignee) return '未指派';
+  if (assigneeIsUser(assignee)) return '我（用户）';
+  const isMember = selectedRoom()?.members.some((member) => member.handle === assignee.handle) ?? false;
+  return isMember ? handleTag(assignee.handle) : `${handleTag(assignee.handle)}（已不在房间）`;
 }
 
 function isActiveTicket(ticket: TicketSummary): boolean {
   return ticket.status !== 'done' && ticket.status !== 'cancelled';
 }
 
-function ticketActorLabel(author: DocAuthor | undefined): string {
-  if (!author) return 'unknown';
-  if (author.kind === 'user') return 'you';
+function ticketCreatorLabel(author: DocAuthor | undefined): string {
+  if (!author) return '未知';
+  if (author.kind === 'user') return '我（用户）';
   return handleTag(author.handle);
+}
+
+function ticketActorLabel(author: DocAuthor | undefined): string {
+  return ticketCreatorLabel(author); // 缺失→未知；user→我（用户）；agent→@handle
 }
 
 function fillAssigneeSelect(select: HTMLSelectElement, current: TicketSummary['assignee']): void {
   const room = selectedRoom();
   const members = room?.members ?? [];
   const options: HTMLOptionElement[] = [
-    new Option('Unassigned', ''),
-    new Option('You (the user)', USER_ASSIGNEE_VALUE),
+    new Option('未指派', ''),
+    new Option('我（用户）', USER_ASSIGNEE_VALUE),
   ];
   for (const member of members) {
     const title = sessionTitle(member.sessionId);
-    options.push(new Option(title ? `${title} (${handleTag(member.handle)})` : handleTag(member.handle), member.handle));
+    options.push(new Option(title ? `${title}（${handleTag(member.handle)}）` : handleTag(member.handle), member.handle));
   }
   if (current && !assigneeIsUser(current) && !members.some((member) => member.handle === current.handle)) {
-    // Keep an assignment made before the agent left the room visible instead of
-    // silently showing it as unassigned.
-    options.push(new Option(`${handleTag(current.handle)} (not a member)`, current.sessionId ?? ''));
+    // 保留离房成员的历史指派，value 用 handle，避免坍缩成空串而回显为「未指派」。
+    options.push(new Option(`${handleTag(current.handle)}（已不在房间）`, current.handle));
   }
   select.replaceChildren(...options);
   select.value = !current
     ? ''
     : assigneeIsUser(current)
       ? USER_ASSIGNEE_VALUE
-      : members.some((member) => member.handle === current.handle)
-        ? current.handle
-        : (current.sessionId ?? '');
+      : current.handle;
 }
 
 function fillEditorAssignees(): void {
   const room = selectedRoom();
   const options: HTMLOptionElement[] = [
-    new Option('Unassigned', ''),
-    new Option('You (the user)', USER_ASSIGNEE_VALUE),
+    new Option('未指派', ''),
+    new Option('我（用户）', USER_ASSIGNEE_VALUE),
   ];
   for (const member of room?.members ?? []) {
     const title = sessionTitle(member.sessionId);
-    options.push(new Option(title ? `${title} (${handleTag(member.handle)})` : handleTag(member.handle), member.handle));
+    options.push(new Option(title ? `${title}（${handleTag(member.handle)}）` : handleTag(member.handle), member.handle));
   }
   ticketEditorAssigneeEl.replaceChildren(...options);
   ticketEditorAssigneeEl.value = '';
@@ -9776,14 +9779,17 @@ function ticketChip(label: string, kind: 'status' | 'priority', value: string): 
 function renderTicketAssigneeFilter(): void {
   const room = selectedRoom();
   const options: HTMLOptionElement[] = [
-    new Option('Anyone', ''),
-    new Option('You', USER_ASSIGNEE_VALUE),
+    new Option('所有人', ''),
+    new Option('我（用户）', USER_ASSIGNEE_VALUE),
   ];
   for (const member of room?.members ?? []) {
     const title = sessionTitle(member.sessionId);
-    options.push(new Option(title || handleTag(member.handle), member.sessionId));
+    options.push(new Option(
+      title ? `${title}（${handleTag(member.handle)}）` : handleTag(member.handle),
+      `member:${member.handle}`,
+    ));
   }
-  options.push(new Option('Unassigned', 'none'));
+  options.push(new Option('未指派', 'none'));
   ticketAssigneeFilterEl.replaceChildren(...options);
   if (!options.some((option) => option.value === ticketAssigneeFilter)) {
     ticketAssigneeFilter = '';
@@ -9801,26 +9807,33 @@ function matchesTicketAssigneeFilter(ticket: TicketSummary): boolean {
   if (!ticketAssigneeFilter) return true;
   if (ticketAssigneeFilter === USER_ASSIGNEE_VALUE) return assigneeIsUser(ticket.assignee);
   if (ticketAssigneeFilter === 'none') return ticket.assignee === null;
-  const member = selectedRoom()?.members.find((entry) => entry.sessionId === ticketAssigneeFilter);
-  return ticket.assignee?.handle === member?.handle || ticket.assignee?.sessionId === ticketAssigneeFilter;
+  if (ticketAssigneeFilter.startsWith('member:')) {
+    const handle = ticketAssigneeFilter.slice('member:'.length);
+    return ticket.assignee?.handle === handle;
+  }
+  return false;
 }
 
 function matchesTicketDueFilter(ticket: TicketSummary, now: number): boolean {
   return matchesDueFilter(ticket.dueAt, ticket.status, ticketDueFilter, now);
 }
 
-function ticketDueElement(ticket: TicketSummary, dueState: DueState): HTMLSpanElement | null {
-  if (ticket.dueAt == null || dueState === 'none') return null;
+function ticketDueElement(ticket: TicketSummary, dueState: DueState, full = false): HTMLSpanElement {
   const due = document.createElement('span');
   due.className = 'ticket-due';
   due.dataset.due = dueState;
+  if (ticket.dueAt == null || dueState === 'none') {
+    due.textContent = '无截止';
+    return due;
+  }
   if (dueState === 'overdue' || dueState === 'soon') {
     const badge = document.createElement('span');
     badge.className = 'ticket-due-badge';
+    badge.dataset.due = dueState;
     badge.textContent = dueState === 'overdue' ? '已逾期' : '即将到期';
     due.append(badge);
   }
-  due.append(document.createTextNode(`截止 ${formatDueAt(ticket.dueAt, false)}`));
+  due.append(document.createTextNode(`截止 ${formatDueAt(ticket.dueAt, full)}`));
   return due;
 }
 
@@ -9888,16 +9901,16 @@ function renderTicketList(): void {
     const title = document.createElement('strong');
     title.textContent = dueFiltered
       ? '没有匹配的工单'
-      : noTickets ? 'No tickets yet' : activeOnly ? 'No active tickets' : 'No matching tickets';
+      : noTickets ? '还没有工单' : activeOnly ? '没有活动工单' : '没有匹配的工单';
     empty.append(
       title,
       document.createTextNode(dueFiltered
         ? '没有工单符合当前状态、负责人与截止筛选。调整筛选条件查看其他工单。'
         : noTickets
-          ? 'Use New ticket for a task that needs an owner and a history. Agents create and update the same tickets with room_ticket_create and room_ticket_update.'
+          ? '点击“新建工单”创建需要负责人和历史的工单；Agent 也可用 room_ticket_create 与 room_ticket_update 创建和更新同一批工单。'
           : activeOnly
-            ? 'Every ticket is done or cancelled. Switch the status filter to All to see the history.'
-            : 'No ticket matches the current filters. Change the status or assignee filter to see more.'),
+            ? '所有工单都已完成或已取消。将状态筛选切换到“全部”查看历史记录。'
+            : '没有工单符合当前筛选。调整状态或负责人筛选查看更多工单。'),
     );
     nodes.push(empty);
     ticketListEl.replaceChildren(...nodes);
@@ -9928,19 +9941,17 @@ function renderTicketList(): void {
     sub.append(ticketChip(TICKET_PRIORITY_LABEL[ticket.priority] ?? ticket.priority, 'priority', ticket.priority));
     const assignee = document.createElement('span');
     assignee.className = 'ticket-assignee';
-    assignee.textContent = ticket.assignee ? `assigned to ${assigneeLabel(ticket.assignee)}` : 'unassigned';
+    assignee.textContent = `负责人：${assigneeLabel(ticket.assignee)}`;
     const due = ticketDueElement(ticket, dueState);
     const when = document.createElement('span');
     when.className = 'muted';
-    when.textContent = `updated ${formatWhen(ticket.updatedAt)}`;
-    sub.append(assignee);
-    if (due) sub.append(due);
-    sub.append(when);
+    when.textContent = `更新 ${formatDueAt(ticket.updatedAt, false)}`;
+    sub.append(assignee, due, when);
 
     const last = document.createElement('span');
     last.className = 'ticket-row-last';
     last.textContent = ticket.lastEvent
-      ? `${ticketActorLabel(ticket.lastEvent.by)}: ${ticket.lastEvent.text}`
+      ? `${ticketActorLabel(ticket.lastEvent.by)}：${ticket.lastEvent.text}`
       : '';
 
     button.append(head, sub, last);
@@ -10004,7 +10015,7 @@ function renderTicketHistory(events: TicketEvent[]): void {
   if (!events.length) {
     const empty = document.createElement('div');
     empty.className = 'muted';
-    empty.textContent = 'No history yet.';
+    empty.textContent = '暂无历史记录。';
     ticketHistoryEl.replaceChildren(empty);
     return;
   }
@@ -10023,7 +10034,7 @@ function renderTicketHistory(events: TicketEvent[]): void {
     text.textContent = event.text;
     const meta = document.createElement('div');
     meta.className = 'ticket-event-meta';
-    meta.textContent = `${ticketActorLabel(event.by)} · ${formatWhen(event.ts)}`;
+    meta.textContent = `${ticketActorLabel(event.by)} · ${formatDueAt(event.ts)}`;
     grow.append(text, meta);
     row.append(dot, grow);
     return row;
@@ -10031,7 +10042,7 @@ function renderTicketHistory(events: TicketEvent[]): void {
   if (events.length > shown.length) {
     const more = document.createElement('div');
     more.className = 'muted';
-    more.textContent = `Showing the last ${shown.length} of ${events.length} events.`;
+    more.textContent = `仅显示最近 ${shown.length} 条，共 ${events.length} 条事件。`;
     nodes.unshift(more);
   }
   ticketHistoryEl.replaceChildren(...nodes);
@@ -10587,6 +10598,17 @@ async function unbindTicketDoc(doc: TicketBoundDoc): Promise<void> {
   }
 }
 
+function ticketSummaryItem(label: string, value: Node): HTMLDivElement {
+  const item = document.createElement('div');
+  item.className = 'ticket-summary-item';
+  const dt = document.createElement('dt');
+  dt.textContent = label;
+  const dd = document.createElement('dd');
+  dd.append(value);
+  item.append(dt, dd);
+  return item;
+}
+
 function renderTicketDetail(ticket: Ticket, options: RenderTicketOptions = {}): void {
   currentTicket = ticket;
   if (Array.isArray(ticket.docs)) {
@@ -10596,19 +10618,20 @@ function renderTicketDetail(ticket: Ticket, options: RenderTicketOptions = {}): 
     ticketDocsError = '';
   }
   ticketTitleEl.textContent = `#${ticket.num} ${ticket.title}`;
-  const baseMeta = `${TICKET_STATUS_LABEL[ticket.status] ?? ticket.status} · ${TICKET_PRIORITY_LABEL[ticket.priority] ?? ticket.priority} priority · ${ticket.assignee ? `assigned to ${assigneeLabel(ticket.assignee)}` : 'unassigned'} · opened by ${docAuthorLabel(ticket.createdBy)} ${formatWhen(ticket.createdAt)} · updated ${formatWhen(ticket.updatedAt)}`;
-  ticketMetaEl.replaceChildren(document.createTextNode(baseMeta));
-  if (ticket.dueAt != null) {
-    ticketMetaEl.append(document.createTextNode(` · 截止 ${formatDueAt(ticket.dueAt)}`));
-    const dueState = deriveDueState(ticket.dueAt, ticket.status, Date.now());
-    if (dueState === 'overdue' || dueState === 'soon') {
-      const badge = document.createElement('span');
-      badge.className = 'ticket-due-badge';
-      badge.dataset.due = dueState;
-      badge.textContent = dueState === 'overdue' ? '已逾期' : '即将到期';
-      ticketMetaEl.append(document.createTextNode(' '), badge);
-    }
-  }
+  const now = Date.now();
+  const dueState = deriveDueState(ticket.dueAt, ticket.status, now);
+  const summary = document.createElement('dl');
+  summary.className = 'ticket-summary';
+  summary.append(
+    ticketSummaryItem('状态', ticketChip(TICKET_STATUS_LABEL[ticket.status] ?? ticket.status, 'status', ticket.status)),
+    ticketSummaryItem('优先级', ticketChip(TICKET_PRIORITY_LABEL[ticket.priority] ?? ticket.priority, 'priority', ticket.priority)),
+    ticketSummaryItem('负责人', document.createTextNode(assigneeLabel(ticket.assignee))),
+    ticketSummaryItem('截止', ticketDueElement(ticket, dueState, true)),
+    ticketSummaryItem('创建者', document.createTextNode(ticketCreatorLabel(ticket.createdBy))),
+    ticketSummaryItem('创建时间', document.createTextNode(formatDueAt(ticket.createdAt))),
+    ticketSummaryItem('更新时间', document.createTextNode(formatDueAt(ticket.updatedAt))),
+  );
+  ticketMetaEl.replaceChildren(summary);
   ticketStatusEl.value = ticket.status;
   ticketPriorityEl.value = ticket.priority;
   fillAssigneeSelect(ticketAssigneeEl, ticket.assignee);
@@ -10630,7 +10653,7 @@ function renderTicketDetail(ticket: Ticket, options: RenderTicketOptions = {}): 
   } else {
     const empty = document.createElement('span');
     empty.className = 'muted';
-    empty.textContent = 'No description.';
+    empty.textContent = '暂无描述。';
     ticketDescriptionEl.replaceChildren(empty);
   }
   renderTicketHistory(ticket.events);
@@ -10666,10 +10689,10 @@ async function openTicket(
   if (ticketDueErrorFor === ticketId && ticketDueError) showTicketDueError(ticketDueError);
   else hideTicketDueError();
   ticketDueFocusPending = options.focusDue === true;
-  ticketTitleEl.textContent = 'Ticket';
+  ticketTitleEl.textContent = '工单';
   ticketMetaEl.textContent = '';
   fillAssigneeSelect(ticketAssigneeEl, null);
-  ticketDescriptionEl.textContent = 'Loading…';
+  ticketDescriptionEl.textContent = '正在加载…';
   ticketHistoryEl.replaceChildren();
   ticketNoteEl.value = '';
   ticketDocsSeq += 1;
@@ -10839,7 +10862,7 @@ async function addTicketNote(): Promise<void> {
     ticketNoteEl.focus();
     return;
   }
-  await applyTicketChange({ comment: note }, 'Note added to the ticket.');
+  await applyTicketChange({ comment: note }, '已为工单添加备注。');
 }
 
 function hideTicketEditorDueError(): void {
@@ -10861,7 +10884,7 @@ function openTicketEditor(): void {
   ticketEditorDueHourEl.disabled = true;
   hideTicketEditorDueError();
   fillEditorAssignees();
-  ticketEditorStatusEl.textContent = 'Assigning to an agent wakes it once; assigning to you does not.';
+  ticketEditorStatusEl.textContent = '指派给 Agent 会唤醒它一次；指派给我（用户）不会唤醒。';
   ticketEditorSaveBtn.disabled = false;
   ticketEditorEl.classList.remove('hidden');
   ticketEditorTitleEl.focus();
@@ -10899,7 +10922,7 @@ async function createTicketFromEditor(): Promise<void> {
   hideTicketEditorDueError();
   creatingTicket = true;
   ticketEditorSaveBtn.disabled = true;
-  ticketEditorStatusEl.textContent = 'Creating…';
+  ticketEditorStatusEl.textContent = '正在创建…';
   try {
     const answer = await service<{ ticket: Ticket }>(
       'POST',
@@ -10918,7 +10941,7 @@ async function createTicketFromEditor(): Promise<void> {
     const assignee = answer.ticket.assignee;
     void host.toast({
       kind: 'success',
-      message: `Created #${answer.ticket.num} "${answer.ticket.title}"${assignee ? ` for ${assigneeLabel(assignee)}` : ''}.`,
+      message: `已创建 #${answer.ticket.num}「${answer.ticket.title}」${assignee ? `，负责人：${assigneeLabel(assignee)}` : ''}。`,
     });
     await openTicket(answer.ticket.id);
   } catch (error) {
