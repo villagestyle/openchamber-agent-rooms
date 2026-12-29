@@ -2920,5 +2920,47 @@ test('v0.5.5 panel CSS: ticket P0 title clamp, summary grid, due non-color cues,
   }
 });
 
+test('v0.5.5 ticket P0 hotfix: scrollable ticket rows keep content height and never shrink', () => {
+  const css = readFileSync(path.join(ROOT, 'panel', 'styles.css'), 'utf8');
+  const clean = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  const rules = [...clean.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((match) => ({
+    selectors: match[1].split(',').map((part) => part.trim().replace(/\s+/g, ' ')),
+    body: match[2],
+  }));
+  const blocksFor = (selector) => rules.filter((rule) => rule.selectors.includes(selector));
+  const expectBody = (selector, pattern) => {
+    const blocks = blocksFor(selector);
+    assert.ok(blocks.length, `missing CSS rule for ${selector}`);
+    assert.ok(blocks.some((rule) => pattern.test(rule.body)), `${selector} missing ${pattern}`);
+  };
+
+  // The scrollable column must stay a flex column with gap and the row must have
+  // a non-shrinking flex declaration as its final flex setting.
+  expectBody('.ticket-list', /display:\s*flex/);
+  expectBody('.ticket-list', /flex-direction:\s*column/);
+  expectBody('.ticket-list', /gap:\s*6px/);
+  expectBody('.ticket-list', /overflow-y:\s*auto/);
+  const rowBlocks = blocksFor('.ticket-row');
+  const flexValues = [];
+  for (const rule of rowBlocks) {
+    const flex = rule.body.match(/(?:^|;)\s*flex\s*:\s*([^;]+)/);
+    if (flex) flexValues.push(flex[1].trim().replace(/\s+/g, ' '));
+    const shrink = rule.body.match(/(?:^|;)\s*flex-shrink\s*:\s*([^;]+)/);
+    if (shrink) assert.equal(shrink[1].trim(), '0', '.ticket-row must never set a non-zero flex-shrink');
+  }
+  assert.ok(flexValues.length > 0, '.ticket-row must declare flex');
+  assert.equal(flexValues.at(-1), '0 0 auto', '.ticket-row final flex must be 0 0 auto (no shrink)');
+
+  // The hotfix must not drop the 44px touch target or the two-line title clamp.
+  assert.ok(
+    rowBlocks.some((rule) => /min-height:\s*44px/.test(rule.body) && /min-width:\s*44px/.test(rule.body)),
+    '.ticket-row must keep its 44px minimum size',
+  );
+  expectBody('.ticket-title', /-webkit-line-clamp:\s*2/);
+  expectBody('.ticket-title', /white-space:\s*normal/);
+  expectBody('.ticket-title', /overflow-wrap:\s*anywhere/);
+  assert.ok(css.includes('/* v0.5.5 ticket P0 hotfix (#87)'), 'missing #87 hotfix section');
+});
+
 console.log(`\n${passed} passed, ${failed} failed.`);
 if (failed > 0) process.exit(1);

@@ -6814,3 +6814,10 @@ textarea::placeholder,
     min-height: 44px;
   }
 }
+
+/* v0.5.5 ticket P0 hotfix (#87): rows must not shrink inside the scrollable column.
+   The 44px min-height rule overrides flexbox's automatic min-height, so without
+   flex-shrink:0 multi-line rows compress to 44px and their meta lines overlap. */
+.ticket-row {
+  flex: 0 0 auto;
+}
